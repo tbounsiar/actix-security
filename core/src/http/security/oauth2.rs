@@ -50,10 +50,10 @@ use std::sync::Arc;
 use actix_web::dev::ServiceRequest;
 use actix_web::http::header::AUTHORIZATION;
 use oauth2::basic::BasicClient;
-use oauth2::reqwest::async_http_client;
 use oauth2::{
-    AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
+    AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet,
+    EndpointNotSet, EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    TokenResponse, TokenUrl,
 };
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
 use openidconnect::{
@@ -643,14 +643,42 @@ pub struct AuthorizationRequestState {
     pub created_at: i64,
 }
 
+/// `BasicClient` with the authorization and token endpoints set, as built from
+/// an [`OAuth2Config`].
+type ConfiguredBasicClient =
+    BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+
+/// `CoreClient` as returned by discovery: the authorization endpoint is always
+/// advertised, the token and userinfo endpoints only maybe.
+type DiscoveredCoreClient = CoreClient<
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointMaybeSet,
+    EndpointMaybeSet,
+>;
+
+/// HTTP client used for discovery and token requests.
+///
+/// Redirects are disabled: following them would let a provider send the token
+/// request, and the client secret with it, to an arbitrary host (SSRF).
+fn build_http_client() -> Result<reqwest::Client, OAuth2Error> {
+    reqwest::ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| OAuth2Error::Configuration("failed to build HTTP client".to_string()))
+}
+
 /// OAuth2 client for handling authorization flows
 ///
 /// Similar to Spring Security's `OAuth2AuthorizedClientService`.
 #[derive(Clone)]
 pub struct OAuth2Client {
     config: OAuth2Config,
-    oauth2_client: BasicClient,
-    oidc_client: Option<Arc<CoreClient>>,
+    oauth2_client: ConfiguredBasicClient,
+    oidc_client: Option<Arc<DiscoveredCoreClient>>,
+    http_client: reqwest::Client,
 }
 
 impl OAuth2Client {
@@ -663,31 +691,8 @@ impl OAuth2Client {
     /// plain OAuth2, which would skip ID token and nonce validation. Use
     /// [`new_basic`](Self::new_basic) for a deliberate OAuth2-only client.
     pub async fn new(config: OAuth2Config) -> Result<Self, OAuth2Error> {
-        // Build the basic OAuth2 client
-        let auth_url = config
-            .authorization_uri
-            .as_ref()
-            .ok_or_else(|| OAuth2Error::Configuration("Missing authorization URI".to_string()))?;
-
-        let token_url = config
-            .token_uri
-            .as_ref()
-            .ok_or_else(|| OAuth2Error::Configuration("Missing token URI".to_string()))?;
-
-        let oauth2_client = BasicClient::new(
-            ClientId::new(config.client_id.clone()),
-            Some(ClientSecret::new(config.client_secret.clone())),
-            AuthUrl::new(auth_url.clone())
-                .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
-            Some(
-                TokenUrl::new(token_url.clone())
-                    .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
-            ),
-        )
-        .set_redirect_uri(
-            RedirectUrl::new(config.redirect_uri.clone())
-                .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
-        );
+        let oauth2_client = Self::build_oauth2_client(&config)?;
+        let http_client = build_http_client()?;
 
         let oidc_client = if config.provider.supports_oidc() {
             let issuer = match (&config.issuer_uri, config.provider.discovery_url()) {
@@ -703,7 +708,9 @@ impl OAuth2Client {
                     ))
                 }
             };
-            Some(Arc::new(Self::create_oidc_client(&config, &issuer).await?))
+            Some(Arc::new(
+                Self::create_oidc_client(&config, &issuer, &http_client).await?,
+            ))
         } else {
             None
         };
@@ -712,6 +719,7 @@ impl OAuth2Client {
             config,
             oauth2_client,
             oidc_client,
+            http_client,
         })
     }
 
@@ -719,6 +727,19 @@ impl OAuth2Client {
     ///
     /// Use this when you don't need OIDC features or want to avoid async initialization.
     pub fn new_basic(config: OAuth2Config) -> Result<Self, OAuth2Error> {
+        let oauth2_client = Self::build_oauth2_client(&config)?;
+        let http_client = build_http_client()?;
+
+        Ok(Self {
+            config,
+            oauth2_client,
+            oidc_client: None,
+            http_client,
+        })
+    }
+
+    /// Build the plain OAuth2 client from the configured endpoints
+    fn build_oauth2_client(config: &OAuth2Config) -> Result<ConfiguredBasicClient, OAuth2Error> {
         let auth_url = config
             .authorization_uri
             .as_ref()
@@ -729,43 +750,36 @@ impl OAuth2Client {
             .as_ref()
             .ok_or_else(|| OAuth2Error::Configuration("Missing token URI".to_string()))?;
 
-        let oauth2_client = BasicClient::new(
-            ClientId::new(config.client_id.clone()),
-            Some(ClientSecret::new(config.client_secret.clone())),
-            AuthUrl::new(auth_url.clone())
-                .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
-            Some(
+        let client = BasicClient::new(ClientId::new(config.client_id.clone()))
+            .set_client_secret(ClientSecret::new(config.client_secret.clone()))
+            .set_auth_uri(
+                AuthUrl::new(auth_url.clone())
+                    .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
+            )
+            .set_token_uri(
                 TokenUrl::new(token_url.clone())
                     .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
-            ),
-        )
-        .set_redirect_uri(
-            RedirectUrl::new(config.redirect_uri.clone())
-                .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
-        );
+            )
+            .set_redirect_uri(
+                RedirectUrl::new(config.redirect_uri.clone())
+                    .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
+            );
 
-        Ok(Self {
-            config,
-            oauth2_client,
-            oidc_client: None,
-        })
+        Ok(client)
     }
 
     /// Create an OIDC client with discovery
     async fn create_oidc_client(
         config: &OAuth2Config,
         issuer_uri: &str,
-    ) -> Result<CoreClient, OAuth2Error> {
+        http_client: &reqwest::Client,
+    ) -> Result<DiscoveredCoreClient, OAuth2Error> {
         let issuer_url = IssuerUrl::new(issuer_uri.to_string())
             .map_err(|e| OAuth2Error::Configuration(e.to_string()))?;
 
-        // Discover provider metadata using openidconnect's async http client
-        let provider_metadata = CoreProviderMetadata::discover_async(
-            issuer_url,
-            openidconnect::reqwest::async_http_client,
-        )
-        .await
-        .map_err(|_| OAuth2Error::Discovery("OIDC provider discovery failed".to_string()))?;
+        let provider_metadata = CoreProviderMetadata::discover_async(issuer_url, http_client)
+            .await
+            .map_err(|_| OAuth2Error::Discovery("OIDC provider discovery failed".to_string()))?;
 
         // Build OIDC client
         let client = CoreClient::from_provider_metadata(
@@ -851,15 +865,22 @@ impl OAuth2Client {
                 OAuth2Error::InvalidNonce("nonce is required for OIDC logins".to_string())
             })?;
 
-            let mut token_request =
-                oidc_client.exchange_code(AuthorizationCode::new(code.to_string()));
+            // Discovery metadata may omit the token endpoint; that is a
+            // provider configuration problem, not a failed request.
+            let mut token_request = oidc_client
+                .exchange_code(AuthorizationCode::new(code.to_string()))
+                .map_err(|_| {
+                    OAuth2Error::Configuration(
+                        "provider metadata has no token endpoint".to_string(),
+                    )
+                })?;
 
             if let Some(verifier) = pkce_verifier {
                 token_request = token_request.set_pkce_verifier(verifier);
             }
 
             let token_response = token_request
-                .request_async(openidconnect::reqwest::async_http_client)
+                .request_async(&self.http_client)
                 .await
                 .map_err(|_| {
                     OAuth2Error::TokenExchange("token endpoint request failed".to_string())
@@ -916,7 +937,7 @@ impl OAuth2Client {
             }
 
             let token_response = token_request
-                .request_async(async_http_client)
+                .request_async(&self.http_client)
                 .await
                 .map_err(|_| {
                     OAuth2Error::TokenExchange("token endpoint request failed".to_string())

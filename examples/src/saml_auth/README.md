@@ -2,7 +2,7 @@
 
 This example demonstrates SAML 2.0 Single Sign-On (SSO) authentication.
 
-**The `saml` feature is experimental and does not verify XML signatures.** With `SAML_IDP_CERTIFICATE` set, the example keeps the default `want_assertions_signed(true)` and rejects every response posted to `/saml/acs`. Without it, the example runs in demo mode with `want_assertions_signed(false)` and accepts any response as-is. Only run it on a local machine; see the `saml` chapter of the user guide.
+Every response posted to `/saml/acs` must carry an assertion signed by the IdP: the example runs with `want_assertions_signed(true)` and verifies the XML signature with the certificate in `SAML_IDP_CERTIFICATE`. It refuses to start without that variable. The `/saml/demo-response` endpoint only writes a fake user into the session so the home page can be seen without an IdP; it does not go through `process_response`.
 
 ## Quick Start
 
@@ -19,7 +19,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ## Features
 
 - SAML 2.0 Service Provider (SP) implementation
-- SP-initiated SSO flow
+- SP-initiated SSO flow (HTTP-Redirect binding, DEFLATE-encoded AuthnRequest)
+- XML signature verification (rsa-sha256, exclusive and inclusive C14N) with the configured IdP certificate
 - Configurable authentication contexts
 - Attribute mapping
 
@@ -35,9 +36,10 @@ Configure a SAML Identity Provider (IdP) such as:
 ## Running the Example
 
 ```bash
-# Set environment variables
+# Set environment variables; SAML_IDP_CERTIFICATE is required
 export SAML_ENTITY_ID=https://myapp.example.com/saml/metadata
 export SAML_IDP_SSO_URL=https://idp.example.com/saml/sso
+export SAML_IDP_ENTITY_ID=https://idp.example.com
 export SAML_ACS_URL=http://localhost:8080/saml/acs
 export SAML_IDP_CERTIFICATE=/path/to/idp-cert.pem
 
@@ -92,6 +94,7 @@ let saml_config = SamlConfig::new()
     .acs_url("http://localhost:8080/saml/acs")
     .idp_sso_url("https://idp.example.com/saml/sso")
     .idp_certificate(certificate)
+    .want_assertions_signed(true)
     .name_id_format(NameIdFormat::EmailAddress)
     .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
     .sso_binding(SamlBinding::HttpPost);
@@ -104,11 +107,14 @@ let saml_config = SamlConfig::new()
 | `entity_id` | SP entity ID | `https://myapp.example.com/saml/metadata` |
 | `acs_url` | Assertion Consumer Service URL | `http://localhost:8080/saml/acs` |
 | `idp_sso_url` | IdP SSO URL | `https://idp.example.com/saml/sso` |
-| `idp_certificate` | IdP X.509 certificate (presence only, not used for verification yet) | PEM-encoded certificate |
+| `idp_entity_id` | IdP entity ID, checked against the response and assertion issuer | `https://idp.example.com` |
+| `idp_certificate` | IdP X.509 certificate used to verify signatures (RSA, 2048 bits minimum) | PEM, or the base64 `X509Certificate` from the IdP metadata |
 | `name_id_format` | NameID format | `EmailAddress`, `Persistent`, `Transient` |
 | `authn_context_class` | Authentication context | `PasswordProtectedTransport` |
 | `sso_binding` | SAML binding | `HttpPost`, `HttpRedirect` |
-| `want_assertions_signed` | Require signed assertions (default `true`, rejects every response) | `false` for demo mode only |
+| `want_assertions_signed` | Require a valid signature on the assertion (default `true`) | `false` only with `want_response_signed(true)` or on a development machine |
+| `want_response_signed` | Require a valid signature on the response (default `false`) | `true` for an IdP that signs only the response |
+| `allow_sha1` | Accept `rsa-sha1` / `sha1` (default `false`) | `true` only for an IdP stuck on SHA-1 |
 
 ## Testing with Keycloak
 
@@ -120,7 +126,7 @@ let saml_config = SamlConfig::new()
 2. Configure attributes:
    - Map user attributes to SAML assertion
 
-3. Export IdP metadata or certificate
+3. Export the IdP certificate: the `X509Certificate` value of the IdP metadata, saved to a file, is accepted as is by `SAML_IDP_CERTIFICATE`
 
 ## Code Overview
 
@@ -130,7 +136,8 @@ let saml_config = SamlConfig::new()
     .entity_id(&config.entity_id)
     .acs_url(&config.acs_url)
     .idp_sso_url(&config.idp_sso_url)
-    .idp_certificate(certificate);
+    .idp_certificate(certificate)
+    .want_assertions_signed(true);
 
 // Create authenticator
 let saml_authenticator = SamlAuthenticator::new(saml_config.clone())?;
@@ -166,7 +173,7 @@ match saml_authenticator.process_response(&form.saml_response) {
 
 ## Security Best Practices
 
-1. **Not production ready** - signature verification is not implemented
+1. **Keep `want_assertions_signed(true)`** - the assertion signature is the only proof that the IdP issued it
 2. **Use HTTPS** - Always in production
 3. **Check assertion validity** - NotBefore/NotOnOrAfter (done by `process_response`)
 4. **Validate audience** - Ensure assertion is for your SP (done by `process_response`)

@@ -58,7 +58,7 @@ user-details-cache = ["user-details"]  # Caching wrapper for UserDetailsService
 
 # Enterprise Authentication
 ldap = ["dep:async-trait"]  # LDAP/Active Directory Authentication
-saml = ["dep:base64", "dep:urlencoding"]  # SAML 2.0 Single Sign-On
+saml = ["dep:base64", "dep:urlencoding", "dep:roxmltree", "dep:rsa", "dep:sha2", "dep:sha1", "dep:x509-cert", "dep:flate2"]  # SAML 2.0 Single Sign-On
 
 # Full feature set (includes all available features)
 full = ["argon2", "bcrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "api-key", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "websocket"]
@@ -113,6 +113,11 @@ tracing = { version = "0.1", optional = true }
 subtle = "2"
 hmac = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }
+roxmltree = { version = "0.20", optional = true }
+rsa = { version = "0.9", features = ["sha2"], optional = true }
+x509-cert = { version = "0.2", optional = true }
+sha1 = { version = "0.10", optional = true }
+flate2 = { version = "1", optional = true }
 
 [dev-dependencies]
 actix-session = { version = "0.10", features = ["cookie-session"] }

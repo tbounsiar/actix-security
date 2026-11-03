@@ -3,33 +3,40 @@
 //! Provides SAML 2.0 Single Sign-On (SSO) authentication support.
 //! This module implements the Service Provider (SP) side of SAML authentication.
 //!
-//! # Status: experimental, not for production
-//!
-//! **XML signature verification is not implemented.** The module cannot
-//! check that a response or assertion was issued by the configured IdP, so
-//! every response is rejected while `want_assertions_signed` is `true` (the
-//! default). An application that sets `want_assertions_signed(false)` accepts
-//! assertions whose content is entirely controlled by whoever posts them to
-//! the ACS URL. Do not use this module in production until signature
-//! verification exists.
-//!
-//! The response parser is a string scanner, not an XML parser. It tolerates
-//! namespace prefixes (`<samlp:Response>`, `<saml:Issuer>`) but does not
-//! resolve namespaces, decode entities or handle CDATA sections and
-//! comments, and it reads only the first `Assertion` element.
-//!
-//! A complete implementation needs a namespace-aware XML parser, exclusive
-//! canonicalisation (C14N), XML-DSig verification against `idp_certificate`,
-//! a check that the signed `Reference` covers the assertion that is actually
-//! consumed (signature wrapping), and decryption of `EncryptedAssertion`.
-//!
 //! # Features
 //!
 //! - **SAML AuthnRequest Generation**: Create authentication requests to IdP
-//! - **SAML Response Validation**: Parse and validate IdP responses (status,
-//!   `InResponseTo`, `Destination`, issuer, time conditions, audience, replay)
+//!   (HTTP-Redirect binding with DEFLATE, or HTTP-POST)
+//! - **SAML Response Validation**: namespace-aware parsing, XML signature
+//!   verification against the configured IdP certificate, status,
+//!   `InResponseTo`, `Destination`, issuer, time conditions, audience,
+//!   subject confirmation and replay checks
 //! - **Assertion Processing**: Extract user information from SAML assertions
 //! - **Metadata Support**: Generate SP metadata
+//!
+//! # Signature verification
+//!
+//! Responses are parsed with a namespace-aware XML parser (no DTD, no
+//! entity expansion) and signatures are verified as XML-DSig enveloped
+//! signatures with the key from [`SamlConfig::idp_certificate`] only; an
+//! embedded `ds:KeyInfo` is ignored. Supported algorithms are
+//! `rsa-sha256` / `sha256` (and `rsa-sha1` / `sha1` only with
+//! [`SamlConfig::allow_sha1`]), Exclusive XML Canonicalization 1.0 (with
+//! `InclusiveNamespaces`) and inclusive Canonical XML 1.0, both without
+//! comments. RSA keys must be at least 2048 bits. Everything else is
+//! rejected.
+//!
+//! A signature only counts for the element that directly contains it: the
+//! single `ds:Reference` must name that element's own `ID`, and the
+//! `Assertion` that is consumed must be the only one in the document and a
+//! direct child of the `Response`. This is what defeats XML signature
+//! wrapping. `EncryptedAssertion` and non-RSA keys are not supported and
+//! are rejected.
+//!
+//! By default ([`SamlConfig::want_assertions_signed`] `true`) the assertion
+//! must be signed; a signed response is verified too when present.
+//! [`SamlConfig::want_response_signed`] accepts a response-level signature
+//! alone. Disabling both is an explicit, insecure opt-out for development.
 //!
 //! # Example
 //!
@@ -59,10 +66,16 @@
 //! `SamlConfig` plays the role of `RelyingPartyRegistration`,
 //! `SamlAuthenticator` the role of `OpenSaml4AuthenticationProvider` plus
 //! `Saml2AuthenticationRequestResolver`. Spring verifies signatures through
-//! OpenSAML; this module does not.
+//! OpenSAML with the registration's verification credentials; this module
+//! does the same with `idp_certificate`.
+
+mod c14n;
+mod signature;
+mod xml;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -71,6 +84,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::http::security::User;
+use signature::IdpVerifyingKey;
 
 /// How long a stored AuthnRequest may wait for its response.
 const PENDING_REQUEST_TTL: Duration = Duration::from_secs(600);
@@ -256,9 +270,11 @@ pub struct SamlConfig {
     pub idp_slo_url: Option<String>,
     /// IdP Entity ID
     pub idp_entity_id: Option<String>,
-    /// IdP certificate for signature verification (PEM format).
+    /// IdP certificate or public key used to verify signatures.
     ///
-    /// Only checked for presence: signature verification is not implemented.
+    /// PEM (`CERTIFICATE`, `PUBLIC KEY` or `RSA PUBLIC KEY`) or the bare
+    /// base64 DER found in IdP metadata. Must hold an RSA key of at least
+    /// 2048 bits; see [`SamlConfig::idp_certificate`].
     pub idp_certificate: Option<String>,
     /// SP private key for signing requests (PEM format)
     pub sp_private_key: Option<String>,
@@ -278,12 +294,15 @@ pub struct SamlConfig {
     pub authn_context_class: Option<AuthnContextClass>,
     /// Whether to sign AuthnRequest
     pub sign_authn_request: bool,
-    /// Whether to require signed assertions.
-    ///
-    /// While `true` (the default) every response is rejected, because
-    /// signature verification is not implemented. See
-    /// [`SamlConfig::want_assertions_signed`].
+    /// Whether the assertion must carry a valid signature (default `true`).
+    /// See [`SamlConfig::want_assertions_signed`].
     pub want_assertions_signed: bool,
+    /// Whether the response must carry a valid signature (default `false`).
+    /// See [`SamlConfig::want_response_signed`].
+    pub want_response_signed: bool,
+    /// Whether `rsa-sha1` signatures and `sha1` digests are accepted
+    /// (default `false`). See [`SamlConfig::allow_sha1`].
+    pub allow_sha1: bool,
     /// Whether to require encrypted assertions
     pub want_assertions_encrypted: bool,
     /// Maximum allowed clock skew
@@ -321,6 +340,8 @@ impl SamlConfig {
             authn_context_class: None,
             sign_authn_request: false,
             want_assertions_signed: true,
+            want_response_signed: false,
+            allow_sha1: false,
             want_assertions_encrypted: false,
             max_clock_skew: Duration::from_secs(120),
             attribute_mapping: HashMap::new(),
@@ -356,7 +377,13 @@ impl SamlConfig {
         self
     }
 
-    /// Set the IdP certificate (PEM format)
+    /// Set the IdP certificate or public key used to verify signatures.
+    ///
+    /// Accepts a PEM `CERTIFICATE` block (with or without the `BEGIN`/`END`
+    /// lines, so the `X509Certificate` value of the IdP metadata can be
+    /// pasted as is), or a PEM `PUBLIC KEY` / `RSA PUBLIC KEY` block. The
+    /// value is parsed by [`SamlConfig::validate`], which fails when it is
+    /// unreadable, not RSA or shorter than 2048 bits.
     pub fn idp_certificate(mut self, cert: impl Into<String>) -> Self {
         self.idp_certificate = Some(cert.into());
         self
@@ -421,22 +448,49 @@ impl SamlConfig {
         self
     }
 
-    /// Set whether assertions must be signed.
+    /// Set whether the assertion must carry a valid signature.
+    ///
+    /// With the default (`true`), [`SamlAuthenticator::process_response`]
+    /// rejects a response whose assertion is unsigned or whose signature
+    /// does not verify with [`idp_certificate`]. A signature on the
+    /// response itself is verified as well whenever it is present.
     ///
     /// # Security
     ///
-    /// XML signature verification is not implemented. With the default
-    /// (`true`), [`SamlAuthenticator::process_response`] rejects every
-    /// response with [`SamlError::SignatureVerificationFailed`], so no
-    /// unverified assertion can authenticate a user.
+    /// Setting this to `false` without [`want_response_signed`]`(true)`
+    /// makes the authenticator accept unsigned responses. Nothing then ties
+    /// a response to the IdP: anyone who can post a form to the ACS URL
+    /// chooses the `NameID`, the roles and every attribute of the resulting
+    /// [`User`]. Only do this in a development setup that is unreachable
+    /// from untrusted networks.
     ///
-    /// Setting this to `false` makes the authenticator accept unsigned
-    /// responses. Nothing then ties a response to the IdP: anyone who can
-    /// post a form to the ACS URL chooses the `NameID`, the roles and every
-    /// attribute of the resulting [`User`]. Only do this in a development
-    /// setup that is unreachable from untrusted networks.
+    /// [`idp_certificate`]: SamlConfig::idp_certificate
+    /// [`want_response_signed`]: SamlConfig::want_response_signed
     pub fn want_assertions_signed(mut self, signed: bool) -> Self {
         self.want_assertions_signed = signed;
+        self
+    }
+
+    /// Set whether the response must carry a valid signature.
+    ///
+    /// Default `false`. Combined with [`want_assertions_signed`]`(false)`
+    /// this accepts IdPs that sign only the `Response` element (the
+    /// signature then covers the assertion as part of the response).
+    /// Combined with `want_assertions_signed(true)` both signatures are
+    /// required.
+    ///
+    /// [`want_assertions_signed`]: SamlConfig::want_assertions_signed
+    pub fn want_response_signed(mut self, signed: bool) -> Self {
+        self.want_response_signed = signed;
+        self
+    }
+
+    /// Set whether `rsa-sha1` signatures and `sha1` digests are accepted.
+    ///
+    /// Default `false`: only `rsa-sha256` and `sha256` verify. Enable it
+    /// only for an IdP that cannot be moved off SHA-1.
+    pub fn allow_sha1(mut self, allow: bool) -> Self {
+        self.allow_sha1 = allow;
         self
     }
 
@@ -572,12 +626,25 @@ impl SamlConfig {
                 "sp_private_key is required when sign_authn_request is true".into(),
             ));
         }
-        if self.want_assertions_signed && self.idp_certificate.is_none() {
-            return Err(SamlError::Configuration(
-                "idp_certificate is required when want_assertions_signed is true".into(),
-            ));
+        match self.idp_certificate.as_deref() {
+            Some(certificate) => {
+                IdpVerifyingKey::parse(certificate)?;
+            }
+            None if self.wants_signature() => {
+                return Err(SamlError::Configuration(
+                    "idp_certificate is required when want_assertions_signed or \
+                     want_response_signed is true"
+                        .into(),
+                ));
+            }
+            None => {}
         }
         Ok(())
+    }
+
+    /// Whether at least one signature is required.
+    fn wants_signature(&self) -> bool {
+        self.want_assertions_signed || self.want_response_signed
     }
 }
 
@@ -775,6 +842,22 @@ impl AuthnRequest {
     }
 }
 
+/// A `SubjectConfirmation` with the attributes of its
+/// `SubjectConfirmationData`, each `None` when absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubjectConfirmationData {
+    /// `SubjectConfirmation/@Method`
+    pub method: Option<String>,
+    /// `Recipient`: the ACS URL the assertion was issued for
+    pub recipient: Option<String>,
+    /// `NotBefore`
+    pub not_before: Option<String>,
+    /// `NotOnOrAfter`
+    pub not_on_or_after: Option<String>,
+    /// `InResponseTo`: the ID of the `AuthnRequest`
+    pub in_response_to: Option<String>,
+}
+
 /// SAML Assertion
 #[derive(Debug, Clone)]
 pub struct SamlAssertion {
@@ -788,6 +871,8 @@ pub struct SamlAssertion {
     pub name_id: String,
     /// Subject NameID format
     pub name_id_format: NameIdFormat,
+    /// `SubjectConfirmation` elements, in document order
+    pub subject_confirmations: Vec<SubjectConfirmationData>,
     /// Session index
     pub session_index: Option<String>,
     /// Session not on or after
@@ -821,8 +906,11 @@ impl SamlAssertion {
     /// Validate the assertion against configuration.
     ///
     /// Fails closed: `NotOnOrAfter` is required, every timestamp present
-    /// must parse as an RFC 3339 / `xs:dateTime` value, and the assertion
-    /// must name `config.entity_id` as an audience when one is configured.
+    /// must parse as an RFC 3339 / `xs:dateTime` value, the assertion must
+    /// name `config.entity_id` as an audience when one is configured, and
+    /// every `SubjectConfirmationData` present must name `config.acs_url`
+    /// as `Recipient` (when it has one) and be within its own time window.
+    /// Its `InResponseTo` is checked by [`SamlAuthenticator::process_response`].
     pub fn validate(&self, config: &SamlConfig) -> Result<(), SamlError> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let skew = i64::try_from(config.max_clock_skew.as_secs()).unwrap_or(i64::MAX);
@@ -880,6 +968,35 @@ impl SamlAssertion {
             ));
         }
 
+        for confirmation in &self.subject_confirmations {
+            if let Some(ref recipient) = confirmation.recipient {
+                if recipient != &config.acs_url {
+                    return Err(SamlError::AssertionValidationFailed(
+                        "SubjectConfirmationData/Recipient does not match acs_url".into(),
+                    ));
+                }
+            }
+            if let Some(ref not_before) = confirmation.not_before {
+                let nb_time = parse_saml_instant(not_before, "SubjectConfirmationData/NotBefore")?
+                    .unix_timestamp();
+                if now.saturating_add(skew) < nb_time {
+                    return Err(SamlError::TimeConditionNotMet(
+                        "subject confirmation is not yet valid".into(),
+                    ));
+                }
+            }
+            if let Some(ref not_on_or_after) = confirmation.not_on_or_after {
+                let noa_time =
+                    parse_saml_instant(not_on_or_after, "SubjectConfirmationData/NotOnOrAfter")?
+                        .unix_timestamp();
+                if now.saturating_sub(skew) >= noa_time {
+                    return Err(SamlError::TimeConditionNotMet(
+                        "subject confirmation has expired".into(),
+                    ));
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -908,52 +1025,21 @@ pub struct SamlResponse {
 impl SamlResponse {
     /// Parse a SAML Response from base64-encoded XML.
     ///
-    /// Parsing does not verify anything; see the module documentation for
-    /// the parser's limits.
+    /// Parsing verifies no signature; use
+    /// [`SamlAuthenticator::process_response`] to authenticate a response.
     pub fn from_base64(encoded: &str) -> Result<Self, SamlError> {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-
-        let decoded = STANDARD
-            .decode(encoded)
-            .map_err(|_| SamlError::InvalidResponse("response is not valid base64".into()))?;
-
-        let xml = String::from_utf8(decoded)
-            .map_err(|_| SamlError::InvalidResponse("response is not valid UTF-8".into()))?;
-
+        let xml = decode_base64_xml(encoded)?;
         Self::from_xml(&xml)
     }
 
     /// Parse a SAML Response from an XML string.
     ///
-    /// Parsing does not verify anything; see the module documentation for
-    /// the parser's limits.
+    /// Parsing verifies no signature but enforces the document structure
+    /// described in the module documentation (single assertion, direct
+    /// child of the response, no `EncryptedAssertion`).
     pub fn from_xml(xml: &str) -> Result<Self, SamlError> {
-        let id = extract_attribute(xml, "Response", "ID")
-            .ok_or_else(|| SamlError::XmlParsingError("Missing Response ID".into()))?;
-
-        let in_response_to = extract_attribute(xml, "Response", "InResponseTo");
-        let issue_instant = extract_attribute(xml, "Response", "IssueInstant")
-            .ok_or_else(|| SamlError::XmlParsingError("Missing IssueInstant".into()))?;
-        let destination = extract_attribute(xml, "Response", "Destination");
-        let issuer = extract_element_text(xml, "Issuer")
-            .ok_or_else(|| SamlError::XmlParsingError("Missing Issuer".into()))?;
-
-        let status_code =
-            extract_status_code(xml).unwrap_or(SamlStatusCode::Unknown(String::new()));
-        let status_message = extract_element_text(xml, "StatusMessage");
-
-        let assertions = parse_assertions(xml)?;
-
-        Ok(Self {
-            id,
-            in_response_to,
-            issue_instant,
-            destination,
-            issuer,
-            status_code,
-            status_message,
-            assertions,
-        })
+        let doc = xml::parse_document(xml)?;
+        Ok(xml::ParsedResponse::from_document(&doc)?.data)
     }
 
     /// Check if the response indicates success
@@ -971,6 +1057,7 @@ impl SamlResponse {
 #[derive(Clone)]
 pub struct SamlAuthenticator {
     config: Arc<SamlConfig>,
+    idp_key: Option<IdpVerifyingKey>,
     pending_requests: Arc<RwLock<HashMap<String, PendingRequest>>>,
     consumed_ids: Arc<Mutex<ConsumedIds>>,
 }
@@ -1015,13 +1102,18 @@ impl ConsumedIds {
 impl SamlAuthenticator {
     /// Create a new SAML authenticator.
     ///
-    /// Read the module documentation first: signature verification is not
-    /// implemented, so with the default configuration every response is
-    /// rejected.
+    /// Fails with [`SamlError::Configuration`] when the configuration is
+    /// incomplete or `idp_certificate` cannot be parsed.
     pub fn new(config: SamlConfig) -> Result<Self, SamlError> {
         config.validate()?;
+        let idp_key = config
+            .idp_certificate
+            .as_deref()
+            .map(IdpVerifyingKey::parse)
+            .transpose()?;
         Ok(Self {
             config: Arc::new(config),
+            idp_key,
             pending_requests: Arc::new(RwLock::new(HashMap::new())),
             consumed_ids: Arc::new(Mutex::new(ConsumedIds::default())),
         })
@@ -1073,11 +1165,13 @@ impl SamlAuthenticator {
 
     /// Process a SAML Response posted to the ACS URL and extract the user.
     ///
-    /// Checks, in order: `want_assertions_signed` (always fails, see the
-    /// module documentation), base64 and XML parsing, `InResponseTo` against
-    /// the pending requests (the matching request is removed whatever the
-    /// outcome), status, `Destination`, issuer, the assertion's conditions,
-    /// and finally that neither the response ID nor the assertion ID was
+    /// Checks, in order: base64 and XML parsing (structure rules included),
+    /// `InResponseTo` against the pending requests (the matching request is
+    /// removed whatever the outcome), status, `Destination`, issuer, the
+    /// signatures required by [`SamlConfig::want_assertions_signed`] and
+    /// [`SamlConfig::want_response_signed`] (every signature present is
+    /// verified), the assertion's conditions and subject confirmations, and
+    /// finally that neither the response ID nor the assertion ID was
     /// consumed before.
     ///
     /// The returned [`SamlAuthResult::relay_state`] is the value stored by
@@ -1086,26 +1180,32 @@ impl SamlAuthenticator {
     ///
     /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
     pub fn process_response(&self, encoded_response: &str) -> Result<SamlAuthResult, SamlError> {
-        // Parsing an unverifiable response has no use, so the gate comes first.
-        if self.config.want_assertions_signed {
-            return Err(SamlError::SignatureVerificationFailed(
-                "XML signature verification is not implemented in this version; \
-                 responses are rejected unless want_assertions_signed(false) is set explicitly"
-                    .into(),
-            ));
-        }
+        let xml_text = decode_base64_xml(encoded_response)?;
+        let doc = xml::parse_document(&xml_text)?;
+        let parsed = xml::ParsedResponse::from_document(&doc)?;
+        let response = &parsed.data;
 
-        let response = SamlResponse::from_base64(encoded_response)?;
+        let pending = self.take_pending_request(response)?;
 
-        let pending = self.take_pending_request(&response)?;
-
-        self.validate_response(&response)?;
+        self.validate_response(response)?;
 
         let assertion = response
             .assertion()
             .ok_or_else(|| SamlError::InvalidResponse("No assertion in response".into()))?;
 
+        self.verify_signatures(&doc, &parsed)?;
+
         assertion.validate(&self.config)?;
+
+        for confirmation in &assertion.subject_confirmations {
+            if confirmation.in_response_to.is_some()
+                && confirmation.in_response_to != response.in_response_to
+            {
+                return Err(SamlError::AssertionValidationFailed(
+                    "SubjectConfirmationData/InResponseTo does not match the response".into(),
+                ));
+            }
+        }
 
         let consumed = self
             .consumed_ids
@@ -1128,6 +1228,48 @@ impl SamlAuthenticator {
             attributes: assertion.attributes.clone(),
             relay_state: pending.and_then(|p| p.relay_state),
         })
+    }
+
+    /// Verifies the signatures the policy requires and every signature
+    /// present, each against the element that directly contains it.
+    fn verify_signatures(
+        &self,
+        doc: &roxmltree::Document<'_>,
+        parsed: &xml::ParsedResponse<'_, '_>,
+    ) -> Result<(), SamlError> {
+        let fail = |msg: &str| SamlError::SignatureVerificationFailed(msg.to_string());
+
+        if self.config.want_assertions_signed && parsed.assertion_signature.is_none() {
+            return Err(fail("assertion is not signed"));
+        }
+        if self.config.want_response_signed && parsed.response_signature.is_none() {
+            return Err(fail("response is not signed"));
+        }
+        // Without a key nothing can be verified; this is only reachable
+        // through the explicit opt-out, which trusts the sender entirely.
+        let Some(key) = self.idp_key.as_ref() else {
+            return Ok(());
+        };
+
+        if let (Some(assertion), Some(signature)) = (parsed.assertion, parsed.assertion_signature) {
+            signature::verify_enveloped_signature(
+                doc,
+                assertion,
+                signature,
+                key,
+                self.config.allow_sha1,
+            )?;
+        }
+        if let Some(signature) = parsed.response_signature {
+            signature::verify_enveloped_signature(
+                doc,
+                parsed.response,
+                signature,
+                key,
+                self.config.allow_sha1,
+            )?;
+        }
+        Ok(())
     }
 
     /// Removes and returns the pending request named by `InResponseTo`.
@@ -1410,182 +1552,32 @@ fn escape_xml(value: &str) -> String {
     out
 }
 
-/// Deflate and base64-encode XML for HTTP Redirect binding
-fn deflate_and_encode(xml: &str) -> String {
+/// Decodes the base64 `SAMLResponse` form field, ignoring embedded
+/// whitespace, into the XML text.
+fn decode_base64_xml(encoded: &str) -> Result<String, SamlError> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-    // In production, use flate2 crate for proper DEFLATE compression
-    // For now, just base64 encode (many IdPs accept this)
-    STANDARD.encode(xml)
+    let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+    let decoded = STANDARD
+        .decode(compact)
+        .map_err(|_| SamlError::InvalidResponse("response is not valid base64".into()))?;
+    String::from_utf8(decoded)
+        .map_err(|_| SamlError::InvalidResponse("response is not valid UTF-8".into()))
 }
 
-// Every offset below comes from `find` or `match_indices` on the same string
-// and every added constant is the length of an ASCII token, so slicing stays
-// on char boundaries whatever the input.
+/// DEFLATE (raw, no zlib header) and base64-encode XML for the
+/// HTTP-Redirect binding.
+fn deflate_and_encode(xml: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
 
-/// Whether `tag` (the text right after `<` or `</`) names `name`, ignoring
-/// any namespace prefix.
-fn tag_matches(tag: &str, name: &str) -> bool {
-    let end = tag
-        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
-        .unwrap_or(tag.len());
-    let qualified = &tag[..end];
-    let local = qualified.rsplit(':').next().unwrap_or(qualified);
-    local == name
-}
-
-/// Byte offset of the `<` opening the first `name` element at or after `from`.
-fn find_open_tag(xml: &str, name: &str, from: usize) -> Option<usize> {
-    let hay = xml.get(from..)?;
-    hay.match_indices('<').find_map(|(i, _)| {
-        let tag = &hay[i + 1..];
-        let is_start_tag = !tag.starts_with(['/', '?', '!']);
-        (is_start_tag && tag_matches(tag, name)).then_some(from + i)
-    })
-}
-
-/// Byte offset of the `</` closing the first `name` element at or after `from`.
-fn find_close_tag(xml: &str, name: &str, from: usize) -> Option<usize> {
-    let hay = xml.get(from..)?;
-    hay.match_indices("</")
-        .find_map(|(i, _)| tag_matches(&hay[i + 2..], name).then_some(from + i))
-}
-
-/// Value of attribute `attr` inside a start tag (`tag` runs from `<` to `>`).
-fn attribute_value(tag: &str, attr: &str) -> Option<String> {
-    let pattern = format!("{}=", attr);
-    tag.match_indices(&pattern).find_map(|(i, _)| {
-        // Require a separator before the name so `ID=` does not match `FooID=`.
-        if !tag[..i].ends_with(|c: char| c.is_ascii_whitespace()) {
-            return None;
-        }
-        let rest = &tag[i + pattern.len()..];
-        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-        let value = &rest[1..];
-        value.find(quote).map(|end| value[..end].to_string())
-    })
-}
-
-/// Extract an attribute from the first `element` start tag (simplified parser)
-fn extract_attribute(xml: &str, element: &str, attr: &str) -> Option<String> {
-    let start = find_open_tag(xml, element, 0)?;
-    let tag = &xml[start..];
-    let end = tag.find('>')?;
-    attribute_value(&tag[..end], attr)
-}
-
-/// Text content of the first `element` at or after `from`, with the offset
-/// just past its end tag.
-fn element_text_at(xml: &str, element: &str, from: usize) -> Option<(String, usize)> {
-    let start = find_open_tag(xml, element, from)?;
-    let open_end = start + xml[start..].find('>')?;
-    if xml[start..open_end].ends_with('/') {
-        return Some((String::new(), open_end + 1));
-    }
-    let content_start = open_end + 1;
-    let close = find_close_tag(xml, element, content_start)?;
-    Some((xml[content_start..close].trim().to_string(), close + 2))
-}
-
-/// Extract element text content (simplified parser)
-fn extract_element_text(xml: &str, element: &str) -> Option<String> {
-    element_text_at(xml, element, 0).map(|(text, _)| text)
-}
-
-/// Text content of every `element` in document order (simplified parser)
-fn extract_all_element_text(xml: &str, element: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut from = 0;
-    while let Some((text, next)) = element_text_at(xml, element, from) {
-        values.push(text);
-        from = next;
-    }
-    values
-}
-
-/// Extract SAML status code (simplified parser)
-fn extract_status_code(xml: &str) -> Option<SamlStatusCode> {
-    extract_attribute(xml, "StatusCode", "Value").map(|value| SamlStatusCode::from_urn(&value))
-}
-
-/// Parse the first assertion of a SAML response (simplified parser)
-fn parse_assertions(xml: &str) -> Result<Vec<SamlAssertion>, SamlError> {
-    let Some(start) = find_open_tag(xml, "Assertion", 0) else {
-        return Ok(Vec::new());
-    };
-    let end = find_close_tag(xml, "Assertion", start)
-        .ok_or_else(|| SamlError::XmlParsingError("Assertion element is not closed".into()))?;
-    let assertion_xml = &xml[start..end];
-
-    let id = extract_attribute(assertion_xml, "Assertion", "ID")
-        .ok_or_else(|| SamlError::XmlParsingError("Missing Assertion ID".into()))?;
-    let issue_instant =
-        extract_attribute(assertion_xml, "Assertion", "IssueInstant").unwrap_or_default();
-    let issuer = extract_element_text(assertion_xml, "Issuer").unwrap_or_default();
-
-    let name_id = extract_element_text(assertion_xml, "NameID")
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| SamlError::XmlParsingError("Missing Subject/NameID".into()))?;
-    let name_id_format = extract_attribute(assertion_xml, "NameID", "Format")
-        .map(|f| NameIdFormat::from_urn(&f))
-        .unwrap_or_default();
-
-    let not_before = extract_attribute(assertion_xml, "Conditions", "NotBefore");
-    let not_on_or_after = extract_attribute(assertion_xml, "Conditions", "NotOnOrAfter");
-
-    let session_index = extract_attribute(assertion_xml, "AuthnStatement", "SessionIndex");
-    let session_not_on_or_after =
-        extract_attribute(assertion_xml, "AuthnStatement", "SessionNotOnOrAfter");
-
-    let audiences = extract_all_element_text(assertion_xml, "Audience");
-
-    let authn_context_class = extract_element_text(assertion_xml, "AuthnContextClassRef");
-
-    let attributes = parse_attributes(assertion_xml);
-
-    Ok(vec![SamlAssertion {
-        id,
-        issue_instant,
-        issuer,
-        name_id,
-        name_id_format,
-        session_index,
-        session_not_on_or_after,
-        not_before,
-        not_on_or_after,
-        audiences,
-        authn_context_class,
-        attributes,
-    }])
-}
-
-/// Parse SAML attributes (simplified parser)
-fn parse_attributes(xml: &str) -> HashMap<String, Vec<String>> {
-    let mut attributes: HashMap<String, Vec<String>> = HashMap::new();
-
-    let Some(start) = find_open_tag(xml, "AttributeStatement", 0) else {
-        return attributes;
-    };
-    let end = find_close_tag(xml, "AttributeStatement", start).unwrap_or(xml.len());
-    let statement_xml = &xml[start..end];
-
-    let mut from = 0;
-    while let Some(attr_start) = find_open_tag(statement_xml, "Attribute", from) {
-        let attr_end =
-            find_close_tag(statement_xml, "Attribute", attr_start).unwrap_or(statement_xml.len());
-        let attr_xml = &statement_xml[attr_start..attr_end];
-
-        if let Some(name) = extract_attribute(attr_xml, "Attribute", "Name") {
-            let values = extract_all_element_text(attr_xml, "AttributeValue");
-            if !values.is_empty() {
-                attributes.entry(name).or_default().extend(values);
-            }
-        }
-
-        from = attr_end.max(attr_start + 1);
-    }
-
-    attributes
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    // Writing to a Vec cannot fail; an error would only leave an empty
+    // payload that the IdP rejects.
+    let _ = encoder.write_all(xml.as_bytes());
+    let deflated = encoder.finish().unwrap_or_default();
+    STANDARD.encode(deflated)
 }
 
 // ============================================================================
@@ -1594,12 +1586,86 @@ fn parse_attributes(xml: &str) -> HashMap<String, Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    use super::signature::test_signer::{sign_document, SignOptions};
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use rsa::pkcs8::EncodePublicKey;
+    use rsa::RsaPrivateKey;
+    use std::sync::OnceLock;
 
     const SP: &str = "https://sp.example.com";
     const ACS: &str = "https://sp.example.com/acs";
     const IDP: &str = "https://idp.example.com";
+
+    const ASSERTION_MARKER: &str = "<!--assertion-signature-->";
+    const RESPONSE_MARKER: &str = "<!--response-signature-->";
+
+    static IDP_KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+    static ATTACKER_KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+
+    /// The test IdP's signing key, generated once per test binary.
+    fn idp_key() -> &'static RsaPrivateKey {
+        IDP_KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+    }
+
+    /// A key the SP does not trust.
+    fn attacker_key() -> &'static RsaPrivateKey {
+        ATTACKER_KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+    }
+
+    /// SPKI PEM of a key's public half.
+    fn public_key_pem(key: &RsaPrivateKey) -> String {
+        key.to_public_key()
+            .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+    }
+
+    /// DER X.509 certificate (base64) for `key` with a placeholder
+    /// self-signature; the verifier never checks the certificate's own
+    /// signature, only the key it carries.
+    fn certificate_base64(key: &RsaPrivateKey) -> String {
+        use x509_cert::der::asn1::{BitString, UtcTime};
+        use x509_cert::der::oid::ObjectIdentifier;
+        use x509_cert::der::{Decode, Encode};
+        use x509_cert::name::Name;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+        use x509_cert::time::{Time, Validity};
+        use x509_cert::{Certificate, TbsCertificate, Version};
+
+        let spki_der = key.to_public_key().to_public_key_der().unwrap();
+        let spki = SubjectPublicKeyInfoOwned::from_der(spki_der.as_bytes()).unwrap();
+        let algorithm = AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11"),
+            parameters: None,
+        };
+        let name: Name = "CN=Test IdP".parse().unwrap();
+        let validity = Validity {
+            not_before: Time::UtcTime(
+                UtcTime::from_unix_duration(Duration::from_secs(1_700_000_000)).unwrap(),
+            ),
+            not_after: Time::UtcTime(
+                UtcTime::from_unix_duration(Duration::from_secs(2_000_000_000)).unwrap(),
+            ),
+        };
+        let certificate = Certificate {
+            tbs_certificate: TbsCertificate {
+                version: Version::V3,
+                serial_number: SerialNumber::new(&[1]).unwrap(),
+                signature: algorithm.clone(),
+                issuer: name.clone(),
+                validity,
+                subject: name,
+                subject_public_key_info: spki,
+                issuer_unique_id: None,
+                subject_unique_id: None,
+                extensions: None,
+            },
+            signature_algorithm: algorithm,
+            signature: BitString::from_bytes(&[0u8; 256]).unwrap(),
+        };
+        STANDARD.encode(certificate.to_der().unwrap())
+    }
 
     /// RFC 3339 timestamp `offset_secs` from now.
     fn instant(offset_secs: i64) -> String {
@@ -1619,6 +1685,23 @@ mod tests {
             .want_assertions_signed(false)
     }
 
+    fn signed_config() -> SamlConfig {
+        unsigned_config()
+            .want_assertions_signed(true)
+            .idp_certificate(public_key_pem(idp_key()))
+    }
+
+    /// Namespace layout of the generated response.
+    #[derive(Clone, Copy)]
+    enum Namespaces {
+        /// `samlp:` / `saml:` (ADFS, Keycloak)
+        Adfs,
+        /// `saml2p:` / `saml2:` (Okta, Azure AD)
+        Okta,
+        /// Default namespaces on `Response` and `Assertion`
+        Default,
+    }
+
     struct ResponseBuilder {
         response_id: String,
         assertion_id: String,
@@ -1627,7 +1710,17 @@ mod tests {
         not_on_or_after: Option<String>,
         audience: Option<String>,
         status: String,
-        prefixed: bool,
+        namespaces: Namespaces,
+        name_id: String,
+        subject_confirmation: Option<SubjectConfirmationData>,
+        /// Raw XML inserted after the response `Status`
+        extra_response_content: String,
+        /// Raw XML inserted at the end of the assertion
+        extra_assertion_content: String,
+        sign_assertion: bool,
+        sign_response: bool,
+        signing_key: &'static RsaPrivateKey,
+        sign_options: SignOptions<'static>,
     }
 
     impl ResponseBuilder {
@@ -1640,15 +1733,46 @@ mod tests {
                 not_on_or_after: Some(instant(300)),
                 audience: Some(SP.into()),
                 status: "urn:oasis:names:tc:SAML:2.0:status:Success".into(),
-                prefixed: false,
+                namespaces: Namespaces::Adfs,
+                name_id: "user@example.com".into(),
+                subject_confirmation: None,
+                extra_response_content: String::new(),
+                extra_assertion_content: String::new(),
+                sign_assertion: false,
+                sign_response: false,
+                signing_key: idp_key(),
+                sign_options: SignOptions::default(),
             }
         }
 
+        /// A builder whose assertion is signed by the test IdP.
+        fn signed(in_response_to: &str) -> Self {
+            let mut builder = Self::new(Some(in_response_to));
+            builder.sign_assertion = true;
+            builder
+        }
+
+        /// The XML before signing, with the signature markers in place.
         fn xml(&self) -> String {
-            let (p, s) = if self.prefixed {
-                ("samlp:", "saml:")
-            } else {
-                ("", "")
+            let (p, s, xmlns_response, xmlns_assertion) = match self.namespaces {
+                Namespaces::Adfs => (
+                    "samlp:",
+                    "saml:",
+                    r#" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion""#,
+                    "",
+                ),
+                Namespaces::Okta => (
+                    "saml2p:",
+                    "saml2:",
+                    r#" xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol""#,
+                    r#" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion""#,
+                ),
+                Namespaces::Default => (
+                    "",
+                    "",
+                    r#" xmlns="urn:oasis:names:tc:SAML:2.0:protocol""#,
+                    r#" xmlns="urn:oasis:names:tc:SAML:2.0:assertion""#,
+                ),
             };
             let attr = |name: &str, value: &Option<String>| {
                 value
@@ -1666,18 +1790,38 @@ mod tests {
                     )
                 })
                 .unwrap_or_default();
+            let subject_confirmation = self
+                .subject_confirmation
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        r#"<{s}SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><{s}SubjectConfirmationData{}{}{}{}/></{s}SubjectConfirmation>"#,
+                        attr("Recipient", &c.recipient),
+                        attr("NotBefore", &c.not_before),
+                        attr("NotOnOrAfter", &c.not_on_or_after),
+                        attr("InResponseTo", &c.in_response_to),
+                    )
+                })
+                .unwrap_or_default();
+            // The Issuer under the Response declares the assertion namespace
+            // itself in the Okta and default layouts, as Okta does.
+            let issuer_ns = match self.namespaces {
+                Namespaces::Adfs => "",
+                Namespaces::Okta => r#" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion""#,
+                Namespaces::Default => r#" xmlns="urn:oasis:names:tc:SAML:2.0:assertion""#,
+            };
             format!(
-                r#"<{p}Response ID="{rid}"{irt} Version="2.0" IssueInstant="{now}"{dest}>
-<{s}Issuer>{idp}</{s}Issuer>
-<{p}Status><{p}StatusCode Value="{status}"/><{p}StatusMessage>idp says hi</{p}StatusMessage></{p}Status>
-<{s}Assertion ID="{aid}" IssueInstant="{now}" Version="2.0">
-<{s}Issuer>{idp}</{s}Issuer>
-<{s}Subject><{s}NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">user@example.com</{s}NameID></{s}Subject>
+                r#"<{p}Response{xmlns_response} ID="{rid}"{irt} Version="2.0" IssueInstant="{now}"{dest}>
+<{s}Issuer{issuer_ns}>{idp}</{s}Issuer>{response_marker}
+<{p}Status><{p}StatusCode Value="{status}"/><{p}StatusMessage>idp says hi</{p}StatusMessage></{p}Status>{extra_response}
+<{s}Assertion{xmlns_assertion} ID="{aid}" IssueInstant="{now}" Version="2.0">
+<{s}Issuer>{idp}</{s}Issuer>{assertion_marker}
+<{s}Subject><{s}NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{name_id}</{s}NameID>{subject_confirmation}</{s}Subject>
 <{s}Conditions NotBefore="{nb}"{noa}>{audience}</{s}Conditions>
-<{s}AuthnStatement SessionIndex="_sess1"/>
+<{s}AuthnStatement SessionIndex="_sess1"><{s}AuthnContext><{s}AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</{s}AuthnContextClassRef></{s}AuthnContext></{s}AuthnStatement>
 <{s}AttributeStatement>
 <{s}Attribute Name="groups"><{s}AttributeValue>admins</{s}AttributeValue><{s}AttributeValue>devs</{s}AttributeValue></{s}Attribute>
-</{s}AttributeStatement>
+</{s}AttributeStatement>{extra_assertion}
 </{s}Assertion>
 </{p}Response>"#,
                 rid = self.response_id,
@@ -1685,15 +1829,44 @@ mod tests {
                 now = instant(0),
                 dest = attr("Destination", &self.destination),
                 idp = IDP,
+                response_marker = RESPONSE_MARKER,
                 status = self.status,
+                extra_response = self.extra_response_content,
                 aid = self.assertion_id,
+                assertion_marker = ASSERTION_MARKER,
+                name_id = self.name_id,
                 nb = instant(-60),
                 noa = attr("NotOnOrAfter", &self.not_on_or_after),
+                extra_assertion = self.extra_assertion_content,
             )
         }
 
+        /// The XML with the requested signatures in place of the markers.
+        fn signed_xml(&self) -> String {
+            let mut xml = self.xml();
+            if self.sign_assertion {
+                xml = sign_document(
+                    &xml,
+                    ASSERTION_MARKER,
+                    &self.assertion_id,
+                    self.signing_key,
+                    &self.sign_options,
+                );
+            }
+            if self.sign_response {
+                xml = sign_document(
+                    &xml,
+                    RESPONSE_MARKER,
+                    &self.response_id,
+                    self.signing_key,
+                    &self.sign_options,
+                );
+            }
+            xml
+        }
+
         fn encoded(&self) -> String {
-            STANDARD.encode(self.xml())
+            STANDARD.encode(self.signed_xml())
         }
     }
 
@@ -1703,6 +1876,49 @@ mod tests {
         let request = authenticator.create_authn_request();
         authenticator.store_pending_request(&request, Some("/dashboard".into()));
         (authenticator, request.id)
+    }
+
+    /// Runs a signed builder against `config`.
+    fn process(
+        config: SamlConfig,
+        build: impl FnOnce(&str) -> ResponseBuilder,
+    ) -> Result<SamlAuthResult, SamlError> {
+        let (authenticator, request_id) = authenticator_with_request(config);
+        let builder = build(&request_id);
+        authenticator.process_response(&builder.encoded())
+    }
+
+    /// Runs already-built XML against `config` with `request_id` pending.
+    fn process_xml(config: SamlConfig, xml: &str) -> Result<SamlAuthResult, SamlError> {
+        let authenticator = SamlAuthenticator::new(config).unwrap();
+        let request_id = xml
+            .split("InResponseTo=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        authenticator.pending_requests.write().unwrap().insert(
+            request_id.to_string(),
+            PendingRequest {
+                created_at: Instant::now(),
+                relay_state: None,
+            },
+        );
+        authenticator.process_response(&STANDARD.encode(xml))
+    }
+
+    /// The `<open ... </close>` slice of `xml` (first occurrence).
+    fn extract(xml: &str, open: &str, close: &str) -> String {
+        let start = xml.find(open).unwrap();
+        let end = xml[start..].find(close).unwrap() + start + close.len();
+        xml[start..end].to_string()
+    }
+
+    fn assert_signature_failure(result: Result<SamlAuthResult, SamlError>) {
+        assert!(
+            matches!(result, Err(SamlError::SignatureVerificationFailed(_))),
+            "{:?}",
+            result.map(|r| r.name_id)
+        );
     }
 
     #[test]
@@ -1740,10 +1956,14 @@ mod tests {
             .idp_sso_url("https://idp.example.com/saml/sso")
             .acs_url("https://sp.example.com/saml/acs")
             .name_id_format(NameIdFormat::EmailAddress)
-            .want_assertions_signed(true);
+            .want_assertions_signed(true)
+            .want_response_signed(true)
+            .allow_sha1(true);
 
         assert_eq!(config.entity_id, "https://sp.example.com/saml/metadata");
         assert_eq!(config.name_id_format, NameIdFormat::EmailAddress);
+        assert!(config.want_response_signed);
+        assert!(config.allow_sha1);
     }
 
     #[test]
@@ -1756,8 +1976,68 @@ mod tests {
             .idp_sso_url("https://idp.example.com/sso")
             .acs_url("https://sp.example.com/acs")
             .want_assertions_signed(false);
-
         assert!(valid.validate().is_ok());
+
+        let missing_certificate = valid.clone().want_assertions_signed(true);
+        assert!(matches!(
+            missing_certificate.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+        let missing_certificate = valid.clone().want_response_signed(true);
+        assert!(matches!(
+            missing_certificate.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+
+        let garbage = valid
+            .clone()
+            .want_assertions_signed(true)
+            .idp_certificate("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----");
+        assert!(matches!(
+            garbage.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+
+        // A configured certificate must parse even when no signature is wanted.
+        let garbage_unwanted = valid.clone().idp_certificate("not a certificate");
+        assert!(matches!(
+            garbage_unwanted.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+
+        let short_key = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let too_short = valid
+            .clone()
+            .want_assertions_signed(true)
+            .idp_certificate(public_key_pem(&short_key));
+        assert!(matches!(
+            too_short.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+
+        assert!(signed_config().validate().is_ok());
+    }
+
+    #[test]
+    fn test_certificate_formats_accepted() {
+        let certificate = certificate_base64(idp_key());
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            certificate
+                .as_bytes()
+                .chunks(64)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        for text in [certificate.clone(), pem, format!("  {}\n", certificate)] {
+            let config = signed_config().idp_certificate(text);
+            let result = process(config, ResponseBuilder::signed).unwrap();
+            assert_eq!(result.name_id, "user@example.com");
+        }
+
+        let attacker = signed_config().idp_certificate(certificate_base64(attacker_key()));
+        assert_signature_failure(process(attacker, ResponseBuilder::signed));
     }
 
     #[test]
@@ -1804,6 +2084,24 @@ mod tests {
     }
 
     #[test]
+    fn test_redirect_binding_uses_raw_deflate() {
+        use flate2::read::DeflateDecoder;
+        use std::io::Read;
+
+        let xml = AuthnRequest::new(&unsigned_config()).to_xml();
+        let encoded = deflate_and_encode(&xml);
+        let deflated = STANDARD.decode(&encoded).unwrap();
+        assert!(deflated.len() < xml.len());
+
+        let mut inflated = String::new();
+        DeflateDecoder::new(&deflated[..])
+            .take(1024 * 1024)
+            .read_to_string(&mut inflated)
+            .unwrap();
+        assert_eq!(inflated, xml);
+    }
+
+    #[test]
     fn test_generated_ids_are_random_xml_ids() {
         let a = generate_id();
         let b = generate_id();
@@ -1820,6 +2118,7 @@ mod tests {
             issuer: IDP.to_string(),
             name_id: "user@example.com".to_string(),
             name_id_format: NameIdFormat::EmailAddress,
+            subject_confirmations: Vec::new(),
             session_index: Some("_session123".to_string()),
             session_not_on_or_after: None,
             not_before,
@@ -1916,18 +2215,480 @@ mod tests {
     }
 
     #[test]
-    fn test_unsigned_response_rejected_by_default() {
-        let config = unsigned_config()
-            .want_assertions_signed(true)
-            .idp_certificate("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----");
-        let (authenticator, request_id) = authenticator_with_request(config);
+    fn test_unsigned_assertion_rejected_by_default() {
+        let result = process(signed_config(), |id| ResponseBuilder::new(Some(id)));
+        assert_signature_failure(result);
+    }
 
-        let result =
-            authenticator.process_response(&ResponseBuilder::new(Some(&request_id)).encoded());
-        assert!(matches!(
-            result,
-            Err(SamlError::SignatureVerificationFailed(_))
-        ));
+    #[test]
+    fn test_signed_assertion_accepted_with_each_namespace_layout() {
+        for namespaces in [Namespaces::Adfs, Namespaces::Okta, Namespaces::Default] {
+            let result = process(signed_config().role_attribute("groups"), |id| {
+                let mut builder = ResponseBuilder::signed(id);
+                builder.namespaces = namespaces;
+                builder
+            })
+            .unwrap();
+            assert_eq!(result.name_id, "user@example.com");
+            assert_eq!(result.user.get_username(), "user@example.com");
+            assert_eq!(result.user.get_password(), "{null}");
+            assert!(result.user.get_roles().contains(&"ADMINS".to_string()));
+            assert_eq!(
+                result.attributes.get("groups"),
+                Some(&vec!["admins".to_string(), "devs".to_string()])
+            );
+            assert_eq!(result.session_index.as_deref(), Some("_sess1"));
+            assert_eq!(result.relay_state.as_deref(), Some("/dashboard"));
+        }
+    }
+
+    #[test]
+    fn test_signature_with_default_ds_namespace_accepted() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.ds_prefix = "";
+            builder
+        });
+        assert_eq!(result.unwrap().name_id, "user@example.com");
+    }
+
+    #[test]
+    fn test_signature_with_inclusive_c14n_accepted() {
+        for namespaces in [Namespaces::Adfs, Namespaces::Okta] {
+            let result = process(signed_config(), |id| {
+                let mut builder = ResponseBuilder::signed(id);
+                builder.namespaces = namespaces;
+                builder.sign_options.inclusive_c14n = true;
+                builder
+            });
+            assert_eq!(result.unwrap().name_id, "user@example.com");
+        }
+    }
+
+    #[test]
+    fn test_signature_with_inclusive_namespaces_prefix_list_accepted() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.namespaces = Namespaces::Okta;
+            builder.sign_options.prefix_list = Some("xs saml2p");
+            builder
+        });
+        assert_eq!(result.unwrap().name_id, "user@example.com");
+    }
+
+    #[test]
+    fn test_both_signatures_accepted_and_required() {
+        let both = |id: &str| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_response = true;
+            builder
+        };
+        let config = signed_config().want_response_signed(true);
+        assert_eq!(
+            process(config.clone(), both).unwrap().name_id,
+            "user@example.com"
+        );
+
+        // Response signature wanted but only the assertion is signed.
+        assert_signature_failure(process(config, ResponseBuilder::signed));
+    }
+
+    #[test]
+    fn test_response_signature_only_needs_want_response_signed() {
+        let response_only = |id: &str| {
+            let mut builder = ResponseBuilder::new(Some(id));
+            builder.sign_response = true;
+            builder
+        };
+        assert_signature_failure(process(signed_config(), response_only));
+
+        let config = signed_config()
+            .want_assertions_signed(false)
+            .want_response_signed(true);
+        let result = process(config, response_only).unwrap();
+        assert_eq!(result.name_id, "user@example.com");
+
+        // A response-level signature by the wrong key is still rejected.
+        let config = signed_config()
+            .want_assertions_signed(false)
+            .want_response_signed(true);
+        assert_signature_failure(process(config, |id| {
+            let mut builder = response_only(id);
+            builder.signing_key = attacker_key();
+            builder
+        }));
+    }
+
+    #[test]
+    fn test_present_signature_verified_even_when_not_required() {
+        // Opt-out with a certificate: a bad signature is still a failure.
+        let config = signed_config().want_assertions_signed(false);
+        assert_signature_failure(process(config, |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.signing_key = attacker_key();
+            builder
+        }));
+
+        // Opt-out without a certificate: nothing can be verified.
+        let result = process(unsigned_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.signing_key = attacker_key();
+            builder
+        });
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_wrong_key_rejected() {
+        assert_signature_failure(process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.signing_key = attacker_key();
+            builder
+        }));
+    }
+
+    #[test]
+    fn test_tampered_name_id_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let xml = ResponseBuilder::signed(&request_id)
+            .signed_xml()
+            .replace("user@example.com", "admin@example.com");
+        assert!(xml.contains("admin@example.com"));
+        assert_signature_failure(authenticator.process_response(&STANDARD.encode(xml)));
+    }
+
+    #[test]
+    fn test_tampered_attribute_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let xml = ResponseBuilder::signed(&request_id)
+            .signed_xml()
+            .replace("<saml:AttributeValue>devs<", "<saml:AttributeValue>root<");
+        assert!(xml.contains("root"));
+        assert_signature_failure(authenticator.process_response(&STANDARD.encode(xml)));
+    }
+
+    #[test]
+    fn test_reference_to_other_id_rejected() {
+        assert_signature_failure(process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.reference_uri = Some("#_resp1");
+            builder
+        }));
+        assert_signature_failure(process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.reference_uri = Some("");
+            builder
+        }));
+    }
+
+    #[test]
+    fn test_signature_wrapping_rejected() {
+        let (_, request_id) = authenticator_with_request(signed_config());
+        let genuine = ResponseBuilder::signed(&request_id).signed_xml();
+        let signed_assertion = extract(&genuine, "<saml:Assertion", "</saml:Assertion>");
+        let evil_assertion = ResponseBuilder::new(Some(&request_id));
+        let evil_assertion = {
+            let mut builder = evil_assertion;
+            builder.assertion_id = "_evil".into();
+            builder.name_id = "admin@example.com".into();
+            extract(&builder.xml(), "<saml:Assertion", "</saml:Assertion>")
+        };
+
+        // Signed assertion moved into Extensions, attacker assertion in its place.
+        let wrapped = genuine.replace(
+            &signed_assertion,
+            &format!(
+                "<samlp:Extensions>{}</samlp:Extensions>{}",
+                signed_assertion, evil_assertion
+            ),
+        );
+        let result = process_xml(signed_config(), &wrapped);
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+
+        // Signed assertion nested inside the attacker assertion.
+        let nested_evil = evil_assertion.replace(
+            "</saml:Assertion>",
+            &format!(
+                "<saml:Advice>{}</saml:Advice></saml:Assertion>",
+                signed_assertion
+            ),
+        );
+        let wrapped = genuine.replace(&signed_assertion, &nested_evil);
+        let result = process_xml(signed_config(), &wrapped);
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+
+        // Both assertions as siblings.
+        let wrapped = genuine.replace(
+            &signed_assertion,
+            &format!("{}{}", evil_assertion, signed_assertion),
+        );
+        let result = process_xml(signed_config(), &wrapped);
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+
+        // Genuine signature copied into the attacker assertion.
+        let signature = extract(&signed_assertion, "<ds:Signature", "</ds:Signature>");
+        let evil_with_signature = evil_assertion.replace(ASSERTION_MARKER, &signature);
+        let wrapped = genuine.replace(&signed_assertion, &evil_with_signature);
+        assert_signature_failure(process_xml(signed_config(), &wrapped));
+
+        // Same, with the attacker assertion reusing the signed ID.
+        let wrapped = genuine.replace(
+            &signed_assertion,
+            &evil_with_signature.replace("ID=\"_evil\"", "ID=\"_assert1\""),
+        );
+        assert_signature_failure(process_xml(signed_config(), &wrapped));
+    }
+
+    #[test]
+    fn test_two_signatures_on_assertion_rejected() {
+        let (_, request_id) = authenticator_with_request(signed_config());
+        let genuine = ResponseBuilder::signed(&request_id).signed_xml();
+        let signature = extract(&genuine, "<ds:Signature", "</ds:Signature>");
+        let doubled = genuine.replacen(&signature, &format!("{0}{0}", signature), 1);
+        assert_signature_failure(process_xml(signed_config(), &doubled));
+    }
+
+    #[test]
+    fn test_two_assertions_rejected() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.extra_response_content = format!(
+                r#"<saml:Assertion ID="_second" IssueInstant="{}" Version="2.0"><saml:Issuer>{}</saml:Issuer><saml:Subject><saml:NameID>admin@example.com</saml:NameID></saml:Subject></saml:Assertion>"#,
+                instant(0),
+                IDP
+            );
+            builder
+        });
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_encrypted_assertion_rejected() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.extra_response_content =
+                r#"<saml:EncryptedAssertion><xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"/></saml:EncryptedAssertion>"#.into();
+            builder
+        });
+        assert!(
+            matches!(result, Err(SamlError::DecryptionFailed(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_sha1_rejected_unless_allowed() {
+        let sha1 = |id: &str| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.sha1 = true;
+            builder
+        };
+        assert_signature_failure(process(signed_config(), sha1));
+        let result = process(signed_config().allow_sha1(true), sha1);
+        assert_eq!(result.unwrap().name_id, "user@example.com");
+    }
+
+    #[test]
+    fn test_unsupported_algorithms_rejected() {
+        let (_, request_id) = authenticator_with_request(signed_config());
+        let genuine = ResponseBuilder::signed(&request_id).signed_xml();
+        for (from, to) in [
+            (
+                "http://www.w3.org/2001/10/xml-exc-c14n#\"",
+                "http://www.w3.org/2001/10/xml-exc-c14n#WithComments\"",
+            ),
+            (
+                "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+                "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512",
+            ),
+            (
+                "http://www.w3.org/2001/04/xmlenc#sha256",
+                "http://www.w3.org/2001/04/xmlenc#sha512",
+            ),
+            (
+                "http://www.w3.org/2000/09/xmldsig#enveloped-signature",
+                "http://www.w3.org/TR/1999/REC-xpath-19991116",
+            ),
+        ] {
+            assert!(genuine.contains(from), "{from}");
+            assert_signature_failure(process_xml(signed_config(), &genuine.replace(from, to)));
+        }
+    }
+
+    #[test]
+    fn test_key_info_is_ignored() {
+        let attacker_certificate = certificate_base64(attacker_key());
+
+        // Genuine signature with a foreign certificate attached: still valid.
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.key_info_certificate = Some(attacker_certificate.clone());
+            builder
+        });
+        assert_eq!(result.unwrap().name_id, "user@example.com");
+
+        // Attacker signature with the attacker's certificate attached: rejected.
+        assert_signature_failure(process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.signing_key = attacker_key();
+            builder.sign_options.key_info_certificate = Some(attacker_certificate.clone());
+            builder
+        }));
+    }
+
+    #[test]
+    fn test_comment_in_name_id_yields_full_text() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.name_id = "alice<!--x-->@evil.com".into();
+            builder
+        })
+        .unwrap();
+        assert_eq!(result.name_id, "alice@evil.com");
+    }
+
+    #[test]
+    fn test_name_id_with_child_element_rejected() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.name_id = "alice<saml:X/>@evil.com".into();
+            builder
+        });
+        assert!(
+            matches!(result, Err(SamlError::XmlParsingError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_entities_and_cdata_in_values() {
+        let result = process(signed_config().role_attribute("groups"), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.name_id = "a&amp;b&lt;c".into();
+            builder.extra_assertion_content =
+                r#"<saml:AttributeStatement><saml:Attribute Name="display"><saml:AttributeValue><![CDATA[<b>Bob</b>]]></saml:AttributeValue></saml:Attribute></saml:AttributeStatement>"#.into();
+            builder
+        })
+        .unwrap();
+        assert_eq!(result.name_id, "a&b<c");
+        assert_eq!(
+            result.attributes.get("display"),
+            Some(&vec!["<b>Bob</b>".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_elements_in_foreign_namespace_are_ignored() {
+        let (_, request_id) = authenticator_with_request(signed_config());
+        let xml = ResponseBuilder::signed(&request_id).signed_xml().replace(
+            r#"xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion""#,
+            r#"xmlns:saml="urn:example:not-saml""#,
+        );
+        let result = process_xml(signed_config(), &xml);
+        assert!(
+            matches!(result, Err(SamlError::XmlParsingError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_subject_confirmation_data_checks() {
+        let with = |id: &str, data: SubjectConfirmationData| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.subject_confirmation = Some(data);
+            builder
+        };
+
+        let valid = |id: &str| SubjectConfirmationData {
+            method: None,
+            recipient: Some(ACS.into()),
+            not_before: None,
+            not_on_or_after: Some(instant(300)),
+            in_response_to: Some(id.into()),
+        };
+        let result = process(signed_config(), |id| with(id, valid(id))).unwrap();
+        assert_eq!(result.name_id, "user@example.com");
+
+        let result = process(signed_config(), |id| {
+            with(
+                id,
+                SubjectConfirmationData {
+                    recipient: Some("https://evil.example.com/acs".into()),
+                    ..valid(id)
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::AssertionValidationFailed(_))),
+            "{result:?}"
+        );
+
+        let result = process(signed_config().max_clock_skew(Duration::ZERO), |id| {
+            with(
+                id,
+                SubjectConfirmationData {
+                    not_on_or_after: Some(instant(-5)),
+                    ..valid(id)
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::TimeConditionNotMet(_))),
+            "{result:?}"
+        );
+
+        let result = process(signed_config(), |id| {
+            with(
+                id,
+                SubjectConfirmationData {
+                    not_on_or_after: Some("yesterday".into()),
+                    ..valid(id)
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::InvalidTimestamp(_))),
+            "{result:?}"
+        );
+
+        let result = process(signed_config(), |id| {
+            with(
+                id,
+                SubjectConfirmationData {
+                    in_response_to: Some("_other".into()),
+                    ..valid(id)
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::AssertionValidationFailed(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_base64_with_whitespace_accepted() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let encoded = ResponseBuilder::signed(&request_id).encoded();
+        let wrapped: String = encoded
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert!(authenticator.process_response(&wrapped).is_ok());
     }
 
     #[test]
@@ -1948,23 +2709,9 @@ mod tests {
     }
 
     #[test]
-    fn test_prefixed_response_is_parsed() {
-        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
-        let mut builder = ResponseBuilder::new(Some(&request_id));
-        builder.prefixed = true;
-
-        let result = authenticator.process_response(&builder.encoded()).unwrap();
-        assert_eq!(result.name_id, "user@example.com");
-        assert_eq!(
-            result.attributes.get("groups"),
-            Some(&vec!["admins".to_string(), "devs".to_string()])
-        );
-    }
-
-    #[test]
     fn test_replayed_in_response_to_rejected() {
-        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
-        let encoded = ResponseBuilder::new(Some(&request_id)).encoded();
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let encoded = ResponseBuilder::signed(&request_id).encoded();
 
         assert!(authenticator.process_response(&encoded).is_ok());
         assert!(matches!(
@@ -1990,15 +2737,15 @@ mod tests {
 
     #[test]
     fn test_replayed_assertion_id_rejected() {
-        let (authenticator, first_id) = authenticator_with_request(unsigned_config());
+        let (authenticator, first_id) = authenticator_with_request(signed_config());
         let second = authenticator.create_authn_request();
         authenticator.store_pending_request(&second, None);
 
         assert!(authenticator
-            .process_response(&ResponseBuilder::new(Some(&first_id)).encoded())
+            .process_response(&ResponseBuilder::signed(&first_id).encoded())
             .is_ok());
 
-        let mut replay = ResponseBuilder::new(Some(&second.id));
+        let mut replay = ResponseBuilder::signed(&second.id);
         replay.response_id = "_resp2".into();
         assert!(matches!(
             authenticator.process_response(&replay.encoded()),
@@ -2140,7 +2887,7 @@ mod tests {
         let (authenticator, request_id) = authenticator_with_request(unsigned_config());
         let xml = ResponseBuilder::new(Some(&request_id))
             .xml()
-            .replace(r#"<Assertion ID="_assert1""#, "<Assertion");
+            .replace(r#"<saml:Assertion ID="_assert1""#, "<saml:Assertion");
         let result = authenticator.process_response(&STANDARD.encode(xml));
         assert!(matches!(result, Err(SamlError::XmlParsingError(_))));
     }
@@ -2157,6 +2904,7 @@ mod tests {
             &STANDARD.encode("<Response ID=\"x\" IssueInstant=\"y\"><Issuer>z</Issuer><Assertion"),
             &STANDARD.encode("<Response ID=\"é\" IssueInstant=\"€\"><Issuer>𝄞</Issuer><Assertion ID=\"日\"><NameID>本</NameID></Assertion></Response>"),
             &STANDARD.encode("<Response ID=\"x\"></Response><Response>"),
+            &STANDARD.encode("<!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><Response>&x;</Response>"),
             &STANDARD.encode(vec![0xffu8, 0xfe, 0x3c]),
         ];
         for input in inputs {
@@ -2200,47 +2948,28 @@ mod tests {
     }
 
     #[test]
-    fn test_xml_attribute_extraction() {
-        let xml = r#"<Response ID="resp123" Version="2.0">"#;
-        assert_eq!(
-            extract_attribute(xml, "Response", "ID"),
-            Some("resp123".to_string())
-        );
+    fn test_response_parsing_from_xml() {
+        let mut builder = ResponseBuilder::new(Some("_req"));
+        builder.namespaces = Namespaces::Okta;
+        let response = SamlResponse::from_xml(&builder.xml()).unwrap();
+        assert_eq!(response.id, "_resp1");
+        assert_eq!(response.in_response_to.as_deref(), Some("_req"));
+        assert_eq!(response.issuer, IDP);
+        assert_eq!(response.status_message.as_deref(), Some("idp says hi"));
+        assert!(response.is_success());
 
-        let prefixed = r#"<samlp:Response xmlns:samlp="x" ID='resp456' ResponseID="other">"#;
+        let assertion = response.assertion().unwrap();
+        assert_eq!(assertion.id, "_assert1");
+        assert_eq!(assertion.issuer, IDP);
+        assert_eq!(assertion.name_id_format, NameIdFormat::EmailAddress);
+        assert_eq!(assertion.audiences, vec![SP.to_string()]);
         assert_eq!(
-            extract_attribute(prefixed, "Response", "ID"),
-            Some("resp456".to_string())
-        );
-        assert_eq!(extract_attribute(prefixed, "LogoutResponse", "ID"), None);
-        assert_eq!(
-            extract_element_text("<a><saml:Issuer> idp </saml:Issuer></a>", "Issuer"),
-            Some("idp".to_string())
-        );
-    }
-
-    #[test]
-    fn test_attribute_parsing() {
-        let xml = r#"
-        <AttributeStatement>
-            <Attribute Name="email">
-                <AttributeValue>user@example.com</AttributeValue>
-            </Attribute>
-            <Attribute Name="roles">
-                <AttributeValue>admin</AttributeValue>
-                <AttributeValue>user</AttributeValue>
-            </Attribute>
-        </AttributeStatement>
-        "#;
-
-        let attrs = parse_attributes(xml);
-        assert_eq!(
-            attrs.get("email"),
-            Some(&vec!["user@example.com".to_string()])
+            assertion.authn_context_class.as_deref(),
+            Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password")
         );
         assert_eq!(
-            attrs.get("roles"),
-            Some(&vec!["admin".to_string(), "user".to_string()])
+            assertion.attributes.get("groups"),
+            Some(&vec!["admins".to_string(), "devs".to_string()])
         );
     }
 

@@ -107,6 +107,7 @@ pub use remember_me::{RememberMeConfig, RememberMeError, RememberMeServices, Rem
 pub use saml::{
     AuthnContextClass, AuthnRequest, NameIdFormat, SamlAssertion, SamlAuthResult,
     SamlAuthenticator, SamlBinding, SamlConfig, SamlError, SamlResponse, SamlStatusCode,
+    SubjectConfirmationData,
 };
 #[cfg(feature = "session")]
 pub use session::{

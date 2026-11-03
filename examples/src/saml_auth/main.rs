@@ -25,21 +25,16 @@
 //! - Okta Developer
 //! - Auth0
 //!
-//! ## Status
-//!
-//! The `saml` feature does not verify XML signatures yet. With
-//! `SAML_IDP_CERTIFICATE` set, the authenticator keeps the default
-//! `want_assertions_signed(true)` and therefore rejects every response.
-//! Without it, this example runs in demo mode with
-//! `want_assertions_signed(false)`: anything posted to `/saml/acs` is
-//! accepted as-is, which is only acceptable on a local machine.
-//!
 //! ## Configuration
 //!
-//! Set these environment variables:
+//! `SAML_IDP_CERTIFICATE` is required: it points at the IdP signing
+//! certificate (PEM, or the bare base64 from the IdP metadata) used to
+//! verify the signature of every assertion posted to `/saml/acs`.
+//!
 //! ```bash
 //! export SAML_ENTITY_ID=https://myapp.example.com/saml/metadata
 //! export SAML_IDP_SSO_URL=https://idp.example.com/saml/sso
+//! export SAML_IDP_ENTITY_ID=https://idp.example.com
 //! export SAML_ACS_URL=http://localhost:8080/saml/acs
 //! export SAML_IDP_CERTIFICATE=/path/to/idp-cert.pem
 //! ```
@@ -148,10 +143,12 @@ async fn index(session: Session) -> impl Responder {
         </ul>
 
         <h3>Configuration:</h3>
-        <p>This example uses demo configuration. For real SAML, set environment variables:</p>
+        <p>Set these environment variables before starting the example:</p>
         <ul>
+            <li><code>SAML_IDP_CERTIFICATE</code> - Path to the IdP signing certificate (required)</li>
             <li><code>SAML_ENTITY_ID</code> - Your SP entity ID</li>
             <li><code>SAML_IDP_SSO_URL</code> - IdP SSO URL</li>
+            <li><code>SAML_IDP_ENTITY_ID</code> - IdP entity ID (issuer)</li>
             <li><code>SAML_ACS_URL</code> - Your ACS URL</li>
         </ul>
     </div>
@@ -359,8 +356,12 @@ struct AcsForm {
     relay_state: Option<String>,
 }
 
-fn create_saml_config() -> SamlConfig {
-    // Load from environment or use defaults
+/// Builds the configuration from the environment.
+///
+/// `SAML_IDP_CERTIFICATE` has no fallback: without the IdP certificate no
+/// signature can be verified, and the example refuses to start rather than
+/// accept unsigned responses.
+fn create_saml_config() -> Result<SamlConfig, String> {
     let entity_id = env::var("SAML_ENTITY_ID")
         .unwrap_or_else(|_| "http://localhost:8080/saml/metadata".to_string());
     let idp_sso_url = env::var("SAML_IDP_SSO_URL")
@@ -368,40 +369,56 @@ fn create_saml_config() -> SamlConfig {
     let acs_url =
         env::var("SAML_ACS_URL").unwrap_or_else(|_| "http://localhost:8080/saml/acs".to_string());
 
-    let config = SamlConfig::new()
+    let certificate_path = env::var("SAML_IDP_CERTIFICATE").map_err(|_| {
+        "SAML_IDP_CERTIFICATE is not set. Point it at the IdP signing certificate \
+         (PEM, or the base64 from the IdP metadata); signatures cannot be verified without it."
+            .to_string()
+    })?;
+    let certificate = std::fs::read_to_string(&certificate_path).map_err(|e| {
+        format!(
+            "cannot read SAML_IDP_CERTIFICATE {}: {}",
+            certificate_path, e
+        )
+    })?;
+
+    let mut config = SamlConfig::new()
         .entity_id(&entity_id)
         .idp_sso_url(&idp_sso_url)
         .assertion_consumer_service_url(&acs_url)
+        .idp_certificate(certificate)
+        .want_assertions_signed(true)
         .name_id_format(NameIdFormat::EmailAddress)
         .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
         .sso_binding(SamlBinding::HttpRedirect)
         .sign_authn_request(false); // Set to true in production with proper certificates
 
-    match env::var("SAML_IDP_CERTIFICATE") {
-        Ok(path) => {
-            let certificate = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("cannot read SAML_IDP_CERTIFICATE {}: {}", path, e));
-            config
-                .idp_certificate(certificate)
-                .want_assertions_signed(true)
-        }
-        Err(_) => {
-            println!("WARNING: SAML_IDP_CERTIFICATE is not set, running in demo mode.");
-            println!("         Signature verification is disabled: any SAML response posted");
-            println!("         to /saml/acs is accepted. Never deploy this configuration.");
-            println!();
-            config.want_assertions_signed(false)
-        }
+    if let Ok(idp_entity_id) = env::var("SAML_IDP_ENTITY_ID") {
+        config = config.idp_entity_id(idp_entity_id);
     }
+
+    Ok(config)
 }
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
-    let saml_config = create_saml_config();
-    let saml_authenticator =
-        SamlAuthenticator::new(saml_config.clone()).expect("Failed to create SAML authenticator");
+    let saml_config = match create_saml_config() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("error: {}", message);
+            std::process::exit(1);
+        }
+    };
+    let saml_authenticator = match SamlAuthenticator::new(saml_config.clone()) {
+        Ok(authenticator) => authenticator,
+        Err(e) => {
+            // SamlError::Configuration names the offending option, e.g. an
+            // unreadable or non-RSA certificate.
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     let state = Arc::new(AppState {
         saml_config: saml_config.clone(),
@@ -417,10 +434,7 @@ async fn main() -> std::io::Result<()> {
     println!("  Entity ID (SP): {}", saml_config.entity_id);
     println!("  IdP SSO URL: {}", saml_config.idp_sso_url);
     println!("  ACS URL: {}", saml_config.acs_url);
-    if saml_config.want_assertions_signed {
-        println!("  Signed assertions required: signature verification is not implemented,");
-        println!("  so every response posted to /saml/acs is rejected.");
-    }
+    println!("  Signed assertions required: responses are verified with SAML_IDP_CERTIFICATE");
     println!();
     println!("Endpoints:");
     println!("  GET  /                  - Home page");

@@ -2,7 +2,7 @@
 
 SAML 2.0 (Security Assertion Markup Language) enables Single Sign-On (SSO) with enterprise identity providers like Okta, Azure AD, ADFS, and Google Workspace.
 
-**This feature is experimental and must not be used in production.** XML signature verification is not implemented. With the default `want_assertions_signed(true)`, `process_response` rejects every response with `SamlError::SignatureVerificationFailed`. With `want_assertions_signed(false)`, the authenticator accepts whatever is posted to the ACS URL: the `NameID`, roles and attributes of the resulting user are chosen by the sender. See [Assertion Validation](#assertion-validation) for what is and is not checked.
+`process_response` verifies the XML signature of the assertion (and of the response when present) with the configured `idp_certificate`, then checks status, `InResponseTo`, `Destination`, issuer, time conditions, audience, subject confirmation and replay. See [Assertion Validation](#assertion-validation) for the details and for what is not supported (`EncryptedAssertion`, non-RSA keys).
 
 ## Enabling SAML Authentication
 
@@ -104,14 +104,15 @@ SamlConfig::new()
     .idp_entity_id("https://idp.example.com")
     .idp_sso_url("https://idp.example.com/sso")
     .idp_slo_url("https://idp.example.com/slo")
-    .idp_certificate("-----BEGIN CERTIFICATE-----...")
+    .idp_certificate("-----BEGIN CERTIFICATE-----...") // or the bare base64 from the IdP metadata
 
     // Request settings
     .name_id_format(NameIdFormat::EmailAddress)
     .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
     .sign_authn_request(false)              // Sign outgoing AuthnRequest
-    .want_assertions_signed(true)           // Default; rejects every response until
-                                            // signature verification is implemented
+    .want_assertions_signed(true)           // Default: the assertion must carry a valid signature
+    .want_response_signed(false)            // Default: a response signature is verified when present
+    .allow_sha1(false)                      // Default: only rsa-sha256 / sha256
 
     // Attribute mapping
     .role_attribute("groups")               // Attribute containing roles
@@ -194,18 +195,27 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 
 `process_response` runs these checks and fails closed on each of them:
 
-- **Signature**: not implemented. While `want_assertions_signed` is `true` (the default) every response is rejected with `SamlError::SignatureVerificationFailed`. Nothing verifies that a response comes from the configured IdP; `idp_certificate` is only checked for presence.
+- **Signature**: with `want_assertions_signed(true)` (the default) the assertion must carry a valid enveloped XML signature; with `want_response_signed(true)` the response must. Every signature present is verified with the key from `idp_certificate` (`ds:KeyInfo` is ignored). An IdP that signs only the response needs `want_assertions_signed(false).want_response_signed(true)`. See [Signature verification](#signature-verification).
 - **InResponseTo**: must name a request stored by `initiate_login` or `store_pending_request` less than 10 minutes ago. The stored request is removed before the other checks run, so a rejected response cannot be retried. A response without `InResponseTo` is rejected unless `allow_unsolicited_responses(true)` is set.
 - **Status**: must be `urn:oasis:names:tc:SAML:2.0:status:Success`.
 - **Destination**: required, must equal `acs_url`.
 - **Issuer**: the response and assertion issuer must equal `idp_entity_id` when it is configured.
 - **Timing**: `Conditions/NotOnOrAfter` is required. It, `NotBefore` and `SessionNotOnOrAfter` must be valid `xs:dateTime` values (`SamlError::InvalidTimestamp` otherwise) and hold at the current time, within `max_clock_skew`.
 - **Audience**: the assertion must list `entity_id` in an `AudienceRestriction`; an assertion without one is rejected.
+- **Subject confirmation**: every `SubjectConfirmationData` present must name `acs_url` as `Recipient` (when it has one), be within its own `NotBefore`/`NotOnOrAfter`, and its `InResponseTo` must equal the response's.
 - **Replay**: the response ID and the assertion ID are remembered (last 10,000 per authenticator) and a second response reusing either is rejected.
 
-The response parser is a string scanner. It tolerates namespace prefixes (`<samlp:Response>`, `<saml:Assertion>`) but does not resolve namespaces, decode XML entities, or handle CDATA sections and comments, and it reads only the first assertion. `SubjectConfirmationData` is not checked and `EncryptedAssertion` is not decrypted.
+The parser is namespace-aware (`roxmltree`, DTDs and entity expansion disabled) and matches elements by namespace URI, so the `samlp:`/`saml:` prefixes of ADFS and Keycloak, the `saml2p:`/`saml2:` prefixes of Okta and Azure AD, and default namespaces all work. Element text is the full text content, comments ignored: `alice<!-- -->@example.com` is `alice@example.com`, not `alice`. A `NameID` with child elements is rejected.
 
-A production implementation needs a namespace-aware XML parser, exclusive canonicalisation (C14N), XML-DSig verification against `idp_certificate`, and a check that the signed `Reference` covers the assertion that is actually consumed, so that a signature wrapping attack cannot smuggle an unsigned assertion next to a signed one.
+## Signature verification
+
+Signatures are XML-DSig enveloped signatures, verified with the RSA public key taken from `idp_certificate`. The value can be a PEM `CERTIFICATE` block (with or without the `BEGIN`/`END` lines, so the `X509Certificate` text from the IdP metadata can be pasted as is) or a PEM `PUBLIC KEY` / `RSA PUBLIC KEY` block. `SamlAuthenticator::new` fails with `SamlError::Configuration` when it does not parse, is not RSA or is shorter than 2048 bits.
+
+Accepted algorithms: `SignatureMethod` `rsa-sha256` with `DigestMethod` `sha256`; `rsa-sha1` and `sha1` only with `allow_sha1(true)`. `CanonicalizationMethod` and the second `Transform` must be Exclusive XML Canonicalization 1.0 (`xml-exc-c14n#`, with an optional `InclusiveNamespaces` prefix list) or inclusive Canonical XML 1.0 (`REC-xml-c14n-20010315`); the `#WithComments` variants are rejected. The `Reference` must carry exactly two transforms, `enveloped-signature` then the canonicalization, and nothing else. Anything outside this list fails with `SamlError::SignatureVerificationFailed`.
+
+Signature wrapping is defeated structurally. The document must be a `samlp:Response` with at most one `saml:Assertion`, which must be a direct child of the response; an assertion anywhere else, a second assertion or an `EncryptedAssertion` is rejected before any signature is looked at. A `ds:Signature` only counts for the element that directly contains it, and its single `Reference` must point at that element's own `ID`. There is no lookup by ID over the document, so a valid signature cannot be moved onto another element.
+
+Not supported: `EncryptedAssertion` (rejected with `SamlError::DecryptionFailed`), non-RSA keys, RSA-PSS, signatures with `Object` or XPath transforms, and signatures over elements other than the response and its assertion.
 
 ## Error Handling
 
@@ -216,7 +226,8 @@ use actix_security::http::security::{SamlError, SamlStatusCode};
 
 match result {
     Err(SamlError::Configuration(msg)) => {}               // invalid SamlConfig
-    Err(SamlError::SignatureVerificationFailed(msg)) => {} // always, with want_assertions_signed(true)
+    Err(SamlError::SignatureVerificationFailed(msg)) => {} // missing, invalid or unsupported signature
+    Err(SamlError::DecryptionFailed(msg)) => {}            // EncryptedAssertion (not supported)
     Err(SamlError::InvalidResponse(msg)) => {}             // InResponseTo, Destination, issuer, replay
     Err(SamlError::XmlParsingError(msg)) => {}             // required element or attribute missing
     Err(SamlError::InvalidTimestamp(attribute)) => {}      // NotBefore/NotOnOrAfter not an xs:dateTime
@@ -273,10 +284,10 @@ async fn saml_logout(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 
 ## Security Considerations
 
-1. **Not production ready**: signature verification is missing, so the feature cannot authenticate anyone safely. Keep `want_assertions_signed(true)` (which rejects everything) anywhere reachable from an untrusted network.
+1. **Keep signatures required**: `want_assertions_signed(false)` without `want_response_signed(true)` accepts unsigned responses, so anyone who can post to the ACS URL picks the user. Only use it on a development machine.
 2. **Use HTTPS**: Always use HTTPS for ACS URL in production
 3. **Relay state**: `SamlAuthResult::relay_state` is the value your application stored, not the form field posted by the IdP. Still check it is a relative path before redirecting.
 4. **Error responses**: return a generic 401 and log the `SamlError`; its message names the failed check.
-5. **Certificate Management**: Keep IdP certificates up to date
+5. **Certificate Management**: Keep IdP certificates up to date; an IdP key rollover means updating `idp_certificate`
 6. **Clock Synchronization**: Ensure servers have synchronized time
 7. **Secure Storage**: Protect SP private keys if using signed requests

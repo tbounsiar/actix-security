@@ -44,69 +44,23 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
   usernames and passwords before the bind (an empty simple bind is an anonymous
   bind, RFC 4513); unknown users get the same `AuthenticationFailed` error as a
   wrong password; `LdapConfig`'s `Debug` output redacts `bind_password`.
-- **SAML**: `process_response` fails closed while `want_assertions_signed` is
-  `true` (the default) because XML signature verification is not implemented;
-  the feature is documented as experimental and not for production. Time,
-  audience and destination checks fail closed (`NotOnOrAfter` and `Destination`
-  required, unparseable timestamps rejected with `SamlError::InvalidTimestamp`,
-  empty audience rejected), timestamps are parsed with the `time` crate instead
-  of a hand-written parser that panicked on crafted input, the pending request
-  matched by `InResponseTo` is consumed before validation with its 10 minute
-  TTL enforced, consumed response and assertion IDs are remembered (bounded to
+- **SAML signatures were never verified**: `idp_certificate` was only checked
+  for presence, so a forged response authenticated any user with any role.
+  Assertions and responses are now verified with XML-DSig (rsa-sha256,
+  exclusive C14N with `InclusiveNamespaces` and inclusive C14N 1.0) against
+  the configured certificate only (`KeyInfo` is ignored), and the signature
+  must sit directly inside the element it covers with a `Reference` to that
+  element's `ID`, which defeats signature wrapping. Responses are parsed with
+  a namespace-aware XML parser (`roxmltree`, DTDs and entity expansion
+  disabled); a response with several assertions, a nested assertion or an
+  `EncryptedAssertion` is rejected. Time, audience, destination and
+  `SubjectConfirmationData` checks fail closed (`NotOnOrAfter`, `Destination`
+  and `Recipient` required, unparseable timestamps rejected with
+  `SamlError::InvalidTimestamp`), the pending request matched by
+  `InResponseTo` is consumed before validation with its 10 minute TTL
+  enforced, consumed response and assertion IDs are remembered (bounded to
   10,000) to reject replays, request IDs come from a CSPRNG, and error
-  `Display` output no longer echoes issuer, audience, destination or
-  `StatusMessage` text from the response.
-- **Rate limiting trusted client headers and failed open**: default key
-  extractors used `X-Forwarded-For`/`Forwarded`, and `User`/`Header` extractors
-  skipped limiting when the header was missing while storing raw
-  `Authorization` values as keys. Keys now default to the TCP peer address
-  (`trust_proxy_headers(true)` opts in to forwarded headers), a missing key
-  falls back to the client IP, header values are stored as SHA-256 hashes,
-  `KeyExtractor::User` uses the authenticated `User`, and entries are bounded
-  (`max_entries`, default 100 000, evicted by last use).
-- **Account locking**: failed attempts recorded while an account is locked no
-  longer count (about 50 wrong passwords could permanently lock any account),
-  expired temporary locks are reported as `Unlocked`, progressive lockout no
-  longer wraps to a zero-length lock at the 33rd lockout, and
-  `permanent_lock_threshold` defaults to `None`.
-- **Audit log injection**: `to_log_line` and `TracingHandler` escape values so
-  a username containing a newline cannot forge records; `session_id` is no
-  longer part of events.
-- **User details**: `UserDetailsAuthenticator` returns `InvalidCredentials` for
-  unknown users after a dummy password check (no timing or error-based
-  enumeration); `InMemoryUserDetailsService::change_password` verifies the old
-  password; `CachingUserDetailsService` invalidates entries on writes and
-  expiry.
-- **JWT access and refresh tokens were interchangeable**: a stolen access
-  token could mint new pairs on the refresh endpoint and a long-lived refresh
-  token was accepted as a bearer token. Tokens now carry a `token_type` claim;
-  `validate_token` accepts only access tokens and `refresh_tokens` only refresh
-  tokens. `nbf` is validated and HMAC secrets must be at least 32 bytes.
-- **OAuth2/OIDC**: an OIDC discovery failure silently downgraded the client to
-  plain OAuth2 (no nonce or ID token checks) and a missing nonce was replaced
-  by an empty one; both are now errors. An unverified email could become the
-  principal name: `OAuth2User::username()` returns `sub` unless
-  `use_email_as_username(true)` is set and `email_verified` is true. Provider
-  response bodies are no longer embedded in error messages; `Debug` output
-  redacts the client secret and tokens.
-- **API keys**: a key without a name was used as the `User` username and
-  leaked into logs; the principal is now the name, owner or an opaque id.
-  `Debug` output of `ApiKey`, `ApiKeyBuilder` and `InMemoryApiKeyRepository`
-  redacts key values and in-memory lookups compare in constant time.
-- **CSRF**: the token is now read from `application/x-www-form-urlencoded`
-  bodies (up to `max_form_body_size`, default 64 KiB); hidden `_csrf` fields
-  were never checked. `ignore_path` patterns match the whole path and invalid
-  patterns panic at startup instead of being dropped; every method outside
-  the safe list (GET, HEAD, OPTIONS, TRACE) is protected; tokens are compared
-  in constant time, regenerated after login (`regenerate_token`) and no longer
-  read from the query string by default (`read_query_parameter`).
-- **Sessions**: `SessionFixationStrategy::NewSession` stored no user (an insert
-  after `purge()` is ignored by actix-session) and `logout` only removed keys;
-  `NewSession` now clears and renews the session, `logout` purges it.
-- **Form login open redirect**: redirect targets from the request or session
-  are checked with `is_safe_redirect`; `LoginForm`'s `Debug` output redacts
-  the password; `on_logout` purges the session and clears the configured
-  remember-me cookie.
+  `Display` output no longer echoes text from the response.
 - **WebSocket origin matching**: `*.myapp.com` no longer matches
   `evilmyapp.com` or `myapp.com.evil.com`; exact origins require the same
   scheme and port; scheme-less wildcards accept only `https`/`wss`; `null` or
@@ -152,6 +106,12 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
 - `RememberMeServices::auto_login(cookie, lookup)` takes a user lookup closure
   and returns the `User`; `RememberMeToken::new`/`validate` take the password
   hash; `RememberMeConfig::new` panics on keys shorter than 32 bytes.
+- `SamlConfig::want_response_signed` and `SamlConfig::allow_sha1`;
+  `saml::SubjectConfirmationData` and `SamlAssertion::subject_confirmations`;
+  `idp_certificate` accepts PEM certificates, the bare base64 from IdP
+  metadata and SPKI or PKCS#1 public keys, parsed and checked (RSA, 2048 bits
+  minimum) at configuration time; the HTTP-Redirect binding now
+  DEFLATE-compresses requests.
 - `SamlAuthResult` has a new `relay_state` field returning the value stored
   with the AuthnRequest (must be a relative path); `SamlError` has a new
   `InvalidTimestamp` variant; SAML users are created with the `{null}` encoded
@@ -187,11 +147,25 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
   commas instead of a hard-coded `cn`.
 
 ### Fixed
+- `OAuth2Client::exchange_code` returns `OAuth2Error::Configuration` instead
+  of failing at request time when the discovered provider metadata has no
+  token endpoint.
 - SAML response parser accepts namespace-prefixed elements (`<samlp:Response>`,
   `<saml:Assertion>`), reads the assertion `ID`, and escapes values in
   generated AuthnRequest, LogoutRequest and metadata XML. The `saml_auth`
-  example no longer panics at startup without an IdP certificate and stores
-  the AuthnRequest so `InResponseTo` can be checked.
+  example requires `SAML_IDP_CERTIFICATE`, has no unsigned demo mode, and
+  stores the AuthnRequest so `InResponseTo` can be checked.
+
+- Upgrade `oauth2` to 5 and `openidconnect` to 4 (`oauth2` feature). The HTTP
+  stack is now a single `reqwest 0.12` / `rustls 0.23` / `hyper 1`; the
+  duplicate `reqwest 0.11` / `rustls 0.21` / `hyper 0.14` dependencies are
+  gone. `openidconnect` is pinned below 4.1, which requires Rust 1.88. Token
+  and discovery requests share one `reqwest::Client` that does not follow
+  redirects.
+- CI runs `cargo audit`; `.cargo/audit.toml` lists the ignored advisories with
+  their justification (`time` 0.3.47 needs Rust 1.88, `rsa` is used for
+  signature verification only, `h2` 0.3 comes from actix-web, `crypto-bigint`
+  0.5 from `openidconnect`).
 
 ### Deprecated
 - `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` and

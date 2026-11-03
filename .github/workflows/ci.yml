@@ -129,6 +129,17 @@ jobs:
       - name: Build examples
         run: cargo build -p actix-security-examples --bins
 
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit dependencies
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest

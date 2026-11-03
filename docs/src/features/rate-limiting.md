@@ -57,9 +57,25 @@ RateLimitConfig::new()
     // Add rate limit headers to response
     .add_headers(true)
 
-    // Exclude certain paths
-    .exclude_paths(vec!["/health", "/metrics"])
+    // Exclude paths (Ant patterns: "/health" is exact, "/static/**" a subtree)
+    .exclude_paths(vec!["/health", "/static/**"])
+
+    // Read the client IP from X-Forwarded-For / Forwarded (default: false)
+    .trust_proxy_headers(false)
+
+    // Maximum number of keys kept in memory (default: 100_000)
+    .max_entries(100_000)
 ```
+
+`window` must be greater than zero and `max_entries` greater than zero; the builder panics otherwise.
+
+## Client IP and proxies
+
+By default the client is identified by the TCP peer address. `X-Forwarded-For` and `Forwarded` are ignored, because any client can set them and would get a fresh quota on every request. Call `.trust_proxy_headers(true)` only when the application runs behind a reverse proxy that overwrites those headers on every request; the proxy's own address is then never the key.
+
+## Memory
+
+The limiter keeps one entry per key. Entries idle for two windows are dropped automatically every 1000 requests, and when `max_entries` is reached the least recently seen keys are evicted. `RateLimiter::state().cleanup()` still exists for applications that want to run the sweep from a periodic task.
 
 ## Algorithms
 
@@ -101,6 +117,8 @@ RateLimitConfig::new()
     .key_extractor(KeyExtractor::IpAndEndpoint)  // Per IP + endpoint
     .key_extractor(KeyExtractor::Header("X-API-Key".to_string()))  // Per API key
 ```
+
+`KeyExtractor::User` uses the username of the `User` the security middleware put in the request extensions, so the rate limiter must be wrapped inside `SecurityTransform` for that to apply. Without an authenticated user it falls back to a SHA-256 hash of the `Authorization` header, then to the client IP. `KeyExtractor::Header` hashes the header value too, so API keys are never kept in memory in clear text, and falls back to the client IP when the header is missing. A `Custom` extractor returning `None` also falls back to the IP: a request is never exempt from limiting because it carries no key.
 
 ## Response Headers
 

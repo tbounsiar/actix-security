@@ -64,7 +64,38 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::config::Authenticator;
+use super::constant_time::constant_time_eq_str;
 use super::user::User;
+
+const REDACTED: &str = "<redacted>";
+
+/// Compares the `state` stored at login with the one received on the callback.
+///
+/// Returns `false` when either side is missing, so a callback without a state
+/// parameter never matches an empty session, and compares in constant time.
+///
+/// ```ignore
+/// use actix_security_core::http::security::oauth2::validate_state;
+///
+/// let stored: Option<String> = session.get("oauth2_state").ok().flatten();
+/// if !validate_state(stored.as_deref(), query.state.as_deref()) {
+///     return HttpResponse::BadRequest().body("Invalid state parameter");
+/// }
+/// ```
+pub fn validate_state(expected: Option<&str>, received: Option<&str>) -> bool {
+    match (expected, received) {
+        (Some(expected), Some(received)) => constant_time_eq_str(expected, received),
+        _ => false,
+    }
+}
+
+/// Generates a random `state` value for a hand-written authorization request.
+///
+/// Uses the same CSPRNG as [`OAuth2Client::authorization_url`]; prefer that
+/// method when the client is used for the whole flow.
+pub fn generate_state() -> String {
+    CsrfToken::new_random().secret().clone()
+}
 
 /// OAuth2 error types
 #[derive(Debug, Clone)]
@@ -224,7 +255,7 @@ impl OAuth2Provider {
 /// .provider(OAuth2Provider::Google)
 /// .scopes(vec!["openid", "email", "profile"]);
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OAuth2Config {
     /// Registration ID (e.g., "google", "github")
     pub registration_id: String,
@@ -254,6 +285,30 @@ pub struct OAuth2Config {
     pub authorization_params: HashMap<String, String>,
     /// Attribute name for username extraction
     pub username_attribute: String,
+    /// Use the verified email as the principal instead of `sub`
+    pub use_email_as_username: bool,
+}
+
+impl fmt::Debug for OAuth2Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2Config")
+            .field("registration_id", &self.registration_id)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &REDACTED)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("provider", &self.provider)
+            .field("authorization_uri", &self.authorization_uri)
+            .field("token_uri", &self.token_uri)
+            .field("userinfo_uri", &self.userinfo_uri)
+            .field("issuer_uri", &self.issuer_uri)
+            .field("jwk_set_uri", &self.jwk_set_uri)
+            .field("scopes", &self.scopes)
+            .field("use_pkce", &self.use_pkce)
+            .field("authorization_params", &self.authorization_params)
+            .field("username_attribute", &self.username_attribute)
+            .field("use_email_as_username", &self.use_email_as_username)
+            .finish()
+    }
 }
 
 impl OAuth2Config {
@@ -284,6 +339,7 @@ impl OAuth2Config {
             use_pkce: true,
             authorization_params: HashMap::new(),
             username_attribute: "sub".to_string(),
+            use_email_as_username: false,
         }
     }
 
@@ -389,10 +445,24 @@ impl OAuth2Config {
         self.username_attribute = attr.into();
         self
     }
+
+    /// Use the email address as the principal name instead of `sub`.
+    ///
+    /// # Security
+    /// Only applies when the provider reports `email_verified == true`;
+    /// otherwise [`OAuth2User::username`] still returns `sub`. Enable this
+    /// only when accounts are keyed by email on purpose: a `sub` is stable
+    /// and unique per provider, an email can change hands or be unverified,
+    /// and an attacker who registers a victim's address at a lax provider
+    /// could otherwise take over the victim's account.
+    pub fn use_email_as_username(mut self, enabled: bool) -> Self {
+        self.use_email_as_username = enabled;
+        self
+    }
 }
 
 /// User information retrieved from OAuth2 provider
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuth2User {
     /// User's unique identifier (subject)
     pub sub: String,
@@ -423,6 +493,37 @@ pub struct OAuth2User {
     pub expires_at: Option<i64>,
     /// Provider that authenticated this user
     pub provider: String,
+    /// Whether a verified email may replace `sub` as the principal name
+    /// (see [`OAuth2Config::use_email_as_username`])
+    #[serde(default)]
+    pub use_email_as_username: bool,
+}
+
+impl fmt::Debug for OAuth2User {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2User")
+            .field("sub", &self.sub)
+            .field("name", &self.name)
+            .field("given_name", &self.given_name)
+            .field("family_name", &self.family_name)
+            .field("email", &self.email)
+            .field("email_verified", &self.email_verified)
+            .field("picture", &self.picture)
+            .field("locale", &self.locale)
+            .field("attributes", &self.attributes)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| REDACTED),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("provider", &self.provider)
+            .field("use_email_as_username", &self.use_email_as_username)
+            .finish()
+    }
 }
 
 impl OAuth2User {
@@ -442,6 +543,7 @@ impl OAuth2User {
             refresh_token: None,
             expires_at: None,
             provider: provider.into(),
+            use_email_as_username: false,
         }
     }
 
@@ -450,9 +552,19 @@ impl OAuth2User {
         self.attributes.get(key)
     }
 
-    /// Get the username (tries email first, then sub)
+    /// Get the principal name.
+    ///
+    /// Returns `sub` unless [`use_email_as_username`](Self::use_email_as_username)
+    /// is set and the provider reported `email_verified == true`, in which
+    /// case the email is returned. An unverified or missing email never
+    /// becomes the principal.
     pub fn username(&self) -> &str {
-        self.email.as_deref().unwrap_or(&self.sub)
+        if self.use_email_as_username && self.email_verified == Some(true) {
+            if let Some(email) = self.email.as_deref() {
+                return email;
+            }
+        }
+        &self.sub
     }
 
     /// Convert to a User for authentication
@@ -464,7 +576,7 @@ impl OAuth2User {
 }
 
 /// OIDC user with ID token claims
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OidcUser {
     /// Base OAuth2 user info
     #[serde(flatten)]
@@ -474,6 +586,16 @@ pub struct OidcUser {
     /// Raw ID token (JWT)
     #[serde(skip)]
     pub id_token: Option<String>,
+}
+
+impl fmt::Debug for OidcUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcUser")
+            .field("oauth2_user", &self.oauth2_user)
+            .field("id_token_claims", &self.id_token_claims)
+            .field("id_token", &self.id_token.as_ref().map(|_| REDACTED))
+            .finish()
+    }
 }
 
 /// ID Token claims
@@ -534,7 +656,12 @@ pub struct OAuth2Client {
 impl OAuth2Client {
     /// Create a new OAuth2 client from configuration
     ///
-    /// For OIDC providers, this will perform discovery to fetch provider metadata.
+    /// For OIDC providers (see [`OAuth2Provider::supports_oidc`]) this performs
+    /// discovery against `issuer_uri`, or the provider's well-known issuer when
+    /// none is configured. A discovery failure is returned as
+    /// [`OAuth2Error::Discovery`]; the client never silently falls back to
+    /// plain OAuth2, which would skip ID token and nonce validation. Use
+    /// [`new_basic`](Self::new_basic) for a deliberate OAuth2-only client.
     pub async fn new(config: OAuth2Config) -> Result<Self, OAuth2Error> {
         // Build the basic OAuth2 client
         let auth_url = config
@@ -562,30 +689,21 @@ impl OAuth2Client {
                 .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
         );
 
-        // For OIDC providers, try to create an OIDC client
         let oidc_client = if config.provider.supports_oidc() {
-            if let Some(issuer_uri) = &config.issuer_uri {
-                match Self::create_oidc_client(&config, issuer_uri).await {
-                    Ok(client) => Some(Arc::new(client)),
-                    Err(e) => {
-                        // Log warning but continue without OIDC
-                        eprintln!("Warning: OIDC discovery failed: {}", e);
-                        None
-                    }
+            let issuer = match (&config.issuer_uri, config.provider.discovery_url()) {
+                (Some(issuer_uri), _) => issuer_uri.clone(),
+                (None, Some(discovery_url)) => discovery_url
+                    .trim_end_matches("/.well-known/openid-configuration")
+                    .to_string(),
+                (None, None) => {
+                    return Err(OAuth2Error::Configuration(
+                        "OIDC provider requires issuer_uri for discovery; \
+                         use OAuth2Client::new_basic for plain OAuth2"
+                            .to_string(),
+                    ))
                 }
-            } else if let Some(discovery_url) = config.provider.discovery_url() {
-                // Extract issuer from discovery URL
-                let issuer = discovery_url.trim_end_matches("/.well-known/openid-configuration");
-                match Self::create_oidc_client(&config, issuer).await {
-                    Ok(client) => Some(Arc::new(client)),
-                    Err(e) => {
-                        eprintln!("Warning: OIDC discovery failed: {}", e);
-                        None
-                    }
-                }
-            } else {
-                None
-            }
+            };
+            Some(Arc::new(Self::create_oidc_client(&config, &issuer).await?))
         } else {
             None
         };
@@ -647,7 +765,7 @@ impl OAuth2Client {
             openidconnect::reqwest::async_http_client,
         )
         .await
-        .map_err(|e| OAuth2Error::Discovery(format!("{:?}", e)))?;
+        .map_err(|_| OAuth2Error::Discovery("OIDC provider discovery failed".to_string()))?;
 
         // Build OIDC client
         let client = CoreClient::from_provider_metadata(
@@ -715,6 +833,11 @@ impl OAuth2Client {
     }
 
     /// Exchange authorization code for tokens
+    ///
+    /// On the OIDC path the `nonce` generated by
+    /// [`authorization_url`](Self::authorization_url) is mandatory: without it
+    /// the ID token cannot be bound to this login and
+    /// [`OAuth2Error::InvalidNonce`] is returned.
     pub async fn exchange_code(
         &self,
         code: &str,
@@ -722,7 +845,12 @@ impl OAuth2Client {
         nonce: Option<&Nonce>,
     ) -> Result<(OAuth2User, Option<OidcUser>), OAuth2Error> {
         if let Some(oidc_client) = &self.oidc_client {
-            // OIDC token exchange using openidconnect's async client
+            // Checked before the network round trip so a missing nonce never
+            // spends a single-use authorization code.
+            let nonce = nonce.ok_or_else(|| {
+                OAuth2Error::InvalidNonce("nonce is required for OIDC logins".to_string())
+            })?;
+
             let mut token_request =
                 oidc_client.exchange_code(AuthorizationCode::new(code.to_string()));
 
@@ -733,32 +861,32 @@ impl OAuth2Client {
             let token_response = token_request
                 .request_async(openidconnect::reqwest::async_http_client)
                 .await
-                .map_err(|e| OAuth2Error::TokenExchange(format!("{:?}", e)))?;
+                .map_err(|_| {
+                    OAuth2Error::TokenExchange("token endpoint request failed".to_string())
+                })?;
 
-            // Verify and extract ID token claims
             let id_token = token_response
                 .id_token()
                 .ok_or_else(|| OAuth2Error::TokenValidation("Missing ID token".to_string()))?;
 
             let id_token_verifier = oidc_client.id_token_verifier();
-            let nonce_ref = nonce.cloned().unwrap_or_else(|| Nonce::new(String::new()));
-            let claims = id_token.claims(&id_token_verifier, &nonce_ref).map_err(
-                |e: openidconnect::ClaimsVerificationError| {
-                    OAuth2Error::TokenValidation(e.to_string())
+            let claims = id_token.claims(&id_token_verifier, nonce).map_err(
+                |_: openidconnect::ClaimsVerificationError| {
+                    OAuth2Error::TokenValidation("ID token verification failed".to_string())
                 },
             )?;
 
-            // Extract basic info from claims
             let subject = claims.subject().as_str().to_string();
             let issuer = claims.issuer().as_str().to_string();
             let exp = claims.expiration().timestamp();
             let iat = claims.issue_time().timestamp();
 
-            // Build OAuth2User
             let mut oauth2_user = OAuth2User::new(&subject, &self.config.registration_id);
             oauth2_user.access_token = Some(token_response.access_token().secret().clone());
             oauth2_user.refresh_token = token_response.refresh_token().map(|t| t.secret().clone());
+            oauth2_user.email = claims.email().map(|e| e.as_str().to_string());
             oauth2_user.email_verified = claims.email_verified();
+            oauth2_user.use_email_as_username = self.config.use_email_as_username;
 
             // Build OidcUser with basic claims
             let oidc_user = OidcUser {
@@ -790,9 +918,10 @@ impl OAuth2Client {
             let token_response = token_request
                 .request_async(async_http_client)
                 .await
-                .map_err(|e| OAuth2Error::TokenExchange(e.to_string()))?;
+                .map_err(|_| {
+                    OAuth2Error::TokenExchange("token endpoint request failed".to_string())
+                })?;
 
-            // Fetch user info
             let mut oauth2_user = self
                 .fetch_user_info(token_response.access_token().secret())
                 .await?;
@@ -819,28 +948,26 @@ impl OAuth2Client {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| OAuth2Error::UserInfo(e.to_string()))?;
+            .map_err(|_| OAuth2Error::UserInfo("userinfo request failed".to_string()))?;
 
         if !response.status().is_success() {
             return Err(OAuth2Error::UserInfo(format!(
-                "HTTP {}: {}",
-                response.status(),
-                response.text().await.unwrap_or_default()
+                "userinfo endpoint returned HTTP {}",
+                response.status().as_u16()
             )));
         }
 
-        let attributes: HashMap<String, serde_json::Value> = response
-            .json()
-            .await
-            .map_err(|e| OAuth2Error::UserInfo(e.to_string()))?;
+        let attributes: HashMap<String, serde_json::Value> =
+            response.json().await.map_err(|_| {
+                OAuth2Error::UserInfo("userinfo response is not valid JSON".to_string())
+            })?;
 
-        // Extract user ID based on provider
         let sub = self.extract_user_id(&attributes)?;
         let mut user = OAuth2User::new(sub, &self.config.registration_id);
         user.access_token = Some(access_token.to_string());
         user.attributes = attributes.clone();
+        user.use_email_as_username = self.config.use_email_as_username;
 
-        // Extract common fields
         user.name = attributes
             .get("name")
             .and_then(|v| v.as_str())
@@ -849,6 +976,10 @@ impl OAuth2Client {
             .get("email")
             .and_then(|v| v.as_str())
             .map(String::from);
+        user.email_verified = attributes
+            .get("email_verified")
+            .or_else(|| attributes.get("verified_email"))
+            .and_then(|v| v.as_bool());
         user.picture = attributes
             .get("picture")
             .or_else(|| attributes.get("avatar_url"))
@@ -1042,11 +1173,97 @@ mod tests {
         user.email = Some("user@example.com".to_string());
         user.name = Some("Test User".to_string());
 
-        assert_eq!(user.username(), "user@example.com");
+        assert_eq!(user.username(), "user123");
 
         let auth_user = user.to_user();
-        assert_eq!(auth_user.get_username(), "user@example.com");
+        assert_eq!(auth_user.get_username(), "user123");
         assert!(auth_user.get_roles().contains(&"USER".to_string()));
+    }
+
+    #[test]
+    fn email_is_username_only_when_verified_and_opted_in() {
+        let mut user = OAuth2User::new("user123", "google");
+        user.email = Some("user@example.com".to_string());
+
+        user.use_email_as_username = true;
+        assert_eq!(user.username(), "user123", "missing email_verified");
+
+        user.email_verified = Some(false);
+        assert_eq!(user.username(), "user123", "unverified email");
+
+        user.email_verified = Some(true);
+        assert_eq!(user.username(), "user@example.com");
+
+        user.use_email_as_username = false;
+        assert_eq!(user.username(), "user123", "verified but not opted in");
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let config = OAuth2Config::new("client-id", "hunter2-client-secret", "http://x/cb");
+        let debug = format!("{:?}", config);
+        assert!(debug.contains("client-id"));
+        assert!(!debug.contains("hunter2-client-secret"));
+
+        let mut user = OAuth2User::new("user123", "google");
+        user.access_token = Some("ya29.access-token".to_string());
+        user.refresh_token = Some("1//refresh-token".to_string());
+        let oidc = OidcUser {
+            oauth2_user: user,
+            id_token_claims: None,
+            id_token: Some("eyJ.id-token".to_string()),
+        };
+        let debug = format!("{:?}", oidc);
+        assert!(debug.contains("user123"));
+        assert!(!debug.contains("ya29.access-token"));
+        assert!(!debug.contains("1//refresh-token"));
+        assert!(!debug.contains("eyJ.id-token"));
+    }
+
+    #[test]
+    fn validate_state_requires_both_sides() {
+        assert!(validate_state(Some("abc"), Some("abc")));
+        assert!(!validate_state(Some("abc"), Some("abd")));
+        assert!(!validate_state(None, None));
+        assert!(!validate_state(Some("abc"), None));
+        assert!(!validate_state(None, Some("abc")));
+    }
+
+    #[test]
+    fn generated_state_is_random() {
+        let a = generate_state();
+        let b = generate_state();
+        assert!(!a.is_empty());
+        assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn oidc_provider_without_issuer_is_a_configuration_error() {
+        let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::Keycloak)
+            .authorization_uri("http://localhost:8180/auth")
+            .token_uri("http://localhost:8180/token");
+
+        assert!(matches!(
+            OAuth2Client::new(config).await,
+            Err(OAuth2Error::Configuration(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn oidc_discovery_failure_is_an_error() {
+        let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::Keycloak)
+            .authorization_uri("http://127.0.0.1:9/auth")
+            .token_uri("http://127.0.0.1:9/token")
+            .issuer_uri("http://127.0.0.1:9/realms/none");
+
+        let err = OAuth2Client::new(config)
+            .await
+            .err()
+            .expect("discovery must fail");
+        assert!(matches!(err, OAuth2Error::Discovery(_)));
+        assert!(!err.to_string().contains("127.0.0.1"));
     }
 
     #[test]

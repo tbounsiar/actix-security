@@ -22,12 +22,21 @@
 //! audit_logger.log(SecurityEvent::login_success("admin", "192.168.1.1"));
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::RwLock;
+use derive_more::{Display, Error};
+
+/// Errors raised by the audit module.
+#[derive(Debug, Display, Error, Clone, PartialEq, Eq)]
+pub enum AuditError {
+    /// The global logger was already initialized, explicitly or lazily by
+    /// a call to [`global_logger`] / [`audit_log`].
+    #[display("global audit logger already initialized")]
+    AlreadyInitialized,
+}
 
 /// Security event types for audit logging.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,8 +228,6 @@ pub struct SecurityEvent {
     pub path: Option<String>,
     /// HTTP method
     pub method: Option<String>,
-    /// Session ID (if applicable)
-    pub session_id: Option<String>,
     /// Additional details
     pub details: HashMap<String, String>,
     /// Error message (for failure events)
@@ -245,7 +252,6 @@ impl SecurityEvent {
             user_agent: None,
             path: None,
             method: None,
-            session_id: None,
             details: HashMap::new(),
             error: None,
         }
@@ -278,12 +284,6 @@ impl SecurityEvent {
     /// Set the HTTP method.
     pub fn method(mut self, method: impl Into<String>) -> Self {
         self.method = Some(method.into());
-        self
-    }
-
-    /// Set the session ID.
-    pub fn session_id(mut self, id: impl Into<String>) -> Self {
-        self.session_id = Some(id.into());
         self
     }
 
@@ -352,7 +352,12 @@ impl SecurityEvent {
             .detail("attempts", attempts.to_string())
     }
 
-    /// Format the event as a log line.
+    /// Format the event as a single log line.
+    ///
+    /// Values are taken from untrusted input (a username is whatever the
+    /// client typed), so they are escaped: control characters, quotes,
+    /// spaces and `=` cause the value to be quoted with `\n`, `\"`, `\u{..}`
+    /// style escapes. The output never contains a line break.
     pub fn to_log_line(&self) -> String {
         let mut parts = vec![
             format!("[{}]", self.severity),
@@ -360,19 +365,21 @@ impl SecurityEvent {
         ];
 
         if let Some(ref username) = self.username {
-            parts.push(format!("user={}", username));
+            parts.push(format!("user={}", log_value(username)));
         }
         if let Some(ref ip) = self.ip_address {
-            parts.push(format!("ip={}", ip));
+            parts.push(format!("ip={}", log_value(ip)));
         }
         if let Some(ref path) = self.path {
-            parts.push(format!("path={}", path));
+            parts.push(format!("path={}", log_value(path)));
         }
         if let Some(ref error) = self.error {
-            parts.push(format!("error=\"{}\"", error));
+            parts.push(format!("error={}", log_quoted(error)));
         }
-        for (k, v) in &self.details {
-            parts.push(format!("{}={}", k, v));
+        let mut details: Vec<_> = self.details.iter().collect();
+        details.sort();
+        for (k, v) in details {
+            parts.push(format!("{}={}", log_value(k), log_value(v)));
         }
 
         parts.join(" ")
@@ -400,7 +407,7 @@ impl serde::Serialize for SecurityEvent {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("SecurityEvent", 12)?;
+        let mut state = serializer.serialize_struct("SecurityEvent", 11)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("timestamp", &self.timestamp)?;
         state.serialize_field("event_type", &self.event_type.to_string())?;
@@ -410,7 +417,6 @@ impl serde::Serialize for SecurityEvent {
         state.serialize_field("user_agent", &self.user_agent)?;
         state.serialize_field("path", &self.path)?;
         state.serialize_field("method", &self.method)?;
-        state.serialize_field("session_id", &self.session_id)?;
         state.serialize_field("details", &self.details)?;
         state.serialize_field("error", &self.error)?;
         state.end()
@@ -426,6 +432,41 @@ fn generate_event_id() -> String {
         .as_micros();
     let random: u32 = rand::thread_rng().gen();
     format!("{:x}-{:08x}", timestamp, random)
+}
+
+fn is_plain_log_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '-' | '_' | '.' | ':' | '@' | '/' | '[' | ']' | '+' | ',')
+}
+
+/// Renders a value for `to_log_line`: bare when it only contains plain
+/// characters, quoted and escaped otherwise.
+fn log_value(value: &str) -> String {
+    if !value.is_empty() && value.chars().all(is_plain_log_char) {
+        value.to_string()
+    } else {
+        log_quoted(value)
+    }
+}
+
+/// Quotes a value and escapes everything that could break the line or the
+/// quoting: backslash, double quote and all control characters.
+fn log_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Trait for handling security events.
@@ -493,6 +534,8 @@ impl TracingHandler {
 
 impl SecurityEventHandler for TracingHandler {
     fn handle(&self, event: &SecurityEvent) {
+        // Debug formatting quotes and escapes the values, so a username
+        // containing a line break cannot forge a log record.
         let username = event.username.as_deref().unwrap_or("-");
         let ip = event.ip_address.as_deref().unwrap_or("-");
         let path = event.path.as_deref().unwrap_or("-");
@@ -505,10 +548,10 @@ impl SecurityEventHandler for TracingHandler {
                 tracing::info!(
                     target: "actix_security::audit",
                     event_type = %event_type,
-                    user = %username,
-                    ip = %ip,
-                    path = %path,
-                    method = %method,
+                    user = ?username,
+                    ip = ?ip,
+                    path = ?path,
+                    method = ?method,
                     "Security event"
                 );
             }
@@ -516,10 +559,10 @@ impl SecurityEventHandler for TracingHandler {
                 tracing::warn!(
                     target: "actix_security::audit",
                     event_type = %event_type,
-                    user = %username,
-                    ip = %ip,
-                    path = %path,
-                    method = %method,
+                    user = ?username,
+                    ip = ?ip,
+                    path = ?path,
+                    method = ?method,
                     "Security warning"
                 );
             }
@@ -527,11 +570,11 @@ impl SecurityEventHandler for TracingHandler {
                 tracing::error!(
                     target: "actix_security::audit",
                     event_type = %event_type,
-                    user = %username,
-                    ip = %ip,
-                    path = %path,
-                    method = %method,
-                    error = %error_msg,
+                    user = ?username,
+                    ip = ?ip,
+                    path = ?path,
+                    method = ?method,
+                    error = ?error_msg,
                     "Security error"
                 );
             }
@@ -539,11 +582,11 @@ impl SecurityEventHandler for TracingHandler {
                 tracing::error!(
                     target: "actix_security::audit",
                     event_type = %event_type,
-                    user = %username,
-                    ip = %ip,
-                    path = %path,
-                    method = %method,
-                    error = %error_msg,
+                    user = ?username,
+                    ip = ?ip,
+                    path = ?path,
+                    method = ?method,
+                    error = ?error_msg,
                     severity = "CRITICAL",
                     "Critical security event"
                 );
@@ -580,9 +623,13 @@ where
 }
 
 /// In-memory event store for testing and debugging.
+///
+/// Events are kept in a bounded queue guarded by a `std::sync::Mutex`, so
+/// `handle` records them synchronously whether or not a Tokio runtime is
+/// running. When the store is full the oldest event is dropped.
 #[derive(Clone)]
 pub struct InMemoryEventStore {
-    events: Arc<RwLock<Vec<SecurityEvent>>>,
+    events: Arc<Mutex<VecDeque<SecurityEvent>>>,
     max_events: usize,
 }
 
@@ -596,7 +643,7 @@ impl InMemoryEventStore {
     /// Create a new in-memory store.
     pub fn new() -> Self {
         Self {
-            events: Arc::new(RwLock::new(Vec::new())),
+            events: Arc::new(Mutex::new(VecDeque::new())),
             max_events: 10000,
         }
     }
@@ -607,16 +654,22 @@ impl InMemoryEventStore {
         self
     }
 
-    /// Get all stored events.
-    pub async fn get_events(&self) -> Vec<SecurityEvent> {
-        self.events.read().await.clone()
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<SecurityEvent>> {
+        // A poisoned lock only means a handler panicked mid-push; the queue
+        // itself is still consistent.
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Get all stored events, oldest first.
+    pub fn get_events(&self) -> Vec<SecurityEvent> {
+        self.lock().iter().cloned().collect()
     }
 
     /// Get events filtered by type.
-    pub async fn get_events_by_type(&self, event_type: &SecurityEventType) -> Vec<SecurityEvent> {
-        self.events
-            .read()
-            .await
+    pub fn get_events_by_type(&self, event_type: &SecurityEventType) -> Vec<SecurityEvent> {
+        self.lock()
             .iter()
             .filter(|e| &e.event_type == event_type)
             .cloned()
@@ -624,37 +677,36 @@ impl InMemoryEventStore {
     }
 
     /// Get events for a specific user.
-    pub async fn get_events_by_user(&self, username: &str) -> Vec<SecurityEvent> {
-        self.events
-            .read()
-            .await
+    pub fn get_events_by_user(&self, username: &str) -> Vec<SecurityEvent> {
+        self.lock()
             .iter()
             .filter(|e| e.username.as_deref() == Some(username))
             .cloned()
             .collect()
     }
 
+    /// Number of stored events.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether the store is empty.
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
     /// Clear all events.
-    pub async fn clear(&self) {
-        self.events.write().await.clear();
+    pub fn clear(&self) {
+        self.lock().clear();
     }
 }
 
 impl SecurityEventHandler for InMemoryEventStore {
     fn handle(&self, event: &SecurityEvent) {
-        // Use blocking lock for sync trait implementation
-        let rt = tokio::runtime::Handle::try_current();
-        if let Ok(handle) = rt {
-            let events = Arc::clone(&self.events);
-            let event = event.clone();
-            let max = self.max_events;
-            handle.spawn(async move {
-                let mut guard = events.write().await;
-                guard.push(event);
-                if guard.len() > max {
-                    guard.remove(0);
-                }
-            });
+        let mut events = self.lock();
+        events.push_back(event.clone());
+        while events.len() > self.max_events {
+            events.pop_front();
         }
     }
 }
@@ -743,8 +795,15 @@ impl AuditLogger {
 static GLOBAL_LOGGER: std::sync::OnceLock<AuditLogger> = std::sync::OnceLock::new();
 
 /// Initialize the global audit logger.
-pub fn init_global_logger(logger: AuditLogger) {
-    let _ = GLOBAL_LOGGER.set(logger);
+///
+/// Must be called before the first [`global_logger`] or [`audit_log`] call:
+/// those lazily install a logger without handlers, after which this
+/// function returns [`AuditError::AlreadyInitialized`] and the given logger
+/// is discarded.
+pub fn init_global_logger(logger: AuditLogger) -> Result<(), AuditError> {
+    GLOBAL_LOGGER
+        .set(logger)
+        .map_err(|_| AuditError::AlreadyInitialized)
 }
 
 /// Get the global audit logger.
@@ -813,6 +872,62 @@ mod tests {
         assert!(log_line.contains("[AUTHENTICATION_FAILURE]"));
         assert!(log_line.contains("user=admin"));
         assert!(log_line.contains("ip=192.168.1.1"));
+    }
+
+    #[test]
+    fn log_line_escapes_control_characters() {
+        let forged = "admin\n[INFO] [AUTHENTICATION_SUCCESS] user=root";
+        let event = SecurityEvent::login_failure(forged, "192.168.1.1", "bad \"quote\"\r\n")
+            .detail("note", "tab\there\u{1b}[0m");
+        let line = event.to_log_line();
+
+        assert_eq!(line.lines().count(), 1);
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+        assert!(!line.contains('\u{1b}'));
+        assert!(line.contains("user=\"admin\\n[INFO] [AUTHENTICATION_SUCCESS] user=root\""));
+        assert!(line.contains("error=\"bad \\\"quote\\\"\\r\\n\""));
+        assert!(line.contains("note=\"tab\\there\\u{1b}[0m\""));
+    }
+
+    #[test]
+    fn log_line_quotes_values_with_spaces_and_equals() {
+        let event = SecurityEvent::new(SecurityEventType::AccessDenied)
+            .username("john doe")
+            .detail("k=v", "a=b");
+        let line = event.to_log_line();
+        assert!(line.contains("user=\"john doe\""));
+        assert!(line.contains("\"k=v\"=\"a=b\""));
+    }
+
+    #[test]
+    fn in_memory_store_records_without_runtime() {
+        let store = InMemoryEventStore::new().max_events(2);
+        let logger = AuditLogger::new().add_handler(store.clone());
+
+        logger.log_login_success("a", "127.0.0.1");
+        logger.log_login_success("b", "127.0.0.1");
+        logger.log_login_success("c", "127.0.0.1");
+
+        assert_eq!(store.len(), 2);
+        let users: Vec<_> = store
+            .get_events()
+            .into_iter()
+            .map(|e| e.username.unwrap())
+            .collect();
+        assert_eq!(users, vec!["b", "c"]);
+        assert_eq!(store.get_events_by_user("c").len(), 1);
+        store.clear();
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn init_global_logger_reports_already_initialized() {
+        let _ = global_logger();
+        assert_eq!(
+            init_global_logger(AuditLogger::new()),
+            Err(AuditError::AlreadyInitialized)
+        );
     }
 
     #[test]

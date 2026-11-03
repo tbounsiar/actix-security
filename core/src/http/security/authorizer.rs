@@ -3,8 +3,6 @@
 //! # Spring Security Equivalent
 //! `org.springframework.security.web.access.intercept.RequestMatcherDelegatingAuthorizationManager`
 
-use std::collections::HashMap;
-
 use actix_web::body::EitherBody;
 use actix_web::dev::{ServiceRequest, ServiceResponse};
 use actix_web::{http, Error, HttpResponse};
@@ -34,7 +32,10 @@ use crate::http::security::http_basic::HttpBasicConfig;
 /// ```
 pub struct RequestMatcherAuthorizer {
     login_url: &'static str,
-    matchers: HashMap<String, Access>,
+    /// Rules in insertion order; the first whose pattern matches the whole
+    /// decoded path wins.
+    matchers: Vec<(Regex, Access)>,
+    any_request: Option<Access>,
     #[cfg(feature = "http-basic")]
     http_basic: Option<HttpBasicConfig>,
 }
@@ -44,7 +45,8 @@ impl RequestMatcherAuthorizer {
     pub fn new() -> Self {
         RequestMatcherAuthorizer {
             login_url: "/login",
-            matchers: HashMap::new(),
+            matchers: Vec::new(),
+            any_request: None,
             #[cfg(feature = "http-basic")]
             http_basic: None,
         }
@@ -52,11 +54,38 @@ impl RequestMatcherAuthorizer {
 
     /// Adds a URL pattern with access requirements.
     ///
+    /// The pattern is a regex matched against the whole percent-decoded
+    /// request path (it is anchored as `^(?:pattern)$`), so `/admin/.*`
+    /// covers `/admin/users` but not `/admin` or `/public/admin`. Rules are
+    /// evaluated in the order they were added and the first match wins, so
+    /// add the most specific patterns first.
+    ///
+    /// # Panics
+    /// Panics when the pattern is not a valid regex: a rule that cannot be
+    /// compiled must not silently disappear.
+    ///
     /// # Arguments
     /// * `url_regex` - A regex pattern to match URLs
     /// * `access` - The access requirements for matching URLs
     pub fn add_matcher(mut self, url_regex: &'static str, access: Access) -> Self {
-        self.matchers.insert(String::from(url_regex), access);
+        let anchored = format!("^(?:{url_regex})$");
+        let regex = Regex::new(&anchored)
+            .unwrap_or_else(|e| panic!("invalid authorization pattern {url_regex:?}: {e}"));
+        self.matchers.push((regex, access));
+        self
+    }
+
+    /// Sets the access required for every request that matches no pattern.
+    ///
+    /// Without it, authenticated users reach unmatched routes (method-level
+    /// macros such as `#[secured]` can still protect them). With it, the
+    /// catch-all applies: `Access::new().authenticated()` requires only a login,
+    /// `Access::new()` denies everyone.
+    ///
+    /// # Spring Security Equivalent
+    /// `anyRequest().authenticated()` / `anyRequest().denyAll()`
+    pub fn any_request(mut self, access: Access) -> Self {
+        self.any_request = Some(access);
         self
     }
 
@@ -90,20 +119,20 @@ impl RequestMatcherAuthorizer {
         self
     }
 
-    /// Checks if a path matches any registered pattern.
+    /// Returns the access rule for a decoded path: the first matching pattern
+    /// in insertion order, else the `any_request` rule if configured.
     pub fn matches(&self, path: &str) -> Option<&Access> {
-        for (pattern, access) in &self.matchers {
-            if let Ok(re) = Regex::new(pattern) {
-                if re.is_match(path) {
-                    return Some(access);
-                }
-            }
-        }
-        None
+        self.matchers
+            .iter()
+            .find(|(regex, _)| regex.is_match(path))
+            .map(|(_, access)| access)
+            .or(self.any_request.as_ref())
     }
 
     fn check_access(&self, user: &User, access: &Access) -> bool {
-        user.has_authorities(&access.authorities) || user.has_roles(&access.roles)
+        access.authenticated
+            || user.has_authorities(&access.authorities)
+            || user.has_roles(&access.roles)
     }
 }
 
@@ -121,7 +150,9 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
         next: impl FnOnce(ServiceRequest) -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>>
             + 'static,
     ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>> {
-        let path = req.path().to_string();
+        // The router dispatches on the percent-decoded path, so rules must
+        // see the same string or `/%61dmin` would escape a `/admin` rule.
+        let path = req.match_info().get_ref().path().to_string();
         let login_url = self.login_url;
         #[cfg(feature = "http-basic")]
         let http_basic = self.http_basic.clone();
@@ -260,20 +291,43 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
 ///
 /// // Require ADMIN or MANAGER role
 /// let management_access = Access::new().roles(vec!["ADMIN", "MANAGER"]);
+///
+/// // Any authenticated user
+/// let user_access = Access::new().authenticated();
 /// ```
-#[derive(Default)]
+#[derive(Default, Debug, Clone)]
 pub struct Access {
     pub(crate) roles: Vec<String>,
     pub(crate) authorities: Vec<String>,
+    pub(crate) authenticated: bool,
 }
 
 impl Access {
-    /// Creates a new empty access configuration.
+    /// Creates a new empty access configuration, which denies everyone until
+    /// roles or authorities are added.
     pub fn new() -> Self {
         Access {
             roles: Vec::new(),
             authorities: Vec::new(),
+            authenticated: false,
         }
+    }
+
+    /// Grants access to any authenticated user, whatever their roles.
+    ///
+    /// # Spring Security Equivalent
+    /// `authenticated()`
+    pub fn authenticated(mut self) -> Self {
+        self.authenticated = true;
+        self
+    }
+
+    /// Denies every request, authenticated or not.
+    ///
+    /// # Spring Security Equivalent
+    /// `denyAll()`
+    pub fn deny_all(self) -> Self {
+        Access::new()
     }
 
     /// Requires any of the specified roles.

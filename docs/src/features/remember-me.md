@@ -25,9 +25,9 @@ async fn main() -> std::io::Result<()> {
     let secret_key = Key::generate();
 
     let remember_me = RememberMeServices::new(
-        RememberMeConfig::new()
-            .key("my-secret-key")
-            .validity_seconds(60 * 60 * 24 * 14)  // 14 days
+        // At least 32 random bytes, never committed to source control
+        RememberMeConfig::new(&std::env::var("REMEMBER_ME_KEY").expect("REMEMBER_ME_KEY"))
+            .token_validity_days(14)
             .cookie_name("remember-me")
     );
 
@@ -49,12 +49,10 @@ async fn main() -> std::io::Result<()> {
 ## Configuration Options
 
 ```rust
-RememberMeConfig::new()
-    // Secret key for token generation
-    .key("your-secret-key-here")
-
+// The key (at least 32 bytes) is the HMAC-SHA256 signing key
+RememberMeConfig::new(&remember_me_key)
     // Token validity period (default: 14 days)
-    .validity_seconds(60 * 60 * 24 * 14)
+    .token_validity_days(14)
 
     // Cookie name (default: "remember-me")
     .cookie_name("remember-me")
@@ -135,8 +133,11 @@ async fn check_remember_me(
         return Some(user);
     }
 
-    // Try to authenticate from remember-me cookie
-    if let Some(user) = remember_me.auto_login(&req) {
+    // Try to authenticate from remember-me cookie. The lookup closure loads
+    // the current user so the token is checked against the current password
+    // hash: a password change invalidates outstanding tokens.
+    let cookie = req.cookie(remember_me.cookie_name())?;
+    if let Some(user) = remember_me.auto_login(cookie.value(), |username| find_user(username)) {
         // Create new session
         session.insert("user", &user).ok();
         return Some(user);
@@ -179,7 +180,12 @@ base64(username:expiration:signature)
 Where:
 - `username`: The user's identifier
 - `expiration`: Unix timestamp when token expires
-- `signature`: HMAC-SHA256 of username + expiration + secret key
+- `signature`: HMAC-SHA256, keyed with the secret key, of the username, the
+  expiration and the user's stored password hash
+
+The secret key must be at least 32 bytes, generated from a CSPRNG and loaded
+from the environment (`RememberMeConfig::new` panics on a shorter key).
+Signatures are compared in constant time.
 
 ## HTML Form Example
 

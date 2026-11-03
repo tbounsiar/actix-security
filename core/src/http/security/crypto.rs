@@ -7,6 +7,7 @@
 //! - `argon2`: Enables `Argon2PasswordEncoder` (recommended, default)
 //! - `bcrypt`: Enables `BCryptPasswordEncoder` (widely compatible)
 
+use crate::http::security::constant_time::constant_time_eq_str;
 #[cfg(feature = "argon2")]
 use argon2::password_hash::rand_core::OsRng;
 #[cfg(feature = "argon2")]
@@ -235,7 +236,7 @@ impl PasswordEncoder for NoOpPasswordEncoder {
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        raw_password == encoded_password
+        constant_time_eq_str(raw_password, encoded_password)
     }
 }
 
@@ -259,8 +260,15 @@ pub enum DefaultEncoder {
 ///
 /// Supported formats:
 /// - `{argon2}hash` - Argon2 encoded password
-/// - `{bcrypt}hash` - BCrypt encoded password
+/// - `{bcrypt}hash` - BCrypt encoded password (requires the `bcrypt` feature)
 /// - `{noop}plain` - Plain text (for testing only!)
+/// - `{null}` - A password that never matches (external accounts such as
+///   SAML, OAuth2 or LDAP users)
+///
+/// Un-prefixed `$argon2...` and `$2...` hashes are accepted for migration from
+/// stores written before the prefix convention. Any other stored value never
+/// matches: there is no plain-text fallback, as in Spring's
+/// `DelegatingPasswordEncoder` which throws for an unknown id.
 ///
 /// # Feature Flag
 /// Requires the `argon2` feature (enabled by default).
@@ -278,6 +286,11 @@ pub enum DefaultEncoder {
 /// // Can verify both formats
 /// assert!(encoder.matches("password", &hash));
 /// assert!(encoder.matches("plain", "{noop}plain"));
+///
+/// // Unknown formats never match
+/// assert!(!encoder.matches("plain", "plain"));
+/// assert!(!encoder.matches("", ""));
+/// assert!(!encoder.matches("{null}", "{null}"));
 /// ```
 #[cfg(feature = "argon2")]
 #[derive(Clone)]
@@ -342,22 +355,24 @@ impl PasswordEncoder for DelegatingPasswordEncoder {
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
         if let Some(hash) = encoded_password.strip_prefix("{argon2}") {
-            self.argon2.matches(raw_password, hash)
-        } else if let Some(plain) = encoded_password.strip_prefix("{noop}") {
-            raw_password == plain
-        } else {
-            #[cfg(feature = "bcrypt")]
-            if let Some(hash) = encoded_password.strip_prefix("{bcrypt}") {
-                return self.bcrypt.matches(raw_password, hash);
-            }
-            // Legacy: try bcrypt without prefix (common in migrations)
-            #[cfg(feature = "bcrypt")]
-            if encoded_password.starts_with("$2") {
-                return self.bcrypt.matches(raw_password, encoded_password);
-            }
-            // Legacy: assume plain text for backward compatibility
-            raw_password == encoded_password
+            return self.argon2.matches(raw_password, hash);
         }
+        if let Some(plain) = encoded_password.strip_prefix("{noop}") {
+            return constant_time_eq_str(raw_password, plain);
+        }
+        if encoded_password.starts_with("$argon2") {
+            return self.argon2.matches(raw_password, encoded_password);
+        }
+        #[cfg(feature = "bcrypt")]
+        if let Some(hash) = encoded_password.strip_prefix("{bcrypt}") {
+            return self.bcrypt.matches(raw_password, hash);
+        }
+        #[cfg(feature = "bcrypt")]
+        if encoded_password.starts_with("$2") {
+            return self.bcrypt.matches(raw_password, encoded_password);
+        }
+        // `{null}`, an unknown prefix or a bare value: never a match.
+        false
     }
 
     fn upgrade_encoding(&self, encoded_password: &str) -> bool {
@@ -409,6 +424,28 @@ mod tests {
 
         // Test noop format
         assert!(encoder.matches("plain", "{noop}plain"));
+        assert!(!encoder.matches("other", "{noop}plain"));
+
+        // Un-prefixed argon2 hash is accepted for migration
+        let bare = hash.trim_start_matches("{argon2}");
+        assert!(encoder.matches("password", bare));
+    }
+
+    #[test]
+    fn test_delegating_encoder_never_falls_back_to_plain_text() {
+        let encoder = DelegatingPasswordEncoder::new();
+
+        assert!(!encoder.matches("plain", "plain"));
+        assert!(!encoder.matches("", ""));
+        assert!(!encoder.matches("{null}", "{null}"));
+        assert!(!encoder.matches("x", "{unknown}x"));
+        assert!(!encoder.matches("{noop}plain", "{noop}plain"));
+    }
+
+    #[test]
+    fn test_delegating_encoder_upgrade() {
+        let encoder = DelegatingPasswordEncoder::new();
+        let hash = encoder.encode("password");
 
         // Test upgrade recommendation
         assert!(encoder.upgrade_encoding("{noop}plain"));

@@ -49,11 +49,12 @@ use actix_web::{
     body::EitherBody,
     dev::{ServiceRequest, ServiceResponse},
     http::{header, StatusCode},
-    Error, HttpResponse,
+    Error, HttpResponse, ResponseError,
 };
 use futures_util::future::LocalBoxFuture;
 
 use super::ant_matcher::AntMatcher;
+use super::firewall::check_path;
 
 /// Channel security requirement
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,6 +119,8 @@ pub struct ChannelSecurityConfig {
     default_requirement: ChannelRequirement,
     redirect_status: StatusCode,
     preserve_host: bool,
+    trust_proxy_headers: bool,
+    canonical_host: Option<String>,
 }
 
 impl Default for ChannelSecurityConfig {
@@ -135,6 +138,8 @@ impl ChannelSecurityConfig {
             default_requirement: ChannelRequirement::Any,
             redirect_status: StatusCode::MOVED_PERMANENTLY,
             preserve_host: true,
+            trust_proxy_headers: false,
+            canonical_host: None,
         }
     }
 
@@ -216,6 +221,25 @@ impl ChannelSecurityConfig {
         self
     }
 
+    /// Trust `Forwarded`, `X-Forwarded-Proto` and `X-Forwarded-Host` to
+    /// determine the request scheme and the redirect host.
+    ///
+    /// # Security
+    /// Off by default: a client can send these headers itself, which would
+    /// let it skip the HTTPS requirement or redirect users to another host.
+    /// Enable only behind a reverse proxy that overwrites them.
+    pub fn trust_proxy_headers(mut self, trust: bool) -> Self {
+        self.trust_proxy_headers = trust;
+        self
+    }
+
+    /// Always redirect to this host (optionally with port) instead of the
+    /// one taken from the request.
+    pub fn canonical_host(mut self, host: impl Into<String>) -> Self {
+        self.canonical_host = Some(host.into());
+        self
+    }
+
     /// Get the requirement for a given path
     fn get_requirement(&self, path: &str) -> ChannelRequirement {
         for rule in &self.rules {
@@ -294,11 +318,20 @@ where
     }
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
-        let path = req.path().to_string();
+        if let Err(err) = check_path(req.path()) {
+            let response = err.error_response().map_into_right_body();
+            let (http_req, _) = req.into_parts();
+            return Box::pin(async move { Ok(ServiceResponse::new(http_req, response)) });
+        }
+
+        let path = req.match_info().get_ref().path().to_string();
         let requirement = self.config.get_requirement(&path);
 
-        // Determine if request is secure
-        let is_secure = req.connection_info().scheme() == "https";
+        let is_secure = if self.config.trust_proxy_headers {
+            req.connection_info().scheme() == "https"
+        } else {
+            req.app_config().secure() || req.uri().scheme().map(|s| s.as_str()) == Some("https")
+        };
 
         // Check if redirect is needed
         let redirect_url = match requirement {
@@ -329,20 +362,22 @@ where
 impl<S> ChannelSecurityService<S> {
     /// Build the redirect URL
     fn build_redirect_url(&self, req: &ServiceRequest, to_https: bool) -> String {
-        let conn_info = req.connection_info();
         let scheme = if to_https { "https" } else { "http" };
 
-        // Get host
+        let host = match &self.config.canonical_host {
+            Some(host) => host.clone(),
+            None if self.config.trust_proxy_headers => req.connection_info().host().to_string(),
+            None => req
+                .headers()
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_string)
+                .unwrap_or_else(|| req.app_config().host().to_string()),
+        };
         let host = if self.config.preserve_host {
-            conn_info.host().to_string()
+            host
         } else {
-            // Strip port from host if present
-            conn_info
-                .host()
-                .split(':')
-                .next()
-                .unwrap_or("localhost")
-                .to_string()
+            strip_port(&host).to_string()
         };
 
         // Get appropriate port
@@ -359,8 +394,7 @@ impl<S> ChannelSecurityService<S> {
             .map(|pq| pq.as_str())
             .unwrap_or("/");
 
-        // Strip existing port from host
-        let host_without_port = host.split(':').next().unwrap_or(&host);
+        let host_without_port = strip_port(&host);
 
         // Only include port if non-standard
         let port_str = if (to_https && port == 443) || (!to_https && port == 80) {
@@ -374,6 +408,14 @@ impl<S> ChannelSecurityService<S> {
             scheme, host_without_port, port_str, path_and_query
         )
     }
+}
+
+/// Removes the port from a host, keeping IPv6 literals such as `[::1]` intact.
+fn strip_port(host: &str) -> &str {
+    if host.starts_with('[') {
+        return host.find(']').map_or(host, |end| &host[..=end]);
+    }
+    host.split(':').next().unwrap_or(host)
 }
 
 /// Helper trait for building channel security rules
@@ -500,5 +542,108 @@ mod tests {
             config.get_requirement("/health"),
             ChannelRequirement::Insecure
         );
+    }
+
+    mod middleware {
+        use super::super::*;
+        use actix_web::{test, web, App, HttpResponse};
+
+        async fn call(
+            config: ChannelSecurityConfig,
+            req: test::TestRequest,
+        ) -> (u16, Option<String>) {
+            let app = test::init_service(
+                App::new()
+                    .wrap(ChannelSecurity::new(config))
+                    .route("/admin", web::get().to(HttpResponse::Ok))
+                    .route("/public", web::get().to(HttpResponse::Ok)),
+            )
+            .await;
+            let resp = test::call_service(&app, req.to_request()).await;
+            let location = resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            (resp.status().as_u16(), location)
+        }
+
+        fn require_https() -> ChannelSecurityConfig {
+            ChannelSecurityConfig::new().require_https(&["/admin"])
+        }
+
+        #[actix_web::test]
+        async fn plain_http_is_redirected() {
+            let req = test::TestRequest::get()
+                .uri("/admin?x=1")
+                .insert_header((header::HOST, "example.com"));
+            let (status, location) = call(require_https(), req).await;
+            assert_eq!(status, 301);
+            assert_eq!(location.as_deref(), Some("https://example.com/admin?x=1"));
+        }
+
+        #[actix_web::test]
+        async fn forwarded_proto_is_ignored_by_default() {
+            let req = test::TestRequest::get()
+                .uri("/admin")
+                .insert_header((header::HOST, "example.com"))
+                .insert_header(("X-Forwarded-Proto", "https"));
+            let (status, _) = call(require_https(), req).await;
+            assert_eq!(status, 301);
+        }
+
+        #[actix_web::test]
+        async fn forwarded_proto_is_honoured_when_proxy_is_trusted() {
+            let req = test::TestRequest::get()
+                .uri("/admin")
+                .insert_header((header::HOST, "example.com"))
+                .insert_header(("X-Forwarded-Proto", "https"));
+            let (status, _) = call(require_https().trust_proxy_headers(true), req).await;
+            assert_eq!(status, 200);
+        }
+
+        #[actix_web::test]
+        async fn forwarded_host_is_ignored_by_default() {
+            let req = test::TestRequest::get()
+                .uri("/admin")
+                .insert_header((header::HOST, "example.com"))
+                .insert_header(("X-Forwarded-Host", "evil.com"));
+            let (_, location) = call(require_https(), req).await;
+            assert_eq!(location.as_deref(), Some("https://example.com/admin"));
+        }
+
+        #[actix_web::test]
+        async fn canonical_host_overrides_request_host() {
+            let req = test::TestRequest::get()
+                .uri("/admin")
+                .insert_header((header::HOST, "evil.com"));
+            let (_, location) = call(require_https().canonical_host("app.example.com"), req).await;
+            assert_eq!(location.as_deref(), Some("https://app.example.com/admin"));
+        }
+
+        #[actix_web::test]
+        async fn non_canonical_path_is_rejected() {
+            let req = test::TestRequest::get()
+                .uri("/%61dmin/../admin")
+                .insert_header((header::HOST, "example.com"));
+            let (status, _) = call(require_https(), req).await;
+            assert_eq!(status, 400);
+        }
+
+        #[actix_web::test]
+        async fn encoded_path_matches_the_rule() {
+            let req = test::TestRequest::get()
+                .uri("/%61dmin")
+                .insert_header((header::HOST, "example.com"));
+            let (status, _) = call(require_https(), req).await;
+            assert_eq!(status, 301);
+        }
+
+        #[actix_web::test]
+        async fn strip_port_keeps_ipv6_literals() {
+            assert_eq!(strip_port("example.com:8443"), "example.com");
+            assert_eq!(strip_port("[::1]:8443"), "[::1]");
+            assert_eq!(strip_port("[::1]"), "[::1]");
+        }
     }
 }

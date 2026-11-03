@@ -117,9 +117,9 @@ impl<R: ApiKeyRepository> ApiKeyAuthenticator<R> {
             return Err(ApiKeyError::Expired);
         }
 
-        // Convert API key to User
+        // The principal is name, owner or opaque id, never the key itself.
         let mut user = User::new(
-            api_key.get_name().unwrap_or(api_key.get_key()).to_string(),
+            api_key.principal_name().to_string(),
             String::new(), // No password for API keys
         );
 
@@ -338,6 +338,27 @@ mod tests {
         // Should succeed because enabled validation is disabled
         let user = auth.get_user(&req);
         assert!(user.is_some());
+    }
+
+    #[test]
+    fn username_never_equals_the_key() {
+        let repo = InMemoryApiKeyRepository::new()
+            .with_key(ApiKey::new("sk_bare_key"))
+            .with_key(ApiKey::new("sk_owned_key").owner("svc@example.com"));
+        let auth = ApiKeyAuthenticator::new(repo);
+
+        let req = TestRequest::default()
+            .insert_header(("X-API-Key", "sk_bare_key"))
+            .to_srv_request();
+        let user = auth.get_user(&req).unwrap();
+        assert_ne!(user.get_username(), "sk_bare_key");
+        assert!(user.get_username().starts_with("api-key-"));
+
+        let req = TestRequest::default()
+            .insert_header(("X-API-Key", "sk_owned_key"))
+            .to_srv_request();
+        let user = auth.get_user(&req).unwrap();
+        assert_eq!(user.get_username(), "svc@example.com");
     }
 
     #[test]

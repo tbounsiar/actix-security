@@ -121,15 +121,49 @@ async fn test_origin_validator_wildcard_subdomain() {
         .allow_subdomain_pattern("*.example.com")
         .build();
 
-    let req = create_request_with_origin(Some("http://api.example.com"));
+    let req = create_request_with_origin(Some("https://api.example.com"));
     assert!(validator.validate(&req).is_ok());
 
-    let req = create_request_with_origin(Some("http://www.example.com"));
+    let req = create_request_with_origin(Some("https://www.example.com"));
+    assert!(validator.validate(&req).is_ok());
+
+    let req = create_request_with_origin(Some("https://example.com"));
     assert!(validator.validate(&req).is_ok());
 
     // Non-matching
-    let req = create_request_with_origin(Some("http://evil.com"));
-    assert!(validator.validate(&req).is_err());
+    for origin in [
+        "https://evil.com",
+        "https://evilexample.com",
+        "https://example.com.evil.com",
+        "http://api.example.com",
+        "null",
+    ] {
+        let req = create_request_with_origin(Some(origin));
+        assert!(
+            validator.validate(&req).is_err(),
+            "{origin} should be denied"
+        );
+    }
+}
+
+#[actix_web::test]
+async fn test_origin_validator_exact_match_rejects_other_scheme_or_port() {
+    let validator = OriginValidator::builder()
+        .allow("https://example.com")
+        .build();
+
+    for origin in [
+        "http://example.com",
+        "https://example.com:8443",
+        "https://api.example.com",
+        "https://example.com.evil.com",
+    ] {
+        let req = create_request_with_origin(Some(origin));
+        assert!(
+            validator.validate(&req).is_err(),
+            "{origin} should be denied"
+        );
+    }
 }
 
 #[actix_web::test]
@@ -195,8 +229,25 @@ async fn test_origin_validator_multiple_origins() {
 // =============================================================================
 
 #[actix_web::test]
-async fn test_ws_config_default_allows_all() {
+async fn test_ws_config_default_denies_all_origins() {
     let config = WebSocketSecurityConfig::default();
+
+    let req = create_request_with_user(Some("http://any-origin.com"), None);
+    assert!(matches!(
+        config.validate_upgrade(&req),
+        Err(WebSocketSecurityError::InvalidOrigin { .. })
+    ));
+
+    let req = create_request_with_user(None, None);
+    assert!(matches!(
+        config.validate_upgrade(&req),
+        Err(WebSocketSecurityError::MissingOrigin)
+    ));
+}
+
+#[actix_web::test]
+async fn test_ws_config_allow_any_is_explicit() {
+    let config = WebSocketSecurityConfig::new().origin_validator(OriginValidator::allow_any());
 
     let req = create_request_with_user(Some("http://any-origin.com"), None);
     assert!(config.validate_upgrade(&req).is_ok());
@@ -447,6 +498,9 @@ async fn test_origin_validator_builder_pattern() {
     let req = create_request_with_origin(Some("http://localhost:8080"));
     assert!(validator.validate(&req).is_ok());
 
-    let req = create_request_with_origin(Some("http://api.example.com"));
+    let req = create_request_with_origin(Some("https://api.example.com"));
+    assert!(validator.validate(&req).is_ok());
+
+    let req = create_request_with_origin(Some("http://localhost:5173"));
     assert!(validator.validate(&req).is_ok());
 }

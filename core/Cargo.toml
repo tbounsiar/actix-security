@@ -41,14 +41,14 @@ http-basic = ["dep:base64"]       # HTTP Basic Authentication (RFC 7617)
 jwt = ["dep:jsonwebtoken", "dep:serde", "dep:serde_json"]  # JWT Authentication
 session = ["dep:actix-session", "dep:serde", "dep:serde_json"]  # Session-based Authentication
 form-login = ["session", "csrf"]  # Form-based login (requires session + CSRF)
-remember-me = ["session", "dep:base64"]  # Remember-me authentication
+remember-me = ["session", "dep:base64", "dep:hmac", "dep:sha2"]  # Remember-me authentication
 oauth2 = ["dep:oauth2", "dep:openidconnect", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:url"]  # OAuth2/OIDC
 api-key = ["dep:urlencoding"]  # API Key authentication
 websocket = []  # WebSocket security (origin validation, auth during handshake)
 
 # Security Features
-csrf = ["session"]  # CSRF protection
-rate-limit = []     # Rate limiting (brute-force protection)
+csrf = ["session", "dep:urlencoding"]  # CSRF protection
+rate-limit = ["dep:sha2"]     # Rate limiting (brute-force protection)
 audit = ["dep:tracing"]  # Security audit logging with tracing
 account-lock = []   # Account locking on failed attempts
 
@@ -70,7 +70,7 @@ actix-service = "2"
 
 # Pin time crate to support MSRV 1.85
 # time >= 0.3.46 requires rustc 1.88.0
-time = ">=0.3, <0.3.46"
+time = { version = ">=0.3, <0.3.46", features = ["parsing", "formatting"] }
 
 # Async
 futures-util = "0.3"
@@ -110,6 +110,10 @@ urlencoding = { version = "2", optional = true }
 
 # Audit/Tracing (optional)
 tracing = { version = "0.1", optional = true }
+subtle = "2"
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
+actix-session = { version = "0.10", features = ["cookie-session"] }
 tokio = { version = "1", features = ["macros", "rt"] }

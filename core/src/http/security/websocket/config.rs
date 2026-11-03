@@ -63,12 +63,19 @@ impl WebSocketSecurityConfig {
     /// Creates a new WebSocket security configuration with default settings.
     ///
     /// Default settings:
-    /// - No origin validation (allow any)
+    /// - Every origin is rejected until [`allowed_origins`](Self::allowed_origins)
+    ///   or [`origin_validator`](Self::origin_validator) is set
     /// - Authentication not required
     /// - No role/authority requirements
+    ///
+    /// # Security
+    /// The origin allowlist starts empty so that a configuration that forgets
+    /// to set one fails closed. Pass `OriginValidator::allow_any()` to
+    /// [`origin_validator`](Self::origin_validator) to opt out of CSWSH
+    /// protection explicitly.
     pub fn new() -> Self {
         Self {
-            origin_validator: OriginValidator::allow_any(),
+            origin_validator: OriginValidator::deny_all(),
             require_authentication: false,
             required_roles: Vec::new(),
             required_authorities: Vec::new(),
@@ -92,6 +99,10 @@ impl WebSocketSecurityConfig {
     }
 
     /// Sets a custom origin validator.
+    ///
+    /// # Security
+    /// `OriginValidator::allow_any()` disables CSWSH protection: any website
+    /// can then open an authenticated WebSocket with the victim's cookies.
     ///
     /// # Example
     /// ```ignore
@@ -300,13 +311,45 @@ mod tests {
     }
 
     #[test]
-    fn test_default_config_allows_all() {
-        let config = WebSocketSecurityConfig::new();
+    fn test_default_config_denies_all_origins() {
+        for config in [
+            WebSocketSecurityConfig::new(),
+            WebSocketSecurityConfig::default(),
+        ] {
+            let req = TestRequest::default()
+                .insert_header(("origin", "https://any-origin.com"))
+                .to_http_request();
+            assert!(matches!(
+                config.validate_upgrade(&req),
+                Err(WebSocketSecurityError::InvalidOrigin { .. })
+            ));
+
+            let req = TestRequest::default().to_http_request();
+            assert!(matches!(
+                config.validate_upgrade(&req),
+                Err(WebSocketSecurityError::MissingOrigin)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_allow_any_is_explicit_opt_in() {
+        let config = WebSocketSecurityConfig::new().origin_validator(OriginValidator::allow_any());
         let req = TestRequest::default()
             .insert_header(("origin", "https://any-origin.com"))
             .to_http_request();
 
         assert!(config.validate_upgrade(&req).is_ok());
+    }
+
+    #[test]
+    fn test_empty_allowed_origins_denies_all() {
+        let config = WebSocketSecurityConfig::new().allowed_origins(Vec::new());
+        let req = TestRequest::default()
+            .insert_header(("origin", "https://myapp.com"))
+            .to_http_request();
+
+        assert!(config.validate_upgrade(&req).is_err());
     }
 
     #[test]

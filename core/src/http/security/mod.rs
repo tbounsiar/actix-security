@@ -56,13 +56,15 @@ pub use api_key::{
 };
 #[cfg(feature = "audit")]
 pub use audit::{
-    audit_log, global_logger, init_global_logger, AuditLogger, InMemoryEventStore, SecurityEvent,
-    SecurityEventHandler, SecurityEventSeverity, SecurityEventType, StdoutHandler, TracingHandler,
+    audit_log, global_logger, init_global_logger, AuditError, AuditLogger, InMemoryEventStore,
+    SecurityEvent, SecurityEventHandler, SecurityEventSeverity, SecurityEventType, StdoutHandler,
+    TracingHandler,
 };
 pub use authenticator::MemoryAuthenticator;
 pub use authorizer::{Access, RequestMatcherAuthorizer};
 pub use channel::{ChannelRequirement, ChannelSecurity, ChannelSecurityConfig, PortMapper};
 pub use config::{Authenticator, Authorizer};
+pub use constant_time::{constant_time_eq, constant_time_eq_str};
 pub use context::SecurityContext;
 #[cfg(feature = "bcrypt")]
 pub use crypto::BCryptPasswordEncoder;
@@ -71,13 +73,15 @@ pub use crypto::{Argon2PasswordEncoder, DefaultEncoder, DelegatingPasswordEncode
 pub use crypto::{NoOpPasswordEncoder, PasswordEncoder};
 #[cfg(feature = "csrf")]
 pub use csrf::{
-    CsrfConfig, CsrfError, CsrfProtection, CsrfToken, CsrfTokenRepository,
+    regenerate_token, CsrfConfig, CsrfError, CsrfProtection, CsrfToken, CsrfTokenRepository,
     SessionCsrfTokenRepository,
 };
 pub use extractor::{AuthenticatedUser, OptionalUser, SecurityExt};
+pub use firewall::{check_path, FirewallError};
 #[cfg(feature = "form-login")]
 pub use form_login::{
-    FormLoginConfig, FormLoginError, FormLoginHandler, FormLoginService, LoginForm,
+    is_safe_redirect, FormLoginConfig, FormLoginError, FormLoginHandler, FormLoginService,
+    LoginForm,
 };
 pub use headers::SecurityHeaders;
 #[cfg(feature = "http-basic")]
@@ -137,11 +141,13 @@ pub mod audit;
 pub mod authenticator;
 pub mod authorizer;
 pub mod channel;
+pub mod constant_time;
 pub mod context;
 pub mod crypto;
 #[cfg(feature = "csrf")]
 pub mod csrf;
 pub mod expression;
+pub mod firewall;
 #[cfg(feature = "form-login")]
 pub mod form_login;
 pub mod headers;

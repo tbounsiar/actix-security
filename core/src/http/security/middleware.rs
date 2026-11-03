@@ -8,10 +8,11 @@ use std::rc::Rc;
 use actix_service::{Service, Transform};
 use actix_web::body::EitherBody;
 use actix_web::dev::{ServiceRequest, ServiceResponse};
-use actix_web::{Error, HttpMessage};
+use actix_web::{Error, HttpMessage, ResponseError};
 use futures_util::future::{ok, LocalBoxFuture, Ready};
 
 use crate::http::security::config::{Authenticator, Authorizer};
+use crate::http::security::firewall::check_path;
 
 /// Helper function to get client IP from request
 #[cfg(feature = "audit")]
@@ -117,6 +118,13 @@ where
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
         let service = Rc::clone(&self.service);
+
+        // Step 0: Reject paths whose encoding could differ between the
+        // router and the authorization rules
+        if let Err(err) = check_path(req.path()) {
+            let response = err.error_response().map_into_right_body();
+            return Box::pin(async move { Ok(req.into_response(response)) });
+        }
 
         // Step 1: Authenticate - extract user from request
         let user = self

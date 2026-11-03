@@ -7,6 +7,204 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release fixes the findings of a security audit. Several fixes change
+behaviour or public APIs; they are listed under **Changed** and **Removed**.
+
+### Security
+- **Authorization bypass via percent-encoded paths**: `RequestMatcherAuthorizer`
+  matched rules against the raw URI path while the router dispatches on the
+  decoded path, so `/%61dmin/x` reached the `/admin/x` handler without the
+  `ADMIN` rule applying. Rules now match the decoded path, and a request
+  firewall rejects non-canonical paths (`%2F`, `%2E`, `%25`, `%00`, `%5C`,
+  `\`, `//`, `/./`, `/../`) with `400 Bad Request` before authentication
+  (`firewall::check_path`, applied by `SecurityTransform` and `ChannelSecurity`).
+- **Non-deterministic rule precedence**: matchers were stored in a `HashMap`,
+  so overlapping patterns resolved differently from one process to another.
+  Rules are now evaluated in insertion order, first match wins.
+- **Remember-me tokens were not cryptographically signed**: the signature was
+  a 64-bit `DefaultHasher` digest. Tokens are now signed with HMAC-SHA256,
+  bound to the user's stored password hash, compared in constant time, and the
+  key must be at least 32 bytes.
+- **Plain-text password fallback**: `DelegatingPasswordEncoder` compared the
+  submitted password with the stored value whenever the prefix was unknown,
+  which made a leaked hash usable as a password. Unknown formats never match.
+- **HTTPS enforcement and redirect host trusted client headers**:
+  `ChannelSecurity` read `X-Forwarded-Proto` and `X-Forwarded-Host` from any
+  client. Forwarded headers are now ignored unless `trust_proxy_headers(true)`
+  is set; `canonical_host(..)` pins the redirect host; IPv6 hosts are handled.
+- **Username enumeration by timing** in `MemoryAuthenticator`: unknown users
+  now cost a password verification against a dummy hash.
+- `User` and `RememberMeToken` no longer print the password hash or the
+  signature in `Debug` output.
+- All comparisons of secrets go through `constant_time::constant_time_eq`.
+- **LDAP injection**: the `{0}` placeholder is now escaped per RFC 4515 in
+  search filters (`escape_filter`) and per RFC 4514 in the user DN pattern
+  (`escape_dn`).
+- **LDAP empty-password bind**: `LdapAuthenticator::authenticate` rejects empty
+  usernames and passwords before the bind (an empty simple bind is an anonymous
+  bind, RFC 4513); unknown users get the same `AuthenticationFailed` error as a
+  wrong password; `LdapConfig`'s `Debug` output redacts `bind_password`.
+- **SAML**: `process_response` fails closed while `want_assertions_signed` is
+  `true` (the default) because XML signature verification is not implemented;
+  the feature is documented as experimental and not for production. Time,
+  audience and destination checks fail closed (`NotOnOrAfter` and `Destination`
+  required, unparseable timestamps rejected with `SamlError::InvalidTimestamp`,
+  empty audience rejected), timestamps are parsed with the `time` crate instead
+  of a hand-written parser that panicked on crafted input, the pending request
+  matched by `InResponseTo` is consumed before validation with its 10 minute
+  TTL enforced, consumed response and assertion IDs are remembered (bounded to
+  10,000) to reject replays, request IDs come from a CSPRNG, and error
+  `Display` output no longer echoes issuer, audience, destination or
+  `StatusMessage` text from the response.
+- **Rate limiting trusted client headers and failed open**: default key
+  extractors used `X-Forwarded-For`/`Forwarded`, and `User`/`Header` extractors
+  skipped limiting when the header was missing while storing raw
+  `Authorization` values as keys. Keys now default to the TCP peer address
+  (`trust_proxy_headers(true)` opts in to forwarded headers), a missing key
+  falls back to the client IP, header values are stored as SHA-256 hashes,
+  `KeyExtractor::User` uses the authenticated `User`, and entries are bounded
+  (`max_entries`, default 100 000, evicted by last use).
+- **Account locking**: failed attempts recorded while an account is locked no
+  longer count (about 50 wrong passwords could permanently lock any account),
+  expired temporary locks are reported as `Unlocked`, progressive lockout no
+  longer wraps to a zero-length lock at the 33rd lockout, and
+  `permanent_lock_threshold` defaults to `None`.
+- **Audit log injection**: `to_log_line` and `TracingHandler` escape values so
+  a username containing a newline cannot forge records; `session_id` is no
+  longer part of events.
+- **User details**: `UserDetailsAuthenticator` returns `InvalidCredentials` for
+  unknown users after a dummy password check (no timing or error-based
+  enumeration); `InMemoryUserDetailsService::change_password` verifies the old
+  password; `CachingUserDetailsService` invalidates entries on writes and
+  expiry.
+- **JWT access and refresh tokens were interchangeable**: a stolen access
+  token could mint new pairs on the refresh endpoint and a long-lived refresh
+  token was accepted as a bearer token. Tokens now carry a `token_type` claim;
+  `validate_token` accepts only access tokens and `refresh_tokens` only refresh
+  tokens. `nbf` is validated and HMAC secrets must be at least 32 bytes.
+- **OAuth2/OIDC**: an OIDC discovery failure silently downgraded the client to
+  plain OAuth2 (no nonce or ID token checks) and a missing nonce was replaced
+  by an empty one; both are now errors. An unverified email could become the
+  principal name: `OAuth2User::username()` returns `sub` unless
+  `use_email_as_username(true)` is set and `email_verified` is true. Provider
+  response bodies are no longer embedded in error messages; `Debug` output
+  redacts the client secret and tokens.
+- **API keys**: a key without a name was used as the `User` username and
+  leaked into logs; the principal is now the name, owner or an opaque id.
+  `Debug` output of `ApiKey`, `ApiKeyBuilder` and `InMemoryApiKeyRepository`
+  redacts key values and in-memory lookups compare in constant time.
+- **CSRF**: the token is now read from `application/x-www-form-urlencoded`
+  bodies (up to `max_form_body_size`, default 64 KiB); hidden `_csrf` fields
+  were never checked. `ignore_path` patterns match the whole path and invalid
+  patterns panic at startup instead of being dropped; every method outside
+  the safe list (GET, HEAD, OPTIONS, TRACE) is protected; tokens are compared
+  in constant time, regenerated after login (`regenerate_token`) and no longer
+  read from the query string by default (`read_query_parameter`).
+- **Sessions**: `SessionFixationStrategy::NewSession` stored no user (an insert
+  after `purge()` is ignored by actix-session) and `logout` only removed keys;
+  `NewSession` now clears and renews the session, `logout` purges it.
+- **Form login open redirect**: redirect targets from the request or session
+  are checked with `is_safe_redirect`; `LoginForm`'s `Debug` output redacts
+  the password; `on_logout` purges the session and clears the configured
+  remember-me cookie.
+- **WebSocket origin matching**: `*.myapp.com` no longer matches
+  `evilmyapp.com` or `myapp.com.evil.com`; exact origins require the same
+  scheme and port; scheme-less wildcards accept only `https`/`wss`; `null` or
+  malformed origins are rejected. `WebSocketSecurityConfig::new()` and
+  `Default` now deny all origins, `OriginValidator::allow_any()` is an explicit
+  opt-in.
+
+### Added
+- `firewall` module (`check_path`, `FirewallError`) and `constant_time` module.
+- `RequestMatcherAuthorizer::any_request(Access)` catch-all rule;
+  `Access::authenticated()` and `Access::deny_all()`.
+- `ChannelSecurityConfig::trust_proxy_headers(bool)` and `canonical_host(..)`.
+- `MemoryAuthenticator::allow_header_credentials()`.
+- `DelegatingPasswordEncoder` accepts un-prefixed `$argon2...` hashes for
+  migration and treats `{null}` as a never-matching password.
+- `RememberMeConfig::MIN_KEY_LENGTH`.
+- `csrf::regenerate_token`, `CsrfTokenRepository::regenerate`,
+  `CsrfConfig::{read_query_parameter, max_form_body_size}`;
+  `form_login::is_safe_redirect`,
+  `FormLoginConfig::remember_me_cookie_{name, path, secure, http_only}`.
+- `jwt::{MIN_SECRET_LEN, TOKEN_TYPE_ACCESS, TOKEN_TYPE_REFRESH}`,
+  `Claims::{token_type, is_access_token, is_refresh_token}`,
+  `JwtTokenService::validate_refresh_token`, `JwtError::WrongTokenType`,
+  `JwtConfig::dangerous_disable_exp_validation`.
+- `oauth2::{validate_state, generate_state}` for hand-written callbacks;
+  `OAuth2Config::use_email_as_username`.
+- `ApiKey::{id, get_id, principal_name}` and `ApiKeyBuilder::id`.
+- `rate_limit::client_ip`, `RateLimiterState::{config, is_excluded, entry_count}`;
+  `AccountLockManager::{config, record_count}`, `LockConfig::lockout_duration_for`;
+  `InMemoryEventStore::{len, is_empty}`; `CachingUserDetailsService::{inner,
+  cached_count}` and its `UserDetailsManager` impl;
+  `InMemoryUserDetailsService::encoder`; `csrf::DEFAULT_MAX_FORM_BODY_SIZE`.
+- `ldap::escape_filter` and `ldap::escape_dn`; `OriginValidator::deny_all()`;
+  `http://localhost:*` port-wildcard origins (used by `allow_localhost_in_dev`).
+
+### Changed
+- `add_matcher` patterns are anchored (`^(?:pattern)$`) and compiled when the
+  rule is added; an invalid pattern panics instead of being ignored.
+- `MemoryAuthenticator::new()` defaults to `DelegatingPasswordEncoder` instead
+  of `NoOpPasswordEncoder`; plain passwords must use the `{noop}` prefix.
+- Credentials in the `user_name`/`password` headers are only accepted after
+  `allow_header_credentials()`.
+- `RememberMeServices::auto_login(cookie, lookup)` takes a user lookup closure
+  and returns the `User`; `RememberMeToken::new`/`validate` take the password
+  hash; `RememberMeConfig::new` panics on keys shorter than 32 bytes.
+- `SamlAuthResult` has a new `relay_state` field returning the value stored
+  with the AuthnRequest (must be a relative path); `SamlError` has a new
+  `InvalidTimestamp` variant; SAML users are created with the `{null}` encoded
+  password instead of `{saml}external`.
+- `CsrfTokenRepository::{save_token, load_token}` take `&HttpRequest`;
+  `CsrfConfig::protected_methods` is replaced by `safe_methods`.
+- `FormLoginHandler::on_authentication_success` and
+  `FormLoginService::attempt_authentication*` take `&HttpRequest`.
+- `validate_token` picks the decoding key from the configured algorithm, so
+  RS256 configurations no longer reject every token; refresh tokens carry the
+  configured issuer and audience plus roles and authorities; expiry arithmetic
+  saturates.
+- `OAuth2Client::new` returns an error when OIDC discovery fails or the
+  provider has no issuer; `exchange_code` requires the nonce on the OIDC path.
+- The Google and Keycloak examples validate `state` with `validate_state` and
+  generate it with a CSPRNG.
+- `KeyExtractor::extract` takes a `trust_proxy_headers` flag and returns
+  `String` (never exempts a request);
+  `RateLimitConfig` gains `trust_proxy_headers` and `max_entries`;
+  `excluded_paths` are Ant patterns matched exactly; a zero `window` panics at
+  configuration time.
+- `LockConfig` gains `max_records` (ten IPs kept per record);
+  `LoginCheckResult::client_message()` gives a generic message safe for clients.
+- `init_global_logger` returns `Result<(), AuditError>`; `InMemoryEventStore`
+  records synchronously with a bounded queue and its accessors are no longer
+  `async`.
+- `InMemoryUserDetailsService` takes a `PasswordEncoder` (`with_encoder`;
+  `new()`/`Default` use Argon2 and require the `argon2` feature).
+- `OAuth2User` has a new public `use_email_as_username` field.
+- `OriginValidator::new` and the builder panic on an entry that is not an
+  origin or a `*.domain` pattern instead of silently dropping it.
+- LDAP group DN to role mapping honours `group_role_attribute` and escaped
+  commas instead of a hard-coded `cn`.
+
+### Fixed
+- SAML response parser accepts namespace-prefixed elements (`<samlp:Response>`,
+  `<saml:Assertion>`), reads the assertion `ID`, and escapes values in
+  generated AuthnRequest, LogoutRequest and metadata XML. The `saml_auth`
+  example no longer panics at startup without an IdP certificate and stores
+  the AuthnRequest so `InResponseTo` can be checked.
+
+### Deprecated
+- `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` and
+  their getters: they were never enforced.
+- `JwtConfig::disable_exp_validation` (use `dangerous_disable_exp_validation`)
+  and `JwtAuthenticator::validate_token_rsa` (use `validate_token`).
+
+### Removed
+- `RememberMeConfig::get_key()`.
+- `LdapAuthenticator::with_config`, which silently installed an empty mock client.
+- `RateLimitBuilder`, which was never wired to a middleware.
+- `SecurityEvent::session_id`.
+
 ## [0.2.3] - 2026-02-03
 
 ### Added

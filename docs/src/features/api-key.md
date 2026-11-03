@@ -23,7 +23,12 @@ API keys can be extracted from multiple locations:
 |----------|---------|-------------|
 | Header | `X-API-Key: sk_live_abc123` | Recommended - most secure |
 | Authorization Header | `Authorization: ApiKey sk_live_abc123` | Uses custom scheme |
-| Query Parameter | `?api_key=sk_live_abc123` | Less secure, for testing |
+| Query Parameter | `?api_key=sk_live_abc123` | Avoid: keys in URLs are logged |
+
+A key in the query string is written to web server and proxy access logs,
+browser history and the `Referer` header of outgoing links. Use the
+`Query` location only for clients that cannot set headers, over HTTPS, with
+short-lived keys.
 
 ## Basic Setup
 
@@ -91,6 +96,7 @@ The `ApiKey` struct holds all metadata for a key:
 
 ```rust
 let key = ApiKey::new("sk_live_abc123")
+    .id("key-42")                                   // Opaque id (random by default)
     .name("Production API Key")                     // Human-readable name
     .owner("service@example.com")                   // Owner identifier
     .roles(vec!["API_USER".into(), "ADMIN".into()]) // Roles for authorization
@@ -99,6 +105,14 @@ let key = ApiKey::new("sk_live_abc123")
     .expires_in(Duration::from_secs(86400 * 365))   // Set expiration
     .with_metadata("environment", "production");    // Custom metadata
 ```
+
+### Principal name
+
+The username of the authenticated `User` is the key's name, else its owner,
+else its opaque id (`api-key-` followed by 16 random characters, or the value
+set with `.id(..)`). The key value itself is never used as the principal, so
+it does not leak into audit logs or handler output. `Debug` output of
+`ApiKey`, `ApiKeyBuilder` and `InMemoryApiKeyRepository` redacts key values.
 
 ### Builder Pattern
 
@@ -163,10 +177,15 @@ assert!(key.is_valid());
 
 ## Custom Repository
 
-Implement `ApiKeyRepository` for custom storage backends:
+Implement `ApiKeyRepository` for custom storage backends. Treat keys like
+passwords: store a SHA-256 digest of each key and look it up by digest, so a
+leaked table does not leak usable credentials. Any direct comparison of the
+presented key against a stored value must use
+`actix_security::http::security::constant_time_eq_str`.
 
 ```rust
 use actix_security::http::security::api_key::{ApiKey, ApiKeyRepository};
+use sha2::{Digest, Sha256};
 
 struct DatabaseApiKeyRepository {
     pool: DbPool,
@@ -174,13 +193,14 @@ struct DatabaseApiKeyRepository {
 
 impl ApiKeyRepository for DatabaseApiKeyRepository {
     fn find_by_key(&self, key: &str) -> Option<ApiKey> {
-        // Query your database
+        let digest = hex::encode(Sha256::digest(key.as_bytes()));
         let row = self.pool.query_one(
-            "SELECT * FROM api_keys WHERE key_value = $1 AND enabled = true",
-            &[&key]
+            "SELECT * FROM api_keys WHERE key_sha256 = $1 AND enabled = true",
+            &[&digest]
         ).ok()?;
 
-        Some(ApiKey::new(row.get("key_value"))
+        Some(ApiKey::new(key)
+            .id(row.get::<_, String>("id"))
             .name(row.get("name"))
             .owner(row.get("owner"))
             .roles(row.get::<_, Vec<String>>("roles"))
@@ -189,6 +209,10 @@ impl ApiKeyRepository for DatabaseApiKeyRepository {
     }
 }
 ```
+
+The bundled `InMemoryApiKeyRepository` keeps keys in clear text in memory and
+compares the presented key against every stored key in constant time; it is
+meant for development and tests.
 
 ## Validation Options
 
@@ -284,9 +308,11 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 ## Security Best Practices
 
 1. **Use HTTPS** - API keys are transmitted in plaintext
-2. **Prefer Header Location** - Query parameters may be logged
-3. **Rotate Keys Regularly** - Implement key rotation policies
-4. **Limit Scope** - Use roles/authorities to restrict key capabilities
-5. **Set Expiration** - Don't use keys that never expire
-6. **Monitor Usage** - Log API key usage for security auditing
-7. **Rate Limit** - Prevent abuse with rate limiting per key
+2. **Prefer Header Location** - Query parameters end up in access logs, history and `Referer` headers
+3. **Hash stored keys** - Persist a SHA-256 digest, never the key itself
+4. **Name your keys** - Set a name or owner so audit logs show who used a key
+5. **Rotate Keys Regularly** - Implement key rotation policies
+6. **Limit Scope** - Use roles/authorities to restrict key capabilities
+7. **Set Expiration** - Don't use keys that never expire
+8. **Monitor Usage** - Log API key usage for security auditing
+9. **Rate Limit** - Prevent abuse with rate limiting per key

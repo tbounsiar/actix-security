@@ -95,17 +95,22 @@ curl http://localhost:8080/protected
 
 ```rust
 // JWT configuration
-let jwt_config = JwtConfig::new()
-    .secret("your-secret-key-min-32-chars-long!")
+// The HMAC secret must be at least 32 bytes; JwtConfig::new panics otherwise.
+let jwt_config = JwtConfig::new("your-secret-key-min-32-chars-long!")
     .issuer("actix-security-example")
     .audience("example-app")
-    .expiration(Duration::from_secs(3600));
+    .expiration_secs(3600);
 
 // JWT token service
 let token_service = JwtTokenService::new(jwt_config.clone());
 
-// Generate token
+// Generate an access token, or an access + refresh pair
 let token = token_service.generate_token(&user)?;
+let pair = token_service.generate_token_pair(&user)?;
+
+// Refresh tokens carry token_type = "refresh": the middleware rejects them,
+// and only JwtTokenService::refresh_tokens accepts them.
+let new_pair = token_service.refresh_tokens(pair.refresh_token.as_deref().unwrap())?;
 
 // Create authenticator
 let authenticator = JwtAuthenticator::new(jwt_config);

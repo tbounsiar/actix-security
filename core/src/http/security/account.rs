@@ -29,12 +29,27 @@
 //! // On successful login
 //! lock_manager.record_success("user@example.com").await;
 //! ```
+//!
+//! # Lockout semantics
+//!
+//! Failures recorded while a temporary lock is active are ignored: an
+//! attacker cannot escalate a lock by hammering the login endpoint. A new
+//! lockout can only start after the previous one has expired, and permanent
+//! locking is opt-in ([`LockConfig::permanent_lock_threshold`], `None` by
+//! default) because every lock an attacker can trigger with nothing but a
+//! username is a denial of service against that user.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
+
+/// Maximum number of distinct IP addresses kept per account record.
+const MAX_IPS_PER_RECORD: usize = 10;
+
+/// Message safe to return to clients when a login is blocked.
+const BLOCKED_CLIENT_MESSAGE: &str = "Too many failed login attempts. Please try again later.";
 
 /// Account lock status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +94,15 @@ impl LockStatus {
             _ => None,
         }
     }
+
+    /// Returns `Unlocked` for a temporary lock that has expired, otherwise
+    /// the status itself.
+    fn normalized(self, now: Instant) -> LockStatus {
+        match self {
+            LockStatus::TemporarilyLocked { until, .. } if now >= until => LockStatus::Unlocked,
+            other => other,
+        }
+    }
 }
 
 /// Account lock configuration.
@@ -96,8 +120,18 @@ pub struct LockConfig {
     pub progressive_lockout: bool,
     /// Maximum lockout duration for progressive lockout
     pub max_lockout_duration: Duration,
-    /// Number of consecutive lockouts before permanent lock
+    /// Number of consecutive lockouts before permanent lock.
+    ///
+    /// `None` (the default) disables permanent locking. Enabling it lets
+    /// anyone who knows a username lock that account for good by waiting
+    /// out each temporary lock; only enable it with an unlock procedure in
+    /// place.
     pub permanent_lock_threshold: Option<u32>,
+    /// Maximum number of account records kept in memory.
+    ///
+    /// When reached, the least recently updated records that are not
+    /// permanently locked are evicted.
+    pub max_records: usize,
 }
 
 impl Default for LockConfig {
@@ -109,7 +143,8 @@ impl Default for LockConfig {
             reset_on_success: true,
             progressive_lockout: true,
             max_lockout_duration: Duration::from_secs(24 * 60 * 60), // 24 hours
-            permanent_lock_threshold: Some(10),
+            permanent_lock_threshold: None,
+            max_records: 100_000,
         }
     }
 }
@@ -156,13 +191,28 @@ impl LockConfig {
         self
     }
 
-    /// Set threshold for permanent lock (None to disable).
+    /// Set threshold for permanent lock (`None` to disable, the default).
+    ///
+    /// See [`LockConfig::permanent_lock_threshold`] for the trade-off.
     pub fn permanent_lock_threshold(mut self, threshold: Option<u32>) -> Self {
         self.permanent_lock_threshold = threshold;
         self
     }
 
+    /// Set the maximum number of account records kept in memory.
+    ///
+    /// # Panics
+    /// Panics if `max` is zero.
+    pub fn max_records(mut self, max: usize) -> Self {
+        assert!(max > 0, "LockConfig::max_records must be greater than zero");
+        self.max_records = max;
+        self
+    }
+
     /// Create a strict configuration for sensitive applications.
+    ///
+    /// Enables permanent locking after 5 consecutive lockouts; make sure an
+    /// administrator can call [`AccountLockManager::unlock`].
     pub fn strict() -> Self {
         Self::new()
             .max_attempts(3)
@@ -178,6 +228,23 @@ impl LockConfig {
             .progressive_lockout(false)
             .permanent_lock_threshold(None)
     }
+
+    /// Lockout duration for the `lock_count`-th consecutive lockout.
+    ///
+    /// Doubles the base duration for each lockout when progressive lockout
+    /// is enabled, capped at `max_lockout_duration`. The shift is clamped
+    /// and the multiplication checked so large counts never wrap to zero.
+    pub fn lockout_duration_for(&self, lock_count: u32) -> Duration {
+        if !self.progressive_lockout {
+            return self.lockout_duration;
+        }
+        let shift = lock_count.saturating_sub(1).min(31);
+        let multiplier = 1u32 << shift;
+        self.lockout_duration
+            .checked_mul(multiplier)
+            .map(|d| d.min(self.max_lockout_duration))
+            .unwrap_or(self.max_lockout_duration)
+    }
 }
 
 /// Failed attempt record.
@@ -189,17 +256,30 @@ struct AttemptRecord {
     lock_count: u32,
     /// Current lock status
     lock_status: LockStatus,
-    /// IP addresses associated with failures
+    /// Most recent IP addresses associated with failures
     ip_addresses: Vec<String>,
+    /// Last time this record was updated
+    last_seen: Instant,
 }
 
 impl AttemptRecord {
-    fn new() -> Self {
+    fn new(now: Instant) -> Self {
         Self {
             attempts: Vec::new(),
             lock_count: 0,
             lock_status: LockStatus::Unlocked,
             ip_addresses: Vec::new(),
+            last_seen: now,
+        }
+    }
+
+    fn remember_ip(&mut self, ip: &str) {
+        if let Some(pos) = self.ip_addresses.iter().position(|known| known == ip) {
+            self.ip_addresses.remove(pos);
+        }
+        self.ip_addresses.push(ip.to_string());
+        if self.ip_addresses.len() > MAX_IPS_PER_RECORD {
+            self.ip_addresses.remove(0);
         }
     }
 }
@@ -213,7 +293,14 @@ pub struct AccountLockManager {
 
 impl AccountLockManager {
     /// Create a new account lock manager with the given configuration.
+    ///
+    /// # Panics
+    /// Panics if `config.max_records` is zero.
     pub fn new(config: LockConfig) -> Self {
+        assert!(
+            config.max_records > 0,
+            "LockConfig::max_records must be greater than zero"
+        );
         Self {
             records: Arc::new(RwLock::new(HashMap::new())),
             config,
@@ -223,6 +310,16 @@ impl AccountLockManager {
     /// Create with default configuration.
     pub fn with_defaults() -> Self {
         Self::new(LockConfig::default())
+    }
+
+    /// Returns the configuration.
+    pub fn config(&self) -> &LockConfig {
+        &self.config
+    }
+
+    /// Number of account records currently tracked.
+    pub async fn record_count(&self) -> usize {
+        self.records.read().await.len()
     }
 
     /// Check if an account is locked.
@@ -236,10 +333,12 @@ impl AccountLockManager {
     }
 
     /// Get the lock status for an account.
+    ///
+    /// An expired temporary lock is reported as [`LockStatus::Unlocked`].
     pub async fn get_lock_status(&self, identifier: &str) -> LockStatus {
         let records = self.records.read().await;
         if let Some(record) = records.get(identifier) {
-            record.lock_status.clone()
+            record.lock_status.clone().normalized(Instant::now())
         } else {
             LockStatus::Unlocked
         }
@@ -270,49 +369,43 @@ impl AccountLockManager {
     }
 
     /// Record a failed login attempt with IP address.
+    ///
+    /// Failures recorded while the account is locked are not counted; the
+    /// current status is returned unchanged.
     pub async fn record_failure_with_ip(
         &self,
         identifier: &str,
         ip_address: Option<&str>,
     ) -> LockStatus {
+        let now = Instant::now();
         let mut records = self.records.write().await;
+
+        if !records.contains_key(identifier) && records.len() >= self.config.max_records {
+            Self::evict_least_recent(&mut records);
+        }
+
         let record = records
             .entry(identifier.to_string())
-            .or_insert_with(AttemptRecord::new);
+            .or_insert_with(|| AttemptRecord::new(now));
+        record.last_seen = now;
 
-        // Check if already permanently locked
-        if matches!(record.lock_status, LockStatus::PermanentlyLocked { .. }) {
+        record.lock_status = record.lock_status.clone().normalized(now);
+        if record.lock_status.is_locked() {
             return record.lock_status.clone();
         }
 
-        // Check if temporarily locked and lock has expired
-        if let LockStatus::TemporarilyLocked { until, .. } = &record.lock_status {
-            if Instant::now() >= *until {
-                record.lock_status = LockStatus::Unlocked;
-            }
-        }
-
-        let now = Instant::now();
-
-        // Clean up old attempts outside the window
-        let cutoff = now - self.config.attempt_window;
-        record.attempts.retain(|&t| t > cutoff);
-
-        // Record this attempt
+        record
+            .attempts
+            .retain(|&t| now.duration_since(t) < self.config.attempt_window);
         record.attempts.push(now);
 
-        // Record IP if provided
         if let Some(ip) = ip_address {
-            if !record.ip_addresses.contains(&ip.to_string()) {
-                record.ip_addresses.push(ip.to_string());
-            }
+            record.remember_ip(ip);
         }
 
-        // Check if we should lock
         if record.attempts.len() as u32 >= self.config.max_attempts {
             record.lock_count += 1;
 
-            // Check for permanent lock
             if let Some(threshold) = self.config.permanent_lock_threshold {
                 if record.lock_count >= threshold {
                     record.lock_status = LockStatus::PermanentlyLocked {
@@ -321,19 +414,12 @@ impl AccountLockManager {
                             record.lock_count
                         ),
                     };
+                    record.attempts.clear();
                     return record.lock_status.clone();
                 }
             }
 
-            // Calculate lockout duration
-            let duration = if self.config.progressive_lockout {
-                let multiplier = 2u64.pow(record.lock_count.saturating_sub(1));
-                let progressive = self.config.lockout_duration * multiplier as u32;
-                progressive.min(self.config.max_lockout_duration)
-            } else {
-                self.config.lockout_duration
-            };
-
+            let duration = self.config.lockout_duration_for(record.lock_count);
             record.lock_status = LockStatus::TemporarilyLocked {
                 until: now + duration,
                 reason: format!(
@@ -341,8 +427,6 @@ impl AccountLockManager {
                     record.attempts.len()
                 ),
             };
-
-            // Clear attempts after locking
             record.attempts.clear();
         }
 
@@ -359,11 +443,12 @@ impl AccountLockManager {
 
         let mut records = self.records.write().await;
         if let Some(record) = records.get_mut(identifier) {
-            // Only reset if not permanently locked
+            // A permanent lock survives a correct password; lock_count is
+            // kept so the lockout history stays visible in the stats.
             if !matches!(record.lock_status, LockStatus::PermanentlyLocked { .. }) {
                 record.attempts.clear();
                 record.lock_status = LockStatus::Unlocked;
-                // Note: we don't reset lock_count to track total lockouts
+                record.last_seen = Instant::now();
             }
         }
     }
@@ -374,15 +459,21 @@ impl AccountLockManager {
         if let Some(record) = records.get_mut(identifier) {
             record.attempts.clear();
             record.lock_status = LockStatus::Unlocked;
+            record.last_seen = Instant::now();
         }
     }
 
     /// Manually lock an account permanently.
     pub async fn lock_permanently(&self, identifier: &str, reason: &str) {
+        let now = Instant::now();
         let mut records = self.records.write().await;
+        if !records.contains_key(identifier) && records.len() >= self.config.max_records {
+            Self::evict_least_recent(&mut records);
+        }
         let record = records
             .entry(identifier.to_string())
-            .or_insert_with(AttemptRecord::new);
+            .or_insert_with(|| AttemptRecord::new(now));
+        record.last_seen = now;
         record.lock_status = LockStatus::PermanentlyLocked {
             reason: reason.to_string(),
         };
@@ -411,20 +502,30 @@ impl AccountLockManager {
     pub async fn cleanup(&self) {
         let mut records = self.records.write().await;
         let now = Instant::now();
-        let cleanup_threshold = self.config.attempt_window * 2;
+        let cleanup_threshold = self.config.attempt_window.saturating_mul(2);
 
         records.retain(|_, record| {
-            // Keep if locked
-            if record.lock_status.is_locked() {
-                return true;
-            }
-            // Keep if has recent attempts
-            if let Some(last) = record.attempts.last() {
-                return now - *last < cleanup_threshold;
-            }
-            // Remove if no attempts and not locked
-            false
+            record.lock_status.is_locked()
+                || now.duration_since(record.last_seen) < cleanup_threshold
         });
+    }
+
+    /// Removes the least recently updated tenth of the records (at least
+    /// one), never a permanently locked one.
+    ///
+    /// Evicting a batch keeps the cost per new identifier amortised instead
+    /// of scanning the whole map on every insert once full.
+    fn evict_least_recent(records: &mut HashMap<String, AttemptRecord>) {
+        let count = (records.len() / 10).max(1);
+        let mut by_age: Vec<(Instant, String)> = records
+            .iter()
+            .filter(|(_, r)| !matches!(r.lock_status, LockStatus::PermanentlyLocked { .. }))
+            .map(|(k, r)| (r.last_seen, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(seen, _)| *seen);
+        for (_, key) in by_age.into_iter().take(count) {
+            records.remove(&key);
+        }
     }
 }
 
@@ -445,7 +546,8 @@ pub struct AccountStats {
     pub is_locked: bool,
     /// Remaining lock duration if temporarily locked.
     pub remaining_lock_duration: Option<Duration>,
-    /// IP addresses associated with failed attempts.
+    /// IP addresses associated with failed attempts (most recent last, at
+    /// most ten).
     pub associated_ips: Vec<String>,
 }
 
@@ -461,7 +563,11 @@ pub enum LoginCheckResult {
     Blocked {
         /// Lock status
         status: LockStatus,
-        /// Message to display
+        /// Detailed message for logs and administrators.
+        ///
+        /// It states whether the lock is temporary or permanent and how long
+        /// it lasts. Do not send it to the client; use
+        /// [`LoginCheckResult::client_message`] instead.
         message: String,
     },
 }
@@ -470,6 +576,17 @@ impl LoginCheckResult {
     /// Check if login is allowed.
     pub fn is_allowed(&self) -> bool {
         matches!(self, LoginCheckResult::Allowed { .. })
+    }
+
+    /// A message safe to show to the client when the login is blocked.
+    ///
+    /// The same text is returned for temporary and permanent locks so the
+    /// response does not reveal the account's lock state.
+    pub fn client_message(&self) -> Option<&'static str> {
+        match self {
+            LoginCheckResult::Allowed { .. } => None,
+            LoginCheckResult::Blocked { .. } => Some(BLOCKED_CLIENT_MESSAGE),
+        }
     }
 }
 
@@ -531,12 +648,10 @@ mod tests {
             .lockout_duration(Duration::from_secs(60));
         let manager = AccountLockManager::new(config);
 
-        // First 2 attempts should not lock
         manager.record_failure("user@example.com").await;
         manager.record_failure("user@example.com").await;
         assert!(!manager.is_locked("user@example.com").await);
 
-        // 3rd attempt should lock
         manager.record_failure("user@example.com").await;
         assert!(manager.is_locked("user@example.com").await);
     }
@@ -546,12 +661,10 @@ mod tests {
         let config = LockConfig::new().max_attempts(3).reset_on_success(true);
         let manager = AccountLockManager::new(config);
 
-        // Record 2 failures
         manager.record_failure("user@example.com").await;
         manager.record_failure("user@example.com").await;
         assert_eq!(manager.get_failed_attempts("user@example.com").await, 2);
 
-        // Success should reset
         manager.record_success("user@example.com").await;
         assert_eq!(manager.get_failed_attempts("user@example.com").await, 0);
     }
@@ -563,12 +676,10 @@ mod tests {
             .lockout_duration(Duration::from_secs(3600));
         let manager = AccountLockManager::new(config);
 
-        // Lock the account
         manager.record_failure("user@example.com").await;
         manager.record_failure("user@example.com").await;
         assert!(manager.is_locked("user@example.com").await);
 
-        // Manual unlock
         manager.unlock("user@example.com").await;
         assert!(!manager.is_locked("user@example.com").await);
     }
@@ -577,23 +688,38 @@ mod tests {
     async fn test_permanent_lock() {
         let config = LockConfig::new()
             .max_attempts(2)
-            .lockout_duration(Duration::from_secs(1))
+            .lockout_duration(Duration::from_millis(20))
             .permanent_lock_threshold(Some(2));
         let manager = AccountLockManager::new(config);
 
-        // First lockout
         manager.record_failure("user@example.com").await;
         manager.record_failure("user@example.com").await;
+        assert!(manager.is_locked("user@example.com").await);
 
-        // Wait for lock to expire
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // Second lockout should trigger permanent lock
         manager.record_failure("user@example.com").await;
         manager.record_failure("user@example.com").await;
 
         let status = manager.get_lock_status("user@example.com").await;
         assert!(matches!(status, LockStatus::PermanentlyLocked { .. }));
+    }
+
+    #[tokio::test]
+    async fn permanent_lock_is_opt_in() {
+        assert_eq!(LockConfig::default().permanent_lock_threshold, None);
+
+        let config = LockConfig::new()
+            .max_attempts(1)
+            .lockout_duration(Duration::from_millis(5));
+        let manager = AccountLockManager::new(config);
+
+        for _ in 0..20 {
+            manager.record_failure("user@example.com").await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let status = manager.get_lock_status("user@example.com").await;
+        assert!(!matches!(status, LockStatus::PermanentlyLocked { .. }));
     }
 
     #[tokio::test]
@@ -626,6 +752,184 @@ mod tests {
         assert_eq!(stats.associated_ips.len(), 2);
         assert!(stats.associated_ips.contains(&"192.168.1.1".to_string()));
         assert!(stats.associated_ips.contains(&"10.0.0.1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn ip_addresses_are_bounded_to_most_recent() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(1000));
+
+        for i in 0..25 {
+            manager
+                .record_failure_with_ip("user@example.com", Some(&format!("10.0.0.{}", i)))
+                .await;
+        }
+
+        let stats = manager.get_account_stats("user@example.com").await;
+        assert_eq!(stats.associated_ips.len(), MAX_IPS_PER_RECORD);
+        assert_eq!(stats.associated_ips.first().unwrap(), "10.0.0.15");
+        assert_eq!(stats.associated_ips.last().unwrap(), "10.0.0.24");
+    }
+
+    #[tokio::test]
+    async fn records_are_bounded_and_oldest_evicted() {
+        let manager = AccountLockManager::new(LockConfig::new().max_records(2));
+
+        manager.record_failure("first").await;
+        manager.record_failure("second").await;
+        manager.record_failure("first").await;
+        manager.record_failure("third").await;
+
+        assert!(manager.record_count().await <= 2);
+        assert_eq!(manager.get_failed_attempts("second").await, 0);
+        assert_eq!(manager.get_failed_attempts("first").await, 2);
+        assert_eq!(manager.get_failed_attempts("third").await, 1);
+    }
+
+    #[tokio::test]
+    async fn eviction_keeps_permanently_locked_records() {
+        let manager = AccountLockManager::new(LockConfig::new().max_records(2));
+
+        manager.lock_permanently("banned", "abuse").await;
+        manager.record_failure("other").await;
+        manager.record_failure("newcomer").await;
+
+        assert!(manager.is_locked("banned").await);
+        assert_eq!(manager.get_failed_attempts("other").await, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_records must be greater than zero")]
+    fn zero_max_records_panics() {
+        let _ = LockConfig::new().max_records(0);
+    }
+
+    #[tokio::test]
+    async fn expired_lock_reports_unlocked() {
+        let config = LockConfig::new()
+            .max_attempts(1)
+            .lockout_duration(Duration::from_millis(20))
+            .progressive_lockout(false);
+        let manager = AccountLockManager::new(config);
+
+        manager.record_failure("user@example.com").await;
+        assert!(matches!(
+            manager.get_lock_status("user@example.com").await,
+            LockStatus::TemporarilyLocked { .. }
+        ));
+        assert!(!check_login(&manager, "user@example.com").await.is_allowed());
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert_eq!(
+            manager.get_lock_status("user@example.com").await,
+            LockStatus::Unlocked
+        );
+        assert!(check_login(&manager, "user@example.com").await.is_allowed());
+    }
+
+    #[tokio::test]
+    async fn failures_during_lock_are_ignored() {
+        let config = LockConfig::new()
+            .max_attempts(2)
+            .lockout_duration(Duration::from_secs(60))
+            .permanent_lock_threshold(Some(2));
+        let manager = AccountLockManager::new(config);
+
+        manager.record_failure("user@example.com").await;
+        let status = manager.record_failure("user@example.com").await;
+        let LockStatus::TemporarilyLocked { until, .. } = status else {
+            panic!("expected temporary lock");
+        };
+
+        for _ in 0..50 {
+            manager
+                .record_failure_with_ip("user@example.com", Some("10.0.0.1"))
+                .await;
+        }
+
+        let status = manager.get_lock_status("user@example.com").await;
+        assert!(
+            status.remaining_lock_duration().is_some(),
+            "lock must still be temporary"
+        );
+        assert!(matches!(status, LockStatus::TemporarilyLocked { until: u, .. } if u == until));
+        let stats = manager.get_account_stats("user@example.com").await;
+        assert_eq!(stats.total_lockouts, 1);
+        assert_eq!(stats.recent_failed_attempts, 0);
+        assert!(stats.associated_ips.is_empty());
+    }
+
+    #[test]
+    fn progressive_duration_never_wraps_to_zero() {
+        let config = LockConfig::new()
+            .lockout_duration(Duration::from_secs(60))
+            .max_lockout_duration(Duration::from_secs(24 * 60 * 60));
+
+        assert_eq!(config.lockout_duration_for(0), Duration::from_secs(60));
+        assert_eq!(config.lockout_duration_for(1), Duration::from_secs(60));
+        assert_eq!(config.lockout_duration_for(2), Duration::from_secs(120));
+        assert_eq!(config.lockout_duration_for(3), Duration::from_secs(240));
+        for count in [32, 33, 64, 65, 100, u32::MAX] {
+            assert_eq!(
+                config.lockout_duration_for(count),
+                config.max_lockout_duration,
+                "lock_count {} must stay at the maximum",
+                count
+            );
+        }
+
+        let huge = LockConfig::new()
+            .lockout_duration(Duration::from_secs(u64::MAX / 2))
+            .max_lockout_duration(Duration::from_secs(u64::MAX - 1));
+        assert_eq!(huge.lockout_duration_for(40), huge.max_lockout_duration);
+    }
+
+    #[tokio::test]
+    async fn thirty_third_lockout_still_locks() {
+        let config = LockConfig::new()
+            .max_attempts(1)
+            .lockout_duration(Duration::from_millis(1))
+            .max_lockout_duration(Duration::from_millis(5));
+        let manager = AccountLockManager::new(config);
+
+        for _ in 0..33 {
+            manager.record_failure("user@example.com").await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let status = manager.record_failure("user@example.com").await;
+        assert!(status.is_locked());
+        assert_eq!(
+            status.remaining_lock_duration().map(|d| d > Duration::ZERO),
+            Some(true)
+        );
+        assert_eq!(
+            manager
+                .get_account_stats("user@example.com")
+                .await
+                .total_lockouts,
+            34
+        );
+    }
+
+    #[tokio::test]
+    async fn client_message_hides_lock_details() {
+        let config = LockConfig::new()
+            .max_attempts(1)
+            .lockout_duration(Duration::from_secs(60));
+        let manager = AccountLockManager::new(config);
+
+        assert_eq!(check_login(&manager, "a").await.client_message(), None);
+
+        manager.record_failure("a").await;
+        manager.lock_permanently("b", "fraud").await;
+
+        let temp = check_login(&manager, "a").await;
+        let perm = check_login(&manager, "b").await;
+        assert_eq!(temp.client_message(), perm.client_message());
+        let msg = temp.client_message().unwrap();
+        assert!(!msg.contains("permanent"));
+        assert!(!msg.contains("minute"));
+        assert!(!msg.contains("fraud"));
     }
 
     #[test]

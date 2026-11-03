@@ -3,13 +3,33 @@
 //! Provides SAML 2.0 Single Sign-On (SSO) authentication support.
 //! This module implements the Service Provider (SP) side of SAML authentication.
 //!
+//! # Status: experimental, not for production
+//!
+//! **XML signature verification is not implemented.** The module cannot
+//! check that a response or assertion was issued by the configured IdP, so
+//! every response is rejected while `want_assertions_signed` is `true` (the
+//! default). An application that sets `want_assertions_signed(false)` accepts
+//! assertions whose content is entirely controlled by whoever posts them to
+//! the ACS URL. Do not use this module in production until signature
+//! verification exists.
+//!
+//! The response parser is a string scanner, not an XML parser. It tolerates
+//! namespace prefixes (`<samlp:Response>`, `<saml:Issuer>`) but does not
+//! resolve namespaces, decode entities or handle CDATA sections and
+//! comments, and it reads only the first `Assertion` element.
+//!
+//! A complete implementation needs a namespace-aware XML parser, exclusive
+//! canonicalisation (C14N), XML-DSig verification against `idp_certificate`,
+//! a check that the signed `Reference` covers the assertion that is actually
+//! consumed (signature wrapping), and decryption of `EncryptedAssertion`.
+//!
 //! # Features
 //!
 //! - **SAML AuthnRequest Generation**: Create authentication requests to IdP
-//! - **SAML Response Validation**: Parse and validate IdP responses
+//! - **SAML Response Validation**: Parse and validate IdP responses (status,
+//!   `InResponseTo`, `Destination`, issuer, time conditions, audience, replay)
 //! - **Assertion Processing**: Extract user information from SAML assertions
-//! - **Signature Verification**: Verify XML signatures (with appropriate crypto)
-//! - **Metadata Support**: Configure from IdP/SP metadata
+//! - **Metadata Support**: Generate SP metadata
 //!
 //! # Example
 //!
@@ -33,12 +53,30 @@
 //! 3. User authenticates at IdP
 //! 4. IdP sends SAML Response back to SP's ACS URL
 //! 5. SP validates response and creates session
+//!
+//! # Spring Security Comparison
+//!
+//! `SamlConfig` plays the role of `RelyingPartyRegistration`,
+//! `SamlAuthenticator` the role of `OpenSaml4AuthenticationProvider` plus
+//! `Saml2AuthenticationRequestResolver`. Spring verifies signatures through
+//! OpenSAML; this module does not.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use rand::RngCore;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::http::security::User;
+
+/// How long a stored AuthnRequest may wait for its response.
+const PENDING_REQUEST_TTL: Duration = Duration::from_secs(600);
+
+/// Number of consumed response and assertion IDs kept for replay detection.
+const CONSUMED_ID_CAPACITY: usize = 10_000;
 
 /// SAML 2.0 name ID formats
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -218,7 +256,9 @@ pub struct SamlConfig {
     pub idp_slo_url: Option<String>,
     /// IdP Entity ID
     pub idp_entity_id: Option<String>,
-    /// IdP certificate for signature verification (PEM format)
+    /// IdP certificate for signature verification (PEM format).
+    ///
+    /// Only checked for presence: signature verification is not implemented.
     pub idp_certificate: Option<String>,
     /// SP private key for signing requests (PEM format)
     pub sp_private_key: Option<String>,
@@ -238,7 +278,11 @@ pub struct SamlConfig {
     pub authn_context_class: Option<AuthnContextClass>,
     /// Whether to sign AuthnRequest
     pub sign_authn_request: bool,
-    /// Whether to require signed assertions
+    /// Whether to require signed assertions.
+    ///
+    /// While `true` (the default) every response is rejected, because
+    /// signature verification is not implemented. See
+    /// [`SamlConfig::want_assertions_signed`].
     pub want_assertions_signed: bool,
     /// Whether to require encrypted assertions
     pub want_assertions_encrypted: bool,
@@ -377,7 +421,20 @@ impl SamlConfig {
         self
     }
 
-    /// Set whether assertions must be signed
+    /// Set whether assertions must be signed.
+    ///
+    /// # Security
+    ///
+    /// XML signature verification is not implemented. With the default
+    /// (`true`), [`SamlAuthenticator::process_response`] rejects every
+    /// response with [`SamlError::SignatureVerificationFailed`], so no
+    /// unverified assertion can authenticate a user.
+    ///
+    /// Setting this to `false` makes the authenticator accept unsigned
+    /// responses. Nothing then ties a response to the IdP: anyone who can
+    /// post a form to the ACS URL chooses the `NameID`, the roles and every
+    /// attribute of the resulting [`User`]. Only do this in a development
+    /// setup that is unreachable from untrusted networks.
     pub fn want_assertions_signed(mut self, signed: bool) -> Self {
         self.want_assertions_signed = signed;
         self
@@ -530,7 +587,11 @@ impl Default for SamlConfig {
     }
 }
 
-/// SAML authentication error
+/// SAML authentication error.
+///
+/// The payload strings are fixed descriptions chosen by this module; the
+/// `Display` output never contains text taken from the response, so it can
+/// be logged. Do not send it to the client: it names the check that failed.
 #[derive(Debug, Clone)]
 pub enum SamlError {
     /// Configuration error
@@ -543,11 +604,13 @@ pub enum SamlError {
     AssertionValidationFailed(String),
     /// Time condition not met
     TimeConditionNotMet(String),
+    /// A timestamp attribute (named in the payload) is not a valid `xs:dateTime`
+    InvalidTimestamp(String),
     /// Audience restriction not met
     AudienceRestrictionNotMet(String),
     /// Required attribute missing
     MissingAttribute(String),
-    /// IdP returned an error status
+    /// IdP returned an error status, with the IdP's `StatusMessage` if any
     IdpError(SamlStatusCode, Option<String>),
     /// Decryption failed
     DecryptionFailed(String),
@@ -571,15 +634,17 @@ impl std::fmt::Display for SamlError {
             SamlError::TimeConditionNotMet(msg) => {
                 write!(f, "SAML time condition not met: {}", msg)
             }
+            SamlError::InvalidTimestamp(attr) => {
+                write!(f, "SAML attribute {} is not a valid timestamp", attr)
+            }
             SamlError::AudienceRestrictionNotMet(msg) => {
                 write!(f, "SAML audience restriction not met: {}", msg)
             }
             SamlError::MissingAttribute(attr) => {
                 write!(f, "Required SAML attribute missing: {}", attr)
             }
-            SamlError::IdpError(code, msg) => {
-                write!(f, "IdP returned error {:?}: {:?}", code, msg)
-            }
+            // The status code and message come from the response body.
+            SamlError::IdpError(_, _) => write!(f, "IdP returned an error status"),
             SamlError::DecryptionFailed(msg) => write!(f, "SAML decryption failed: {}", msg),
             SamlError::XmlParsingError(msg) => write!(f, "XML parsing error: {}", msg),
             SamlError::NetworkError(msg) => write!(f, "Network error: {}", msg),
@@ -617,11 +682,9 @@ pub struct AuthnRequest {
 impl AuthnRequest {
     /// Create a new AuthnRequest with generated ID
     pub fn new(config: &SamlConfig) -> Self {
-        let id = format!("_{}_{}", generate_id(), timestamp_millis());
-
         Self {
-            id,
-            issue_instant: iso8601_now(),
+            id: generate_id(),
+            issue_instant: saml_instant_now(),
             issuer: config.entity_id.clone(),
             destination: config.idp_sso_url.clone(),
             acs_url: config.acs_url.clone(),
@@ -651,10 +714,10 @@ impl AuthnRequest {
         xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
         xml.push_str(&format!(
             r#"<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{}" Version="2.0" IssueInstant="{}" Destination="{}" AssertionConsumerServiceURL="{}" ProtocolBinding="{}""#,
-            self.id,
-            self.issue_instant,
-            self.destination,
-            self.acs_url,
+            escape_xml(&self.id),
+            escape_xml(&self.issue_instant),
+            escape_xml(&self.destination),
+            escape_xml(&self.acs_url),
             self.protocol_binding.as_urn()
         ));
 
@@ -668,12 +731,15 @@ impl AuthnRequest {
         xml.push('>');
 
         // Issuer
-        xml.push_str(&format!(r#"<saml:Issuer>{}</saml:Issuer>"#, self.issuer));
+        xml.push_str(&format!(
+            r#"<saml:Issuer>{}</saml:Issuer>"#,
+            escape_xml(&self.issuer)
+        ));
 
         // NameIDPolicy
         xml.push_str(&format!(
             r#"<samlp:NameIDPolicy Format="{}" AllowCreate="true"/>"#,
-            self.name_id_format.as_urn()
+            escape_xml(self.name_id_format.as_urn())
         ));
 
         // RequestedAuthnContext
@@ -681,7 +747,7 @@ impl AuthnRequest {
             xml.push_str(r#"<samlp:RequestedAuthnContext Comparison="exact">"#);
             xml.push_str(&format!(
                 r#"<saml:AuthnContextClassRef>{}</saml:AuthnContextClassRef>"#,
-                authn_context.as_urn()
+                escape_xml(authn_context.as_urn())
             ));
             xml.push_str(r#"</samlp:RequestedAuthnContext>"#);
         }
@@ -752,55 +818,66 @@ impl SamlAssertion {
         self.attributes.get(name)
     }
 
-    /// Validate the assertion against configuration
+    /// Validate the assertion against configuration.
+    ///
+    /// Fails closed: `NotOnOrAfter` is required, every timestamp present
+    /// must parse as an RFC 3339 / `xs:dateTime` value, and the assertion
+    /// must name `config.entity_id` as an audience when one is configured.
     pub fn validate(&self, config: &SamlConfig) -> Result<(), SamlError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let skew = i64::try_from(config.max_clock_skew.as_secs()).unwrap_or(i64::MAX);
 
-        // Check NotBefore
         if let Some(ref not_before) = self.not_before {
-            if let Ok(nb_time) = parse_iso8601(not_before) {
-                let skew = config.max_clock_skew.as_secs();
-                if now + skew < nb_time {
-                    return Err(SamlError::TimeConditionNotMet(format!(
-                        "Assertion not valid before {}",
-                        not_before
-                    )));
-                }
+            let nb_time = parse_saml_instant(not_before, "NotBefore")?.unix_timestamp();
+            if now.saturating_add(skew) < nb_time {
+                return Err(SamlError::TimeConditionNotMet(
+                    "assertion is not yet valid".into(),
+                ));
             }
         }
 
-        // Check NotOnOrAfter
-        if let Some(ref not_on_or_after) = self.not_on_or_after {
-            if let Ok(noa_time) = parse_iso8601(not_on_or_after) {
-                let skew = config.max_clock_skew.as_secs();
-                if now > noa_time + skew {
-                    return Err(SamlError::TimeConditionNotMet(format!(
-                        "Assertion expired at {}",
-                        not_on_or_after
-                    )));
-                }
+        let not_on_or_after = self.not_on_or_after.as_deref().ok_or_else(|| {
+            SamlError::AssertionValidationFailed("Conditions/NotOnOrAfter is missing".into())
+        })?;
+        let noa_time = parse_saml_instant(not_on_or_after, "NotOnOrAfter")?.unix_timestamp();
+        if now.saturating_sub(skew) >= noa_time {
+            return Err(SamlError::TimeConditionNotMet(
+                "assertion has expired".into(),
+            ));
+        }
+
+        if let Some(ref session_end) = self.session_not_on_or_after {
+            let end_time = parse_saml_instant(session_end, "SessionNotOnOrAfter")?.unix_timestamp();
+            if now.saturating_sub(skew) >= end_time {
+                return Err(SamlError::TimeConditionNotMet("session has expired".into()));
             }
         }
 
-        // Check Audience
-        if !self.audiences.is_empty() && !self.audiences.contains(&config.entity_id) {
-            return Err(SamlError::AudienceRestrictionNotMet(format!(
-                "SP entity ID {} not in audiences: {:?}",
-                config.entity_id, self.audiences
-            )));
+        if !config.entity_id.is_empty() {
+            if self.audiences.is_empty() {
+                return Err(SamlError::AudienceRestrictionNotMet(
+                    "assertion has no AudienceRestriction".into(),
+                ));
+            }
+            if !self.audiences.contains(&config.entity_id) {
+                return Err(SamlError::AudienceRestrictionNotMet(
+                    "SP entity ID is not an allowed audience".into(),
+                ));
+            }
         }
 
-        // Check Issuer
         if let Some(ref expected_issuer) = config.idp_entity_id {
             if &self.issuer != expected_issuer {
-                return Err(SamlError::AssertionValidationFailed(format!(
-                    "Issuer mismatch: expected {}, got {}",
-                    expected_issuer, self.issuer
-                )));
+                return Err(SamlError::AssertionValidationFailed(
+                    "assertion issuer does not match idp_entity_id".into(),
+                ));
             }
+        }
+
+        if self.name_id.is_empty() {
+            return Err(SamlError::AssertionValidationFailed(
+                "Subject/NameID is missing".into(),
+            ));
         }
 
         Ok(())
@@ -829,31 +906,28 @@ pub struct SamlResponse {
 }
 
 impl SamlResponse {
-    /// Parse a SAML Response from base64-encoded XML
+    /// Parse a SAML Response from base64-encoded XML.
     ///
-    /// Note: In production, you should use a proper XML/SAML library
-    /// like `samael` or `saml2` for full parsing and signature verification.
+    /// Parsing does not verify anything; see the module documentation for
+    /// the parser's limits.
     pub fn from_base64(encoded: &str) -> Result<Self, SamlError> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
 
         let decoded = STANDARD
             .decode(encoded)
-            .map_err(|e| SamlError::InvalidResponse(format!("Base64 decode error: {}", e)))?;
+            .map_err(|_| SamlError::InvalidResponse("response is not valid base64".into()))?;
 
         let xml = String::from_utf8(decoded)
-            .map_err(|e| SamlError::InvalidResponse(format!("UTF-8 decode error: {}", e)))?;
+            .map_err(|_| SamlError::InvalidResponse("response is not valid UTF-8".into()))?;
 
         Self::from_xml(&xml)
     }
 
-    /// Parse a SAML Response from XML string
+    /// Parse a SAML Response from an XML string.
     ///
-    /// Note: This is a simplified parser. In production, use a proper
-    /// XML library with namespace support and signature verification.
+    /// Parsing does not verify anything; see the module documentation for
+    /// the parser's limits.
     pub fn from_xml(xml: &str) -> Result<Self, SamlError> {
-        // This is a simplified parser for demonstration.
-        // Production code should use a proper SAML library.
-
         let id = extract_attribute(xml, "Response", "ID")
             .ok_or_else(|| SamlError::XmlParsingError("Missing Response ID".into()))?;
 
@@ -864,12 +938,10 @@ impl SamlResponse {
         let issuer = extract_element_text(xml, "Issuer")
             .ok_or_else(|| SamlError::XmlParsingError("Missing Issuer".into()))?;
 
-        // Parse status
         let status_code =
             extract_status_code(xml).unwrap_or(SamlStatusCode::Unknown(String::new()));
         let status_message = extract_element_text(xml, "StatusMessage");
 
-        // Parse assertions (simplified)
         let assertions = parse_assertions(xml)?;
 
         Ok(Self {
@@ -899,28 +971,59 @@ impl SamlResponse {
 #[derive(Clone)]
 pub struct SamlAuthenticator {
     config: Arc<SamlConfig>,
-    pending_requests: Arc<std::sync::RwLock<HashMap<String, PendingRequest>>>,
+    pending_requests: Arc<RwLock<HashMap<String, PendingRequest>>>,
+    consumed_ids: Arc<Mutex<ConsumedIds>>,
 }
 
 /// A pending authentication request
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Fields are stored for request validation and relay state retrieval
 struct PendingRequest {
-    /// Request ID
-    id: String,
-    /// Created at timestamp
-    created_at: u64,
-    /// Relay state (redirect URL after auth)
+    /// When the request was stored
+    created_at: Instant,
+    /// Relay state (redirect path after auth)
     relay_state: Option<String>,
 }
 
+/// Bounded, insertion-ordered set of consumed response and assertion IDs.
+#[derive(Debug, Default)]
+struct ConsumedIds {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl ConsumedIds {
+    /// Records `ids`; returns `false` without recording anything when one of
+    /// them was already consumed.
+    fn consume(&mut self, ids: &[&str]) -> bool {
+        if ids.iter().any(|id| self.set.contains(*id)) {
+            return false;
+        }
+        for id in ids {
+            if self.set.insert((*id).to_string()) {
+                if self.order.len() >= CONSUMED_ID_CAPACITY {
+                    if let Some(oldest) = self.order.pop_front() {
+                        self.set.remove(&oldest);
+                    }
+                }
+                self.order.push_back((*id).to_string());
+            }
+        }
+        true
+    }
+}
+
 impl SamlAuthenticator {
-    /// Create a new SAML authenticator
+    /// Create a new SAML authenticator.
+    ///
+    /// Read the module documentation first: signature verification is not
+    /// implemented, so with the default configuration every response is
+    /// rejected.
     pub fn new(config: SamlConfig) -> Result<Self, SamlError> {
         config.validate()?;
         Ok(Self {
             config: Arc::new(config),
-            pending_requests: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            pending_requests: Arc::new(RwLock::new(HashMap::new())),
+            consumed_ids: Arc::new(Mutex::new(ConsumedIds::default())),
         })
     }
 
@@ -934,53 +1037,88 @@ impl SamlAuthenticator {
         AuthnRequest::new(&self.config)
     }
 
-    /// Store a pending request
+    /// Store a pending request.
+    ///
+    /// `relay_state` is handed back by [`process_response`] for the matching
+    /// response. It must be a relative path on this SP (such as
+    /// `/dashboard`); never store a value taken from the request without
+    /// checking it, or the ACS becomes an open redirect.
+    ///
+    /// [`process_response`]: SamlAuthenticator::process_response
     pub fn store_pending_request(&self, request: &AuthnRequest, relay_state: Option<String>) {
-        let mut pending = self.pending_requests.write().unwrap();
+        let mut pending = self
+            .pending_requests
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.retain(|_, req| req.created_at.elapsed() <= PENDING_REQUEST_TTL);
         pending.insert(
             request.id.clone(),
             PendingRequest {
-                id: request.id.clone(),
-                created_at: timestamp_millis() / 1000,
+                created_at: Instant::now(),
                 relay_state,
             },
         );
-
-        // Clean up old requests (older than 10 minutes)
-        let now = timestamp_millis() / 1000;
-        pending.retain(|_, req| now - req.created_at < 600);
     }
 
-    /// Initiate SAML login (returns redirect URL)
+    /// Initiate SAML login (returns redirect URL).
+    ///
+    /// See [`store_pending_request`] for the constraints on `relay_state`.
+    ///
+    /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
     pub fn initiate_login(&self, relay_state: Option<&str>) -> String {
         let request = self.create_authn_request();
         self.store_pending_request(&request, relay_state.map(|s| s.to_string()));
         request.to_redirect_url(relay_state)
     }
 
-    /// Process SAML Response and extract user
+    /// Process a SAML Response posted to the ACS URL and extract the user.
+    ///
+    /// Checks, in order: `want_assertions_signed` (always fails, see the
+    /// module documentation), base64 and XML parsing, `InResponseTo` against
+    /// the pending requests (the matching request is removed whatever the
+    /// outcome), status, `Destination`, issuer, the assertion's conditions,
+    /// and finally that neither the response ID nor the assertion ID was
+    /// consumed before.
+    ///
+    /// The returned [`SamlAuthResult::relay_state`] is the value stored by
+    /// [`store_pending_request`], not the `RelayState` form field posted by
+    /// the IdP.
+    ///
+    /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
     pub fn process_response(&self, encoded_response: &str) -> Result<SamlAuthResult, SamlError> {
+        // Parsing an unverifiable response has no use, so the gate comes first.
+        if self.config.want_assertions_signed {
+            return Err(SamlError::SignatureVerificationFailed(
+                "XML signature verification is not implemented in this version; \
+                 responses are rejected unless want_assertions_signed(false) is set explicitly"
+                    .into(),
+            ));
+        }
+
         let response = SamlResponse::from_base64(encoded_response)?;
 
-        // Validate response
+        let pending = self.take_pending_request(&response)?;
+
         self.validate_response(&response)?;
 
-        // Extract user from assertion
         let assertion = response
             .assertion()
             .ok_or_else(|| SamlError::InvalidResponse("No assertion in response".into()))?;
 
-        // Validate assertion
         assertion.validate(&self.config)?;
 
-        // Map to User
-        let user = self.map_assertion_to_user(assertion)?;
-
-        // Clean up pending request
-        if let Some(ref in_response_to) = response.in_response_to {
-            let mut pending = self.pending_requests.write().unwrap();
-            pending.remove(in_response_to);
+        let consumed = self
+            .consumed_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .consume(&[response.id.as_str(), assertion.id.as_str()]);
+        if !consumed {
+            return Err(SamlError::InvalidResponse(
+                "response or assertion ID was already consumed".into(),
+            ));
         }
+
+        let user = self.map_assertion_to_user(assertion)?;
 
         Ok(SamlAuthResult {
             user,
@@ -988,12 +1126,48 @@ impl SamlAuthenticator {
             name_id: assertion.name_id.clone(),
             name_id_format: assertion.name_id_format.clone(),
             attributes: assertion.attributes.clone(),
+            relay_state: pending.and_then(|p| p.relay_state),
         })
     }
 
-    /// Validate a SAML Response
+    /// Removes and returns the pending request named by `InResponseTo`.
+    ///
+    /// The request is removed before any other check so that a rejected
+    /// response cannot be retried against the same request ID.
+    fn take_pending_request(
+        &self,
+        response: &SamlResponse,
+    ) -> Result<Option<PendingRequest>, SamlError> {
+        let Some(in_response_to) = response.in_response_to.as_deref() else {
+            if self.config.allow_unsolicited_responses {
+                return Ok(None);
+            }
+            return Err(SamlError::InvalidResponse(
+                "Unsolicited responses are not allowed".into(),
+            ));
+        };
+
+        let removed = self
+            .pending_requests
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(in_response_to);
+
+        match removed {
+            Some(request) if request.created_at.elapsed() <= PENDING_REQUEST_TTL => {
+                Ok(Some(request))
+            }
+            Some(_) => Err(SamlError::InvalidResponse(
+                "InResponseTo refers to an expired request".into(),
+            )),
+            None => Err(SamlError::InvalidResponse(
+                "InResponseTo does not match any pending request".into(),
+            )),
+        }
+    }
+
+    /// Validate the response envelope: status, destination and issuer.
     fn validate_response(&self, response: &SamlResponse) -> Result<(), SamlError> {
-        // Check status
         if !response.is_success() {
             return Err(SamlError::IdpError(
                 response.status_code.clone(),
@@ -1001,29 +1175,23 @@ impl SamlAuthenticator {
             ));
         }
 
-        // Check InResponseTo if not allowing unsolicited responses
-        if !self.config.allow_unsolicited_responses {
-            if let Some(ref in_response_to) = response.in_response_to {
-                let pending = self.pending_requests.read().unwrap();
-                if !pending.contains_key(in_response_to) {
-                    return Err(SamlError::InvalidResponse(
-                        "InResponseTo does not match any pending request".into(),
-                    ));
-                }
-            } else {
+        match response.destination.as_deref() {
+            Some(destination) if destination == self.config.acs_url => {}
+            Some(_) => {
                 return Err(SamlError::InvalidResponse(
-                    "Unsolicited responses are not allowed".into(),
+                    "Destination does not match acs_url".into(),
                 ));
+            }
+            None => {
+                return Err(SamlError::InvalidResponse("Destination is missing".into()));
             }
         }
 
-        // Check destination
-        if let Some(ref destination) = response.destination {
-            if destination != &self.config.acs_url {
-                return Err(SamlError::InvalidResponse(format!(
-                    "Destination mismatch: expected {}, got {}",
-                    self.config.acs_url, destination
-                )));
+        if let Some(ref expected_issuer) = self.config.idp_entity_id {
+            if &response.issuer != expected_issuer {
+                return Err(SamlError::InvalidResponse(
+                    "response issuer does not match idp_entity_id".into(),
+                ));
             }
         }
 
@@ -1034,8 +1202,8 @@ impl SamlAuthenticator {
     fn map_assertion_to_user(&self, assertion: &SamlAssertion) -> Result<User, SamlError> {
         let username = assertion.name_id.clone();
 
-        // Use with_encoded_password since SAML users don't have local passwords
-        let mut user = User::with_encoded_password(&username, "{saml}external".to_string());
+        // SAML users have no local password; `{null}` never matches.
+        let mut user = User::with_encoded_password(&username, "{null}".to_string());
 
         // Map attributes
         for (saml_attr, user_field) in &self.config.attribute_mapping {
@@ -1080,7 +1248,7 @@ impl SamlAuthenticator {
         xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
         xml.push_str(&format!(
             r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{}">"#,
-            self.config.entity_id
+            escape_xml(&self.config.entity_id)
         ));
 
         xml.push_str(r#"<md:SPSSODescriptor AuthnRequestsSigned=""#);
@@ -1100,14 +1268,14 @@ impl SamlAuthenticator {
         // NameIDFormat
         xml.push_str(&format!(
             r#"<md:NameIDFormat>{}</md:NameIDFormat>"#,
-            self.config.name_id_format.as_urn()
+            escape_xml(self.config.name_id_format.as_urn())
         ));
 
         // ACS
         xml.push_str(&format!(
             r#"<md:AssertionConsumerService Binding="{}" Location="{}" index="0"/>"#,
             SamlBinding::HttpPost.as_urn(),
-            self.config.acs_url
+            escape_xml(&self.config.acs_url)
         ));
 
         // SLS (if configured)
@@ -1115,7 +1283,7 @@ impl SamlAuthenticator {
             xml.push_str(&format!(
                 r#"<md:SingleLogoutService Binding="{}" Location="{}"/>"#,
                 self.config.slo_binding.as_urn(),
-                sls_url
+                escape_xml(sls_url)
             ));
         }
 
@@ -1131,31 +1299,33 @@ impl SamlAuthenticator {
     ) -> Option<String> {
         let slo_url = self.config.idp_slo_url.as_ref()?;
 
-        let id = format!("_{}_{}", generate_id(), timestamp_millis());
-        let issue_instant = iso8601_now();
+        let id = generate_id();
+        let issue_instant = saml_instant_now();
 
         let mut xml = String::new();
         xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
         xml.push_str(&format!(
             r#"<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{}" Version="2.0" IssueInstant="{}" Destination="{}">"#,
-            id, issue_instant, slo_url
+            id,
+            issue_instant,
+            escape_xml(slo_url)
         ));
 
         xml.push_str(&format!(
             r#"<saml:Issuer>{}</saml:Issuer>"#,
-            self.config.entity_id
+            escape_xml(&self.config.entity_id)
         ));
 
         xml.push_str(&format!(
             r#"<saml:NameID Format="{}">{}</saml:NameID>"#,
-            self.config.name_id_format.as_urn(),
-            name_id
+            escape_xml(self.config.name_id_format.as_urn()),
+            escape_xml(name_id)
         ));
 
         if let Some(session_idx) = session_index {
             xml.push_str(&format!(
                 r#"<samlp:SessionIndex>{}</samlp:SessionIndex>"#,
-                session_idx
+                escape_xml(session_idx)
             ));
         }
 
@@ -1183,124 +1353,61 @@ pub struct SamlAuthResult {
     pub name_id_format: NameIdFormat,
     /// All attributes from assertion
     pub attributes: HashMap<String, Vec<String>>,
+    /// Relay state stored with the AuthnRequest this response answers.
+    ///
+    /// This is the application's own value, not the `RelayState` form field
+    /// posted back by the IdP. Still, only redirect to it after checking it
+    /// is a relative path.
+    pub relay_state: Option<String>,
 }
 
 // ============================================================================
 // Helper functions
 // ============================================================================
 
-/// Generate a random ID
+/// Generate a random XML ID: `_` followed by 32 hex characters.
 fn generate_id() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
 
-    let hasher = RandomState::new();
-    let mut h = hasher.build_hasher();
-    h.write_u64(timestamp_millis());
-    format!("{:016x}", h.finish())
+    // An xs:ID must not start with a digit, hence the underscore.
+    let mut id = String::with_capacity(33);
+    id.push('_');
+    for byte in bytes {
+        let _ = write!(id, "{:02x}", byte);
+    }
+    id
 }
 
-/// Get current timestamp in milliseconds
-fn timestamp_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
+/// Current UTC time as an `xs:dateTime` with second precision.
+fn saml_instant_now() -> String {
+    let now = OffsetDateTime::now_utc();
+    now.replace_nanosecond(0)
+        .unwrap_or(now)
+        .format(&Rfc3339)
+        .unwrap_or_default()
 }
 
-/// Get current time in ISO 8601 format
-fn iso8601_now() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    // Simple ISO 8601 formatting (in production, use chrono or time crate)
-    let secs_per_minute = 60;
-    let secs_per_hour = 3600;
-    let secs_per_day = 86400;
-
-    let days_since_1970 = now / secs_per_day;
-    let time_of_day = now % secs_per_day;
-
-    let hours = time_of_day / secs_per_hour;
-    let minutes = (time_of_day % secs_per_hour) / secs_per_minute;
-    let seconds = time_of_day % secs_per_minute;
-
-    // Simple year/month/day calculation (not accounting for leap seconds perfectly)
-    let (year, month, day) = days_to_ymd(days_since_1970);
-
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, month, day, hours, minutes, seconds
-    )
+/// Parse an `xs:dateTime` attribute value.
+fn parse_saml_instant(value: &str, attribute: &str) -> Result<OffsetDateTime, SamlError> {
+    OffsetDateTime::parse(value, &Rfc3339)
+        .map_err(|_| SamlError::InvalidTimestamp(attribute.to_string()))
 }
 
-/// Convert days since 1970 to year/month/day
-fn days_to_ymd(days: u64) -> (u64, u64, u64) {
-    // Simplified calculation
-    let mut remaining = days;
-    let mut year = 1970u64;
-
-    loop {
-        let days_in_year = if is_leap_year(year) { 366 } else { 365 };
-        if remaining < days_in_year {
-            break;
+/// Escape text for use as XML character data or attribute value.
+fn escape_xml(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
         }
-        remaining -= days_in_year;
-        year += 1;
     }
-
-    let months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let mut month = 1u64;
-
-    for (i, &days_in_month) in months.iter().enumerate() {
-        let days_in_month = if i == 1 && is_leap_year(year) {
-            29
-        } else {
-            days_in_month
-        };
-        if remaining < days_in_month {
-            break;
-        }
-        remaining -= days_in_month;
-        month += 1;
-    }
-
-    (year, month, remaining + 1)
-}
-
-fn is_leap_year(year: u64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-/// Parse ISO 8601 date to Unix timestamp (simplified)
-fn parse_iso8601(s: &str) -> Result<u64, ()> {
-    // Expected format: 2024-01-15T10:30:00Z
-    if s.len() < 19 {
-        return Err(());
-    }
-
-    let year: u64 = s[0..4].parse().map_err(|_| ())?;
-    let month: u64 = s[5..7].parse().map_err(|_| ())?;
-    let day: u64 = s[8..10].parse().map_err(|_| ())?;
-    let hour: u64 = s[11..13].parse().map_err(|_| ())?;
-    let minute: u64 = s[14..16].parse().map_err(|_| ())?;
-    let second: u64 = s[17..19].parse().map_err(|_| ())?;
-
-    // Convert to Unix timestamp
-    let mut days = 0u64;
-    for y in 1970..year {
-        days += if is_leap_year(y) { 366 } else { 365 };
-    }
-
-    let months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    for (i, &d) in months.iter().take((month - 1) as usize).enumerate() {
-        days += if i == 1 && is_leap_year(year) { 29 } else { d };
-    }
-    days += day - 1;
-
-    Ok(days * 86400 + hour * 3600 + minute * 60 + second)
+    out
 }
 
 /// Deflate and base64-encode XML for HTTP Redirect binding
@@ -1312,173 +1419,170 @@ fn deflate_and_encode(xml: &str) -> String {
     STANDARD.encode(xml)
 }
 
-/// Extract an attribute from XML element (simplified parser)
+// Every offset below comes from `find` or `match_indices` on the same string
+// and every added constant is the length of an ASCII token, so slicing stays
+// on char boundaries whatever the input.
+
+/// Whether `tag` (the text right after `<` or `</`) names `name`, ignoring
+/// any namespace prefix.
+fn tag_matches(tag: &str, name: &str) -> bool {
+    let end = tag
+        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .unwrap_or(tag.len());
+    let qualified = &tag[..end];
+    let local = qualified.rsplit(':').next().unwrap_or(qualified);
+    local == name
+}
+
+/// Byte offset of the `<` opening the first `name` element at or after `from`.
+fn find_open_tag(xml: &str, name: &str, from: usize) -> Option<usize> {
+    let hay = xml.get(from..)?;
+    hay.match_indices('<').find_map(|(i, _)| {
+        let tag = &hay[i + 1..];
+        let is_start_tag = !tag.starts_with(['/', '?', '!']);
+        (is_start_tag && tag_matches(tag, name)).then_some(from + i)
+    })
+}
+
+/// Byte offset of the `</` closing the first `name` element at or after `from`.
+fn find_close_tag(xml: &str, name: &str, from: usize) -> Option<usize> {
+    let hay = xml.get(from..)?;
+    hay.match_indices("</")
+        .find_map(|(i, _)| tag_matches(&hay[i + 2..], name).then_some(from + i))
+}
+
+/// Value of attribute `attr` inside a start tag (`tag` runs from `<` to `>`).
+fn attribute_value(tag: &str, attr: &str) -> Option<String> {
+    let pattern = format!("{}=", attr);
+    tag.match_indices(&pattern).find_map(|(i, _)| {
+        // Require a separator before the name so `ID=` does not match `FooID=`.
+        if !tag[..i].ends_with(|c: char| c.is_ascii_whitespace()) {
+            return None;
+        }
+        let rest = &tag[i + pattern.len()..];
+        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let value = &rest[1..];
+        value.find(quote).map(|end| value[..end].to_string())
+    })
+}
+
+/// Extract an attribute from the first `element` start tag (simplified parser)
 fn extract_attribute(xml: &str, element: &str, attr: &str) -> Option<String> {
-    let element_pattern = format!("<{}", element);
-    let start = xml.find(&element_pattern)?;
-    let end = xml[start..].find('>')? + start;
-    let element_str = &xml[start..end];
+    let start = find_open_tag(xml, element, 0)?;
+    let tag = &xml[start..];
+    let end = tag.find('>')?;
+    attribute_value(&tag[..end], attr)
+}
 
-    let attr_pattern = format!("{}=\"", attr);
-    let attr_start = element_str.find(&attr_pattern)? + attr_pattern.len();
-    let attr_end = element_str[attr_start..].find('"')? + attr_start;
-
-    Some(element_str[attr_start..attr_end].to_string())
+/// Text content of the first `element` at or after `from`, with the offset
+/// just past its end tag.
+fn element_text_at(xml: &str, element: &str, from: usize) -> Option<(String, usize)> {
+    let start = find_open_tag(xml, element, from)?;
+    let open_end = start + xml[start..].find('>')?;
+    if xml[start..open_end].ends_with('/') {
+        return Some((String::new(), open_end + 1));
+    }
+    let content_start = open_end + 1;
+    let close = find_close_tag(xml, element, content_start)?;
+    Some((xml[content_start..close].trim().to_string(), close + 2))
 }
 
 /// Extract element text content (simplified parser)
 fn extract_element_text(xml: &str, element: &str) -> Option<String> {
-    // Handle namespaced elements
-    let patterns = [format!("<{}:", element), format!("<{}>", element)];
+    element_text_at(xml, element, 0).map(|(text, _)| text)
+}
 
-    for pattern in &patterns {
-        if let Some(start) = xml.find(pattern) {
-            let content_start = xml[start..].find('>')? + start + 1;
-            let end_pattern = format!("</{}", element);
-            if let Some(end) = xml[content_start..].find(&end_pattern) {
-                let content = &xml[content_start..content_start + end];
-                // Handle nested elements by finding the actual close
-                if let Some(actual_end) = content.rfind('<') {
-                    return Some(content[..actual_end].trim().to_string());
-                }
-                return Some(content.trim().to_string());
-            }
-        }
+/// Text content of every `element` in document order (simplified parser)
+fn extract_all_element_text(xml: &str, element: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut from = 0;
+    while let Some((text, next)) = element_text_at(xml, element, from) {
+        values.push(text);
+        from = next;
     }
-
-    // Try without namespace prefix
-    let start_tag = format!("<{}>", element);
-    let end_tag = format!("</{}>", element);
-    if let Some(start) = xml.find(&start_tag) {
-        let content_start = start + start_tag.len();
-        if let Some(end) = xml[content_start..].find(&end_tag) {
-            return Some(xml[content_start..content_start + end].trim().to_string());
-        }
-    }
-
-    None
+    values
 }
 
 /// Extract SAML status code (simplified parser)
 fn extract_status_code(xml: &str) -> Option<SamlStatusCode> {
-    let pattern = "StatusCode";
-    let start = xml.find(pattern)?;
-    let value_start = xml[start..].find("Value=\"")? + start + 7;
-    let value_end = xml[value_start..].find('"')? + value_start;
-    let value = &xml[value_start..value_end];
-
-    Some(SamlStatusCode::from_urn(value))
+    extract_attribute(xml, "StatusCode", "Value").map(|value| SamlStatusCode::from_urn(&value))
 }
 
-/// Parse assertions from SAML response (simplified parser)
+/// Parse the first assertion of a SAML response (simplified parser)
 fn parse_assertions(xml: &str) -> Result<Vec<SamlAssertion>, SamlError> {
-    let mut assertions = Vec::new();
+    let Some(start) = find_open_tag(xml, "Assertion", 0) else {
+        return Ok(Vec::new());
+    };
+    let end = find_close_tag(xml, "Assertion", start)
+        .ok_or_else(|| SamlError::XmlParsingError("Assertion element is not closed".into()))?;
+    let assertion_xml = &xml[start..end];
 
-    // Find Assertion element
-    let assertion_pattern = "<saml:Assertion";
-    if let Some(start) = xml.find(assertion_pattern) {
-        let assertion_xml = &xml[start..];
+    let id = extract_attribute(assertion_xml, "Assertion", "ID")
+        .ok_or_else(|| SamlError::XmlParsingError("Missing Assertion ID".into()))?;
+    let issue_instant =
+        extract_attribute(assertion_xml, "Assertion", "IssueInstant").unwrap_or_default();
+    let issuer = extract_element_text(assertion_xml, "Issuer").unwrap_or_default();
 
-        let id = extract_attribute(assertion_xml, "Assertion", "ID")
-            .unwrap_or_else(|| format!("_generated_{}", timestamp_millis()));
-        let issue_instant =
-            extract_attribute(assertion_xml, "Assertion", "IssueInstant").unwrap_or_default();
-        let issuer = extract_element_text(assertion_xml, "Issuer").unwrap_or_default();
+    let name_id = extract_element_text(assertion_xml, "NameID")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| SamlError::XmlParsingError("Missing Subject/NameID".into()))?;
+    let name_id_format = extract_attribute(assertion_xml, "NameID", "Format")
+        .map(|f| NameIdFormat::from_urn(&f))
+        .unwrap_or_default();
 
-        // Parse NameID
-        let name_id = extract_element_text(assertion_xml, "NameID").unwrap_or_default();
-        let name_id_format = extract_attribute(assertion_xml, "NameID", "Format")
-            .map(|f| NameIdFormat::from_urn(&f))
-            .unwrap_or_default();
+    let not_before = extract_attribute(assertion_xml, "Conditions", "NotBefore");
+    let not_on_or_after = extract_attribute(assertion_xml, "Conditions", "NotOnOrAfter");
 
-        // Parse conditions
-        let not_before = extract_attribute(assertion_xml, "Conditions", "NotBefore");
-        let not_on_or_after = extract_attribute(assertion_xml, "Conditions", "NotOnOrAfter");
+    let session_index = extract_attribute(assertion_xml, "AuthnStatement", "SessionIndex");
+    let session_not_on_or_after =
+        extract_attribute(assertion_xml, "AuthnStatement", "SessionNotOnOrAfter");
 
-        // Parse session index
-        let session_index = extract_attribute(assertion_xml, "AuthnStatement", "SessionIndex");
-        let session_not_on_or_after =
-            extract_attribute(assertion_xml, "AuthnStatement", "SessionNotOnOrAfter");
+    let audiences = extract_all_element_text(assertion_xml, "Audience");
 
-        // Parse audience
-        let audiences = extract_element_text(assertion_xml, "Audience")
-            .map(|a| vec![a])
-            .unwrap_or_default();
+    let authn_context_class = extract_element_text(assertion_xml, "AuthnContextClassRef");
 
-        // Parse authn context
-        let authn_context_class = extract_element_text(assertion_xml, "AuthnContextClassRef");
+    let attributes = parse_attributes(assertion_xml);
 
-        // Parse attributes
-        let attributes = parse_attributes(assertion_xml);
-
-        assertions.push(SamlAssertion {
-            id,
-            issue_instant,
-            issuer,
-            name_id,
-            name_id_format,
-            session_index,
-            session_not_on_or_after,
-            not_before,
-            not_on_or_after,
-            audiences,
-            authn_context_class,
-            attributes,
-        });
-    }
-
-    Ok(assertions)
+    Ok(vec![SamlAssertion {
+        id,
+        issue_instant,
+        issuer,
+        name_id,
+        name_id_format,
+        session_index,
+        session_not_on_or_after,
+        not_before,
+        not_on_or_after,
+        audiences,
+        authn_context_class,
+        attributes,
+    }])
 }
 
 /// Parse SAML attributes (simplified parser)
 fn parse_attributes(xml: &str) -> HashMap<String, Vec<String>> {
-    let mut attributes = HashMap::new();
+    let mut attributes: HashMap<String, Vec<String>> = HashMap::new();
 
-    // Find AttributeStatement
-    let attr_statement = "<AttributeStatement";
-    if let Some(start) = xml.find(attr_statement) {
-        let end = xml[start..]
-            .find("</AttributeStatement>")
-            .unwrap_or(xml.len() - start);
-        let statement_xml = &xml[start..start + end];
+    let Some(start) = find_open_tag(xml, "AttributeStatement", 0) else {
+        return attributes;
+    };
+    let end = find_close_tag(xml, "AttributeStatement", start).unwrap_or(xml.len());
+    let statement_xml = &xml[start..end];
 
-        // Find each Attribute
-        let mut search_pos = 0;
-        while let Some(attr_start) = statement_xml[search_pos..].find("<Attribute ") {
-            let attr_start = search_pos + attr_start;
+    let mut from = 0;
+    while let Some(attr_start) = find_open_tag(statement_xml, "Attribute", from) {
+        let attr_end =
+            find_close_tag(statement_xml, "Attribute", attr_start).unwrap_or(statement_xml.len());
+        let attr_xml = &statement_xml[attr_start..attr_end];
 
-            // Get attribute name
-            if let Some(name) = extract_attribute(&statement_xml[attr_start..], "Attribute", "Name")
-            {
-                // Find attribute values
-                let attr_end = statement_xml[attr_start..]
-                    .find("</Attribute>")
-                    .unwrap_or(statement_xml.len() - attr_start);
-                let attr_xml = &statement_xml[attr_start..attr_start + attr_end];
-
-                let mut values = Vec::new();
-                let mut value_pos = 0;
-                while let Some(value_start) = attr_xml[value_pos..].find("<AttributeValue") {
-                    let value_start = value_pos + value_start;
-                    if let Some(content_start) = attr_xml[value_start..].find('>') {
-                        let content_start = value_start + content_start + 1;
-                        if let Some(content_end) =
-                            attr_xml[content_start..].find("</AttributeValue>")
-                        {
-                            let value = attr_xml[content_start..content_start + content_end].trim();
-                            values.push(value.to_string());
-                        }
-                    }
-                    value_pos = value_start + 1;
-                }
-
-                if !values.is_empty() {
-                    attributes.insert(name, values);
-                }
+        if let Some(name) = extract_attribute(attr_xml, "Attribute", "Name") {
+            let values = extract_all_element_text(attr_xml, "AttributeValue");
+            if !values.is_empty() {
+                attributes.entry(name).or_default().extend(values);
             }
-
-            search_pos = attr_start + 1;
         }
+
+        from = attr_end.max(attr_start + 1);
     }
 
     attributes
@@ -1491,6 +1595,115 @@ fn parse_attributes(xml: &str) -> HashMap<String, Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    const SP: &str = "https://sp.example.com";
+    const ACS: &str = "https://sp.example.com/acs";
+    const IDP: &str = "https://idp.example.com";
+
+    /// RFC 3339 timestamp `offset_secs` from now.
+    fn instant(offset_secs: i64) -> String {
+        (OffsetDateTime::now_utc() + time::Duration::seconds(offset_secs))
+            .replace_nanosecond(0)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap()
+    }
+
+    fn unsigned_config() -> SamlConfig {
+        SamlConfig::new()
+            .entity_id(SP)
+            .idp_sso_url("https://idp.example.com/sso")
+            .idp_entity_id(IDP)
+            .acs_url(ACS)
+            .want_assertions_signed(false)
+    }
+
+    struct ResponseBuilder {
+        response_id: String,
+        assertion_id: String,
+        in_response_to: Option<String>,
+        destination: Option<String>,
+        not_on_or_after: Option<String>,
+        audience: Option<String>,
+        status: String,
+        prefixed: bool,
+    }
+
+    impl ResponseBuilder {
+        fn new(in_response_to: Option<&str>) -> Self {
+            Self {
+                response_id: "_resp1".into(),
+                assertion_id: "_assert1".into(),
+                in_response_to: in_response_to.map(String::from),
+                destination: Some(ACS.into()),
+                not_on_or_after: Some(instant(300)),
+                audience: Some(SP.into()),
+                status: "urn:oasis:names:tc:SAML:2.0:status:Success".into(),
+                prefixed: false,
+            }
+        }
+
+        fn xml(&self) -> String {
+            let (p, s) = if self.prefixed {
+                ("samlp:", "saml:")
+            } else {
+                ("", "")
+            };
+            let attr = |name: &str, value: &Option<String>| {
+                value
+                    .as_ref()
+                    .map(|v| format!(r#" {}="{}""#, name, v))
+                    .unwrap_or_default()
+            };
+            let audience = self
+                .audience
+                .as_ref()
+                .map(|a| {
+                    format!(
+                        "<{s}AudienceRestriction><{s}Audience>{}</{s}Audience></{s}AudienceRestriction>",
+                        a
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                r#"<{p}Response ID="{rid}"{irt} Version="2.0" IssueInstant="{now}"{dest}>
+<{s}Issuer>{idp}</{s}Issuer>
+<{p}Status><{p}StatusCode Value="{status}"/><{p}StatusMessage>idp says hi</{p}StatusMessage></{p}Status>
+<{s}Assertion ID="{aid}" IssueInstant="{now}" Version="2.0">
+<{s}Issuer>{idp}</{s}Issuer>
+<{s}Subject><{s}NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">user@example.com</{s}NameID></{s}Subject>
+<{s}Conditions NotBefore="{nb}"{noa}>{audience}</{s}Conditions>
+<{s}AuthnStatement SessionIndex="_sess1"/>
+<{s}AttributeStatement>
+<{s}Attribute Name="groups"><{s}AttributeValue>admins</{s}AttributeValue><{s}AttributeValue>devs</{s}AttributeValue></{s}Attribute>
+</{s}AttributeStatement>
+</{s}Assertion>
+</{p}Response>"#,
+                rid = self.response_id,
+                irt = attr("InResponseTo", &self.in_response_to),
+                now = instant(0),
+                dest = attr("Destination", &self.destination),
+                idp = IDP,
+                status = self.status,
+                aid = self.assertion_id,
+                nb = instant(-60),
+                noa = attr("NotOnOrAfter", &self.not_on_or_after),
+            )
+        }
+
+        fn encoded(&self) -> String {
+            STANDARD.encode(self.xml())
+        }
+    }
+
+    /// Authenticator with one stored request; returns its ID.
+    fn authenticator_with_request(config: SamlConfig) -> (SamlAuthenticator, String) {
+        let authenticator = SamlAuthenticator::new(config).unwrap();
+        let request = authenticator.create_authn_request();
+        authenticator.store_pending_request(&request, Some("/dashboard".into()));
+        (authenticator, request.id)
+    }
 
     #[test]
     fn test_name_id_format() {
@@ -1591,59 +1804,103 @@ mod tests {
     }
 
     #[test]
-    fn test_assertion_validation() {
-        let config = SamlConfig::new()
-            .entity_id("https://sp.example.com")
-            .idp_sso_url("https://idp.example.com/sso")
-            .acs_url("https://sp.example.com/acs")
-            .idp_entity_id("https://idp.example.com")
-            .max_clock_skew(Duration::from_secs(300));
+    fn test_generated_ids_are_random_xml_ids() {
+        let a = generate_id();
+        let b = generate_id();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 33);
+        assert!(a.starts_with('_'));
+        assert!(a[1..].chars().all(|c| c.is_ascii_hexdigit()));
+    }
 
-        let assertion = SamlAssertion {
+    fn assertion(not_before: Option<String>, not_on_or_after: Option<String>) -> SamlAssertion {
+        SamlAssertion {
             id: "_test".to_string(),
-            issue_instant: iso8601_now(),
-            issuer: "https://idp.example.com".to_string(),
+            issue_instant: saml_instant_now(),
+            issuer: IDP.to_string(),
             name_id: "user@example.com".to_string(),
             name_id_format: NameIdFormat::EmailAddress,
             session_index: Some("_session123".to_string()),
             session_not_on_or_after: None,
-            not_before: None,
-            not_on_or_after: None,
-            audiences: vec!["https://sp.example.com".to_string()],
+            not_before,
+            not_on_or_after,
+            audiences: vec![SP.to_string()],
             authn_context_class: None,
             attributes: HashMap::new(),
-        };
+        }
+    }
 
+    #[test]
+    fn test_assertion_validation() {
+        let config = unsigned_config().max_clock_skew(Duration::from_secs(300));
+        let assertion = assertion(Some(instant(-30)), Some(instant(300)));
         assert!(assertion.validate(&config).is_ok());
     }
 
     #[test]
     fn test_assertion_audience_validation() {
-        let config = SamlConfig::new()
-            .entity_id("https://sp.example.com")
-            .idp_sso_url("https://idp.example.com/sso")
-            .acs_url("https://sp.example.com/acs");
+        let config = unsigned_config();
 
-        let assertion = SamlAssertion {
-            id: "_test".to_string(),
-            issue_instant: iso8601_now(),
-            issuer: "https://idp.example.com".to_string(),
-            name_id: "user@example.com".to_string(),
-            name_id_format: NameIdFormat::EmailAddress,
-            session_index: None,
-            session_not_on_or_after: None,
-            not_before: None,
-            not_on_or_after: None,
-            audiences: vec!["https://other-sp.example.com".to_string()],
-            authn_context_class: None,
-            attributes: HashMap::new(),
-        };
-
-        let result = assertion.validate(&config);
+        let mut wrong = assertion(None, Some(instant(300)));
+        wrong.audiences = vec!["https://other-sp.example.com".to_string()];
         assert!(matches!(
-            result,
+            wrong.validate(&config),
             Err(SamlError::AudienceRestrictionNotMet(_))
         ));
+
+        let mut none = assertion(None, Some(instant(300)));
+        none.audiences.clear();
+        assert!(matches!(
+            none.validate(&config),
+            Err(SamlError::AudienceRestrictionNotMet(_))
+        ));
+    }
+
+    #[test]
+    fn test_assertion_missing_not_on_or_after_rejected() {
+        let result = assertion(None, None).validate(&unsigned_config());
+        assert!(matches!(
+            result,
+            Err(SamlError::AssertionValidationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_assertion_expired_rejected() {
+        let config = unsigned_config().max_clock_skew(Duration::from_secs(0));
+        let result = assertion(None, Some(instant(-10))).validate(&config);
+        assert!(matches!(result, Err(SamlError::TimeConditionNotMet(_))));
+    }
+
+    #[test]
+    fn test_assertion_not_yet_valid_rejected() {
+        let config = unsigned_config().max_clock_skew(Duration::from_secs(0));
+        let result = assertion(Some(instant(600)), Some(instant(900))).validate(&config);
+        assert!(matches!(result, Err(SamlError::TimeConditionNotMet(_))));
+    }
+
+    #[test]
+    fn test_unparseable_timestamps_rejected() {
+        let config = unsigned_config();
+        for bad in [
+            "not a date",
+            "2024-00-00T00:00:00Z",
+            "2024-01-15",
+            "",
+            "é€𝄞-01-15T10:30:00Z",
+        ] {
+            let result = assertion(None, Some(bad.to_string())).validate(&config);
+            assert!(
+                matches!(result, Err(SamlError::InvalidTimestamp(ref a)) if a == "NotOnOrAfter"),
+                "{bad:?}: {result:?}"
+            );
+
+            let result = assertion(Some(bad.to_string()), Some(instant(300))).validate(&config);
+            assert!(
+                matches!(result, Err(SamlError::InvalidTimestamp(ref a)) if a == "NotBefore"),
+                "{bad:?}: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -1656,6 +1913,255 @@ mod tests {
 
         let authenticator = SamlAuthenticator::new(config);
         assert!(authenticator.is_ok());
+    }
+
+    #[test]
+    fn test_unsigned_response_rejected_by_default() {
+        let config = unsigned_config()
+            .want_assertions_signed(true)
+            .idp_certificate("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----");
+        let (authenticator, request_id) = authenticator_with_request(config);
+
+        let result =
+            authenticator.process_response(&ResponseBuilder::new(Some(&request_id)).encoded());
+        assert!(matches!(
+            result,
+            Err(SamlError::SignatureVerificationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_unsigned_flow_returns_user_and_relay_state() {
+        let (authenticator, request_id) =
+            authenticator_with_request(unsigned_config().role_attribute("groups"));
+
+        let result = authenticator
+            .process_response(&ResponseBuilder::new(Some(&request_id)).encoded())
+            .unwrap();
+
+        assert_eq!(result.name_id, "user@example.com");
+        assert_eq!(result.user.get_username(), "user@example.com");
+        assert_eq!(result.user.get_password(), "{null}");
+        assert!(result.user.get_roles().contains(&"ADMINS".to_string()));
+        assert_eq!(result.session_index.as_deref(), Some("_sess1"));
+        assert_eq!(result.relay_state.as_deref(), Some("/dashboard"));
+    }
+
+    #[test]
+    fn test_prefixed_response_is_parsed() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.prefixed = true;
+
+        let result = authenticator.process_response(&builder.encoded()).unwrap();
+        assert_eq!(result.name_id, "user@example.com");
+        assert_eq!(
+            result.attributes.get("groups"),
+            Some(&vec!["admins".to_string(), "devs".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_replayed_in_response_to_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let encoded = ResponseBuilder::new(Some(&request_id)).encoded();
+
+        assert!(authenticator.process_response(&encoded).is_ok());
+        assert!(matches!(
+            authenticator.process_response(&encoded),
+            Err(SamlError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn test_failed_response_consumes_pending_request() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+
+        let mut bad = ResponseBuilder::new(Some(&request_id));
+        bad.destination = None;
+        assert!(authenticator.process_response(&bad.encoded()).is_err());
+
+        let good = ResponseBuilder::new(Some(&request_id));
+        assert!(matches!(
+            authenticator.process_response(&good.encoded()),
+            Err(SamlError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn test_replayed_assertion_id_rejected() {
+        let (authenticator, first_id) = authenticator_with_request(unsigned_config());
+        let second = authenticator.create_authn_request();
+        authenticator.store_pending_request(&second, None);
+
+        assert!(authenticator
+            .process_response(&ResponseBuilder::new(Some(&first_id)).encoded())
+            .is_ok());
+
+        let mut replay = ResponseBuilder::new(Some(&second.id));
+        replay.response_id = "_resp2".into();
+        assert!(matches!(
+            authenticator.process_response(&replay.encoded()),
+            Err(SamlError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn test_consumed_ids_are_bounded() {
+        let mut consumed = ConsumedIds::default();
+        for i in 0..(CONSUMED_ID_CAPACITY + 5) {
+            assert!(consumed.consume(&[&format!("_{i}")]));
+        }
+        assert_eq!(consumed.order.len(), CONSUMED_ID_CAPACITY);
+        assert_eq!(consumed.set.len(), CONSUMED_ID_CAPACITY);
+        assert!(!consumed.consume(&[&format!("_{}", CONSUMED_ID_CAPACITY + 4)]));
+        assert!(consumed.consume(&["_0"]));
+    }
+
+    #[test]
+    fn test_expired_pending_request_rejected() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let Some(created_at) =
+            Instant::now().checked_sub(PENDING_REQUEST_TTL + Duration::from_secs(1))
+        else {
+            return;
+        };
+        authenticator.pending_requests.write().unwrap().insert(
+            "_old".into(),
+            PendingRequest {
+                created_at,
+                relay_state: None,
+            },
+        );
+
+        let result = authenticator.process_response(&ResponseBuilder::new(Some("_old")).encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+        assert!(authenticator.pending_requests.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_unknown_in_response_to_rejected() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let result =
+            authenticator.process_response(&ResponseBuilder::new(Some("_unknown")).encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+    }
+
+    #[test]
+    fn test_unsolicited_response_rejected_by_default() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let result = authenticator.process_response(&ResponseBuilder::new(None).encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+
+        let allowing =
+            SamlAuthenticator::new(unsigned_config().allow_unsolicited_responses(true)).unwrap();
+        let result = allowing.process_response(&ResponseBuilder::new(None).encoded());
+        assert!(result.is_ok());
+        assert!(result.unwrap().relay_state.is_none());
+    }
+
+    #[test]
+    fn test_missing_destination_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.destination = None;
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+    }
+
+    #[test]
+    fn test_wrong_destination_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.destination = Some("https://evil.example.com/acs".into());
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+    }
+
+    #[test]
+    fn test_unparseable_not_on_or_after_in_response_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.not_on_or_after = Some("2024-13-99T99:99:99Z".into());
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(result, Err(SamlError::InvalidTimestamp(_))));
+    }
+
+    #[test]
+    fn test_multibyte_timestamp_does_not_panic() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.not_on_or_after = Some("日本語の日付です".into());
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(result, Err(SamlError::InvalidTimestamp(_))));
+    }
+
+    #[test]
+    fn test_missing_not_on_or_after_in_response_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.not_on_or_after = None;
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(
+            result,
+            Err(SamlError::AssertionValidationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_missing_audience_in_response_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.audience = None;
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(
+            result,
+            Err(SamlError::AudienceRestrictionNotMet(_))
+        ));
+    }
+
+    #[test]
+    fn test_idp_error_status_rejected_and_display_is_generic() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.status = "urn:oasis:names:tc:SAML:2.0:status:AuthnFailed".into();
+        let err = authenticator
+            .process_response(&builder.encoded())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SamlError::IdpError(SamlStatusCode::AuthnFailed, _)
+        ));
+        assert!(!err.to_string().contains("idp says hi"));
+    }
+
+    #[test]
+    fn test_missing_assertion_id_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let xml = ResponseBuilder::new(Some(&request_id))
+            .xml()
+            .replace(r#"<Assertion ID="_assert1""#, "<Assertion");
+        let result = authenticator.process_response(&STANDARD.encode(xml));
+        assert!(matches!(result, Err(SamlError::XmlParsingError(_))));
+    }
+
+    #[test]
+    fn test_garbage_input_does_not_panic() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let inputs = [
+            "",
+            "not base64!",
+            &STANDARD.encode("<"),
+            &STANDARD.encode("<Response"),
+            &STANDARD.encode("<Response ID=\""),
+            &STANDARD.encode("<Response ID=\"x\" IssueInstant=\"y\"><Issuer>z</Issuer><Assertion"),
+            &STANDARD.encode("<Response ID=\"é\" IssueInstant=\"€\"><Issuer>𝄞</Issuer><Assertion ID=\"日\"><NameID>本</NameID></Assertion></Response>"),
+            &STANDARD.encode("<Response ID=\"x\"></Response><Response>"),
+            &STANDARD.encode(vec![0xffu8, 0xfe, 0x3c]),
+        ];
+        for input in inputs {
+            assert!(authenticator.process_response(input).is_err());
+        }
     }
 
     #[test]
@@ -1678,19 +2184,19 @@ mod tests {
 
     #[test]
     fn test_iso8601_generation() {
-        let now = iso8601_now();
+        let now = saml_instant_now();
         assert!(now.contains("T"));
         assert!(now.ends_with("Z"));
         assert_eq!(now.len(), 20);
+        assert!(parse_saml_instant(&now, "now").is_ok());
     }
 
     #[test]
     fn test_iso8601_parsing() {
-        let timestamp = parse_iso8601("2024-01-15T10:30:00Z");
-        assert!(timestamp.is_ok());
-
-        let invalid = parse_iso8601("invalid");
-        assert!(invalid.is_err());
+        assert!(parse_saml_instant("2024-01-15T10:30:00Z", "t").is_ok());
+        assert!(parse_saml_instant("2024-01-15T10:30:00.123Z", "t").is_ok());
+        assert!(parse_saml_instant("2024-01-15T10:30:00+02:00", "t").is_ok());
+        assert!(parse_saml_instant("invalid", "t").is_err());
     }
 
     #[test]
@@ -1699,6 +2205,17 @@ mod tests {
         assert_eq!(
             extract_attribute(xml, "Response", "ID"),
             Some("resp123".to_string())
+        );
+
+        let prefixed = r#"<samlp:Response xmlns:samlp="x" ID='resp456' ResponseID="other">"#;
+        assert_eq!(
+            extract_attribute(prefixed, "Response", "ID"),
+            Some("resp456".to_string())
+        );
+        assert_eq!(extract_attribute(prefixed, "LogoutResponse", "ID"), None);
+        assert_eq!(
+            extract_element_text("<a><saml:Issuer> idp </saml:Issuer></a>", "Issuer"),
+            Some("idp".to_string())
         );
     }
 
@@ -1732,6 +2249,19 @@ mod tests {
         let err = SamlError::Configuration("test error".to_string());
         let display = format!("{}", err);
         assert!(display.contains("test error"));
+
+        let idp = SamlError::IdpError(
+            SamlStatusCode::Unknown("urn:attacker".into()),
+            Some("<script>".into()),
+        );
+        let display = idp.to_string();
+        assert!(!display.contains("attacker"));
+        assert!(!display.contains("script"));
+    }
+
+    #[test]
+    fn test_escape_xml() {
+        assert_eq!(escape_xml(r#"a&b<c>"d'"#), "a&amp;b&lt;c&gt;&quot;d&apos;");
     }
 
     #[test]

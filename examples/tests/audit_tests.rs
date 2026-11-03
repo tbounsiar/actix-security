@@ -1,7 +1,8 @@
 //! Integration tests for security audit logging.
 
 use actix_security::http::security::audit::{
-    AuditLogger, SecurityEvent, SecurityEventSeverity, SecurityEventType, StdoutHandler,
+    AuditLogger, InMemoryEventStore, SecurityEvent, SecurityEventSeverity, SecurityEventType,
+    StdoutHandler,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -174,4 +175,37 @@ fn test_custom_severity() {
 
     // Override default severity
     assert_eq!(event.severity, SecurityEventSeverity::Warning);
+}
+
+#[test]
+fn test_log_line_cannot_be_forged_by_username() {
+    let event = SecurityEvent::login_failure(
+        "admin\n[INFO] [AUTHENTICATION_SUCCESS] user=root",
+        "192.168.1.1",
+        "bad \"password\"",
+    );
+    let line = event.to_log_line();
+
+    assert_eq!(line.lines().count(), 1);
+    assert!(line.contains("user=\"admin\\n[INFO] [AUTHENTICATION_SUCCESS] user=root\""));
+    assert!(line.contains("error=\"bad \\\"password\\\"\""));
+}
+
+#[test]
+fn test_in_memory_store_without_runtime() {
+    let store = InMemoryEventStore::new().max_events(2);
+    let logger = AuditLogger::new().add_handler(store.clone());
+
+    logger.log_login_success("a", "127.0.0.1");
+    logger.log_login_failure("b", "127.0.0.1", "bad password");
+    logger.log_login_success("c", "127.0.0.1");
+
+    assert_eq!(store.len(), 2);
+    assert!(store.get_events_by_user("a").is_empty());
+    assert_eq!(
+        store
+            .get_events_by_type(&SecurityEventType::AuthenticationFailure)
+            .len(),
+        1
+    );
 }

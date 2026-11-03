@@ -36,7 +36,8 @@ let config = OAuth2Config::new(
 )
 .provider(OAuth2Provider::Google);
 
-// Create client (async - performs OIDC discovery)
+// Create client (async - performs OIDC discovery; a discovery failure is an
+// error, the client never silently falls back to plain OAuth2)
 let client = OAuth2Client::new(config).await?;
 
 // Generate authorization URL
@@ -129,11 +130,24 @@ let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
     .use_pkce(true)
 
     // Username attribute extraction
-    .username_attribute("email")  // Use email as username
+    .username_attribute("sub")
+
+    // Use the verified email as principal instead of sub (opt-in, see below)
+    .use_email_as_username(true)
 
     // Custom authorization parameters
     .authorization_param("prompt", "consent");
 ```
+
+### OIDC providers and discovery
+
+For providers where `supports_oidc()` is true (Google, Microsoft, Apple,
+Okta, Auth0, Keycloak), `OAuth2Client::new` runs OIDC discovery against
+`issuer_uri`, or the provider's well-known issuer when none is set. If
+discovery fails, `new` returns `OAuth2Error::Discovery`; an OIDC provider
+without any issuer returns `OAuth2Error::Configuration`. Use
+`OAuth2Client::new_basic` when you deliberately want an OAuth2-only client
+without ID token validation.
 
 ## Authorization Code Flow
 
@@ -176,13 +190,14 @@ async fn authorize(
 ### Step 2: Handle Callback
 
 ```rust
+use actix_security::http::security::oauth2::validate_state;
 use oauth2::{CsrfToken, PkceCodeVerifier};
 use openidconnect::Nonce;
 
 #[derive(Deserialize)]
 struct CallbackQuery {
     code: String,
-    state: String,
+    state: Option<String>,
 }
 
 #[get("/oauth2/callback/{provider}")]
@@ -194,9 +209,11 @@ async fn callback(
 ) -> HttpResponse {
     let client = clients.get_client(&provider).unwrap();
 
-    // Verify state (CSRF protection)
-    let stored_state: String = session.get("oauth2_state").unwrap().unwrap();
-    if query.state != stored_state {
+    // Verify state (CSRF protection): both sides must be present and are
+    // compared in constant time
+    let stored_state: Option<String> = session.get("oauth2_state").ok().flatten();
+    session.remove("oauth2_state");
+    if !validate_state(stored_state.as_deref(), query.state.as_deref()) {
         return HttpResponse::BadRequest().body("Invalid state");
     }
 
@@ -206,7 +223,7 @@ async fn callback(
         .unwrap()
         .map(|s| PkceCodeVerifier::new(s));
 
-    // Retrieve nonce for OIDC
+    // Retrieve nonce for OIDC: required by exchange_code on the OIDC path
     let nonce = session
         .get::<String>("oauth2_nonce")
         .unwrap()
@@ -247,15 +264,34 @@ pub struct OAuth2User {
     pub refresh_token: Option<String>,
     pub expires_at: Option<i64>,
     pub provider: String,
+    pub use_email_as_username: bool,
 }
 
-// Get username (prefers email, falls back to sub)
+// Get the principal name: sub by default
 let username = oauth2_user.username();
 
 // Convert to security User
 let user = oauth2_user.to_user();
 // User has role "USER" and authority "OAUTH2_USER_GOOGLE"
 ```
+
+### Principal name
+
+`username()` returns `sub`, the provider's stable unique identifier. It
+returns the email only when both conditions hold:
+
+- the configuration opted in with `OAuth2Config::use_email_as_username(true)`
+  (copied to `OAuth2User::use_email_as_username`), and
+- the provider reported `email_verified == true`.
+
+An unverified or missing email never becomes the principal: at a provider
+that does not verify addresses, an attacker could otherwise register a
+victim's email and log in as them. Keep the default unless your accounts
+are deliberately keyed by email.
+
+The `Debug` output of `OAuth2Config`, `OAuth2User` and `OidcUser` redacts
+the client secret and the access, refresh and ID tokens. Errors returned by
+`exchange_code` carry fixed messages and never embed provider responses.
 
 ## OidcUser
 
@@ -383,9 +419,9 @@ async fn profile(session: Session) -> HttpResponse {
 
 ## Security Best Practices
 
-1. **Always validate state** - Prevents CSRF attacks
+1. **Always validate state** - Use `validate_state`, which rejects a missing state on either side and compares in constant time
 2. **Use PKCE** - Prevents authorization code interception
-3. **Validate nonce for OIDC** - Prevents replay attacks
+3. **Validate nonce for OIDC** - `exchange_code` requires the nonce on the OIDC path and returns `OAuth2Error::InvalidNonce` without it
 4. **Use HTTPS** - Always in production
 5. **Validate redirect URIs** - Prevent open redirects
 6. **Store tokens securely** - Use encrypted sessions

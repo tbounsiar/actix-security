@@ -1,8 +1,19 @@
 //! API Key model.
 
+use rand::distributions::Alphanumeric;
+use rand::{thread_rng, Rng};
+use std::fmt;
 use std::time::{Duration, SystemTime};
 
+const ID_PREFIX: &str = "api-key-";
+const ID_RANDOM_LEN: usize = 16;
+
 /// Represents an API key with associated metadata and permissions.
+///
+/// Every key gets an opaque, random `id` at construction. It is the fallback
+/// principal name when a key has neither a name nor an owner, so the secret
+/// key value itself never shows up as a username in logs or audit events.
+/// The `Debug` output redacts the key value.
 ///
 /// # Example
 ///
@@ -16,10 +27,12 @@ use std::time::{Duration, SystemTime};
 ///     .authorities(vec!["api:read".into(), "api:write".into()])
 ///     .expires_in(Duration::from_secs(86400 * 365)); // 1 year
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiKey {
     /// The API key value (e.g., "sk_live_abc123")
     key: String,
+    /// Opaque identifier, unrelated to the key value
+    id: String,
     /// Human-readable name for the key
     name: Option<String>,
     /// Owner of the key (e.g., email, service name)
@@ -38,6 +51,32 @@ pub struct ApiKey {
     metadata: std::collections::HashMap<String, String>,
 }
 
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiKey")
+            .field("key", &"<redacted>")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("owner", &self.owner)
+            .field("roles", &self.roles)
+            .field("authorities", &self.authorities)
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("metadata", &self.metadata)
+            .finish()
+    }
+}
+
+fn generate_id() -> String {
+    let random: String = thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(ID_RANDOM_LEN)
+        .map(char::from)
+        .collect();
+    format!("{}{}", ID_PREFIX, random)
+}
+
 impl ApiKey {
     /// Creates a new API key with the given value.
     ///
@@ -51,6 +90,7 @@ impl ApiKey {
     pub fn new(key: impl Into<String>) -> Self {
         Self {
             key: key.into(),
+            id: generate_id(),
             name: None,
             owner: None,
             roles: Vec::new(),
@@ -65,6 +105,15 @@ impl ApiKey {
     /// Creates a builder for more complex key creation.
     pub fn builder(key: impl Into<String>) -> ApiKeyBuilder {
         ApiKeyBuilder::new(key)
+    }
+
+    /// Sets the opaque identifier, replacing the generated one.
+    ///
+    /// Use this when keys are persisted so the same id is reported across
+    /// restarts. The id must not be derived from the key value.
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
     }
 
     /// Sets the human-readable name for this key.
@@ -120,6 +169,20 @@ impl ApiKey {
     /// Returns the API key value.
     pub fn get_key(&self) -> &str {
         &self.key
+    }
+
+    /// Returns the opaque identifier.
+    pub fn get_id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the name used as the authenticated principal: the name, else
+    /// the owner, else the opaque id. Never the key value.
+    pub fn principal_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.owner.as_deref())
+            .unwrap_or(&self.id)
     }
 
     /// Returns the human-readable name.
@@ -198,9 +261,17 @@ impl ApiKey {
 }
 
 /// Builder for `ApiKey`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiKeyBuilder {
     key: ApiKey,
+}
+
+impl fmt::Debug for ApiKeyBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiKeyBuilder")
+            .field("key", &self.key)
+            .finish()
+    }
 }
 
 impl ApiKeyBuilder {
@@ -209,6 +280,12 @@ impl ApiKeyBuilder {
         Self {
             key: ApiKey::new(key),
         }
+    }
+
+    /// Sets the opaque identifier.
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.key.id = id.into();
+        self
     }
 
     /// Sets the human-readable name.
@@ -288,6 +365,45 @@ mod tests {
         assert!(key.is_enabled());
         assert!(!key.is_expired());
         assert!(key.is_valid());
+    }
+
+    #[test]
+    fn generated_id_is_opaque_and_unique() {
+        let a = ApiKey::new("sk_test_123");
+        let b = ApiKey::new("sk_test_123");
+        assert!(a.get_id().starts_with(ID_PREFIX));
+        assert_eq!(a.get_id().len(), ID_PREFIX.len() + ID_RANDOM_LEN);
+        assert_ne!(a.get_id(), b.get_id());
+        assert!(!a.get_id().contains("sk_test_123"));
+    }
+
+    #[test]
+    fn principal_name_never_is_the_key() {
+        let bare = ApiKey::new("sk_test_123");
+        assert_eq!(bare.principal_name(), bare.get_id());
+        assert_ne!(bare.principal_name(), "sk_test_123");
+
+        let owned = ApiKey::new("sk_test_123").owner("svc@example.com");
+        assert_eq!(owned.principal_name(), "svc@example.com");
+
+        let named = ApiKey::new("sk_test_123")
+            .owner("svc@example.com")
+            .name("Named");
+        assert_eq!(named.principal_name(), "Named");
+
+        let explicit = ApiKey::builder("sk_test_123").id("key-42").build();
+        assert_eq!(explicit.principal_name(), "key-42");
+    }
+
+    #[test]
+    fn debug_output_redacts_key() {
+        let key = ApiKey::new("sk_live_secret_value").name("Named");
+        let debug = format!("{:?}", key);
+        assert!(!debug.contains("sk_live_secret_value"));
+        assert!(debug.contains("Named"));
+
+        let builder = ApiKey::builder("sk_live_secret_value");
+        assert!(!format!("{:?}", builder).contains("sk_live_secret_value"));
     }
 
     #[test]

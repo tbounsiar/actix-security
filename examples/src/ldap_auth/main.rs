@@ -21,6 +21,7 @@
 //! curl -u invalid:wrong http://127.0.0.1:8080/
 //! ```
 
+use actix_security::http::security::ldap::{DefaultLdapContextMapper, LdapContextMapper};
 use actix_security::http::security::middleware::SecurityTransform;
 use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
 use actix_security::http::security::{
@@ -176,6 +177,12 @@ impl Authenticator for MockLdapAuthenticator {
         let username = parts[0];
         let password = parts[1];
 
+        // An empty password would be an anonymous bind on a real server;
+        // the mock refuses it too, but never let it reach the client.
+        if username.is_empty() || password.is_empty() {
+            return None;
+        }
+
         // Get shared state
         let mock = get_mock_client();
         let config = get_ldap_config();
@@ -198,27 +205,7 @@ impl Authenticator for MockLdapAuthenticator {
 
         match result {
             Ok(auth_result) if auth_result.success => {
-                // Build user from LDAP result
-                let roles: Vec<String> = auth_result
-                    .groups
-                    .iter()
-                    .filter_map(|group_dn: &String| {
-                        group_dn
-                            .split(',')
-                            .next()
-                            .and_then(|cn_part: &str| cn_part.strip_prefix("cn="))
-                            .map(|cn: &str| {
-                                let role = if config.convert_to_uppercase {
-                                    cn.to_uppercase()
-                                } else {
-                                    cn.to_string()
-                                };
-                                format!("{}{}", config.role_prefix, role)
-                            })
-                    })
-                    .collect();
-
-                Some(User::new(username_str, String::new()).roles(&roles))
+                Some(DefaultLdapContextMapper.map_user(&username_str, &auth_result, &config))
             }
             _ => None,
         }

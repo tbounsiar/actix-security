@@ -1,7 +1,9 @@
 //! API Key repository trait and implementations.
 
 use super::key::ApiKey;
+use crate::http::security::constant_time::constant_time_eq_str;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::RwLock;
 
 /// Trait for loading API keys.
@@ -9,10 +11,22 @@ use std::sync::RwLock;
 /// Implement this trait to provide custom storage backends for API keys
 /// (e.g., database, Redis, external service).
 ///
+/// # Security
+///
+/// Treat API keys like passwords: do not store them in clear text. Store a
+/// SHA-256 digest of each key, hash the presented key and look the digest up,
+/// so a leaked table does not leak usable credentials. Any comparison of the
+/// presented key against a stored value must be constant time
+/// ([`constant_time_eq_str`]); a hashed lookup by exact digest match in the
+/// database is fine, since the digest is not secret. Give each stored key an
+/// opaque [`id`](ApiKey::id) so the principal name reported to the
+/// application never contains the key.
+///
 /// # Example
 ///
 /// ```ignore
 /// use actix_security::http::security::api_key::{ApiKey, ApiKeyRepository};
+/// use sha2::{Digest, Sha256};
 ///
 /// struct DatabaseApiKeyRepository {
 ///     pool: DbPool,
@@ -20,10 +34,11 @@ use std::sync::RwLock;
 ///
 /// impl ApiKeyRepository for DatabaseApiKeyRepository {
 ///     fn find_by_key(&self, key: &str) -> Option<ApiKey> {
-///         // Query database for the API key
-///         self.pool.query("SELECT * FROM api_keys WHERE key = ?", &[key])
+///         let digest = hex::encode(Sha256::digest(key.as_bytes()));
+///         self.pool.query("SELECT * FROM api_keys WHERE key_sha256 = ?", &[&digest])
 ///             .ok()
-///             .map(|row| ApiKey::new(row.key)
+///             .map(|row| ApiKey::new(key)
+///                 .id(row.id)
 ///                 .name(row.name)
 ///                 .owner(row.owner)
 ///                 .roles(row.roles)
@@ -41,7 +56,9 @@ pub trait ApiKeyRepository: Send + Sync {
 
 /// In-memory implementation of `ApiKeyRepository`.
 ///
-/// Useful for development, testing, and simple applications.
+/// Useful for development, testing, and simple applications. Keys are held
+/// in clear text in memory; lookups compare the presented key against every
+/// stored key in constant time. The `Debug` output shows only the key count.
 ///
 /// # Example
 ///
@@ -58,9 +75,16 @@ pub trait ApiKeyRepository: Send + Sync {
 ///         .roles(vec!["API_USER".into(), "API_ADMIN".into()])
 ///         .authorities(vec!["api:read".into(), "api:write".into()]));
 /// ```
-#[derive(Debug)]
 pub struct InMemoryApiKeyRepository {
     keys: RwLock<HashMap<String, ApiKey>>,
+}
+
+impl fmt::Debug for InMemoryApiKeyRepository {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryApiKeyRepository")
+            .field("keys", &self.len())
+            .finish()
+    }
 }
 
 impl Default for InMemoryApiKeyRepository {
@@ -122,7 +146,15 @@ impl InMemoryApiKeyRepository {
 impl ApiKeyRepository for InMemoryApiKeyRepository {
     fn find_by_key(&self, key: &str) -> Option<ApiKey> {
         let keys = self.keys.read().unwrap();
-        keys.get(key).cloned()
+        // Scan every entry without an early return so the time taken does not
+        // reveal where (or whether) the key sits in the map.
+        let mut found = None;
+        for (stored, api_key) in keys.iter() {
+            if constant_time_eq_str(stored, key) {
+                found = Some(api_key);
+            }
+        }
+        found.cloned()
     }
 }
 
@@ -158,6 +190,23 @@ mod tests {
         let repo = InMemoryApiKeyRepository::new();
         repo.add_key(ApiKey::new("sk_test_123"));
         assert_eq!(repo.len(), 1);
+    }
+
+    #[test]
+    fn lookup_rejects_prefixes_and_near_misses() {
+        let repo = InMemoryApiKeyRepository::new().with_key(ApiKey::new("sk_test_123"));
+        assert!(repo.find_by_key("sk_test_12").is_none());
+        assert!(repo.find_by_key("sk_test_1234").is_none());
+        assert!(repo.find_by_key("sk_test_124").is_none());
+        assert!(repo.find_by_key("").is_none());
+    }
+
+    #[test]
+    fn debug_output_hides_keys() {
+        let repo = InMemoryApiKeyRepository::new().with_key(ApiKey::new("sk_live_secret_value"));
+        let debug = format!("{:?}", repo);
+        assert!(!debug.contains("sk_live_secret_value"));
+        assert!(debug.contains("keys: 1"));
     }
 
     #[test]

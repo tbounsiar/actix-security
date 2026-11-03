@@ -8,18 +8,28 @@
 //! - Configurable claims (roles, authorities)
 //! - Multiple signing algorithms (HS256, HS384, HS512, RS256, etc.)
 //! - Token expiration handling
+//! - Distinct access and refresh tokens (`token_type` claim)
 //!
 //! # Example
 //! ```rust,ignore
 //! use actix_security_core::http::security::jwt::{JwtAuthenticator, JwtConfig};
 //!
-//! let config = JwtConfig::new("your-secret-key")
+//! let config = JwtConfig::new("a-random-secret-of-at-least-32-bytes")
 //!     .issuer("my-app")
 //!     .audience("my-api")
 //!     .expiration_hours(24);
 //!
 //! let authenticator = JwtAuthenticator::new(config);
 //! ```
+//!
+//! # Security
+//! - HMAC secrets must be at least [`MIN_SECRET_LEN`] bytes; `JwtConfig::new`
+//!   panics otherwise, since a short secret is a startup misconfiguration.
+//! - Tokens carry a `token_type` claim. The middleware and `validate_token`
+//!   accept only `"access"` tokens; `JwtTokenService::refresh_tokens` accepts
+//!   only `"refresh"` tokens, so a long-lived refresh token can never be used
+//!   as a bearer credential.
+//! - `exp` is required and `nbf` is enforced when present.
 
 use crate::http::security::config::Authenticator;
 use crate::http::security::User;
@@ -30,6 +40,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Re-export Algorithm for convenience
 pub use jsonwebtoken::Algorithm;
+
+/// Minimum length in bytes of an HMAC secret accepted by [`JwtConfig::new`].
+pub const MIN_SECRET_LEN: usize = 32;
+
+/// `token_type` claim value of an access token.
+pub const TOKEN_TYPE_ACCESS: &str = "access";
+
+/// `token_type` claim value of a refresh token.
+pub const TOKEN_TYPE_REFRESH: &str = "refresh";
+
+fn default_token_type() -> String {
+    TOKEN_TYPE_ACCESS.to_string()
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
 
 // =============================================================================
 // JWT Claims
@@ -74,6 +104,12 @@ pub struct Claims {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorities: Vec<String>,
 
+    /// Token type: [`TOKEN_TYPE_ACCESS`] or [`TOKEN_TYPE_REFRESH`].
+    ///
+    /// Tokens issued before this claim existed parse as access tokens.
+    #[serde(default = "default_token_type")]
+    pub token_type: String,
+
     /// Additional custom claims
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub custom: Option<serde_json::Value>,
@@ -82,23 +118,37 @@ pub struct Claims {
 impl Claims {
     /// Create new claims for a user.
     pub fn new(username: &str, expiration_secs: u64) -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_secs();
 
         Self {
             sub: username.to_string(),
             iss: None,
             aud: None,
-            exp: now + expiration_secs,
+            exp: now.saturating_add(expiration_secs),
             iat: now,
             nbf: None,
             jti: None,
             roles: Vec::new(),
             authorities: Vec::new(),
+            token_type: default_token_type(),
             custom: None,
         }
+    }
+
+    /// Set the token type (see [`TOKEN_TYPE_ACCESS`] and [`TOKEN_TYPE_REFRESH`]).
+    pub fn token_type(mut self, token_type: &str) -> Self {
+        self.token_type = token_type.to_string();
+        self
+    }
+
+    /// Returns true if this is an access token.
+    pub fn is_access_token(&self) -> bool {
+        self.token_type == TOKEN_TYPE_ACCESS
+    }
+
+    /// Returns true if this is a refresh token.
+    pub fn is_refresh_token(&self) -> bool {
+        self.token_type == TOKEN_TYPE_REFRESH
     }
 
     /// Set issuer.
@@ -147,7 +197,7 @@ impl Claims {
 ///
 /// # Example
 /// ```rust,ignore
-/// let config = JwtConfig::new("my-secret-key")
+/// let config = JwtConfig::new("a-random-secret-of-at-least-32-bytes")
 ///     .algorithm(Algorithm::HS512)
 ///     .issuer("my-app")
 ///     .audience("my-api")
@@ -180,8 +230,20 @@ impl JwtConfig {
     /// Create a new JWT configuration with HMAC secret.
     ///
     /// # Arguments
-    /// * `secret` - Secret key for signing/verifying tokens (min 32 chars recommended)
+    /// * `secret` - Secret key for signing/verifying tokens, at least
+    ///   [`MIN_SECRET_LEN`] bytes of random data
+    ///
+    /// # Panics
+    /// Panics if `secret` is shorter than [`MIN_SECRET_LEN`] bytes. A short
+    /// HMAC secret can be brute-forced offline, so this is treated as a
+    /// startup misconfiguration rather than a runtime error.
     pub fn new(secret: &str) -> Self {
+        assert!(
+            secret.len() >= MIN_SECRET_LEN,
+            "JwtConfig: HMAC secret must be at least {} bytes (got {})",
+            MIN_SECRET_LEN,
+            secret.len()
+        );
         Self {
             secret: secret.to_string(),
             algorithm: Algorithm::HS256,
@@ -221,13 +283,13 @@ impl JwtConfig {
 
     /// Set expiration time in hours.
     pub fn expiration_hours(mut self, hours: u64) -> Self {
-        self.expiration_secs = hours * 3600;
+        self.expiration_secs = hours.saturating_mul(3600);
         self
     }
 
     /// Set expiration time in days.
     pub fn expiration_days(mut self, days: u64) -> Self {
-        self.expiration_secs = days * 86400;
+        self.expiration_secs = days.saturating_mul(86400);
         self
     }
 
@@ -249,15 +311,94 @@ impl JwtConfig {
         self
     }
 
-    /// Disable expiration validation (not recommended for production).
-    pub fn disable_exp_validation(mut self) -> Self {
+    /// Disable expiration validation.
+    ///
+    /// # Security
+    /// With expiration disabled, every token ever issued with the current
+    /// secret stays valid forever, including leaked or stolen ones, and
+    /// refresh tokens lose their only revocation point. Never enable this in
+    /// production; it exists for offline debugging of captured tokens only.
+    pub fn dangerous_disable_exp_validation(mut self) -> Self {
         self.validate_exp = false;
         self
+    }
+
+    /// Disable expiration validation.
+    #[deprecated(
+        since = "0.2.4",
+        note = "renamed to dangerous_disable_exp_validation; see its security warning"
+    )]
+    pub fn disable_exp_validation(self) -> Self {
+        self.dangerous_disable_exp_validation()
     }
 
     /// Get expiration duration.
     pub fn expiration_duration(&self) -> Duration {
         Duration::from_secs(self.expiration_secs)
+    }
+
+    /// Stamps the configured issuer and audience on `claims`.
+    fn apply_to(&self, mut claims: Claims) -> Claims {
+        if let Some(ref issuer) = self.issuer {
+            claims = claims.issuer(issuer);
+        }
+        if let Some(ref audience) = self.audience {
+            claims = claims.audience(audience);
+        }
+        claims
+    }
+
+    fn encoding_key(&self) -> Result<EncodingKey, JwtError> {
+        let bytes = self.secret.as_bytes();
+        match self.algorithm {
+            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
+                Ok(EncodingKey::from_secret(bytes))
+            }
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512 => EncodingKey::from_rsa_pem(bytes).map_err(JwtError::Encoding),
+            Algorithm::ES256 | Algorithm::ES384 => {
+                EncodingKey::from_ec_pem(bytes).map_err(JwtError::Encoding)
+            }
+            Algorithm::EdDSA => EncodingKey::from_ed_pem(bytes).map_err(JwtError::Encoding),
+        }
+    }
+
+    fn decoding_key(&self) -> Result<DecodingKey, JwtError> {
+        let bytes = self.secret.as_bytes();
+        match self.algorithm {
+            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
+                Ok(DecodingKey::from_secret(bytes))
+            }
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512 => DecodingKey::from_rsa_pem(bytes).map_err(JwtError::Decoding),
+            Algorithm::ES256 | Algorithm::ES384 => {
+                DecodingKey::from_ec_pem(bytes).map_err(JwtError::Decoding)
+            }
+            Algorithm::EdDSA => DecodingKey::from_ed_pem(bytes).map_err(JwtError::Decoding),
+        }
+    }
+
+    fn validation(&self) -> Validation {
+        let mut validation = Validation::new(self.algorithm);
+        validation.leeway = self.leeway_secs;
+        validation.validate_exp = self.validate_exp;
+        validation.validate_nbf = true;
+
+        if let Some(ref issuer) = self.issuer {
+            validation.set_issuer(&[issuer]);
+        }
+        if let Some(ref audience) = self.audience {
+            validation.set_audience(&[audience]);
+        }
+        validation
     }
 }
 
@@ -276,7 +417,7 @@ impl JwtConfig {
 /// ```rust,ignore
 /// use actix_security_core::http::security::jwt::{JwtAuthenticator, JwtConfig};
 ///
-/// let config = JwtConfig::new("your-256-bit-secret-key-here!")
+/// let config = JwtConfig::new("a-random-secret-of-at-least-32-bytes")
 ///     .issuer("my-app")
 ///     .expiration_hours(24);
 ///
@@ -311,44 +452,41 @@ impl JwtAuthenticator {
     /// // Returns: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
     /// ```
     pub fn generate_token(&self, user: &User) -> Result<String, JwtError> {
-        let mut claims = Claims::from_user(user, self.config.expiration_secs);
-
-        if let Some(ref issuer) = self.config.issuer {
-            claims = claims.issuer(issuer);
-        }
-        if let Some(ref audience) = self.config.audience {
-            claims = claims.audience(audience);
-        }
-
-        let header = Header::new(self.config.algorithm);
-        let key = EncodingKey::from_secret(self.config.secret.as_bytes());
-
-        encode(&header, &claims, &key).map_err(JwtError::Encoding)
+        let claims = self
+            .config
+            .apply_to(Claims::from_user(user, self.config.expiration_secs));
+        self.generate_token_with_claims(&claims)
     }
 
     /// Generate a token with custom claims.
+    ///
+    /// The claims are signed as given: set `token_type` yourself if the token
+    /// is not an access token.
     pub fn generate_token_with_claims(&self, claims: &Claims) -> Result<String, JwtError> {
         let header = Header::new(self.config.algorithm);
-        let key = EncodingKey::from_secret(self.config.secret.as_bytes());
+        let key = self.config.encoding_key()?;
 
         encode(&header, claims, &key).map_err(JwtError::Encoding)
     }
 
-    /// Validate a token and return the claims.
+    /// Validate an access token and return the claims.
+    ///
+    /// Verifies the signature, `exp`, `nbf`, `iss` and `aud` as configured,
+    /// then rejects any token whose `token_type` is not
+    /// [`TOKEN_TYPE_ACCESS`] with [`JwtError::WrongTokenType`]. Use
+    /// [`JwtTokenService::validate_refresh_token`] for refresh tokens.
     pub fn validate_token(&self, token: &str) -> Result<TokenData<Claims>, JwtError> {
-        let key = DecodingKey::from_secret(self.config.secret.as_bytes());
-
-        let mut validation = Validation::new(self.config.algorithm);
-        validation.leeway = self.config.leeway_secs;
-        validation.validate_exp = self.config.validate_exp;
-
-        if let Some(ref issuer) = self.config.issuer {
-            validation.set_issuer(&[issuer]);
+        let token_data = self.decode_token(token)?;
+        if !token_data.claims.is_access_token() {
+            return Err(JwtError::WrongTokenType);
         }
-        if let Some(ref audience) = self.config.audience {
-            validation.set_audience(&[audience]);
-        }
+        Ok(token_data)
+    }
 
+    /// Verifies signature and registered claims without checking `token_type`.
+    fn decode_token(&self, token: &str) -> Result<TokenData<Claims>, JwtError> {
+        let key = self.config.decoding_key()?;
+        let validation = self.config.validation();
         decode::<Claims>(token, &key, &validation).map_err(JwtError::Decoding)
     }
 
@@ -401,6 +539,9 @@ pub enum JwtError {
     Expired,
     /// Invalid token format
     InvalidFormat,
+    /// The token is valid but its `token_type` is not the one expected here
+    /// (a refresh token presented as a bearer token, or the reverse)
+    WrongTokenType,
 }
 
 impl std::fmt::Display for JwtError {
@@ -410,6 +551,7 @@ impl std::fmt::Display for JwtError {
             JwtError::Decoding(e) => write!(f, "JWT decoding error: {}", e),
             JwtError::Expired => write!(f, "JWT token expired"),
             JwtError::InvalidFormat => write!(f, "Invalid JWT format"),
+            JwtError::WrongTokenType => write!(f, "JWT token type not accepted here"),
         }
     }
 }
@@ -442,14 +584,14 @@ impl JwtTokenService {
     /// Create a new token service.
     pub fn new(config: JwtConfig) -> Self {
         Self {
-            refresh_expiration_secs: config.expiration_secs * 24, // 24x longer for refresh
+            refresh_expiration_secs: config.expiration_secs.saturating_mul(24),
             config,
         }
     }
 
     /// Set refresh token expiration.
     pub fn refresh_expiration_days(mut self, days: u64) -> Self {
-        self.refresh_expiration_secs = days * 86400;
+        self.refresh_expiration_secs = days.saturating_mul(86400);
         self
     }
 
@@ -459,19 +601,40 @@ impl JwtTokenService {
         authenticator.generate_token(user)
     }
 
-    /// Generate a refresh token (longer expiration, minimal claims).
+    /// Generate a refresh token.
+    ///
+    /// The token carries `token_type = "refresh"`, the configured issuer and
+    /// audience, and the user's roles and authorities so that
+    /// [`refresh_tokens`](Self::refresh_tokens) can mint a new access token
+    /// without a user store lookup. It is rejected by
+    /// [`JwtAuthenticator::validate_token`] and by the middleware.
     pub fn generate_refresh_token(&self, user: &User) -> Result<String, JwtError> {
-        let claims = Claims::new(user.get_username(), self.refresh_expiration_secs);
-        let header = Header::new(self.config.algorithm);
-        let key = EncodingKey::from_secret(self.config.secret.as_bytes());
-
-        encode(&header, &claims, &key).map_err(JwtError::Encoding)
+        let claims = self
+            .config
+            .apply_to(Claims::from_user(user, self.refresh_expiration_secs))
+            .token_type(TOKEN_TYPE_REFRESH);
+        let authenticator = JwtAuthenticator::new(self.config.clone());
+        authenticator.generate_token_with_claims(&claims)
     }
 
-    /// Validate a token and return claims.
+    /// Validate an access token and return claims.
+    ///
+    /// Refresh tokens are rejected with [`JwtError::WrongTokenType`].
     pub fn validate_token(&self, token: &str) -> Result<Claims, JwtError> {
         let authenticator = JwtAuthenticator::new(self.config.clone());
         authenticator.validate_token(token).map(|td| td.claims)
+    }
+
+    /// Validate a refresh token and return claims.
+    ///
+    /// Access tokens are rejected with [`JwtError::WrongTokenType`].
+    pub fn validate_refresh_token(&self, token: &str) -> Result<Claims, JwtError> {
+        let authenticator = JwtAuthenticator::new(self.config.clone());
+        let claims = authenticator.decode_token(token)?.claims;
+        if !claims.is_refresh_token() {
+            return Err(JwtError::WrongTokenType);
+        }
+        Ok(claims)
     }
 
     /// Get the configuration.
@@ -543,17 +706,15 @@ impl JwtTokenService {
 
     /// Refresh tokens using a valid refresh token.
     ///
-    /// Returns a new token pair if the refresh token is valid.
+    /// Returns a new token pair if the refresh token is valid. Access tokens
+    /// are rejected with [`JwtError::WrongTokenType`].
     pub fn refresh_tokens(&self, refresh_token: &str) -> Result<TokenPair, JwtError> {
-        // Validate refresh token
-        let claims = self.validate_token(refresh_token)?;
+        let claims = self.validate_refresh_token(refresh_token)?;
 
-        // Create a minimal user from claims to generate new tokens
         let user = User::new(claims.sub, String::new())
             .roles(&claims.roles)
             .authorities(&claims.authorities);
 
-        // Generate new token pair
         self.generate_token_pair(&user)
     }
 }
@@ -681,33 +842,21 @@ impl JwtConfig {
 impl JwtAuthenticator {
     /// Validate token with RSA public key.
     ///
-    /// Note: This method works when JwtConfig was created with `with_rsa_public_key`.
+    /// [`validate_token`](Self::validate_token) now picks the decoding key
+    /// from the configured algorithm, so this is only an alias.
+    #[deprecated(
+        since = "0.2.4",
+        note = "validate_token handles RSA, EC and EdDSA keys; use it instead"
+    )]
     pub fn validate_token_rsa(&self, token: &str) -> Result<TokenData<Claims>, JwtError> {
-        if !self.config.is_rsa() {
-            return self.validate_token(token);
-        }
-
-        let key =
-            DecodingKey::from_rsa_pem(self.config.secret.as_bytes()).map_err(JwtError::Decoding)?;
-
-        let mut validation = Validation::new(self.config.algorithm);
-        validation.leeway = self.config.leeway_secs;
-        validation.validate_exp = self.config.validate_exp;
-
-        if let Some(ref issuer) = self.config.issuer {
-            validation.set_issuer(&[issuer]);
-        }
-        if let Some(ref audience) = self.config.audience {
-            validation.set_audience(&[audience]);
-        }
-
-        decode::<Claims>(token, &key, &validation).map_err(JwtError::Decoding)
+        self.validate_token(token)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::test::TestRequest;
 
     fn test_user() -> User {
         User::new("testuser".to_string(), "password".to_string())
@@ -782,12 +931,159 @@ mod tests {
         assert!(!refresh_token.is_empty());
         assert_ne!(access_token, refresh_token);
 
-        // Validate access token has roles
         let claims = service.validate_token(&access_token).unwrap();
+        assert!(claims.is_access_token());
         assert!(!claims.roles.is_empty());
 
-        // Validate refresh token has no roles
-        let refresh_claims = service.validate_token(&refresh_token).unwrap();
-        assert!(refresh_claims.roles.is_empty());
+        let refresh_claims = service.validate_refresh_token(&refresh_token).unwrap();
+        assert!(refresh_claims.is_refresh_token());
+        assert!(refresh_claims.roles.contains(&"ADMIN".to_string()));
+    }
+
+    #[test]
+    fn refresh_token_is_rejected_as_access_token() {
+        let config = JwtConfig::new("super-secret-key-that-is-long-enough")
+            .issuer("test-app")
+            .audience("api");
+        let service = JwtTokenService::new(config.clone());
+        let refresh_token = service.generate_refresh_token(&test_user()).unwrap();
+
+        assert!(matches!(
+            service.validate_token(&refresh_token),
+            Err(JwtError::WrongTokenType)
+        ));
+
+        let authenticator = JwtAuthenticator::new(config);
+        assert!(matches!(
+            authenticator.validate_token(&refresh_token),
+            Err(JwtError::WrongTokenType)
+        ));
+
+        let req = TestRequest::default()
+            .insert_header(("Authorization", format!("Bearer {}", refresh_token)))
+            .to_srv_request();
+        assert!(authenticator.get_user(&req).is_none());
+    }
+
+    #[test]
+    fn access_token_is_rejected_by_refresh() {
+        let config = JwtConfig::new("super-secret-key-that-is-long-enough");
+        let service = JwtTokenService::new(config);
+        let access_token = service.generate_token(&test_user()).unwrap();
+
+        assert!(matches!(
+            service.validate_refresh_token(&access_token),
+            Err(JwtError::WrongTokenType)
+        ));
+        assert!(matches!(
+            service.refresh_tokens(&access_token),
+            Err(JwtError::WrongTokenType)
+        ));
+    }
+
+    #[test]
+    fn refreshed_access_token_keeps_roles_and_config_claims() {
+        let config = JwtConfig::new("super-secret-key-that-is-long-enough")
+            .issuer("test-app")
+            .audience("api");
+        let service = JwtTokenService::new(config);
+        let pair = service.generate_token_pair(&test_user()).unwrap();
+
+        let new_pair = service
+            .refresh_tokens(&pair.refresh_token.unwrap())
+            .unwrap();
+        let claims = service.validate_token(&new_pair.access_token).unwrap();
+        assert_eq!(claims.iss.as_deref(), Some("test-app"));
+        assert_eq!(claims.aud.as_deref(), Some("api"));
+        assert!(claims.roles.contains(&"ADMIN".to_string()));
+        assert!(claims.authorities.contains(&"write".to_string()));
+    }
+
+    #[test]
+    fn access_token_works_as_bearer() {
+        let config = JwtConfig::new("super-secret-key-that-is-long-enough");
+        let authenticator = JwtAuthenticator::new(config);
+        let token = authenticator.generate_token(&test_user()).unwrap();
+
+        let req = TestRequest::default()
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .to_srv_request();
+        let user = authenticator.get_user(&req).unwrap();
+        assert_eq!(user.get_username(), "testuser");
+        assert!(user.has_role("ADMIN"));
+    }
+
+    #[test]
+    fn token_without_token_type_claim_is_an_access_token() {
+        let config = JwtConfig::new("super-secret-key-that-is-long-enough");
+        let authenticator = JwtAuthenticator::new(config);
+
+        let legacy = serde_json::json!({
+            "sub": "legacy",
+            "exp": now_secs() + 60,
+            "iat": now_secs(),
+            "roles": ["USER"]
+        });
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &legacy,
+            &EncodingKey::from_secret(b"super-secret-key-that-is-long-enough"),
+        )
+        .unwrap();
+
+        let claims = authenticator.validate_token(&token).unwrap().claims;
+        assert!(claims.is_access_token());
+        assert_eq!(claims.sub, "legacy");
+    }
+
+    #[test]
+    fn token_with_future_nbf_is_rejected() {
+        let config = JwtConfig::new("super-secret-key-that-is-long-enough");
+        let authenticator = JwtAuthenticator::new(config);
+
+        let mut claims = Claims::new("testuser", 3600);
+        claims.nbf = Some(now_secs() + 600);
+        let token = authenticator.generate_token_with_claims(&claims).unwrap();
+
+        assert!(authenticator.validate_token(&token).is_err());
+    }
+
+    #[test]
+    fn expired_token_is_rejected() {
+        let config = JwtConfig::new("super-secret-key-that-is-long-enough");
+        let authenticator = JwtAuthenticator::new(config);
+
+        let mut claims = Claims::new("testuser", 0);
+        claims.exp = now_secs().saturating_sub(120);
+        let token = authenticator.generate_token_with_claims(&claims).unwrap();
+
+        assert!(authenticator.validate_token(&token).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "at least 32 bytes")]
+    fn short_secret_panics() {
+        let _ = JwtConfig::new("too-short");
+    }
+
+    #[test]
+    fn huge_expiration_saturates() {
+        let config =
+            JwtConfig::new("super-secret-key-that-is-long-enough").expiration_days(u64::MAX);
+        assert_eq!(config.expiration_duration(), Duration::from_secs(u64::MAX));
+        let claims = Claims::new("testuser", u64::MAX);
+        assert_eq!(claims.exp, u64::MAX);
+    }
+
+    #[test]
+    fn rsa_config_does_not_verify_with_hmac() {
+        let hmac = JwtAuthenticator::new(JwtConfig::new("super-secret-key-that-is-long-enough"));
+        let token = hmac.generate_token(&test_user()).unwrap();
+
+        // Not a valid PEM: the RSA path must fail closed instead of falling
+        // back to treating the PEM text as an HMAC secret.
+        let rsa = JwtAuthenticator::new(JwtConfig::with_rsa_public_key("not a pem"));
+        assert!(rsa.config().is_rsa());
+        assert!(rsa.validate_token(&token).is_err());
     }
 }

@@ -62,9 +62,31 @@ async fn ws_handler(req: HttpRequest) -> Result<HttpResponse, Error> {
 }
 ```
 
+### Matching Rules
+
+The `Origin` header is parsed into scheme, host and port (lowercased, default ports 80 and 443 dropped). A value that does not parse, including the literal `null` origin browsers send from sandboxed contexts, is rejected.
+
+| Allowed entry | Matches | Does not match |
+|---------------|---------|----------------|
+| `https://myapp.com` | `https://myapp.com`, `https://myapp.com:443` | `http://myapp.com`, `https://myapp.com:8443`, `https://api.myapp.com` |
+| `http://localhost:8080` | `http://localhost:8080` | `http://localhost`, `http://localhost:3000` |
+| `http://localhost:*` | `http://localhost` on any port | `https://localhost:3000` |
+| `*.myapp.com` | `https://myapp.com`, `https://api.myapp.com`, `wss://api.myapp.com` | `http://api.myapp.com`, `https://evilmyapp.com`, `https://myapp.com.evil.com` |
+| `https://*.myapp.com` | `https://myapp.com` and subdomains | `wss://api.myapp.com` |
+
+A wildcard without a scheme accepts `https` and `wss` only. An entry that cannot be parsed never matches, so a typo in the allowlist denies rather than allows.
+
+`allow_localhost_in_dev(true)` adds `http://localhost:*` and `http://127.0.0.1:*` in debug builds only; release builds ignore it.
+
+### Disabling the Check
+
+`OriginValidator::allow_any()` accepts every origin, including a missing header.
+
+> **Security:** this removes CSWSH protection entirely. Any website can open an authenticated WebSocket with the visitor's cookies. Use it only for local development or for endpoints that carry no ambient credentials.
+
 ## WebSocket Security Configuration
 
-For comprehensive security, use `WebSocketSecurityConfig`:
+For comprehensive security, use `WebSocketSecurityConfig`. Its default rejects every origin: a configuration that never sets `allowed_origins` or `origin_validator` fails closed. Authentication is not required unless `require_authentication`, `required_roles` or `required_authorities` is set.
 
 ```rust
 use actix_security::http::security::websocket::WebSocketSecurityConfig;
@@ -94,9 +116,9 @@ async fn ws_handler(
 }
 ```
 
-### WebSocketUpgradeResult
+### WebSocketUpgrade
 
-The `validate_upgrade()` method returns a `WebSocketUpgradeResult` with useful information:
+The `validate_upgrade()` method returns a `WebSocketUpgrade` with useful information:
 
 ```rust
 let upgrade = config.validate_upgrade(&req)?;
@@ -131,7 +153,6 @@ Validation happens in this order, stopping at the first failure:
 // Example: Bad origin fails first, even if user is authenticated
 let err = config.validate_upgrade(&bad_origin_request);
 assert!(matches!(err, WebSocketSecurityError::InvalidOrigin { .. }));
-```
 ```
 
 ## JWT Authentication for WebSocket
@@ -231,13 +252,15 @@ async fn ws_handler(req: HttpRequest, stream: web::Payload) -> Result<HttpRespon
 ### JavaScript (Browser)
 
 ```javascript
-// Browsers don't support custom headers for WebSocket
-// Use public endpoints or pass token via query param (less secure)
+// Browsers don't support custom headers for WebSocket.
+// Rely on the session cookie set at login, or use a public endpoint.
 const ws = new WebSocket('ws://localhost:8080/ws/public');
 ws.onopen = () => console.log('Connected');
 ws.onmessage = (e) => console.log('Received:', e.data);
 ws.send('Hello');
 ```
+
+> **Security:** do not pass a bearer token in the URL (`/ws?token=...`). Query strings are written to server and proxy access logs, browser history and the `Referer` header of any request the page makes, so the token leaks to every one of those places. Prefer the session cookie (origin validation protects it against CSWSH), a short-lived single-use ticket fetched over an authenticated HTTPS request, or sending the token as the first WebSocket message over `wss://`.
 
 ### Command Line (websocat)
 

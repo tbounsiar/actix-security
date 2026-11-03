@@ -25,6 +25,15 @@
 //! - Okta Developer
 //! - Auth0
 //!
+//! ## Status
+//!
+//! The `saml` feature does not verify XML signatures yet. With
+//! `SAML_IDP_CERTIFICATE` set, the authenticator keeps the default
+//! `want_assertions_signed(true)` and therefore rejects every response.
+//! Without it, this example runs in demo mode with
+//! `want_assertions_signed(false)`: anything posted to `/saml/acs` is
+//! accepted as-is, which is only acceptable on a local machine.
+//!
 //! ## Configuration
 //!
 //! Set these environment variables:
@@ -36,7 +45,7 @@
 //! ```
 
 use actix_security::http::security::{
-    AuthnContextClass, NameIdFormat, SamlAuthenticator, SamlBinding, SamlConfig,
+    is_safe_redirect, AuthnContextClass, NameIdFormat, SamlAuthenticator, SamlBinding, SamlConfig,
 };
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{cookie::Key, get, post, web, App, HttpResponse, HttpServer, Responder};
@@ -168,11 +177,15 @@ async fn saml_login(session: Session, data: web::Data<Arc<AppState>>) -> impl Re
     // Generate AuthnRequest
     let authn_request = data.saml_authenticator.create_authn_request();
 
-    // Store the request ID for validation (relay state)
+    // Remember the request so the response's InResponseTo can be checked.
+    // The relay state is where to send the user afterwards; it must be a
+    // relative path, never a value taken from the request.
+    data.saml_authenticator
+        .store_pending_request(&authn_request, Some("/".to_string()));
     session.insert("saml_request_id", &authn_request.id).ok();
 
     // Get redirect URL with encoded AuthnRequest
-    let redirect_url = authn_request.to_redirect_url(None);
+    let redirect_url = authn_request.to_redirect_url(Some("/"));
 
     println!("SAML AuthnRequest generated:");
     println!("  ID: {}", authn_request.id);
@@ -264,14 +277,21 @@ async fn acs(
 
             println!("SAML authentication successful for: {}", saml_user.name_id);
 
-            // Redirect to home
+            // Only follow the relay state we stored ourselves, and only when
+            // it is a relative path (an absolute URL would be an open redirect).
+            let target = auth_result
+                .relay_state
+                .filter(|s| is_safe_redirect(s))
+                .unwrap_or_else(|| "/".to_string());
+
             HttpResponse::Found()
-                .append_header(("Location", "/"))
+                .append_header(("Location", target))
                 .finish()
         }
         Err(e) => {
-            println!("SAML validation error: {:?}", e);
-            HttpResponse::BadRequest().body(format!("SAML validation failed: {:?}", e))
+            // The error names the failed check: log it, never return it.
+            log::warn!("SAML validation error: {}", e);
+            HttpResponse::Unauthorized().body("SAML authentication failed")
         }
     }
 }
@@ -348,15 +368,31 @@ fn create_saml_config() -> SamlConfig {
     let acs_url =
         env::var("SAML_ACS_URL").unwrap_or_else(|_| "http://localhost:8080/saml/acs".to_string());
 
-    SamlConfig::new()
+    let config = SamlConfig::new()
         .entity_id(&entity_id)
         .idp_sso_url(&idp_sso_url)
         .assertion_consumer_service_url(&acs_url)
         .name_id_format(NameIdFormat::EmailAddress)
         .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
         .sso_binding(SamlBinding::HttpRedirect)
-        .sign_authn_request(false) // Set to true in production with proper certificates
-        .want_assertions_signed(true)
+        .sign_authn_request(false); // Set to true in production with proper certificates
+
+    match env::var("SAML_IDP_CERTIFICATE") {
+        Ok(path) => {
+            let certificate = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read SAML_IDP_CERTIFICATE {}: {}", path, e));
+            config
+                .idp_certificate(certificate)
+                .want_assertions_signed(true)
+        }
+        Err(_) => {
+            println!("WARNING: SAML_IDP_CERTIFICATE is not set, running in demo mode.");
+            println!("         Signature verification is disabled: any SAML response posted");
+            println!("         to /saml/acs is accepted. Never deploy this configuration.");
+            println!();
+            config.want_assertions_signed(false)
+        }
+    }
 }
 
 #[actix_web::main]
@@ -381,6 +417,10 @@ async fn main() -> std::io::Result<()> {
     println!("  Entity ID (SP): {}", saml_config.entity_id);
     println!("  IdP SSO URL: {}", saml_config.idp_sso_url);
     println!("  ACS URL: {}", saml_config.acs_url);
+    if saml_config.want_assertions_signed {
+        println!("  Signed assertions required: signature verification is not implemented,");
+        println!("  so every response posted to /saml/acs is rejected.");
+    }
     println!();
     println!("Endpoints:");
     println!("  GET  /                  - Home page");

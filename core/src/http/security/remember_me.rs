@@ -5,16 +5,21 @@
 //!
 //! # Features
 //! - Persistent login via cookie
-//! - Token-based remember-me (secure)
+//! - Token signed with HMAC-SHA256 and bound to the user's password hash
 //! - Configurable token validity
-//! - Automatic token refresh
+//!
+//! # Security
+//! The signing key must be at least 32 bytes from a CSPRNG and must not be
+//! committed to source control. Tokens are invalidated by a password change
+//! (the signature covers the stored password hash) but not by logout on
+//! another device: for server-side revocation use a persistent token store.
 //!
 //! # Example
 //! ```rust,ignore
 //! use actix_security_core::http::security::remember_me::{RememberMeServices, RememberMeConfig};
 //!
 //! let remember_me = RememberMeServices::new(
-//!     RememberMeConfig::new("my-secret-key")
+//!     RememberMeConfig::new(&std::env::var("REMEMBER_ME_KEY").expect("REMEMBER_ME_KEY"))
 //!         .token_validity_days(14)
 //!         .cookie_name("remember-me")
 //! );
@@ -38,17 +43,29 @@
 //!
 //!     HttpResponse::Ok().body("Logged in")
 //! }
+//!
+//! // On later requests, look the user up again so the token is checked
+//! // against the current password hash
+//! fn auto_login(req: &HttpRequest, remember_me: &RememberMeServices) -> Option<User> {
+//!     let cookie = req.cookie(remember_me.cookie_name())?;
+//!     remember_me.auto_login(cookie.value(), |username| find_user(username))
+//! }
 //! ```
 
+use crate::http::security::constant_time::constant_time_eq;
 use crate::http::security::User;
 use actix_web::cookie::{Cookie, SameSite};
 use base64::prelude::*;
-use rand::Rng;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // =============================================================================
 // Remember-Me Configuration
 // =============================================================================
+
+/// Minimum length in bytes of the remember-me signing key.
+pub const MIN_KEY_LENGTH: usize = 32;
 
 /// Remember-Me configuration.
 ///
@@ -81,8 +98,17 @@ pub struct RememberMeConfig {
 impl RememberMeConfig {
     /// Create a new remember-me configuration with the given secret key.
     ///
-    /// The key is used to sign tokens and should be kept secret.
+    /// The key is the HMAC-SHA256 key that signs tokens. It must be at least
+    /// [`MIN_KEY_LENGTH`] bytes long and generated from a CSPRNG.
+    ///
+    /// # Panics
+    /// Panics when the key is shorter than [`MIN_KEY_LENGTH`] bytes: a short
+    /// key makes every remember-me cookie forgeable offline.
     pub fn new(key: &str) -> Self {
+        assert!(
+            key.len() >= MIN_KEY_LENGTH,
+            "remember-me key must be at least {MIN_KEY_LENGTH} bytes"
+        );
         Self {
             key: key.to_string(),
             token_validity: Duration::from_secs(14 * 24 * 60 * 60), // 14 days
@@ -157,11 +183,6 @@ impl RememberMeConfig {
         self
     }
 
-    /// Get the secret key.
-    pub fn get_key(&self) -> &str {
-        &self.key
-    }
-
     /// Get token validity duration.
     pub fn get_token_validity(&self) -> Duration {
         self.token_validity
@@ -189,28 +210,38 @@ impl RememberMeConfig {
 
 /// Remember-Me token structure.
 ///
-/// Token format: base64(username:expiry_timestamp:signature)
-/// Where signature = hmac(key, username:expiry_timestamp)
-#[derive(Debug, Clone)]
+/// Token format: `base64(username:expiry_timestamp:signature)` where
+/// `signature = hex(HMAC-SHA256(key, username || 0x00 || expiry || 0x00 || password_hash))`.
+///
+/// Binding the signature to the stored password hash means a password change
+/// invalidates every outstanding token for that user, as Spring's
+/// `TokenBasedRememberMeServices` does.
+#[derive(Clone)]
 pub struct RememberMeToken {
     /// Username
     pub username: String,
     /// Expiry timestamp (seconds since UNIX epoch)
     pub expiry: u64,
-    /// Token signature
+    /// Token signature (hex-encoded HMAC-SHA256)
     pub signature: String,
 }
 
-impl RememberMeToken {
-    /// Create a new token for the given username.
-    pub fn new(username: &str, validity: Duration, key: &str) -> Self {
-        let expiry = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + validity.as_secs();
+impl std::fmt::Debug for RememberMeToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RememberMeToken")
+            .field("username", &self.username)
+            .field("expiry", &self.expiry)
+            .field("signature", &"[REDACTED]")
+            .finish()
+    }
+}
 
-        let signature = Self::compute_signature(username, expiry, key);
+impl RememberMeToken {
+    /// Create a new token for the given username, bound to the user's stored
+    /// password hash.
+    pub fn new(username: &str, validity: Duration, key: &str, password_hash: &str) -> Self {
+        let expiry = now_secs().saturating_add(validity.as_secs());
+        let signature = Self::compute_signature(username, expiry, key, password_hash);
 
         Self {
             username: username.to_string(),
@@ -219,15 +250,17 @@ impl RememberMeToken {
         }
     }
 
-    /// Compute token signature.
-    fn compute_signature(username: &str, expiry: u64, key: &str) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        // Simple signature using hash (in production, use HMAC-SHA256)
-        let mut hasher = DefaultHasher::new();
-        format!("{}:{}:{}", username, expiry, key).hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
+    fn compute_signature(username: &str, expiry: u64, key: &str, password_hash: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())
+            .expect("HMAC-SHA256 accepts keys of any length");
+        // NUL separators keep the fields unambiguous even when the username
+        // contains ':'.
+        mac.update(username.as_bytes());
+        mac.update(&[0]);
+        mac.update(expiry.to_string().as_bytes());
+        mac.update(&[0]);
+        mac.update(password_hash.as_bytes());
+        hex_encode(&mac.finalize().into_bytes())
     }
 
     /// Encode token to string.
@@ -237,47 +270,61 @@ impl RememberMeToken {
     }
 
     /// Decode token from string.
+    ///
+    /// Decoding does not validate the token; call [`RememberMeToken::validate`].
     pub fn decode(encoded: &str) -> Option<Self> {
         let decoded = BASE64_STANDARD.decode(encoded).ok()?;
         let data = String::from_utf8(decoded).ok()?;
 
-        let parts: Vec<&str> = data.splitn(3, ':').collect();
-        if parts.len() != 3 {
+        // Expiry and signature never contain ':', so splitting from the right
+        // lets usernames contain ':'.
+        let mut parts = data.rsplitn(3, ':');
+        let signature = parts.next()?;
+        let expiry = parts.next()?;
+        let username = parts.next()?;
+        if username.is_empty() {
             return None;
         }
 
         Some(Self {
-            username: parts[0].to_string(),
-            expiry: parts[1].parse().ok()?,
-            signature: parts[2].to_string(),
+            username: username.to_string(),
+            expiry: expiry.parse().ok()?,
+            signature: signature.to_string(),
         })
     }
 
-    /// Validate token.
-    pub fn validate(&self, key: &str) -> bool {
-        // Check expiry
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        if now > self.expiry {
+    /// Validate the token against the signing key and the user's current
+    /// password hash.
+    pub fn validate(&self, key: &str, password_hash: &str) -> bool {
+        if self.is_expired() {
             return false;
         }
 
-        // Check signature
-        let expected_signature = Self::compute_signature(&self.username, self.expiry, key);
-        self.signature == expected_signature
+        let expected = Self::compute_signature(&self.username, self.expiry, key, password_hash);
+        constant_time_eq(self.signature.as_bytes(), expected.as_bytes())
     }
 
     /// Check if token is expired.
     pub fn is_expired(&self) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        now > self.expiry
+        now_secs() > self.expiry
     }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 // =============================================================================
@@ -313,20 +360,33 @@ impl RememberMeServices {
             user.get_username(),
             self.config.token_validity,
             &self.config.key,
+            user.get_password(),
         );
 
         self.create_cookie(token.encode())
     }
 
-    /// Validate remember-me cookie and return username if valid.
+    /// Validate a remember-me cookie and return the user it belongs to.
+    ///
+    /// `lookup` loads the current user by username (from the same store the
+    /// application authenticates against). The signature is verified against
+    /// that user's stored password hash, so a token stops working as soon as
+    /// the password changes or the user is deleted.
     ///
     /// # Spring Equivalent
     /// `RememberMeServices.autoLogin()`
-    pub fn auto_login(&self, cookie_value: &str) -> Option<String> {
+    pub fn auto_login<F>(&self, cookie_value: &str, lookup: F) -> Option<User>
+    where
+        F: FnOnce(&str) -> Option<User>,
+    {
         let token = RememberMeToken::decode(cookie_value)?;
+        let user = lookup(&token.username)?;
+        if user.get_username() != token.username {
+            return None;
+        }
 
-        if token.validate(&self.config.key) {
-            Some(token.username)
+        if token.validate(&self.config.key, user.get_password()) {
+            Some(user)
         } else {
             None
         }
@@ -395,14 +455,6 @@ impl RememberMeServices {
     pub fn config(&self) -> &RememberMeConfig {
         &self.config
     }
-
-    /// Generate a random token (for persistent token variant).
-    #[allow(dead_code)]
-    fn generate_random_token() -> String {
-        let mut rng = rand::thread_rng();
-        let bytes: [u8; 32] = rng.gen();
-        BASE64_STANDARD.encode(bytes)
-    }
 }
 
 // =============================================================================
@@ -439,19 +491,25 @@ impl std::error::Error for RememberMeError {}
 mod tests {
     use super::*;
 
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER_KEY: &str = "fedcba9876543210fedcba9876543210";
+
     fn test_user() -> User {
-        User::new("testuser".to_string(), "password".to_string()).roles(&["USER".into()])
+        User::new("testuser".to_string(), "hash-of-password".to_string()).roles(&["USER".into()])
+    }
+
+    fn lookup(username: &str) -> Option<User> {
+        (username == "testuser").then(test_user)
     }
 
     #[test]
     fn test_remember_me_config() {
-        let config = RememberMeConfig::new("secret")
+        let config = RememberMeConfig::new(KEY)
             .token_validity_days(7)
             .cookie_name("my-remember-me")
             .cookie_secure(false)
             .parameter_name("rememberMe");
 
-        assert_eq!(config.get_key(), "secret");
         assert_eq!(
             config.get_token_validity(),
             Duration::from_secs(7 * 24 * 60 * 60)
@@ -461,61 +519,98 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "at least 32 bytes")]
+    fn short_key_is_rejected() {
+        let _ = RememberMeConfig::new("secret");
+    }
+
+    #[test]
     fn test_token_encode_decode() {
-        let token = RememberMeToken::new("testuser", Duration::from_secs(3600), "secret");
+        let token = RememberMeToken::new("test:user", Duration::from_secs(3600), KEY, "hash");
         let encoded = token.encode();
 
         let decoded = RememberMeToken::decode(&encoded).unwrap();
-        assert_eq!(decoded.username, "testuser");
+        assert_eq!(decoded.username, "test:user");
         assert_eq!(decoded.expiry, token.expiry);
         assert_eq!(decoded.signature, token.signature);
+        assert!(decoded.validate(KEY, "hash"));
     }
 
     #[test]
     fn test_token_validation() {
-        let token = RememberMeToken::new("testuser", Duration::from_secs(3600), "secret");
+        let token = RememberMeToken::new("testuser", Duration::from_secs(3600), KEY, "hash");
 
-        // Valid token
-        assert!(token.validate("secret"));
+        assert!(token.validate(KEY, "hash"));
+        assert!(!token.validate(OTHER_KEY, "hash"));
+        assert!(!token.validate(KEY, "new-hash"));
+    }
 
-        // Invalid key
-        assert!(!token.validate("wrong-secret"));
+    #[test]
+    fn tampered_token_is_rejected() {
+        let token = RememberMeToken::new("testuser", Duration::from_secs(3600), KEY, "hash");
+
+        let mut renamed = token.clone();
+        renamed.username = "admin".to_string();
+        assert!(!renamed.validate(KEY, "hash"));
+
+        let mut extended = token.clone();
+        extended.expiry += 3600;
+        assert!(!extended.validate(KEY, "hash"));
+
+        let mut forged = token;
+        forged.signature = "00".repeat(32);
+        assert!(!forged.validate(KEY, "hash"));
     }
 
     #[test]
     fn test_token_expiry() {
-        // Create a token with expiry in the past
         let token = RememberMeToken {
             username: "testuser".to_string(),
-            expiry: 1, // Way in the past (1970)
-            signature: "invalid".to_string(),
+            expiry: 1,
+            signature: RememberMeToken::compute_signature("testuser", 1, KEY, "hash"),
         };
 
         assert!(token.is_expired());
-        assert!(!token.validate("secret"));
+        assert!(!token.validate(KEY, "hash"));
     }
 
     #[test]
     fn test_remember_me_services() {
-        let config = RememberMeConfig::new("secret")
+        let config = RememberMeConfig::new(KEY)
             .token_validity_days(14)
             .cookie_secure(false);
 
         let services = RememberMeServices::new(config);
         let user = test_user();
 
-        // Create login cookie
         let cookie = services.login_success(&user);
         assert_eq!(cookie.name(), "remember-me");
 
-        // Validate cookie
-        let username = services.auto_login(cookie.value());
-        assert_eq!(username, Some("testuser".to_string()));
+        let logged_in = services.auto_login(cookie.value(), lookup).unwrap();
+        assert_eq!(logged_in.get_username(), "testuser");
+        assert!(logged_in.has_role("USER"));
+    }
+
+    #[test]
+    fn password_change_invalidates_token() {
+        let services = RememberMeServices::new(RememberMeConfig::new(KEY));
+        let cookie = services.login_success(&test_user());
+
+        let changed = |_: &str| Some(User::new("testuser".into(), "other-hash".into()));
+        assert!(services.auto_login(cookie.value(), changed).is_none());
+    }
+
+    #[test]
+    fn unknown_user_is_rejected() {
+        let services = RememberMeServices::new(RememberMeConfig::new(KEY));
+        let cookie = services.login_success(&test_user());
+
+        assert!(services.auto_login(cookie.value(), |_| None).is_none());
     }
 
     #[test]
     fn test_remember_me_logout() {
-        let config = RememberMeConfig::new("secret");
+        let config = RememberMeConfig::new(KEY);
         let services = RememberMeServices::new(config);
 
         let cookie = services.logout();
@@ -525,14 +620,20 @@ mod tests {
 
     #[test]
     fn test_invalid_token() {
-        let config = RememberMeConfig::new("secret");
+        let config = RememberMeConfig::new(KEY);
         let services = RememberMeServices::new(config);
 
-        // Invalid base64
-        assert!(services.auto_login("not-valid-base64!!!").is_none());
+        assert!(services.auto_login("not-valid-base64!!!", lookup).is_none());
 
-        // Invalid format (valid base64 but wrong structure)
         let invalid = BASE64_STANDARD.encode("invalid");
-        assert!(services.auto_login(&invalid).is_none());
+        assert!(services.auto_login(&invalid, lookup).is_none());
+    }
+
+    #[test]
+    fn debug_output_redacts_signature() {
+        let token = RememberMeToken::new("testuser", Duration::from_secs(60), KEY, "hash");
+        let out = format!("{token:?}");
+        assert!(out.contains("REDACTED"));
+        assert!(!out.contains(&token.signature));
     }
 }

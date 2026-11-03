@@ -163,11 +163,77 @@ async fn test_check_login_blocked() {
     let result = check_login(&manager, "user@example.com").await;
     assert!(!result.is_allowed());
 
-    if let LoginCheckResult::Blocked { message, .. } = result {
+    if let LoginCheckResult::Blocked { message, .. } = &result {
         assert!(message.contains("locked"));
     } else {
         panic!("Expected Blocked result");
     }
+    let client = result
+        .client_message()
+        .expect("blocked login has a client message");
+    assert!(!client.contains("temporar"));
+    assert!(!client.contains("minute"));
+}
+
+#[tokio::test]
+async fn test_expired_lock_unlocks() {
+    let config = LockConfig::new()
+        .max_attempts(1)
+        .lockout_duration(Duration::from_millis(20))
+        .progressive_lockout(false);
+    let manager = AccountLockManager::new(config);
+
+    manager.record_failure("user@example.com").await;
+    assert!(!check_login(&manager, "user@example.com").await.is_allowed());
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    assert_eq!(
+        manager.get_lock_status("user@example.com").await,
+        LockStatus::Unlocked
+    );
+    assert!(check_login(&manager, "user@example.com").await.is_allowed());
+}
+
+#[tokio::test]
+async fn test_failures_during_lock_do_not_escalate() {
+    let config = LockConfig::new()
+        .max_attempts(2)
+        .lockout_duration(Duration::from_secs(60))
+        .permanent_lock_threshold(Some(2));
+    let manager = AccountLockManager::new(config);
+
+    manager.record_failure("user@example.com").await;
+    manager.record_failure("user@example.com").await;
+    for _ in 0..50 {
+        manager.record_failure("user@example.com").await;
+    }
+
+    let status = manager.get_lock_status("user@example.com").await;
+    assert!(matches!(status, LockStatus::TemporarilyLocked { .. }));
+    assert_eq!(
+        manager
+            .get_account_stats("user@example.com")
+            .await
+            .total_lockouts,
+        1
+    );
+}
+
+#[test]
+fn test_permanent_lock_disabled_by_default() {
+    assert_eq!(LockConfig::default().permanent_lock_threshold, None);
+    assert_eq!(LockConfig::lenient().permanent_lock_threshold, None);
+}
+
+#[test]
+fn test_progressive_lockout_clamped() {
+    let config = LockConfig::new()
+        .lockout_duration(Duration::from_secs(60))
+        .max_lockout_duration(Duration::from_secs(3600));
+    assert_eq!(config.lockout_duration_for(2), Duration::from_secs(120));
+    assert_eq!(config.lockout_duration_for(33), Duration::from_secs(3600));
+    assert_eq!(config.lockout_duration_for(65), Duration::from_secs(3600));
 }
 
 #[tokio::test]

@@ -21,12 +21,23 @@ use std::fmt;
 /// assert!(user.has_role("ADMIN"));
 /// assert!(user.has_authority("users:read"));
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct User {
     username: String,
     password: String,
     roles: Vec<String>,
     authorities: Vec<String>,
+}
+
+impl fmt::Debug for User {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("User")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("roles", &self.roles)
+            .field("authorities", &self.authorities)
+            .finish()
+    }
 }
 
 impl User {
@@ -167,6 +178,15 @@ impl fmt::Display for User {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_redacts_password() {
+        let user = User::new("alice".to_string(), "s3cret-hash".to_string());
+        let out = format!("{user:?}");
+        assert!(out.contains("alice"));
+        assert!(out.contains("REDACTED"));
+        assert!(!out.contains("s3cret-hash"));
+    }
 
     // =============================================================================
     // User Creation Tests

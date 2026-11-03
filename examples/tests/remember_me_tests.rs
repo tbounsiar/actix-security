@@ -5,16 +5,29 @@
 use actix_security::http::security::{RememberMeConfig, RememberMeServices, User};
 use std::time::Duration;
 
+const KEY: &str = "an-example-remember-me-key-of-32-bytes!";
+const OTHER_KEY: &str = "another-remember-me-key-of-32-bytes!!";
+
+fn users() -> Vec<User> {
+    vec![
+        User::new("alice".to_string(), "alice-hash".to_string()).roles(&["USER".into()]),
+        User::new("bob".to_string(), "bob-hash".to_string()),
+    ]
+}
+
+fn lookup(username: &str) -> Option<User> {
+    users().into_iter().find(|u| u.get_username() == username)
+}
+
 #[test]
 fn test_remember_me_config_builder() {
-    let config = RememberMeConfig::new("super-secret-key")
+    let config = RememberMeConfig::new(KEY)
         .token_validity_days(30)
         .cookie_name("app-remember-me")
         .cookie_secure(true)
         .cookie_http_only(true)
         .parameter_name("remember");
 
-    assert_eq!(config.get_key(), "super-secret-key");
     assert_eq!(
         config.get_token_validity(),
         Duration::from_secs(30 * 24 * 60 * 60)
@@ -24,44 +37,47 @@ fn test_remember_me_config_builder() {
 }
 
 #[test]
+#[should_panic(expected = "at least 32 bytes")]
+fn test_remember_me_short_key_rejected() {
+    let _ = RememberMeConfig::new("secret");
+}
+
+#[test]
 fn test_remember_me_config_validity_seconds() {
-    let config = RememberMeConfig::new("secret").token_validity_seconds(7200);
+    let config = RememberMeConfig::new(KEY).token_validity_seconds(7200);
 
     assert_eq!(config.get_token_validity(), Duration::from_secs(7200));
 }
 
 #[test]
 fn test_remember_me_always_remember() {
-    let config_default = RememberMeConfig::new("secret");
+    let config_default = RememberMeConfig::new(KEY);
     assert!(!config_default.is_always_remember());
 
-    let config_always = RememberMeConfig::new("secret").always_remember(true);
+    let config_always = RememberMeConfig::new(KEY).always_remember(true);
     assert!(config_always.is_always_remember());
 }
 
 #[test]
 fn test_remember_me_login_creates_valid_cookie() {
-    let config = RememberMeConfig::new("test-secret")
+    let config = RememberMeConfig::new(KEY)
         .token_validity_days(7)
         .cookie_secure(false);
 
     let services = RememberMeServices::new(config);
-    let user = User::new("alice".to_string(), "password".to_string()).roles(&["USER".into()]);
+    let cookie = services.login_success(&lookup("alice").unwrap());
 
-    let cookie = services.login_success(&user);
-
-    // Verify cookie properties
     assert_eq!(cookie.name(), "remember-me");
     assert!(!cookie.value().is_empty());
 
-    // Verify token can be validated
-    let username = services.auto_login(cookie.value());
-    assert_eq!(username, Some("alice".to_string()));
+    let user = services.auto_login(cookie.value(), lookup).unwrap();
+    assert_eq!(user.get_username(), "alice");
+    assert!(user.has_role("USER"));
 }
 
 #[test]
 fn test_remember_me_logout_clears_cookie() {
-    let config = RememberMeConfig::new("secret").cookie_name("my-remember-me");
+    let config = RememberMeConfig::new(KEY).cookie_name("my-remember-me");
 
     let services = RememberMeServices::new(config);
     let logout_cookie = services.logout();
@@ -72,41 +88,51 @@ fn test_remember_me_logout_clears_cookie() {
 
 #[test]
 fn test_remember_me_invalid_tokens_rejected() {
-    let config = RememberMeConfig::new("secret");
+    let config = RememberMeConfig::new(KEY);
     let services = RememberMeServices::new(config);
 
-    // Empty token
-    assert!(services.auto_login("").is_none());
+    assert!(services.auto_login("", lookup).is_none());
+    assert!(services
+        .auto_login("random-invalid-string", lookup)
+        .is_none());
 
-    // Random string
-    assert!(services.auto_login("random-invalid-string").is_none());
-
-    // Valid base64 but invalid structure
     let invalid_base64 = base64::Engine::encode(
         &base64::engine::general_purpose::STANDARD,
         "not:a:valid:token:format",
     );
-    assert!(services.auto_login(&invalid_base64).is_none());
+    assert!(services.auto_login(&invalid_base64, lookup).is_none());
 }
 
 #[test]
 fn test_remember_me_wrong_secret_rejected() {
-    let config1 = RememberMeConfig::new("secret1");
-    let config2 = RememberMeConfig::new("secret2");
+    let services1 = RememberMeServices::new(RememberMeConfig::new(KEY));
+    let services2 = RememberMeServices::new(RememberMeConfig::new(OTHER_KEY));
 
-    let services1 = RememberMeServices::new(config1);
-    let services2 = RememberMeServices::new(config2);
+    let cookie = services1.login_success(&lookup("bob").unwrap());
 
-    let user = User::new("bob".to_string(), "pass".to_string());
-    let cookie = services1.login_success(&user);
+    assert!(services2.auto_login(cookie.value(), lookup).is_none());
+}
 
-    // Token created with secret1 should not validate with secret2
-    assert!(services2.auto_login(cookie.value()).is_none());
+#[test]
+fn test_remember_me_password_change_rejected() {
+    let services = RememberMeServices::new(RememberMeConfig::new(KEY));
+    let cookie = services.login_success(&lookup("bob").unwrap());
+
+    let changed = |_: &str| Some(User::new("bob".to_string(), "new-hash".to_string()));
+    assert!(services.auto_login(cookie.value(), changed).is_none());
+}
+
+#[test]
+fn test_remember_me_unknown_user_rejected() {
+    let services = RememberMeServices::new(RememberMeConfig::new(KEY));
+    let cookie = services.login_success(&lookup("bob").unwrap());
+
+    assert!(services.auto_login(cookie.value(), |_| None).is_none());
 }
 
 #[test]
 fn test_remember_me_services_accessors() {
-    let config = RememberMeConfig::new("secret")
+    let config = RememberMeConfig::new(KEY)
         .cookie_name("custom-cookie")
         .parameter_name("rememberMe")
         .always_remember(true);
@@ -120,25 +146,23 @@ fn test_remember_me_services_accessors() {
 
 #[test]
 fn test_remember_me_multiple_users() {
-    let config = RememberMeConfig::new("shared-secret");
-    let services = RememberMeServices::new(config);
+    let services = RememberMeServices::new(RememberMeConfig::new(KEY));
 
-    let user1 = User::new("user1".to_string(), "pass1".to_string());
-    let user2 = User::new("user2".to_string(), "pass2".to_string());
+    let cookie1 = services.login_success(&lookup("alice").unwrap());
+    let cookie2 = services.login_success(&lookup("bob").unwrap());
 
-    let cookie1 = services.login_success(&user1);
-    let cookie2 = services.login_success(&user2);
-
-    // Each user should get a valid token
     assert_eq!(
-        services.auto_login(cookie1.value()),
-        Some("user1".to_string())
+        services
+            .auto_login(cookie1.value(), lookup)
+            .map(|u| u.get_username().to_string()),
+        Some("alice".to_string())
     );
     assert_eq!(
-        services.auto_login(cookie2.value()),
-        Some("user2".to_string())
+        services
+            .auto_login(cookie2.value(), lookup)
+            .map(|u| u.get_username().to_string()),
+        Some("bob".to_string())
     );
 
-    // Tokens should be different
     assert_ne!(cookie1.value(), cookie2.value());
 }

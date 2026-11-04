@@ -3,7 +3,7 @@ name = "actix-security-core"
 version = "0.2.3"
 authors = ["tahar.bounsiar <tbounsiar@gmail.com>"]
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Spring Security-like authentication and authorization for Actix Web - Core library"
 license = "MIT OR Apache-2.0"
 keywords = ["actix", "security", "authentication", "authorization", "web"]
@@ -68,9 +68,7 @@ full = ["argon2", "bcrypt", "http-basic", "jwt", "session", "form-login", "csrf"
 actix-web = "4"
 actix-service = "2"
 
-# Pin time crate to support MSRV 1.85
-# time >= 0.3.46 requires rustc 1.88.0
-time = { version = ">=0.3, <0.3.46", features = ["parsing", "formatting"] }
+time = { version = "0.3.47", features = ["parsing", "formatting"] }
 
 # Async
 futures-util = "0.3"
@@ -98,7 +96,7 @@ actix-session = { version = "0.10", optional = true }
 
 # OAuth2/OIDC Authentication (optional)
 oauth2 = { version = "5", optional = true }
-openidconnect = { version = ">=4, <4.1", optional = true }  # 4.1 needs Rust 1.88 (MSRV is 1.85)
+openidconnect = { version = "4", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 url = { version = "2", optional = true }
 

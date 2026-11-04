@@ -159,13 +159,16 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
 - Upgrade `oauth2` to 5 and `openidconnect` to 4 (`oauth2` feature). The HTTP
   stack is now a single `reqwest 0.12` / `rustls 0.23` / `hyper 1`; the
   duplicate `reqwest 0.11` / `rustls 0.21` / `hyper 0.14` dependencies are
-  gone. `openidconnect` is pinned below 4.1, which requires Rust 1.88. Token
-  and discovery requests share one `reqwest::Client` that does not follow
-  redirects.
+  gone. Token and discovery requests share one `reqwest::Client` that does
+  not follow redirects.
+- Raise the minimum supported Rust version to 1.89, the MSRV of `actix-web`
+  4.18. This lifts the `time` pin (RUSTSEC-2026-0009, stack exhaustion when
+  parsing dates, fixed in 0.3.47) and the `openidconnect` pin, whose 4.1
+  release moves to `crypto-bigint` 0.7 (RUSTSEC-2026-0387). The resolver is
+  configured to prefer dependency versions compatible with the MSRV.
 - CI runs `cargo audit`; `.cargo/audit.toml` lists the ignored advisories with
-  their justification (`time` 0.3.47 needs Rust 1.88, `rsa` is used for
-  signature verification only, `h2` 0.3 comes from actix-web, `crypto-bigint`
-  0.5 from `openidconnect`).
+  their justification (`rsa` is used for signature verification only, `h2`
+  0.3 comes from actix-web).
 
 ### Deprecated
 - `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` and

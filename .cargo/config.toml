@@ -1,0 +1,4 @@
+# Prefer dependency versions whose rust-version fits the workspace MSRV, so
+# a fresh lockfile builds on the oldest supported toolchain.
+[resolver]
+incompatible-rust-versions = "fallback"

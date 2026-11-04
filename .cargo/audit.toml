@@ -3,17 +3,10 @@
 
 [advisories]
 ignore = [
-    # time < 0.3.47: stack exhaustion in parsing. 0.3.47 requires rustc 1.88,
-    # above the MSRV (1.85). Remove when the MSRV reaches 1.88 and the pin in
-    # core/Cargo.toml is lifted.
-    "RUSTSEC-2026-0009",
     # rsa 0.9: Marvin timing attack on private-key operations. This crate only
     # verifies signatures (SAML, OIDC) and never holds an RSA private key.
     "RUSTSEC-2023-0071",
     # h2 0.3 via actix-http 3: unbounded empty DATA frames. No patched 0.3
     # release; remove when actix-web moves to h2 0.4.
     "RUSTSEC-2026-0258",
-    # crypto-bigint 0.5 via openidconnect -> p256: timing variability. Used for
-    # ES256 ID token verification only (public-key operations).
-    "RUSTSEC-2026-0387",
 ]

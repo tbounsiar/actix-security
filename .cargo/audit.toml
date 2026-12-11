@@ -9,4 +9,10 @@ ignore = [
     # h2 0.3 via actix-http 3: unbounded empty DATA frames. No patched 0.3
     # release; remove when actix-web moves to h2 0.4.
     "RUSTSEC-2026-0258",
+    # cookie 0.16 via actix-web 4 (`cookies` feature, required by
+    # actix-session): private cookie nonces can repeat in a process that forks.
+    # No patched 0.16 release. This crate uses no private cookie jar; only
+    # actix-session's encrypted session cookie does, and actix-web servers do
+    # not fork. Remove when actix-web and actix-session move to cookie 0.18.
+    "RUSTSEC-2026-0594",
 ]

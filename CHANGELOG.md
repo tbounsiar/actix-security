@@ -172,7 +172,11 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
   configured to prefer dependency versions compatible with the MSRV.
 - CI runs `cargo audit`; `.cargo/audit.toml` lists the ignored advisories with
   their justification (`rsa` is used for signature verification only, `h2`
-  0.3 comes from actix-web).
+  0.3 and `cookie` 0.16 come from actix-web).
+- `Cargo.lock` is committed so the audit checks the resolved versions. The
+  lockfile pulls patched `actix-http` 3.22, `actix-web` 4.22, `serde_json`,
+  `url`, `cookie` 0.18 and `curve25519-dalek` (RUSTSEC-2026-0446, -0447,
+  -0448, -0455, -0552, -0553, -0554, -0592, -0594, -0620, -0649, -0650, -0659).
 
 ### Deprecated
 - `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` and

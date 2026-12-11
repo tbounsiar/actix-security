@@ -213,6 +213,17 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     .run()
     .await
 }</code></pre>
+<h2 id="injection-protection"><a class="header" href="#injection-protection">Injection Protection</a></h2>
+<p>The <code>{0}</code> placeholder is escaped before it is substituted:</p>
+<ul>
+<li><code>build_user_filter()</code> and <code>build_group_filter()</code> apply <code>escape_filter()</code> (RFC 4515): <code>\</code>, <code>*</code>, <code>(</code>, <code>)</code> and NUL become <code>\5c</code>, <code>\2a</code>, <code>\28</code>, <code>\29</code> and <code>\00</code>. A username of <code>*)(uid=*</code> yields <code>(uid=\2a\29\28uid=\2a)</code> and matches nothing.</li>
+<li><code>build_user_dn()</code> applies <code>escape_dn()</code> (RFC 4514): <code>,</code>, <code>+</code>, <code>"</code>, <code>\</code>, <code>&lt;</code>, <code>&gt;</code>, <code>;</code>, <code>=</code>, a leading <code>#</code>, leading and trailing spaces and NUL are backslash-escaped, so <code>admin,ou=admins</code> cannot climb out of the configured RDN.</li>
+</ul>
+<p>Both functions are public (<code>actix_security::http::security::ldap::{escape_filter, escape_dn}</code>) for custom <code>LdapOperations</code> implementations. They are the equivalents of Spring's <code>LdapEncoder.filterEncode</code> and <code>LdapEncoder.nameEncode</code>.</p>
+<h2 id="empty-passwords-and-unknown-users"><a class="header" href="#empty-passwords-and-unknown-users">Empty Passwords and Unknown Users</a></h2>
+<p><code>LdapAuthenticator::authenticate()</code> rejects an empty username or password before calling the client. A simple bind with an empty password is an anonymous bind (RFC 4513, section 5.1.2) that most servers accept, which would log anyone in as any user. Implementations of <code>LdapOperations</code> must apply the same rule in <code>bind()</code> and <code>authenticate()</code>; <code>MockLdapClient</code> does.</p>
+<p>An unknown user is reported as <code>LdapError::AuthenticationFailed</code> with the same message as a wrong password, so a login form cannot be used to enumerate accounts.</p>
+<p><code>LdapConfig</code> redacts <code>bind_password</code> in its <code>Debug</code> output.</p>
 <h2 id="configuration-options"><a class="header" href="#configuration-options">Configuration Options</a></h2>
 <pre><code class="language-rust">LdapConfig::new("ldap://ldap.example.com:389")
     // Base DN for user searches
@@ -281,18 +292,18 @@ mock.add_user(
     vec!["cn=users,ou=groups,dc=example,dc=com".into()],
 );
 
-let authenticator = LdapAuthenticator::with_client(config, mock);</code></pre>
+let authenticator = LdapAuthenticator::new(config, mock);</code></pre>
 <h2 id="error-handling"><a class="header" href="#error-handling">Error Handling</a></h2>
 <p>LDAP authentication can fail for various reasons:</p>
 <pre><code class="language-rust">use actix_security::http::security::LdapError;
 
 match result {
-    Err(LdapError::ConnectionFailed) =&gt; // LDAP server unreachable
-    Err(LdapError::BindFailed) =&gt; // Invalid service account credentials
-    Err(LdapError::UserNotFound) =&gt; // User not in directory
-    Err(LdapError::AuthenticationFailed) =&gt; // Invalid password
-    Err(LdapError::SearchFailed) =&gt; // LDAP search error
+    Err(LdapError::ConnectionFailed(_)) =&gt; // LDAP server unreachable
+    Err(LdapError::BindFailed(_)) =&gt; // Invalid service account credentials
+    Err(LdapError::AuthenticationFailed(_)) =&gt; // Invalid credentials (unknown user or wrong password)
+    Err(LdapError::SearchFailed(_)) =&gt; // LDAP search error
 }</code></pre>
+<p><code>LdapError::UserNotFound</code> can be returned by an <code>LdapOperations</code> client but never by <code>LdapAuthenticator::authenticate()</code>, which maps it to <code>AuthenticationFailed</code>.</p>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>LdapAuthenticationProvider</code></td><td><code>LdapAuthenticator</code></td></tr>

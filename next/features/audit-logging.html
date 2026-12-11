@@ -234,10 +234,10 @@ SecurityEventSeverity::Critical  // Security incidents</code></pre>
 let event = SecurityEvent::new(SecurityEventType::AuthenticationFailure)
     .username("admin")
     .ip_address("192.168.1.1")
-    .resource("/admin/dashboard")
+    .path("/admin/dashboard")
     .error("Invalid credentials")
     .severity(SecurityEventSeverity::Warning)
-    .add_detail("attempt_number", "3");
+    .detail("attempt_number", "3");
 
 logger.log(event);</code></pre>
 <h2 id="convenience-methods"><a class="header" href="#convenience-methods">Convenience Methods</a></h2>
@@ -251,7 +251,7 @@ logger.log_login_failure(&amp;username, &amp;ip, "Invalid password");
 logger.log(
     SecurityEvent::new(SecurityEventType::AccessDenied)
         .username(&amp;username)
-        .resource("/admin")
+        .path("/admin")
         .ip_address(&amp;ip)
 );</code></pre>
 <h2 id="event-handlers"><a class="header" href="#event-handlers">Event Handlers</a></h2>
@@ -283,11 +283,13 @@ logger.log_login_success("admin", "192.168.1.1");
 <p>Stores events in memory (useful for testing):</p>
 <pre><code class="language-rust">use actix_security::http::security::InMemoryEventStore;
 
-let store = InMemoryEventStore::new();
+let store = InMemoryEventStore::new().max_events(1000);
 let logger = AuditLogger::new().add_handler(store.clone());
 
-// Later, retrieve events
-let events = store.get_events();</code></pre>
+// Later, retrieve events (oldest first)
+let events = store.get_events();
+let failures = store.get_events_by_type(&amp;SecurityEventType::AuthenticationFailure);</code></pre>
+<p>The store records events synchronously, with or without a Tokio runtime, and drops the oldest event once <code>max_events</code> is reached.</p>
 <h3 id="custom-handler"><a class="header" href="#custom-handler">Custom Handler</a></h3>
 <p>Implement the <code>SecurityEventHandler</code> trait:</p>
 <pre><code class="language-rust">use actix_security::http::security::{SecurityEventHandler, SecurityEvent};
@@ -308,18 +310,20 @@ let logger = AuditLogger::new()
 <p>Set up a global logger accessible from anywhere:</p>
 <pre><code class="language-rust">use actix_security::http::security::{init_global_logger, audit_log, global_logger};
 
-// Initialize once at startup
-init_global_logger(AuditLogger::new().add_handler(StdoutHandler::new()));
+// Initialize once at startup, before the first audit_log() / global_logger() call
+init_global_logger(AuditLogger::new().add_handler(StdoutHandler::new()))
+    .expect("global audit logger already initialized");
 
 // Use anywhere
 audit_log(SecurityEvent::new(SecurityEventType::AccessGranted)
     .username("admin")
-    .resource("/api/users"));
+    .path("/api/users"));
 
 // Or get the logger instance
-if let Some(logger) = global_logger() {
-    logger.log_login_success("admin", "127.0.0.1");
-}</code></pre>
+global_logger().log_login_success("admin", "127.0.0.1");</code></pre>
+<p><code>audit_log()</code> and <code>global_logger()</code> lazily install a logger without handlers when none was set. A later <code>init_global_logger()</code> then returns <code>Err(AuditError::AlreadyInitialized)</code> and the new logger is discarded, so call it first.</p>
+<h2 id="log-line-format"><a class="header" href="#log-line-format">Log Line Format</a></h2>
+<p><code>SecurityEvent::to_log_line()</code> (used by <code>StdoutHandler</code>) writes one line per event: <code>[ERROR] [AUTHENTICATION_FAILURE] user=admin ip=192.168.1.1 error="Invalid password"</code>. Values come from untrusted input, so anything that is not a plain token (spaces, <code>=</code>, quotes, control characters) is quoted and escaped: a username containing a line break is rendered as <code>user="admin\n..."</code> and can not forge a second log line. <code>TracingHandler</code> formats the same fields with <code>Debug</code>, which escapes them too.</p>
 <h2 id="json-output"><a class="header" href="#json-output">JSON Output</a></h2>
 <p>Events can be serialized to JSON when serde is available (via <code>jwt</code>, <code>session</code>, or <code>oauth2</code> features):</p>
 <pre><code class="language-json">{
@@ -347,6 +351,7 @@ if let Some(logger) = global_logger() {
 <li><code>ACCESS_DENIED</code> - User lacks required permissions (warning level)</li>
 <li><code>AUTHENTICATION_REQUIRED</code> - Redirecting to login or returning 401</li>
 </ul>
+<p>The <code>ip</code> field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address.</p>
 <p>Example output with <code>tracing-subscriber</code>:</p>
 <pre><code>INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1" path="/api/users" method="GET"
 WARN actix_security::audit: Access denied: insufficient permissions event_type="ACCESS_DENIED" user="user1" path="/admin" required_roles=["ADMIN"]

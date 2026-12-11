@@ -224,8 +224,23 @@ Access::new().authenticated()</code></pre>
 <h3 id="deny-all"><a class="header" href="#deny-all">Deny All</a></h3>
 <pre><code class="language-rust">// Block all access (useful for deprecated endpoints)
 Access::new().deny_all()</code></pre>
+<h2 id="pattern-semantics"><a class="header" href="#pattern-semantics">Pattern Semantics</a></h2>
+<p>Each pattern is a regular expression matched against the <strong>whole</strong> request
+path, after percent-decoding. The library anchors it as <code>^(?:pattern)$</code>, so:</p>
+<ul>
+<li><code>/admin/.*</code> matches <code>/admin/users</code> but not <code>/admin</code> or <code>/public/admin</code>;</li>
+<li><code>/%61dmin/users</code> is decoded to <code>/admin/users</code> before matching, exactly as
+the router decodes it, so encoding a path cannot escape a rule;</li>
+<li>an invalid pattern panics when the authorizer is built, never silently
+disappears.</li>
+</ul>
+<p>Paths that the router and the rules could read differently are rejected with
+<code>400 Bad Request</code> before authentication: encoded slashes (<code>%2F</code>), encoded dots
+(<code>%2E</code>), encoded percent signs (<code>%25</code>), null bytes, backslashes, <code>//</code>, <code>/./</code>
+and <code>/../</code>. This mirrors Spring Security's <code>StrictHttpFirewall</code>.</p>
 <h2 id="pattern-order"><a class="header" href="#pattern-order">Pattern Order</a></h2>
-<p>Patterns are matched in the order they're added. First match wins.</p>
+<p>Patterns are matched in the order they're added. First match wins, so add the
+most specific patterns first.</p>
 <pre><code class="language-rust">AuthorizationManager::request_matcher()
     .add_matcher("/admin/public/.*", Access::new().authenticated())  // First
     .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))    // Second</code></pre>
@@ -234,6 +249,17 @@ Access::new().deny_all()</code></pre>
 <li><code>/admin/public/info</code> → Any authenticated user</li>
 <li><code>/admin/users</code> → Only ADMIN role</li>
 </ul>
+<h2 id="unmatched-paths"><a class="header" href="#unmatched-paths">Unmatched Paths</a></h2>
+<p>Unauthenticated requests are always challenged (401 or a redirect to the
+login page), whatever the path. Authenticated users reach paths that match no
+pattern, which lets method-level macros such as <code>#[secured]</code> protect them.
+To require something for every other path, add a catch-all rule:</p>
+<pre><code class="language-rust">AuthorizationManager::request_matcher()
+    .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
+    // Everything else: any authenticated user (Spring: anyRequest().authenticated())
+    .any_request(Access::new().authenticated())</code></pre>
+<p>Use <code>Access::new().deny_all()</code> as the catch-all to deny everything that is not
+explicitly allowed.</p>
 <h2 id="complete-example"><a class="header" href="#complete-example">Complete Example</a></h2>
 <pre><code class="language-rust">use actix_web::{get, web, App, HttpServer, HttpResponse, Responder};
 use actix_security::http::security::{

@@ -182,6 +182,7 @@
                     <main>
                         <h1 id="saml-20-authentication"><a class="header" href="#saml-20-authentication">SAML 2.0 Authentication</a></h1>
 <p>SAML 2.0 (Security Assertion Markup Language) enables Single Sign-On (SSO) with enterprise identity providers like Okta, Azure AD, ADFS, and Google Workspace.</p>
+<p><code>process_response</code> verifies the XML signature of the assertion (and of the response when present) with the configured <code>idp_certificate</code>, then checks status, <code>InResponseTo</code>, <code>Destination</code>, issuer, time conditions, audience, subject confirmation and replay. See <a href="#assertion-validation">Assertion Validation</a> for the details and for what is not supported (<code>EncryptedAssertion</code>, non-RSA keys).</p>
 <h2 id="enabling-saml-authentication"><a class="header" href="#enabling-saml-authentication">Enabling SAML Authentication</a></h2>
 <p>Add the <code>saml</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
@@ -216,11 +217,11 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 <p>Use preset configurations for common identity providers:</p>
 <h3 id="okta"><a class="header" href="#okta">Okta</a></h3>
 <pre><code class="language-rust">let config = SamlConfig::okta(
-    "dev-123456",                           // Okta org subdomain
+    "dev-123456.okta.com",                  // Okta domain
     "0oa1234567890abcdef",                  // App ID
     "https://myapp.example.com",            // SP Entity ID
-    "https://myapp.example.com/saml/acs",   // ACS URL
 )
+.acs_url("https://myapp.example.com/saml/acs")
 .idp_certificate(include_str!("okta_cert.pem"));</code></pre>
 <h3 id="azure-ad"><a class="header" href="#azure-ad">Azure AD</a></h3>
 <pre><code class="language-rust">let config = SamlConfig::azure_ad(
@@ -228,6 +229,7 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     "app-id-here",                          // Azure app ID
     "https://myapp.example.com",            // SP Entity ID
 )
+.acs_url("https://myapp.example.com/saml/acs")
 .idp_certificate(include_str!("azure_cert.pem"));</code></pre>
 <h3 id="google-workspace"><a class="header" href="#google-workspace">Google Workspace</a></h3>
 <pre><code class="language-rust">let config = SamlConfig::google_workspace(
@@ -237,10 +239,10 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 .idp_certificate(include_str!("google_cert.pem"));</code></pre>
 <h3 id="adfs"><a class="header" href="#adfs">ADFS</a></h3>
 <pre><code class="language-rust">let config = SamlConfig::adfs(
-    "https://adfs.company.com",             // ADFS server URL
+    "adfs.company.com",                     // ADFS host
     "https://myapp.example.com",            // SP Entity ID
-    "https://myapp.example.com/saml/acs",   // ACS URL
 )
+.acs_url("https://myapp.example.com/saml/acs")
 .idp_certificate(include_str!("adfs_cert.pem"));</code></pre>
 <h2 id="configuration-options"><a class="header" href="#configuration-options">Configuration Options</a></h2>
 <pre><code class="language-rust">SamlConfig::new()
@@ -253,13 +255,15 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     .idp_entity_id("https://idp.example.com")
     .idp_sso_url("https://idp.example.com/sso")
     .idp_slo_url("https://idp.example.com/slo")
-    .idp_certificate("-----BEGIN CERTIFICATE-----...")
+    .idp_certificate("-----BEGIN CERTIFICATE-----...") // or the bare base64 from the IdP metadata
 
     // Request settings
     .name_id_format(NameIdFormat::EmailAddress)
     .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
     .sign_authn_request(false)              // Sign outgoing AuthnRequest
-    .want_assertions_signed(true)           // Require signed assertions
+    .want_assertions_signed(true)           // Default: the assertion must carry a valid signature
+    .want_response_signed(false)            // Default: a response signature is verified when present
+    .allow_sha1(false)                      // Default: only rsa-sha256 / sha256
 
     // Attribute mapping
     .role_attribute("groups")               // Attribute containing roles</code></pre>
@@ -277,8 +281,10 @@ struct SamlResponseForm {
 
 // Initiate SAML login
 async fn saml_login(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpResponse {
-    // initiate_login creates and stores the AuthnRequest, returns redirect URL
-    let redirect_url = saml.initiate_login(None);
+    // initiate_login creates and stores the AuthnRequest, returns redirect URL.
+    // The relay state is handed back by process_response; it must be a
+    // relative path on this application, never a value taken from the request.
+    let redirect_url = saml.initiate_login(Some("/dashboard"));
 
     HttpResponse::Found()
         .insert_header(("Location", redirect_url))
@@ -292,13 +298,22 @@ async fn saml_acs(
 ) -&gt; HttpResponse {
     match saml.process_response(&amp;form.saml_response) {
         Ok(auth_result) =&gt; {
-            // auth_result contains: user, session_index, name_id, attributes
-            // Store user in session
+            // auth_result contains: user, session_index, name_id, attributes,
+            // relay_state. Store the user in the session, then redirect to
+            // the stored relay state after checking it is a relative path.
+            let target = auth_result
+                .relay_state
+                .filter(|s| s.starts_with('/') &amp;&amp; !s.starts_with("//"))
+                .unwrap_or_else(|| "/".to_string());
             HttpResponse::Found()
-                .insert_header(("Location", "/"))
+                .insert_header(("Location", target))
                 .finish()
         }
-        Err(e) =&gt; HttpResponse::Unauthorized().body(format!("SAML error: {:?}", e))
+        Err(e) =&gt; {
+            // The error says which check failed: log it, never send it back.
+            log::warn!("SAML authentication failed: {}", e);
+            HttpResponse::Unauthorized().body("SAML authentication failed")
+        }
     }
 }
 
@@ -316,43 +331,63 @@ async fn saml_metadata(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpRespo
         .body(metadata)
 }</code></pre>
 <h2 id="assertion-validation"><a class="header" href="#assertion-validation">Assertion Validation</a></h2>
-<p>The library validates SAML assertions for:</p>
+<p><code>process_response</code> runs these checks and fails closed on each of them:</p>
 <ul>
-<li><strong>Signature</strong>: Verifies IdP signature using configured certificate</li>
-<li><strong>Audience</strong>: Ensures assertion is intended for your SP</li>
-<li><strong>Timing</strong>: Checks NotBefore and NotOnOrAfter conditions</li>
-<li><strong>Replay</strong>: Validates InResponseTo matches pending request</li>
+<li><strong>Signature</strong>: with <code>want_assertions_signed(true)</code> (the default) the assertion must carry a valid enveloped XML signature; with <code>want_response_signed(true)</code> the response must. Every signature present is verified with the key from <code>idp_certificate</code> (<code>ds:KeyInfo</code> is ignored). An IdP that signs only the response needs <code>want_assertions_signed(false).want_response_signed(true)</code>. See <a href="#signature-verification">Signature verification</a>.</li>
+<li><strong>InResponseTo</strong>: must name a request stored by <code>initiate_login</code> or <code>store_pending_request</code> less than 10 minutes ago. The stored request is removed once the signatures verify, whatever happens next, so a rejected signed response cannot be retried; an unsigned or wrongly signed response leaves it in place. A response without <code>InResponseTo</code> is rejected unless <code>allow_unsolicited_responses(true)</code> is set.</li>
+<li><strong>Status</strong>: must be <code>urn:oasis:names:tc:SAML:2.0:status:Success</code>.</li>
+<li><strong>Destination</strong>: required, must equal <code>acs_url</code>.</li>
+<li><strong>Issuer</strong>: the response and assertion issuer must equal <code>idp_entity_id</code> when it is configured.</li>
+<li><strong>Timing</strong>: <code>Conditions/NotOnOrAfter</code> is required. It, <code>NotBefore</code> and <code>SessionNotOnOrAfter</code> must be valid <code>xs:dateTime</code> values (<code>SamlError::InvalidTimestamp</code> otherwise) and hold at the current time, within <code>max_clock_skew</code>.</li>
+<li><strong>Audience</strong>: the assertion must list <code>entity_id</code> in an <code>AudienceRestriction</code>; an assertion without one is rejected.</li>
+<li><strong>Subject confirmation</strong>: at least one <code>SubjectConfirmation</code> must use the <code>bearer</code> method, with <code>SubjectConfirmationData</code> whose <code>Recipient</code> equals <code>acs_url</code> and whose <code>NotOnOrAfter</code> (required) and <code>NotBefore</code> hold at the current time. Other confirmations are ignored. Any <code>InResponseTo</code> on a confirmation must equal the response's.</li>
+<li><strong>Replay</strong>: the response ID and the assertion ID are remembered until the assertion's <code>NotOnOrAfter</code> plus <code>max_clock_skew</code>, and a second response reusing either is rejected. Unexpired IDs are never evicted: when the cache (100,000 entries) is full, responses are rejected. The cache lives in the <code>SamlAuthenticator</code>, so it is per process; several instances behind a load balancer need sticky sessions or a shared replay store.</li>
 </ul>
+<p>The parser is namespace-aware (<code>roxmltree</code>, DTDs and entity expansion disabled, at most 64 levels of element nesting and 100,000 nodes) and matches elements by namespace URI, so the <code>samlp:</code>/<code>saml:</code> prefixes of ADFS and Keycloak, the <code>saml2p:</code>/<code>saml2:</code> prefixes of Okta and Azure AD, and default namespaces all work. Element text is the full text content, comments ignored: <code>alice&lt;!-- --&gt;@example.com</code> is <code>alice@example.com</code>, not <code>alice</code>. A <code>NameID</code> with child elements is rejected.</p>
+<h2 id="signature-verification"><a class="header" href="#signature-verification">Signature verification</a></h2>
+<p>Signatures are XML-DSig enveloped signatures, verified with the RSA public key taken from <code>idp_certificate</code>. The value can be a PEM <code>CERTIFICATE</code> block (with or without the <code>BEGIN</code>/<code>END</code> lines, so the <code>X509Certificate</code> text from the IdP metadata can be pasted as is) or a PEM <code>PUBLIC KEY</code> / <code>RSA PUBLIC KEY</code> block. <code>SamlAuthenticator::new</code> fails with <code>SamlError::Configuration</code> when it does not parse, is not RSA or is shorter than 2048 bits.</p>
+<p>Accepted algorithms: <code>SignatureMethod</code> <code>rsa-sha256</code> with <code>DigestMethod</code> <code>sha256</code>; <code>rsa-sha1</code> and <code>sha1</code> only with <code>allow_sha1(true)</code>. <code>CanonicalizationMethod</code> and the second <code>Transform</code> must be Exclusive XML Canonicalization 1.0 (<code>xml-exc-c14n#</code>, with an optional <code>InclusiveNamespaces</code> prefix list) or inclusive Canonical XML 1.0 (<code>REC-xml-c14n-20010315</code>); the <code>#WithComments</code> variants are rejected. The <code>Reference</code> must carry exactly two transforms, <code>enveloped-signature</code> then the canonicalization, and nothing else. Anything outside this list fails with <code>SamlError::SignatureVerificationFailed</code>.</p>
+<p>Signature wrapping is defeated structurally. The document must be a <code>samlp:Response</code> with at most one <code>saml:Assertion</code>, which must be a direct child of the response; an assertion anywhere else, a second assertion or an <code>EncryptedAssertion</code> is rejected before any signature is looked at. A <code>ds:Signature</code> only counts for the element that directly contains it, and its single <code>Reference</code> must point at that element's own <code>ID</code>. There is no lookup by ID over the document, so a valid signature cannot be moved onto another element.</p>
+<p>Not supported: <code>EncryptedAssertion</code> (rejected with <code>SamlError::DecryptionFailed</code>; <code>want_assertions_encrypted(true)</code> is a configuration error), non-RSA keys, RSA-PSS, signatures with <code>Object</code> or XPath transforms, and signatures over elements other than the response and its assertion.</p>
 <h2 id="error-handling"><a class="header" href="#error-handling">Error Handling</a></h2>
-<pre><code class="language-rust">use actix_security::http::security::SamlError;
+<p><code>SamlError</code> is the error type of <code>SamlAuthenticator::new</code> and <code>process_response</code>. Its <code>Display</code> output describes the failed check in fixed wording and never includes text from the response, so it is safe to log; do not return it to the client.</p>
+<pre><code class="language-rust">use actix_security::http::security::{SamlError, SamlStatusCode};
 
 match result {
-    Err(SamlError::InvalidSignature) =&gt; // Signature verification failed
-    Err(SamlError::AudienceMismatch) =&gt; // Wrong SP entity ID
-    Err(SamlError::AssertionExpired) =&gt; // Assertion timing invalid
-    Err(SamlError::InvalidRequest) =&gt; // Malformed SAML request
-    Err(SamlError::IdpError(msg)) =&gt; // IdP returned an error
+    Err(SamlError::Configuration(msg)) =&gt; {}               // invalid SamlConfig
+    Err(SamlError::SignatureVerificationFailed(msg)) =&gt; {} // missing, invalid or unsupported signature
+    Err(SamlError::DecryptionFailed(msg)) =&gt; {}            // EncryptedAssertion (not supported)
+    Err(SamlError::InvalidResponse(msg)) =&gt; {}             // InResponseTo, Destination, issuer, replay
+    Err(SamlError::XmlParsingError(msg)) =&gt; {}             // required element or attribute missing
+    Err(SamlError::InvalidTimestamp(attribute)) =&gt; {}      // NotBefore/NotOnOrAfter not an xs:dateTime
+    Err(SamlError::TimeConditionNotMet(msg)) =&gt; {}         // assertion expired or not yet valid
+    Err(SamlError::AudienceRestrictionNotMet(msg)) =&gt; {}   // entity_id not an audience
+    Err(SamlError::AssertionValidationFailed(msg)) =&gt; {}   // missing NotOnOrAfter or NameID, issuer mismatch
+    Err(SamlError::IdpError(SamlStatusCode::AuthnFailed, message)) =&gt; {} // IdP status
+    Err(other) =&gt; {}
+    Ok(auth_result) =&gt; {}
 }</code></pre>
 <h2 id="grouprole-mapping"><a class="header" href="#grouprole-mapping">Group/Role Mapping</a></h2>
-<p>Map SAML groups to application roles:</p>
+<p>Map SAML attributes to application roles and authorities:</p>
 <pre><code class="language-rust">let config = SamlConfig::new()
     // ... base configuration
-    .roles_attribute("groups")  // Attribute containing groups
-    .role_mapping("IdP-Admins", "ADMIN")
-    .role_mapping("IdP-Users", "USER");</code></pre>
+    .role_attribute("groups")          // each value becomes an upper-cased role
+    .authority_attribute("permissions") // each value becomes an authority
+    .default_roles(vec!["USER".to_string()]);</code></pre>
 <h2 id="single-logout-slo"><a class="header" href="#single-logout-slo">Single Logout (SLO)</a></h2>
 <p>Support for SAML Single Logout:</p>
-<pre><code class="language-rust">// Initiate logout
+<pre><code class="language-rust">// Initiate logout; returns None when idp_slo_url is not configured
 async fn saml_logout(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpResponse {
-    let logout_request = saml.create_logout_request(&amp;user);
-    let redirect_url = saml.get_slo_redirect_url(&amp;logout_request);
+    // name_id and session_index come from the SamlAuthResult stored at login
+    let redirect_url = saml.create_logout_request(&amp;name_id, session_index.as_deref());
 
     // Clear local session
     // ...
 
-    HttpResponse::Found()
-        .insert_header(("Location", redirect_url))
-        .finish()
+    match redirect_url {
+        Some(url) =&gt; HttpResponse::Found().insert_header(("Location", url)).finish(),
+        None =&gt; HttpResponse::Found().insert_header(("Location", "/")).finish(),
+    }
 }</code></pre>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
@@ -360,14 +395,16 @@ async fn saml_logout(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpRespons
 <tr><td><code>RelyingPartyRegistration</code></td><td><code>SamlConfig</code> builder methods</td></tr>
 <tr><td><code>Saml2AuthenticationRequestResolver</code></td><td><code>create_authn_request()</code></td></tr>
 <tr><td><code>OpenSaml4AuthenticationProvider</code></td><td><code>SamlAuthenticator</code></td></tr>
-<tr><td><code>Saml2MetadataFilter</code></td><td><code>generate_sp_metadata()</code></td></tr>
+<tr><td><code>Saml2MetadataFilter</code></td><td><code>generate_metadata()</code></td></tr>
 </tbody></table>
 </div>
 <h2 id="security-considerations"><a class="header" href="#security-considerations">Security Considerations</a></h2>
 <ol>
+<li><strong>Keep signatures required</strong>: <code>want_assertions_signed(false)</code> without <code>want_response_signed(true)</code> accepts unsigned responses, so anyone who can post to the ACS URL picks the user. Only use it on a development machine.</li>
 <li><strong>Use HTTPS</strong>: Always use HTTPS for ACS URL in production</li>
-<li><strong>Validate Signatures</strong>: Never disable signature validation</li>
-<li><strong>Certificate Management</strong>: Keep IdP certificates up to date</li>
+<li><strong>Relay state</strong>: <code>SamlAuthResult::relay_state</code> is the value your application stored, not the form field posted by the IdP. Still check it is a relative path before redirecting.</li>
+<li><strong>Error responses</strong>: return a generic 401 and log the <code>SamlError</code>; its message names the failed check.</li>
+<li><strong>Certificate Management</strong>: Keep IdP certificates up to date; an IdP key rollover means updating <code>idp_certificate</code></li>
 <li><strong>Clock Synchronization</strong>: Ensure servers have synchronized time</li>
 <li><strong>Secure Storage</strong>: Protect SP private keys if using signed requests</li>
 </ol>

@@ -227,8 +227,19 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     // Add rate limit headers to response
     .add_headers(true)
 
-    // Exclude certain paths
-    .exclude_paths(vec!["/health", "/metrics"])</code></pre>
+    // Exclude paths (Ant patterns: "/health" is exact, "/static/**" a subtree)
+    .exclude_paths(vec!["/health", "/static/**"])
+
+    // Read the client IP from X-Forwarded-For / Forwarded (default: false)
+    .trust_proxy_headers(false)
+
+    // Maximum number of keys kept in memory (default: 100_000)
+    .max_entries(100_000)</code></pre>
+<p><code>window</code> must be greater than zero and <code>max_entries</code> greater than zero; the builder panics otherwise.</p>
+<h2 id="client-ip-and-proxies"><a class="header" href="#client-ip-and-proxies">Client IP and proxies</a></h2>
+<p>By default the client is identified by the TCP peer address. <code>X-Forwarded-For</code> and <code>Forwarded</code> are ignored, because any client can set them and would get a fresh quota on every request. Call <code>.trust_proxy_headers(true)</code> only when the application runs behind a reverse proxy that overwrites those headers on every request; the proxy's own address is then never the key.</p>
+<h2 id="memory"><a class="header" href="#memory">Memory</a></h2>
+<p>The limiter keeps one entry per key. Entries idle for two windows are dropped automatically every 1000 requests, and when <code>max_entries</code> is reached the least recently seen keys are evicted. <code>RateLimiter::state().cleanup()</code> still exists for applications that want to run the sweep from a periodic task.</p>
 <h2 id="algorithms"><a class="header" href="#algorithms">Algorithms</a></h2>
 <h3 id="fixed-window"><a class="header" href="#fixed-window">Fixed Window</a></h3>
 <p>Counts requests in fixed time intervals. Simple but can allow bursts at window boundaries.</p>
@@ -249,6 +260,7 @@ RateLimitConfig::new()
     .key_extractor(KeyExtractor::User)           // Per authenticated user
     .key_extractor(KeyExtractor::IpAndEndpoint)  // Per IP + endpoint
     .key_extractor(KeyExtractor::Header("X-API-Key".to_string()))  // Per API key</code></pre>
+<p><code>KeyExtractor::User</code> uses the username of the <code>User</code> the security middleware put in the request extensions, so the rate limiter must be wrapped inside <code>SecurityTransform</code> for that to apply. Without an authenticated user it uses the client IP. <code>KeyExtractor::Header</code> hashes the header value, so API keys are never kept in memory in clear text, and uses it only for authenticated requests; otherwise it also uses the client IP. A value the client can pick freely would give every request a fresh bucket. The limit is checked before the wrapped service runs. Outside <code>SecurityTransform</code>, a throttled request never reaches authentication or password hashing; inside it, authentication has already run, and requests the authorizer rejects with 401 or 403 never reach the limiter. To slow down password guessing, put an <code>IpAddress</code> limiter outside <code>SecurityTransform</code>, and add a per-user limiter inside it if needed. A <code>Custom</code> extractor returning <code>None</code> also falls back to the IP: a request is never exempt from limiting because it carries no key.</p>
 <h2 id="response-headers"><a class="header" href="#response-headers">Response Headers</a></h2>
 <p>When <code>add_headers</code> is enabled, the following headers are added:</p>
 <ul>

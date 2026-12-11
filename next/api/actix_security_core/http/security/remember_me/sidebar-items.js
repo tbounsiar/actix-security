@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["RememberMeError"],"struct":["RememberMeConfig","RememberMeServices","RememberMeToken"]};
+window.SIDEBAR_ITEMS = {"constant":["MIN_KEY_LENGTH"],"enum":["RememberMeError"],"struct":["RememberMeConfig","RememberMeServices","RememberMeToken"]};

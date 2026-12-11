@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["CsrfError"],"struct":["CsrfConfig","CsrfMiddleware","CsrfProtection","CsrfToken","SessionCsrfTokenRepository"],"trait":["CsrfTokenRepository"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_FORM_BODY_SIZE"],"enum":["CsrfError"],"fn":["regenerate_token"],"struct":["CsrfConfig","CsrfMiddleware","CsrfProtection","CsrfToken","SessionCsrfTokenRepository"],"trait":["CsrfTokenRepository"]};

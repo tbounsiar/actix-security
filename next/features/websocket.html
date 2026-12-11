@@ -226,8 +226,25 @@ async fn ws_handler(req: HttpRequest) -&gt; Result&lt;HttpResponse, Error&gt; {
     validator.validate(&amp;req)?;  // Returns 403 if origin invalid
     // ... upgrade to WebSocket
 }</code></pre>
+<h3 id="matching-rules"><a class="header" href="#matching-rules">Matching Rules</a></h3>
+<p>The <code>Origin</code> header is parsed into scheme, host and port (lowercased, default ports 80 and 443 dropped). A value that does not parse, including the literal <code>null</code> origin browsers send from sandboxed contexts, is rejected.</p>
+<div class="table-wrapper"><table><thead><tr><th>Allowed entry</th><th>Matches</th><th>Does not match</th></tr></thead><tbody>
+<tr><td><code>https://myapp.com</code></td><td><code>https://myapp.com</code>, <code>https://myapp.com:443</code></td><td><code>http://myapp.com</code>, <code>https://myapp.com:8443</code>, <code>https://api.myapp.com</code></td></tr>
+<tr><td><code>http://localhost:8080</code></td><td><code>http://localhost:8080</code></td><td><code>http://localhost</code>, <code>http://localhost:3000</code></td></tr>
+<tr><td><code>http://localhost:*</code></td><td><code>http://localhost</code> on any port</td><td><code>https://localhost:3000</code></td></tr>
+<tr><td><code>*.myapp.com</code></td><td><code>https://myapp.com</code>, <code>https://api.myapp.com</code>, <code>wss://api.myapp.com</code></td><td><code>http://api.myapp.com</code>, <code>https://evilmyapp.com</code>, <code>https://myapp.com.evil.com</code></td></tr>
+<tr><td><code>https://*.myapp.com</code></td><td><code>https://myapp.com</code> and subdomains</td><td><code>wss://api.myapp.com</code></td></tr>
+</tbody></table>
+</div>
+<p>A wildcard without a scheme accepts <code>https</code> and <code>wss</code> only. An entry that cannot be parsed never matches, so a typo in the allowlist denies rather than allows.</p>
+<p><code>allow_localhost_in_dev(true)</code> adds <code>http://localhost:*</code> and <code>http://127.0.0.1:*</code> in debug builds only; release builds ignore it.</p>
+<h3 id="disabling-the-check"><a class="header" href="#disabling-the-check">Disabling the Check</a></h3>
+<p><code>OriginValidator::allow_any()</code> accepts every origin, including a missing header.</p>
+<blockquote>
+<p><strong>Security:</strong> this removes CSWSH protection entirely. Any website can open an authenticated WebSocket with the visitor's cookies. Use it only for local development or for endpoints that carry no ambient credentials.</p>
+</blockquote>
 <h2 id="websocket-security-configuration"><a class="header" href="#websocket-security-configuration">WebSocket Security Configuration</a></h2>
-<p>For comprehensive security, use <code>WebSocketSecurityConfig</code>:</p>
+<p>For comprehensive security, use <code>WebSocketSecurityConfig</code>. Its default rejects every origin: a configuration that never sets <code>allowed_origins</code> or <code>origin_validator</code> fails closed. Authentication is not required unless <code>require_authentication</code>, <code>required_roles</code> or <code>required_authorities</code> is set.</p>
 <pre><code class="language-rust">use actix_security::http::security::websocket::WebSocketSecurityConfig;
 
 let ws_config = WebSocketSecurityConfig::new()
@@ -253,8 +270,8 @@ async fn ws_handler(
     // ... spawn handler with user
     Ok(response)
 }</code></pre>
-<h3 id="websocketupgraderesult"><a class="header" href="#websocketupgraderesult">WebSocketUpgradeResult</a></h3>
-<p>The <code>validate_upgrade()</code> method returns a <code>WebSocketUpgradeResult</code> with useful information:</p>
+<h3 id="websocketupgrade"><a class="header" href="#websocketupgrade">WebSocketUpgrade</a></h3>
+<p>The <code>validate_upgrade()</code> method returns a <code>WebSocketUpgrade</code> with useful information:</p>
 <pre><code class="language-rust">let upgrade = config.validate_upgrade(&amp;req)?;
 
 // Check if user is authenticated
@@ -284,13 +301,9 @@ let user = upgrade.into_user();</code></pre>
 <pre><code class="language-rust">// Example: Bad origin fails first, even if user is authenticated
 let err = config.validate_upgrade(&amp;bad_origin_request);
 assert!(matches!(err, WebSocketSecurityError::InvalidOrigin { .. }));</code></pre>
-<pre><code>
-## JWT Authentication for WebSocket
-
-Since browsers can't send custom headers with WebSocket, use JWT in the Authorization header:
-
-```rust
-use actix_security::http::security::{
+<h2 id="jwt-authentication-for-websocket"><a class="header" href="#jwt-authentication-for-websocket">JWT Authentication for WebSocket</a></h2>
+<p>Since browsers can't send custom headers with WebSocket, use JWT in the Authorization header:</p>
+<pre><code class="language-rust">use actix_security::http::security::{
     JwtAuthenticator, JwtConfig,
     websocket::OriginValidator,
 };
@@ -355,8 +368,7 @@ async fn ws_handler(
     });
 
     Ok(response)
-}
-</code></pre>
+}</code></pre>
 <h2 id="websocketuser-extractor"><a class="header" href="#websocketuser-extractor">WebSocketUser Extractor</a></h2>
 <p>For simpler extraction with role/authority checks:</p>
 <pre><code class="language-rust">use actix_security::http::security::websocket::WebSocketUser;
@@ -373,13 +385,16 @@ async fn ws_handler(req: HttpRequest, stream: web::Payload) -&gt; Result&lt;Http
 }</code></pre>
 <h2 id="client-side-usage"><a class="header" href="#client-side-usage">Client-Side Usage</a></h2>
 <h3 id="javascript-browser"><a class="header" href="#javascript-browser">JavaScript (Browser)</a></h3>
-<pre><code class="language-javascript">// Browsers don't support custom headers for WebSocket
-// Use public endpoints or pass token via query param (less secure)
+<pre><code class="language-javascript">// Browsers don't support custom headers for WebSocket.
+// Rely on the session cookie set at login, or use a public endpoint.
 const ws = new WebSocket('ws://localhost:8080/ws/public');
 ws.onopen = () =&gt; console.log('Connected');
 ws.onmessage = (e) =&gt; console.log('Received:', e.data);
 ws.send('Hello');
 </code></pre>
+<blockquote>
+<p><strong>Security:</strong> do not pass a bearer token in the URL (<code>/ws?token=...</code>). Query strings are written to server and proxy access logs, browser history and the <code>Referer</code> header of any request the page makes, so the token leaks to every one of those places. Prefer the session cookie (origin validation protects it against CSWSH), a short-lived single-use ticket fetched over an authenticated HTTPS request, or sending the token as the first WebSocket message over <code>wss://</code>.</p>
+</blockquote>
 <h3 id="command-line-websocat"><a class="header" href="#command-line-websocat">Command Line (websocat)</a></h3>
 <pre><code class="language-bash"># Get JWT token
 TOKEN=$(curl -s -X POST http://localhost:8080/login \

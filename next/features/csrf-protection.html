@@ -186,6 +186,7 @@
 <p>Add the <code>csrf</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
 actix-security = { version = "0.2", features = ["csrf"] }
+actix-session = { version = "0.10", features = ["cookie-session"] }
 </code></pre>
 <h2 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::{CsrfProtection, CsrfConfig};
@@ -196,69 +197,74 @@ use actix_web::{App, HttpServer, cookie::Key};
 async fn main() -&gt; std::io::Result&lt;()&gt; {
     let secret_key = Key::generate();
 
-    let csrf = CsrfProtection::new(CsrfConfig::default());
-
     HttpServer::new(move || {
         App::new()
-            // Session middleware is required for CSRF
+            // Middlewares run in reverse registration order: register the
+            // session middleware last so it wraps the CSRF middleware.
+            .wrap(CsrfProtection::new(CsrfConfig::new()))
             .wrap(SessionMiddleware::new(
                 CookieSessionStore::default(),
                 secret_key.clone(),
             ))
-            .wrap(csrf.clone())
             // ... routes
     })
     .bind("127.0.0.1:8080")?
     .run()
     .await
 }</code></pre>
+<h2 id="how-requests-are-checked"><a class="header" href="#how-requests-are-checked">How requests are checked</a></h2>
+<p>GET, HEAD, OPTIONS and TRACE are safe methods: the middleware generates a token if the session has none and lets the request through. Every other method (POST, PUT, PATCH, DELETE, and any custom method) must carry a token equal to the one in the session, or the middleware answers <code>403 Forbidden</code>. The comparison is constant time.</p>
+<p>The token is looked up in this order:</p>
+<ol>
+<li>the <code>X-CSRF-TOKEN</code> header;</li>
+<li>the <code>_csrf</code> field of an <code>application/x-www-form-urlencoded</code> body no larger than 64 KiB. The body is buffered, inspected and handed back to the handler, so <code>web::Form</code> extractors keep working. Larger bodies and other content types (JSON, multipart) are not inspected; send the header instead;</li>
+<li>the <code>_csrf</code> query parameter, only if <code>read_query_parameter(true)</code> was set. This is off by default because URLs end up in access logs, browser history and <code>Referer</code> headers.</li>
+</ol>
 <h2 id="configuration-options"><a class="header" href="#configuration-options">Configuration Options</a></h2>
-<pre><code class="language-rust">CsrfConfig::new()
-    // Name of the form field containing the token
-    .token_parameter("_csrf")
+<pre><code class="language-rust">use actix_security::http::security::{CsrfConfig, SessionCsrfTokenRepository};
+use actix_web::http::Method;
 
-    // Name of the HTTP header containing the token
+CsrfConfig::new()
+    // Name of the form field / query parameter (default: "_csrf")
+    .parameter_name("_csrf")
+    // Name of the HTTP header (default: "X-CSRF-TOKEN")
     .header_name("X-CSRF-TOKEN")
-
-    // Session key for storing the token
-    .session_key("csrf_token")
-
-    // Paths to exclude from CSRF checks
-    .ignore_path("/api/webhook")
-    .ignore_paths(vec!["/api/public/*"])
-
-    // Methods that don't require CSRF (safe methods)
-    // Default: GET, HEAD, OPTIONS, TRACE
-    .ignore_method(Method::GET)</code></pre>
+    // Methods that skip validation (default: GET, HEAD, OPTIONS, TRACE)
+    .safe_methods(vec![Method::GET, Method::HEAD, Method::OPTIONS, Method::TRACE])
+    // Paths exempt from validation: full-match regexes
+    .ignore_path("/webhook")        // exactly /webhook
+    .ignore_path("/api/public/.*")  // everything under /api/public/
+    // Largest form body inspected for the token (default: 64 KiB)
+    .max_form_body_size(64 * 1024)
+    // Accept the token from the query string (default: false, discouraged)
+    .read_query_parameter(false)
+    // Where the token is stored (default: the session under "CSRF_TOKEN")
+    .repository(SessionCsrfTokenRepository::new().session_key("CSRF_TOKEN"));</code></pre>
+<p><code>ignore_path</code> patterns are anchored (<code>^(?:pattern)$</code>): <code>/webhook</code> does not exempt <code>/admin/webhook-delete</code> or <code>/webhook/x</code>. An invalid regex panics at startup instead of being dropped silently.</p>
 <h2 id="token-in-forms"><a class="header" href="#token-in-forms">Token in Forms</a></h2>
-<p>Include the CSRF token in your HTML forms:</p>
-<pre><code class="language-html">&lt;form method="POST" action="/submit"&gt;
-    &lt;input type="hidden" name="_csrf" value="{{ csrf_token }}"&gt;
-    &lt;!-- other form fields --&gt;
-    &lt;button type="submit"&gt;Submit&lt;/button&gt;
-&lt;/form&gt;
-</code></pre>
-<p>To get the CSRF token in your handler:</p>
+<p>The middleware stores the current token in the request extensions as <code>CsrfToken</code>. Read it in the handler that renders the form and put it in a hidden field:</p>
 <pre><code class="language-rust">use actix_security::http::security::CsrfToken;
-use actix_session::Session;
+use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder};
 
-async fn show_form(session: Session) -&gt; impl Responder {
-    // Generate or retrieve CSRF token
-    let token = CsrfToken::generate();
-    session.insert("csrf_token", &amp;token.token).ok();
+async fn show_form(req: HttpRequest) -&gt; impl Responder {
+    let token = req
+        .extensions()
+        .get::&lt;CsrfToken&gt;()
+        .map(|t| t.value().to_string())
+        .unwrap_or_default();
 
     let html = format!(r#"
         &lt;form method="POST" action="/submit"&gt;
             &lt;input type="hidden" name="_csrf" value="{}"&gt;
             &lt;button type="submit"&gt;Submit&lt;/button&gt;
         &lt;/form&gt;
-    "#, token.token);
+    "#, token);
 
     HttpResponse::Ok().content_type("text/html").body(html)
 }</code></pre>
 <h2 id="token-in-ajax-requests"><a class="header" href="#token-in-ajax-requests">Token in AJAX Requests</a></h2>
-<p>For JavaScript/AJAX requests, include the token in a header:</p>
-<pre><code class="language-javascript">// Get token from meta tag or cookie
+<p>For JavaScript requests, include the token in a header:</p>
+<pre><code class="language-javascript">// Get token from a meta tag rendered by the server
 const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
 
 fetch('/api/action', {
@@ -270,25 +276,46 @@ fetch('/api/action', {
     body: JSON.stringify(data)
 });
 </code></pre>
-<h2 id="token-repository"><a class="header" href="#token-repository">Token Repository</a></h2>
-<p>By default, tokens are stored in the session. You can customize this:</p>
-<pre><code class="language-rust">use actix_security::http::security::{CsrfTokenRepository, SessionCsrfTokenRepository};
+<h2 id="token-regeneration-after-login"><a class="header" href="#token-regeneration-after-login">Token regeneration after login</a></h2>
+<p>A token issued before login should not stay valid afterwards (an attacker who planted or read it before authentication could reuse it). <code>FormLoginHandler::on_authentication_success</code> regenerates it. If you write your own login handler, call <code>regenerate_token</code>:</p>
+<pre><code class="language-rust">use actix_security::http::security::csrf::regenerate_token;
+use actix_web::HttpRequest;
 
-// Session-based (default)
-CsrfConfig::new()
-    .token_repository(SessionCsrfTokenRepository::new())</code></pre>
+async fn login(req: HttpRequest /* ... */) -&gt; HttpResponse {
+    // ... credentials checked, user stored in the session ...
+    if regenerate_token(&amp;req).is_err() {
+        return HttpResponse::InternalServerError().finish();
+    }
+    HttpResponse::Found().insert_header(("Location", "/")).finish()
+}</code></pre>
+<p><code>regenerate_token</code> returns <code>Ok(None)</code> when no <code>CsrfProtection</code> middleware wraps the request.</p>
+<h2 id="token-repository"><a class="header" href="#token-repository">Token Repository</a></h2>
+<p>By default, tokens are stored in the session. Implement <code>CsrfTokenRepository</code> to store them elsewhere:</p>
+<pre><code class="language-rust">use actix_security::http::security::{CsrfError, CsrfToken, CsrfTokenRepository};
+use actix_web::HttpRequest;
+
+struct MyRepository;
+
+impl CsrfTokenRepository for MyRepository {
+    fn generate_token(&amp;self) -&gt; CsrfToken { /* ... */ }
+    fn save_token(&amp;self, req: &amp;HttpRequest, token: &amp;CsrfToken) -&gt; Result&lt;(), CsrfError&gt; { /* ... */ }
+    fn load_token(&amp;self, req: &amp;HttpRequest) -&gt; Option&lt;CsrfToken&gt; { /* ... */ }
+}
+
+CsrfConfig::new().repository(MyRepository);</code></pre>
 <h2 id="error-handling"><a class="header" href="#error-handling">Error Handling</a></h2>
-<p>When CSRF validation fails, a 403 Forbidden response is returned by default.</p>
+<p>A request without a valid token gets <code>403 Forbidden</code>. If the token cannot be saved to the session, the middleware answers <code>500 Internal Server Error</code> rather than serving a page whose form could never be submitted.</p>
 <pre><code class="language-rust">use actix_security::http::security::CsrfError;
 
 // CsrfError variants:
-CsrfError::MissingToken    // No token in request
-CsrfError::InvalidToken    // Token doesn't match
-CsrfError::SessionError    // Session storage issue</code></pre>
+CsrfError::MissingToken      // No token in request
+CsrfError::InvalidToken      // Token is malformed
+CsrfError::TokenMismatch     // Token doesn't match
+CsrfError::StorageError(_)   // Session storage issue</code></pre>
 <h2 id="when-to-use-csrf-protection"><a class="header" href="#when-to-use-csrf-protection">When to Use CSRF Protection</a></h2>
 <ul>
-<li><strong>Enable for</strong>: Form submissions, state-changing operations</li>
-<li><strong>Disable for</strong>: APIs using token-based auth (JWT), webhooks, public endpoints</li>
+<li><strong>Enable for</strong>: Form submissions, state-changing operations driven by a browser session</li>
+<li><strong>Disable for</strong>: APIs using token-based auth (JWT), webhooks, public endpoints (use <code>ignore_path</code>)</li>
 </ul>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
@@ -296,7 +323,9 @@ CsrfError::SessionError    // Session storage issue</code></pre>
 <tr><td><code>CsrfToken</code></td><td><code>CsrfToken</code></td></tr>
 <tr><td><code>CsrfTokenRepository</code></td><td><code>CsrfTokenRepository</code> trait</td></tr>
 <tr><td><code>HttpSessionCsrfTokenRepository</code></td><td><code>SessionCsrfTokenRepository</code></td></tr>
-<tr><td><code>.csrf().disable()</code></td><td><code>.ignore_path()</code></td></tr>
+<tr><td><code>CsrfAuthenticationStrategy</code></td><td><code>regenerate_token</code> / <code>FormLoginHandler</code></td></tr>
+<tr><td><code>.csrf().ignoringRequestMatchers()</code></td><td><code>.ignore_path()</code></td></tr>
+<tr><td><code>.csrf().disable()</code></td><td>Don't register the middleware</td></tr>
 </tbody></table>
 </div>
                     </main>

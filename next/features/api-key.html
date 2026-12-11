@@ -197,9 +197,13 @@ actix-security = { version = "0.2", features = ["api-key"] }
 <div class="table-wrapper"><table><thead><tr><th>Location</th><th>Example</th><th>Description</th></tr></thead><tbody>
 <tr><td>Header</td><td><code>X-API-Key: sk_live_abc123</code></td><td>Recommended - most secure</td></tr>
 <tr><td>Authorization Header</td><td><code>Authorization: ApiKey sk_live_abc123</code></td><td>Uses custom scheme</td></tr>
-<tr><td>Query Parameter</td><td><code>?api_key=sk_live_abc123</code></td><td>Less secure, for testing</td></tr>
+<tr><td>Query Parameter</td><td><code>?api_key=sk_live_abc123</code></td><td>Avoid: keys in URLs are logged</td></tr>
 </tbody></table>
 </div>
+<p>A key in the query string is written to web server and proxy access logs,
+browser history and the <code>Referer</code> header of outgoing links. Use the
+<code>Query</code> location only for clients that cannot set headers, over HTTPS, with
+short-lived keys.</p>
 <h2 id="basic-setup"><a class="header" href="#basic-setup">Basic Setup</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::api_key::{
     ApiKeyAuthenticator, InMemoryApiKeyRepository, ApiKeyConfig, ApiKey,
@@ -241,6 +245,7 @@ let config = ApiKeyConfig::new()
 <h2 id="api-key-model"><a class="header" href="#api-key-model">API Key Model</a></h2>
 <p>The <code>ApiKey</code> struct holds all metadata for a key:</p>
 <pre><code class="language-rust">let key = ApiKey::new("sk_live_abc123")
+    .id("key-42")                                   // Opaque id (random by default)
     .name("Production API Key")                     // Human-readable name
     .owner("service@example.com")                   // Owner identifier
     .roles(vec!["API_USER".into(), "ADMIN".into()]) // Roles for authorization
@@ -248,6 +253,12 @@ let config = ApiKeyConfig::new()
     .enabled(true)                                  // Enable/disable the key
     .expires_in(Duration::from_secs(86400 * 365))   // Set expiration
     .with_metadata("environment", "production");    // Custom metadata</code></pre>
+<h3 id="principal-name"><a class="header" href="#principal-name">Principal name</a></h3>
+<p>The username of the authenticated <code>User</code> is the key's name, else its owner,
+else its opaque id (<code>api-key-</code> followed by 16 random characters, or the value
+set with <code>.id(..)</code>). The key value itself is never used as the principal, so
+it does not leak into audit logs or handler output. <code>Debug</code> output of
+<code>ApiKey</code>, <code>ApiKeyBuilder</code> and <code>InMemoryApiKeyRepository</code> redacts key values.</p>
 <h3 id="builder-pattern"><a class="header" href="#builder-pattern">Builder Pattern</a></h3>
 <p>For more complex key creation:</p>
 <pre><code class="language-rust">let key = ApiKey::builder("sk_live_abc123")
@@ -295,8 +306,13 @@ assert!(!key.is_expired());  // Check if key hasn't expired
 // Combined validation (enabled AND not expired)
 assert!(key.is_valid());</code></pre>
 <h2 id="custom-repository"><a class="header" href="#custom-repository">Custom Repository</a></h2>
-<p>Implement <code>ApiKeyRepository</code> for custom storage backends:</p>
+<p>Implement <code>ApiKeyRepository</code> for custom storage backends. Treat keys like
+passwords: store a SHA-256 digest of each key and look it up by digest, so a
+leaked table does not leak usable credentials. Any direct comparison of the
+presented key against a stored value must use
+<code>actix_security::http::security::constant_time_eq_str</code>.</p>
 <pre><code class="language-rust">use actix_security::http::security::api_key::{ApiKey, ApiKeyRepository};
+use sha2::{Digest, Sha256};
 
 struct DatabaseApiKeyRepository {
     pool: DbPool,
@@ -304,13 +320,14 @@ struct DatabaseApiKeyRepository {
 
 impl ApiKeyRepository for DatabaseApiKeyRepository {
     fn find_by_key(&amp;self, key: &amp;str) -&gt; Option&lt;ApiKey&gt; {
-        // Query your database
+        let digest = hex::encode(Sha256::digest(key.as_bytes()));
         let row = self.pool.query_one(
-            "SELECT * FROM api_keys WHERE key_value = $1 AND enabled = true",
-            &amp;[&amp;key]
+            "SELECT * FROM api_keys WHERE key_sha256 = $1 AND enabled = true",
+            &amp;[&amp;digest]
         ).ok()?;
 
-        Some(ApiKey::new(row.get("key_value"))
+        Some(ApiKey::new(key)
+            .id(row.get::&lt;_, String&gt;("id"))
             .name(row.get("name"))
             .owner(row.get("owner"))
             .roles(row.get::&lt;_, Vec&lt;String&gt;&gt;("roles"))
@@ -318,6 +335,9 @@ impl ApiKeyRepository for DatabaseApiKeyRepository {
             .enabled(row.get("enabled")))
     }
 }</code></pre>
+<p>The bundled <code>InMemoryApiKeyRepository</code> keeps keys in clear text in memory and
+compares the presented key against every stored key in constant time; it is
+meant for development and tests.</p>
 <h2 id="validation-options"><a class="header" href="#validation-options">Validation Options</a></h2>
 <p>Control what validations are performed:</p>
 <pre><code class="language-rust">let config = ApiKeyConfig::default()
@@ -396,7 +416,9 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 <h2 id="security-best-practices"><a class="header" href="#security-best-practices">Security Best Practices</a></h2>
 <ol>
 <li><strong>Use HTTPS</strong> - API keys are transmitted in plaintext</li>
-<li><strong>Prefer Header Location</strong> - Query parameters may be logged</li>
+<li><strong>Prefer Header Location</strong> - Query parameters end up in access logs, history and <code>Referer</code> headers</li>
+<li><strong>Hash stored keys</strong> - Persist a SHA-256 digest, never the key itself</li>
+<li><strong>Name your keys</strong> - Set a name or owner so audit logs show who used a key</li>
 <li><strong>Rotate Keys Regularly</strong> - Implement key rotation policies</li>
 <li><strong>Limit Scope</strong> - Use roles/authorities to restrict key capabilities</li>
 <li><strong>Set Expiration</strong> - Don't use keys that never expire</li>

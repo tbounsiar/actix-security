@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["LdapError"],"struct":["DefaultLdapContextMapper","LdapAuthResult","LdapAuthenticator","LdapConfig","MockLdapClient"],"trait":["LdapContextMapper","LdapOperations"]};
+window.SIDEBAR_ITEMS = {"enum":["LdapError"],"fn":["escape_dn","escape_filter"],"struct":["DefaultLdapContextMapper","LdapAuthResult","LdapAuthenticator","LdapConfig","MockLdapClient"],"trait":["LdapContextMapper","LdapOperations"]};

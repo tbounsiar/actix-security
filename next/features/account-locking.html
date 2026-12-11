@@ -209,8 +209,8 @@ async fn login(
 
     // Check if account is locked
     let result = check_login(&amp;lock_manager, username).await;
-    if !result.is_allowed() {
-        return HttpResponse::Forbidden().body("Account locked");
+    if let Some(message) = result.client_message() {
+        return HttpResponse::Forbidden().body(message);
     }
 
     // Attempt authentication
@@ -235,8 +235,18 @@ async fn login(
     // Reset counter on successful login
     .reset_on_success(true)
 
-    // Progressive lockout (doubles duration each time)
-    .progressive_lockout(true)</code></pre>
+    // Progressive lockout (doubles duration each time, capped by max_lockout_duration)
+    .progressive_lockout(true)
+    .max_lockout_duration(Duration::from_secs(24 * 60 * 60))
+
+    // Permanent lock after N consecutive lockouts (default: None, disabled)
+    .permanent_lock_threshold(Some(10))
+
+    // Maximum number of account records kept in memory (default: 100_000)
+    .max_records(100_000)</code></pre>
+<p>Failed attempts recorded while an account is locked are ignored: they do not extend the lock, count towards the next one or add IP addresses to the record. A new lockout can only start once the previous one has expired, and each lockout clears the attempt counter.</p>
+<p><strong>Permanent locking is a denial-of-service lever.</strong> Anyone who knows a username can trigger temporary locks with wrong passwords, and with a threshold set, enough of them in a row lock the account for good. Leave <code>permanent_lock_threshold</code> at <code>None</code> unless an administrator can call <code>unlock()</code>. <code>LockConfig::strict()</code> sets it to <code>Some(5)</code>.</p>
+<p>When <code>max_records</code> is reached, the least recently updated records are evicted first. Locked records and records with recent failures or lock history are never evicted, so flooding the table with random usernames cannot unlock an account. When nothing can be evicted, a failure for a new identifier is reported as a temporary lock for that response, but it is not tracked: <code>check_login</code> and <code>is_locked</code> still see the identifier as unlocked. Size <code>max_records</code> for your traffic and put a rate limiter in front of the login endpoint. Each record keeps the ten most recent IP addresses.</p>
 <h2 id="preset-configurations"><a class="header" href="#preset-configurations">Preset Configurations</a></h2>
 <pre><code class="language-rust">// Strict: 3 attempts, 30 minute lockout
 LockConfig::strict()
@@ -277,19 +287,26 @@ lock_manager
     .lock_permanently(&amp;username, "Suspicious activity detected")
     .await;</code></pre>
 <h2 id="check-result"><a class="header" href="#check-result">Check Result</a></h2>
-<p>The <code>check_login</code> function returns detailed information:</p>
+<p>The <code>check_login</code> function returns detailed information. An expired temporary lock is reported as <code>Allowed</code>.</p>
 <pre><code class="language-rust">let result = check_login(&amp;lock_manager, &amp;username).await;
 
 match result {
     LoginCheckResult::Allowed { remaining_attempts } =&gt; {
         println!("{} attempts remaining", remaining_attempts);
     }
-    LoginCheckResult::Blocked { message, unlock_time } =&gt; {
-        println!("Blocked: {}", message);
-        if let Some(time) = unlock_time {
-            println!("Unlocks at: {:?}", time);
+    LoginCheckResult::Blocked { status, message } =&gt; {
+        // `message` says whether the lock is temporary or permanent and
+        // how long it lasts: log it, do not send it to the client.
+        log::warn!("login blocked: {}", message);
+        if let Some(remaining) = status.remaining_lock_duration() {
+            log::warn!("unlocks in {:?}", remaining);
         }
     }
+}
+
+// Same text for temporary and permanent locks, safe to return to the client.
+if let Some(text) = result.client_message() {
+    return HttpResponse::Forbidden().body(text);
 }</code></pre>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>

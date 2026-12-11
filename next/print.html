@@ -949,25 +949,31 @@ assert!(encoder.matches("password", "password"));</code></pre>
 <p>⚠️ <strong>Warning</strong>: Never use <code>NoOpPasswordEncoder</code> in production!</p>
 </blockquote>
 <h3 id="delegatingpasswordencoder"><a class="header" href="#delegatingpasswordencoder">DelegatingPasswordEncoder</a></h3>
-<p>Supports multiple encoding formats, useful for password migration.</p>
-<pre><code class="language-rust">use actix_security::http::security::{
-    DelegatingPasswordEncoder, Argon2PasswordEncoder, NoOpPasswordEncoder, PasswordEncoder
-};
+<p>Verifies passwords stored in several formats, selected by an <code>{id}</code> prefix on
+the stored hash, and encodes new passwords with Argon2 by default. It is the
+default encoder of <code>MemoryAuthenticator</code>.</p>
+<pre><code class="language-rust">use actix_security::http::security::{DelegatingPasswordEncoder, PasswordEncoder};
 
-let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .with_encoder("noop", Box::new(NoOpPasswordEncoder::new()))
-    .default_encoder("argon2");
+let encoder = DelegatingPasswordEncoder::new();
 
-// New passwords use argon2
-let encoded = encoder.encode("password");
-// Output: {argon2}$argon2id$v=19$...
+// New passwords are encoded with Argon2
+let hash = encoder.encode("password");
+assert!(hash.starts_with("{argon2}"));
+assert!(encoder.matches("password", &amp;hash));
 
-// Can still verify old noop passwords
-assert!(encoder.matches("old_password", "{noop}old_password"));
+// Explicitly marked formats are accepted
+assert!(encoder.matches("old_password", "{noop}old_password"));   // testing only
+assert!(encoder.matches("password", "{bcrypt}$2b$12$..."));        // bcrypt feature
 
-// Can verify new argon2 passwords
-assert!(encoder.matches("password", &amp;encoded));</code></pre>
+// Anything else never matches: no plain-text fallback
+assert!(!encoder.matches("password", "password"));
+assert!(!encoder.matches("{null}", "{null}"));</code></pre>
+<p>Supported prefixes: <code>{argon2}</code>, <code>{bcrypt}</code> (with the <code>bcrypt</code> feature),
+<code>{noop}</code> (plain text, for tests) and <code>{null}</code> (never matches, for accounts
+that authenticate externally through SAML, OAuth2 or LDAP). Un-prefixed
+<code>$argon2...</code> and <code>$2...</code> hashes are accepted to ease migration of existing
+stores. Any other stored value is rejected, as Spring's
+<code>DelegatingPasswordEncoder</code> does for an unknown id.</p>
 <h2 id="best-practices"><a class="header" href="#best-practices">Best Practices</a></h2>
 <h3 id="1-use-argon2-for-new-applications"><a class="header" href="#1-use-argon2-for-new-applications">1. Use Argon2 for New Applications</a></h3>
 <pre><code class="language-rust">let encoder = Argon2PasswordEncoder::new();</code></pre>
@@ -1200,7 +1206,7 @@ App::new()
             .config_authorizer(|| AuthorizationManager::request_matcher())
     )</code></pre>
 <h2 id="configuration-options"><a class="header" href="#configuration-options">Configuration Options</a></h2>
-<pre><code class="language-rust">let config = JwtConfig::new("your-secret-key")
+<pre><code class="language-rust">let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
     // Algorithm (default: HS256)
     .algorithm(Algorithm::HS512)
 
@@ -1223,12 +1229,23 @@ App::new()
 
     // Custom prefix (default: "Bearer ")
     .header_prefix("Token ");</code></pre>
+<h3 id="secret-length"><a class="header" href="#secret-length">Secret length</a></h3>
+<p><code>JwtConfig::new</code> panics when the HMAC secret is shorter than 32 bytes
+(<code>MIN_SECRET_LEN</code>). A short secret can be brute-forced offline, so this is
+treated as a startup misconfiguration. Load the secret from the environment
+or a secret store rather than hard-coding it.</p>
+<h3 id="expiration-validation"><a class="header" href="#expiration-validation">Expiration validation</a></h3>
+<p><code>exp</code> is required and <code>nbf</code> is enforced when present. The
+<code>dangerous_disable_exp_validation()</code> switch turns off <code>exp</code> checking: every
+token ever signed with the secret then stays valid forever, so keep it for
+offline debugging only. The former name <code>disable_exp_validation()</code> is
+deprecated.</p>
 <h2 id="token-generation"><a class="header" href="#token-generation">Token Generation</a></h2>
 <h3 id="generate-token-for-user"><a class="header" href="#generate-token-for-user">Generate Token for User</a></h3>
 <pre><code class="language-rust">use actix_security::http::security::jwt::{JwtAuthenticator, JwtConfig};
 use actix_security::http::security::User;
 
-let config = JwtConfig::new("secret").expiration_hours(24);
+let config = JwtConfig::new("your-256-bit-secret-key-minimum!").expiration_hours(24);
 let authenticator = JwtAuthenticator::new(config);
 
 // Create user
@@ -1261,17 +1278,35 @@ let claims = token_data.claims;
 println!("Username: {}", claims.sub);
 println!("Roles: {:?}", claims.roles);
 println!("Expires: {}", claims.exp);</code></pre>
+<p><code>validate_token</code> checks the signature, <code>exp</code>, <code>nbf</code>, and the configured
+<code>iss</code> and <code>aud</code>, then accepts only access tokens: a refresh token presented
+as a bearer token fails with <code>JwtError::WrongTokenType</code>. The decoding key
+follows the configured algorithm, so an RS256 configuration created with
+<code>JwtConfig::with_rsa_public_key</code> verifies RSA signatures directly.</p>
 <h2 id="token-service-access--refresh-tokens"><a class="header" href="#token-service-access--refresh-tokens">Token Service (Access + Refresh Tokens)</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::jwt::JwtTokenService;
 
 let service = JwtTokenService::new(config)
     .refresh_expiration_days(7);
 
-// Generate access token (short-lived, includes roles)
+// Generate access token (short-lived)
 let access_token = service.generate_token(&amp;user)?;
 
-// Generate refresh token (long-lived, minimal claims)
-let refresh_token = service.generate_refresh_token(&amp;user)?;</code></pre>
+// Generate refresh token (long-lived, token_type = "refresh")
+let refresh_token = service.generate_refresh_token(&amp;user)?;
+
+// Or both at once
+let pair = service.generate_token_pair(&amp;user)?;
+
+// Exchange a refresh token for a new pair; access tokens are rejected here
+let new_pair = service.refresh_tokens(pair.refresh_token.as_deref().unwrap())?;</code></pre>
+<p>Access and refresh tokens are not interchangeable. Both carry a <code>token_type</code>
+claim (<code>"access"</code> or <code>"refresh"</code>); the middleware and <code>validate_token</code> accept
+only access tokens, while <code>refresh_tokens</code> and <code>validate_refresh_token</code>
+accept only refresh tokens. Refresh tokens also carry the configured issuer
+and audience and the user's roles and authorities, so the refreshed access
+token keeps the same permissions. Tokens issued without a <code>token_type</code> claim
+are treated as access tokens.</p>
 <h2 id="complete-example"><a class="header" href="#complete-example">Complete Example</a></h2>
 <h3 id="login-endpoint"><a class="header" href="#login-endpoint">Login Endpoint</a></h3>
 <pre><code class="language-rust">use actix_web::{post, web, HttpResponse, Responder};
@@ -1347,7 +1382,8 @@ curl http://localhost:8080/api/profile \
   "exp": 1735689600,
   "iat": 1735686000,
   "roles": ["USER", "ADMIN"],
-  "authorities": ["posts:read", "posts:write"]
+  "authorities": ["posts:read", "posts:write"],
+  "token_type": "access"
 }
 </code></pre>
 <h2 id="algorithms"><a class="header" href="#algorithms">Algorithms</a></h2>
@@ -1365,12 +1401,13 @@ curl http://localhost:8080/api/profile \
 </div>
 <h2 id="security-best-practices"><a class="header" href="#security-best-practices">Security Best Practices</a></h2>
 <ol>
-<li><strong>Use strong secrets</strong> - At least 256 bits (32 characters) for HMAC</li>
+<li><strong>Use strong secrets</strong> - At least 256 bits (32 bytes) for HMAC; shorter secrets are rejected at startup</li>
 <li><strong>Set appropriate expiration</strong> - Short-lived tokens (15 min - 1 hour)</li>
 <li><strong>Use HTTPS</strong> - Always transmit tokens over HTTPS</li>
 <li><strong>Validate claims</strong> - Always validate issuer and audience</li>
 <li><strong>Store tokens securely</strong> - Never store in localStorage for web apps</li>
-<li><strong>Implement token refresh</strong> - Use refresh tokens for long sessions</li>
+<li><strong>Implement token refresh</strong> - Use refresh tokens for long sessions; they are only accepted by <code>refresh_tokens</code></li>
+<li><strong>Never disable expiration</strong> - <code>dangerous_disable_exp_validation()</code> is for offline debugging only</li>
 </ol>
 <h2 id="spring-security-comparison-4"><a class="header" href="#spring-security-comparison-4">Spring Security Comparison</a></h2>
 <p><strong>Spring Security:</strong></p>
@@ -1386,7 +1423,7 @@ public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
 }
 </code></pre>
 <p><strong>Actix Security:</strong></p>
-<pre><code class="language-rust">let config = JwtConfig::new("secret-key")
+<pre><code class="language-rust">let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
     .issuer("my-app")
     .expiration_hours(1);
 
@@ -1441,11 +1478,24 @@ App::new()
     )
     .app_data(web::Data::new(session_config))</code></pre>
 <h2 id="configuration"><a class="header" href="#configuration">Configuration</a></h2>
-<pre><code class="language-rust">let config = SessionConfig::new()
+<pre><code class="language-rust">use actix_security::http::security::session::{SessionConfig, SessionFixationStrategy};
+
+let config = SessionConfig::new()
     // Custom session key for user data (default: "security_user")
     .user_key("my_user")
     // Custom session key for auth flag (default: "security_authenticated")
-    .authenticated_key("my_auth");</code></pre>
+    .authenticated_key("my_auth")
+    // Session fixation protection applied by `login` (default: MigrateSession)
+    .fixation_strategy(SessionFixationStrategy::MigrateSession);</code></pre>
+<h3 id="session-fixation"><a class="header" href="#session-fixation">Session fixation</a></h3>
+<p><code>SessionAuthenticator::login</code> changes the session id so that an id an attacker planted before login is worthless afterwards:</p>
+<div class="table-wrapper"><table><thead><tr><th>Strategy</th><th>Effect on login</th></tr></thead><tbody>
+<tr><td><code>MigrateSession</code> (default)</td><td>New session id, existing attributes kept</td></tr>
+<tr><td><code>NewSession</code></td><td>New session id, all attributes dropped</td></tr>
+<tr><td><code>None</code></td><td>Nothing; only for tests</td></tr>
+</tbody></table>
+</div>
+<p>Session timeout is configured on <code>SessionMiddleware</code> (<code>session_lifecycle</code>), not on <code>SessionConfig</code>. The <code>maximum_sessions</code>, <code>timeout</code> and <code>expire_oldest_session</code> setters still exist but are deprecated: they were never enforced, as there is no registry of active sessions.</p>
 <h2 id="loginlogout"><a class="header" href="#loginlogout">Login/Logout</a></h2>
 <h3 id="login-handler"><a class="header" href="#login-handler">Login Handler</a></h3>
 <pre><code class="language-rust">use actix_session::Session;
@@ -1484,18 +1534,13 @@ async fn login(
     }
 }</code></pre>
 <h3 id="logout-handler"><a class="header" href="#logout-handler">Logout Handler</a></h3>
+<p><code>logout</code> purges the session: the state is deleted and a removal cookie is sent. Removing only the user keys would leave the session id valid.</p>
 <pre><code class="language-rust">#[post("/logout")]
 async fn logout(session: Session, config: web::Data&lt;SessionConfig&gt;) -&gt; impl Responder {
     SessionAuthenticator::logout(&amp;session, &amp;config);
     HttpResponse::Ok().body("Logged out")
-}
-
-// Or clear entire session
-#[post("/logout/all")]
-async fn logout_all(session: Session) -&gt; impl Responder {
-    SessionAuthenticator::clear_session(&amp;session);
-    HttpResponse::Ok().body("Session cleared")
 }</code></pre>
+<p>With <code>CookieSessionStore</code> the state lives inside the cookie, so a copy of the old cookie stays valid until it expires; a server-side store (Redis) drops the state immediately.</p>
 <h2 id="session-utilities"><a class="header" href="#session-utilities">Session Utilities</a></h2>
 <h3 id="check-authentication"><a class="header" href="#check-authentication">Check Authentication</a></h3>
 <pre><code class="language-rust">#[get("/status")]
@@ -1640,9 +1685,10 @@ SessionMiddleware::new(redis_store, secret_key)</code></pre>
 <li><strong>Use secure cookies</strong> - Set <code>cookie_secure(true)</code> in production</li>
 <li><strong>Use HTTP-only cookies</strong> - Prevents JavaScript access</li>
 <li><strong>Set appropriate expiration</strong> - Balance security and UX</li>
-<li><strong>Regenerate session on login</strong> - Prevent session fixation</li>
+<li><strong>Regenerate session on login</strong> - <code>login</code> does it with <code>MigrateSession</code> or <code>NewSession</code></li>
 <li><strong>Use HTTPS</strong> - Always use HTTPS in production</li>
-<li><strong>Implement CSRF protection</strong> - For form submissions</li>
+<li><strong>Implement CSRF protection</strong> - For form submissions, see <a href="authentication/../features/csrf-protection.html">CSRF Protection</a></li>
+<li><strong>Prefer a server-side store</strong> - With <code>CookieSessionStore</code>, logout cannot invalidate a copied cookie</li>
 </ol>
 <h2 id="spring-security-comparison-5"><a class="header" href="#spring-security-comparison-5">Spring Security Comparison</a></h2>
 <p><strong>Spring Security:</strong></p>
@@ -1697,7 +1743,8 @@ let config = OAuth2Config::new(
 )
 .provider(OAuth2Provider::Google);
 
-// Create client (async - performs OIDC discovery)
+// Create client (async - performs OIDC discovery; a discovery failure is an
+// error, the client never silently falls back to plain OAuth2)
 let client = OAuth2Client::new(config).await?;
 
 // Generate authorization URL
@@ -1771,10 +1818,21 @@ assert_eq!(config.registration_id, "my-google-oauth");</code></pre>
     .use_pkce(true)
 
     // Username attribute extraction
-    .username_attribute("email")  // Use email as username
+    .username_attribute("sub")
+
+    // Use the verified email as principal instead of sub (opt-in, see below)
+    .use_email_as_username(true)
 
     // Custom authorization parameters
     .authorization_param("prompt", "consent");</code></pre>
+<h3 id="oidc-providers-and-discovery"><a class="header" href="#oidc-providers-and-discovery">OIDC providers and discovery</a></h3>
+<p>For providers where <code>supports_oidc()</code> is true (Google, Microsoft, Apple,
+Okta, Auth0, Keycloak), <code>OAuth2Client::new</code> runs OIDC discovery against
+<code>issuer_uri</code>, or the provider's well-known issuer when none is set. If
+discovery fails, <code>new</code> returns <code>OAuth2Error::Discovery</code>; an OIDC provider
+without any issuer returns <code>OAuth2Error::Configuration</code>. Use
+<code>OAuth2Client::new_basic</code> when you deliberately want an OAuth2-only client
+without ID token validation.</p>
 <h2 id="authorization-code-flow"><a class="header" href="#authorization-code-flow">Authorization Code Flow</a></h2>
 <h3 id="step-1-generate-authorization-url"><a class="header" href="#step-1-generate-authorization-url">Step 1: Generate Authorization URL</a></h3>
 <pre><code class="language-rust">use actix_web::{get, web, HttpResponse};
@@ -1809,13 +1867,14 @@ async fn authorize(
         .finish()
 }</code></pre>
 <h3 id="step-2-handle-callback"><a class="header" href="#step-2-handle-callback">Step 2: Handle Callback</a></h3>
-<pre><code class="language-rust">use oauth2::{CsrfToken, PkceCodeVerifier};
+<pre><code class="language-rust">use actix_security::http::security::oauth2::validate_state;
+use oauth2::{CsrfToken, PkceCodeVerifier};
 use openidconnect::Nonce;
 
 #[derive(Deserialize)]
 struct CallbackQuery {
     code: String,
-    state: String,
+    state: Option&lt;String&gt;,
 }
 
 #[get("/oauth2/callback/{provider}")]
@@ -1827,9 +1886,11 @@ async fn callback(
 ) -&gt; HttpResponse {
     let client = clients.get_client(&amp;provider).unwrap();
 
-    // Verify state (CSRF protection)
-    let stored_state: String = session.get("oauth2_state").unwrap().unwrap();
-    if query.state != stored_state {
+    // Verify state (CSRF protection): both sides must be present and are
+    // compared in constant time
+    let stored_state: Option&lt;String&gt; = session.get("oauth2_state").ok().flatten();
+    session.remove("oauth2_state");
+    if !validate_state(stored_state.as_deref(), query.state.as_deref()) {
         return HttpResponse::BadRequest().body("Invalid state");
     }
 
@@ -1839,7 +1900,7 @@ async fn callback(
         .unwrap()
         .map(|s| PkceCodeVerifier::new(s));
 
-    // Retrieve nonce for OIDC
+    // Retrieve nonce for OIDC: required by exchange_code on the OIDC path
     let nonce = session
         .get::&lt;String&gt;("oauth2_nonce")
         .unwrap()
@@ -1875,14 +1936,30 @@ async fn callback(
     pub refresh_token: Option&lt;String&gt;,
     pub expires_at: Option&lt;i64&gt;,
     pub provider: String,
+    pub use_email_as_username: bool,
 }
 
-// Get username (prefers email, falls back to sub)
+// Get the principal name: sub by default
 let username = oauth2_user.username();
 
 // Convert to security User
 let user = oauth2_user.to_user();
 // User has role "USER" and authority "OAUTH2_USER_GOOGLE"</code></pre>
+<h3 id="principal-name"><a class="header" href="#principal-name">Principal name</a></h3>
+<p><code>username()</code> returns <code>sub</code>, the provider's stable unique identifier. It
+returns the email only when both conditions hold:</p>
+<ul>
+<li>the configuration opted in with <code>OAuth2Config::use_email_as_username(true)</code>
+(copied to <code>OAuth2User::use_email_as_username</code>), and</li>
+<li>the provider reported <code>email_verified == true</code>.</li>
+</ul>
+<p>An unverified or missing email never becomes the principal: at a provider
+that does not verify addresses, an attacker could otherwise register a
+victim's email and log in as them. Keep the default unless your accounts
+are deliberately keyed by email.</p>
+<p>The <code>Debug</code> output of <code>OAuth2Config</code>, <code>OAuth2User</code> and <code>OidcUser</code> redacts
+the client secret and the access, refresh and ID tokens. Errors returned by
+<code>exchange_code</code> carry fixed messages and never embed provider responses.</p>
 <h2 id="oidcuser"><a class="header" href="#oidcuser">OidcUser</a></h2>
 <p>For OIDC providers, you also get ID token claims:</p>
 <pre><code class="language-rust">pub struct OidcUser {
@@ -1990,9 +2067,9 @@ async fn profile(session: Session) -&gt; HttpResponse {
 }</code></pre>
 <h2 id="security-best-practices-2"><a class="header" href="#security-best-practices-2">Security Best Practices</a></h2>
 <ol>
-<li><strong>Always validate state</strong> - Prevents CSRF attacks</li>
+<li><strong>Always validate state</strong> - Use <code>validate_state</code>, which rejects a missing state on either side and compares in constant time</li>
 <li><strong>Use PKCE</strong> - Prevents authorization code interception</li>
-<li><strong>Validate nonce for OIDC</strong> - Prevents replay attacks</li>
+<li><strong>Validate nonce for OIDC</strong> - <code>exchange_code</code> requires the nonce on the OIDC path and returns <code>OAuth2Error::InvalidNonce</code> without it</li>
 <li><strong>Use HTTPS</strong> - Always in production</li>
 <li><strong>Validate redirect URIs</strong> - Prevent open redirects</li>
 <li><strong>Store tokens securely</strong> - Use encrypted sessions</li>
@@ -2388,8 +2465,23 @@ Access::new().authenticated()</code></pre>
 <h3 id="deny-all"><a class="header" href="#deny-all">Deny All</a></h3>
 <pre><code class="language-rust">// Block all access (useful for deprecated endpoints)
 Access::new().deny_all()</code></pre>
+<h2 id="pattern-semantics"><a class="header" href="#pattern-semantics">Pattern Semantics</a></h2>
+<p>Each pattern is a regular expression matched against the <strong>whole</strong> request
+path, after percent-decoding. The library anchors it as <code>^(?:pattern)$</code>, so:</p>
+<ul>
+<li><code>/admin/.*</code> matches <code>/admin/users</code> but not <code>/admin</code> or <code>/public/admin</code>;</li>
+<li><code>/%61dmin/users</code> is decoded to <code>/admin/users</code> before matching, exactly as
+the router decodes it, so encoding a path cannot escape a rule;</li>
+<li>an invalid pattern panics when the authorizer is built, never silently
+disappears.</li>
+</ul>
+<p>Paths that the router and the rules could read differently are rejected with
+<code>400 Bad Request</code> before authentication: encoded slashes (<code>%2F</code>), encoded dots
+(<code>%2E</code>), encoded percent signs (<code>%25</code>), null bytes, backslashes, <code>//</code>, <code>/./</code>
+and <code>/../</code>. This mirrors Spring Security's <code>StrictHttpFirewall</code>.</p>
 <h2 id="pattern-order"><a class="header" href="#pattern-order">Pattern Order</a></h2>
-<p>Patterns are matched in the order they're added. First match wins.</p>
+<p>Patterns are matched in the order they're added. First match wins, so add the
+most specific patterns first.</p>
 <pre><code class="language-rust">AuthorizationManager::request_matcher()
     .add_matcher("/admin/public/.*", Access::new().authenticated())  // First
     .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))    // Second</code></pre>
@@ -2398,6 +2490,17 @@ Access::new().deny_all()</code></pre>
 <li><code>/admin/public/info</code> → Any authenticated user</li>
 <li><code>/admin/users</code> → Only ADMIN role</li>
 </ul>
+<h2 id="unmatched-paths"><a class="header" href="#unmatched-paths">Unmatched Paths</a></h2>
+<p>Unauthenticated requests are always challenged (401 or a redirect to the
+login page), whatever the path. Authenticated users reach paths that match no
+pattern, which lets method-level macros such as <code>#[secured]</code> protect them.
+To require something for every other path, add a catch-all rule:</p>
+<pre><code class="language-rust">AuthorizationManager::request_matcher()
+    .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
+    // Everything else: any authenticated user (Spring: anyRequest().authenticated())
+    .any_request(Access::new().authenticated())</code></pre>
+<p>Use <code>Access::new().deny_all()</code> as the catch-all to deny everything that is not
+explicitly allowed.</p>
 <h2 id="complete-example-3"><a class="header" href="#complete-example-3">Complete Example</a></h2>
 <pre><code class="language-rust">use actix_web::{get, web, App, HttpServer, HttpResponse, Responder};
 use actix_security::http::security::{
@@ -5278,6 +5381,7 @@ async fn process(user: AuthenticatedUser) -&gt; impl Responder {
 <p>Add the <code>csrf</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
 actix-security = { version = "0.2", features = ["csrf"] }
+actix-session = { version = "0.10", features = ["cookie-session"] }
 </code></pre>
 <h2 id="basic-usage-4"><a class="header" href="#basic-usage-4">Basic Usage</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::{CsrfProtection, CsrfConfig};
@@ -5288,69 +5392,74 @@ use actix_web::{App, HttpServer, cookie::Key};
 async fn main() -&gt; std::io::Result&lt;()&gt; {
     let secret_key = Key::generate();
 
-    let csrf = CsrfProtection::new(CsrfConfig::default());
-
     HttpServer::new(move || {
         App::new()
-            // Session middleware is required for CSRF
+            // Middlewares run in reverse registration order: register the
+            // session middleware last so it wraps the CSRF middleware.
+            .wrap(CsrfProtection::new(CsrfConfig::new()))
             .wrap(SessionMiddleware::new(
                 CookieSessionStore::default(),
                 secret_key.clone(),
             ))
-            .wrap(csrf.clone())
             // ... routes
     })
     .bind("127.0.0.1:8080")?
     .run()
     .await
 }</code></pre>
+<h2 id="how-requests-are-checked"><a class="header" href="#how-requests-are-checked">How requests are checked</a></h2>
+<p>GET, HEAD, OPTIONS and TRACE are safe methods: the middleware generates a token if the session has none and lets the request through. Every other method (POST, PUT, PATCH, DELETE, and any custom method) must carry a token equal to the one in the session, or the middleware answers <code>403 Forbidden</code>. The comparison is constant time.</p>
+<p>The token is looked up in this order:</p>
+<ol>
+<li>the <code>X-CSRF-TOKEN</code> header;</li>
+<li>the <code>_csrf</code> field of an <code>application/x-www-form-urlencoded</code> body no larger than 64 KiB. The body is buffered, inspected and handed back to the handler, so <code>web::Form</code> extractors keep working. Larger bodies and other content types (JSON, multipart) are not inspected; send the header instead;</li>
+<li>the <code>_csrf</code> query parameter, only if <code>read_query_parameter(true)</code> was set. This is off by default because URLs end up in access logs, browser history and <code>Referer</code> headers.</li>
+</ol>
 <h2 id="configuration-options-2"><a class="header" href="#configuration-options-2">Configuration Options</a></h2>
-<pre><code class="language-rust">CsrfConfig::new()
-    // Name of the form field containing the token
-    .token_parameter("_csrf")
+<pre><code class="language-rust">use actix_security::http::security::{CsrfConfig, SessionCsrfTokenRepository};
+use actix_web::http::Method;
 
-    // Name of the HTTP header containing the token
+CsrfConfig::new()
+    // Name of the form field / query parameter (default: "_csrf")
+    .parameter_name("_csrf")
+    // Name of the HTTP header (default: "X-CSRF-TOKEN")
     .header_name("X-CSRF-TOKEN")
-
-    // Session key for storing the token
-    .session_key("csrf_token")
-
-    // Paths to exclude from CSRF checks
-    .ignore_path("/api/webhook")
-    .ignore_paths(vec!["/api/public/*"])
-
-    // Methods that don't require CSRF (safe methods)
-    // Default: GET, HEAD, OPTIONS, TRACE
-    .ignore_method(Method::GET)</code></pre>
+    // Methods that skip validation (default: GET, HEAD, OPTIONS, TRACE)
+    .safe_methods(vec![Method::GET, Method::HEAD, Method::OPTIONS, Method::TRACE])
+    // Paths exempt from validation: full-match regexes
+    .ignore_path("/webhook")        // exactly /webhook
+    .ignore_path("/api/public/.*")  // everything under /api/public/
+    // Largest form body inspected for the token (default: 64 KiB)
+    .max_form_body_size(64 * 1024)
+    // Accept the token from the query string (default: false, discouraged)
+    .read_query_parameter(false)
+    // Where the token is stored (default: the session under "CSRF_TOKEN")
+    .repository(SessionCsrfTokenRepository::new().session_key("CSRF_TOKEN"));</code></pre>
+<p><code>ignore_path</code> patterns are anchored (<code>^(?:pattern)$</code>): <code>/webhook</code> does not exempt <code>/admin/webhook-delete</code> or <code>/webhook/x</code>. An invalid regex panics at startup instead of being dropped silently.</p>
 <h2 id="token-in-forms"><a class="header" href="#token-in-forms">Token in Forms</a></h2>
-<p>Include the CSRF token in your HTML forms:</p>
-<pre><code class="language-html">&lt;form method="POST" action="/submit"&gt;
-    &lt;input type="hidden" name="_csrf" value="{{ csrf_token }}"&gt;
-    &lt;!-- other form fields --&gt;
-    &lt;button type="submit"&gt;Submit&lt;/button&gt;
-&lt;/form&gt;
-</code></pre>
-<p>To get the CSRF token in your handler:</p>
+<p>The middleware stores the current token in the request extensions as <code>CsrfToken</code>. Read it in the handler that renders the form and put it in a hidden field:</p>
 <pre><code class="language-rust">use actix_security::http::security::CsrfToken;
-use actix_session::Session;
+use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder};
 
-async fn show_form(session: Session) -&gt; impl Responder {
-    // Generate or retrieve CSRF token
-    let token = CsrfToken::generate();
-    session.insert("csrf_token", &amp;token.token).ok();
+async fn show_form(req: HttpRequest) -&gt; impl Responder {
+    let token = req
+        .extensions()
+        .get::&lt;CsrfToken&gt;()
+        .map(|t| t.value().to_string())
+        .unwrap_or_default();
 
     let html = format!(r#"
         &lt;form method="POST" action="/submit"&gt;
             &lt;input type="hidden" name="_csrf" value="{}"&gt;
             &lt;button type="submit"&gt;Submit&lt;/button&gt;
         &lt;/form&gt;
-    "#, token.token);
+    "#, token);
 
     HttpResponse::Ok().content_type("text/html").body(html)
 }</code></pre>
 <h2 id="token-in-ajax-requests"><a class="header" href="#token-in-ajax-requests">Token in AJAX Requests</a></h2>
-<p>For JavaScript/AJAX requests, include the token in a header:</p>
-<pre><code class="language-javascript">// Get token from meta tag or cookie
+<p>For JavaScript requests, include the token in a header:</p>
+<pre><code class="language-javascript">// Get token from a meta tag rendered by the server
 const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
 
 fetch('/api/action', {
@@ -5362,25 +5471,46 @@ fetch('/api/action', {
     body: JSON.stringify(data)
 });
 </code></pre>
-<h2 id="token-repository"><a class="header" href="#token-repository">Token Repository</a></h2>
-<p>By default, tokens are stored in the session. You can customize this:</p>
-<pre><code class="language-rust">use actix_security::http::security::{CsrfTokenRepository, SessionCsrfTokenRepository};
+<h2 id="token-regeneration-after-login"><a class="header" href="#token-regeneration-after-login">Token regeneration after login</a></h2>
+<p>A token issued before login should not stay valid afterwards (an attacker who planted or read it before authentication could reuse it). <code>FormLoginHandler::on_authentication_success</code> regenerates it. If you write your own login handler, call <code>regenerate_token</code>:</p>
+<pre><code class="language-rust">use actix_security::http::security::csrf::regenerate_token;
+use actix_web::HttpRequest;
 
-// Session-based (default)
-CsrfConfig::new()
-    .token_repository(SessionCsrfTokenRepository::new())</code></pre>
+async fn login(req: HttpRequest /* ... */) -&gt; HttpResponse {
+    // ... credentials checked, user stored in the session ...
+    if regenerate_token(&amp;req).is_err() {
+        return HttpResponse::InternalServerError().finish();
+    }
+    HttpResponse::Found().insert_header(("Location", "/")).finish()
+}</code></pre>
+<p><code>regenerate_token</code> returns <code>Ok(None)</code> when no <code>CsrfProtection</code> middleware wraps the request.</p>
+<h2 id="token-repository"><a class="header" href="#token-repository">Token Repository</a></h2>
+<p>By default, tokens are stored in the session. Implement <code>CsrfTokenRepository</code> to store them elsewhere:</p>
+<pre><code class="language-rust">use actix_security::http::security::{CsrfError, CsrfToken, CsrfTokenRepository};
+use actix_web::HttpRequest;
+
+struct MyRepository;
+
+impl CsrfTokenRepository for MyRepository {
+    fn generate_token(&amp;self) -&gt; CsrfToken { /* ... */ }
+    fn save_token(&amp;self, req: &amp;HttpRequest, token: &amp;CsrfToken) -&gt; Result&lt;(), CsrfError&gt; { /* ... */ }
+    fn load_token(&amp;self, req: &amp;HttpRequest) -&gt; Option&lt;CsrfToken&gt; { /* ... */ }
+}
+
+CsrfConfig::new().repository(MyRepository);</code></pre>
 <h2 id="error-handling-1"><a class="header" href="#error-handling-1">Error Handling</a></h2>
-<p>When CSRF validation fails, a 403 Forbidden response is returned by default.</p>
+<p>A request without a valid token gets <code>403 Forbidden</code>. If the token cannot be saved to the session, the middleware answers <code>500 Internal Server Error</code> rather than serving a page whose form could never be submitted.</p>
 <pre><code class="language-rust">use actix_security::http::security::CsrfError;
 
 // CsrfError variants:
-CsrfError::MissingToken    // No token in request
-CsrfError::InvalidToken    // Token doesn't match
-CsrfError::SessionError    // Session storage issue</code></pre>
+CsrfError::MissingToken      // No token in request
+CsrfError::InvalidToken      // Token is malformed
+CsrfError::TokenMismatch     // Token doesn't match
+CsrfError::StorageError(_)   // Session storage issue</code></pre>
 <h2 id="when-to-use-csrf-protection"><a class="header" href="#when-to-use-csrf-protection">When to Use CSRF Protection</a></h2>
 <ul>
-<li><strong>Enable for</strong>: Form submissions, state-changing operations</li>
-<li><strong>Disable for</strong>: APIs using token-based auth (JWT), webhooks, public endpoints</li>
+<li><strong>Enable for</strong>: Form submissions, state-changing operations driven by a browser session</li>
+<li><strong>Disable for</strong>: APIs using token-based auth (JWT), webhooks, public endpoints (use <code>ignore_path</code>)</li>
 </ul>
 <h2 id="spring-security-comparison-20"><a class="header" href="#spring-security-comparison-20">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
@@ -5388,7 +5518,9 @@ CsrfError::SessionError    // Session storage issue</code></pre>
 <tr><td><code>CsrfToken</code></td><td><code>CsrfToken</code></td></tr>
 <tr><td><code>CsrfTokenRepository</code></td><td><code>CsrfTokenRepository</code> trait</td></tr>
 <tr><td><code>HttpSessionCsrfTokenRepository</code></td><td><code>SessionCsrfTokenRepository</code></td></tr>
-<tr><td><code>.csrf().disable()</code></td><td><code>.ignore_path()</code></td></tr>
+<tr><td><code>CsrfAuthenticationStrategy</code></td><td><code>regenerate_token</code> / <code>FormLoginHandler</code></td></tr>
+<tr><td><code>.csrf().ignoringRequestMatchers()</code></td><td><code>.ignore_path()</code></td></tr>
+<tr><td><code>.csrf().disable()</code></td><td>Don't register the middleware</td></tr>
 </tbody></table>
 </div><div style="break-before: page; page-break-before: always;"></div><h1 id="rate-limiting"><a class="header" href="#rate-limiting">Rate Limiting</a></h1>
 <p>Rate limiting protects your application from brute-force attacks, denial-of-service (DoS) attempts, and excessive API usage.</p>
@@ -5437,8 +5569,19 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     // Add rate limit headers to response
     .add_headers(true)
 
-    // Exclude certain paths
-    .exclude_paths(vec!["/health", "/metrics"])</code></pre>
+    // Exclude paths (Ant patterns: "/health" is exact, "/static/**" a subtree)
+    .exclude_paths(vec!["/health", "/static/**"])
+
+    // Read the client IP from X-Forwarded-For / Forwarded (default: false)
+    .trust_proxy_headers(false)
+
+    // Maximum number of keys kept in memory (default: 100_000)
+    .max_entries(100_000)</code></pre>
+<p><code>window</code> must be greater than zero and <code>max_entries</code> greater than zero; the builder panics otherwise.</p>
+<h2 id="client-ip-and-proxies"><a class="header" href="#client-ip-and-proxies">Client IP and proxies</a></h2>
+<p>By default the client is identified by the TCP peer address. <code>X-Forwarded-For</code> and <code>Forwarded</code> are ignored, because any client can set them and would get a fresh quota on every request. Call <code>.trust_proxy_headers(true)</code> only when the application runs behind a reverse proxy that overwrites those headers on every request; the proxy's own address is then never the key.</p>
+<h2 id="memory"><a class="header" href="#memory">Memory</a></h2>
+<p>The limiter keeps one entry per key. Entries idle for two windows are dropped automatically every 1000 requests, and when <code>max_entries</code> is reached the least recently seen keys are evicted. <code>RateLimiter::state().cleanup()</code> still exists for applications that want to run the sweep from a periodic task.</p>
 <h2 id="algorithms-1"><a class="header" href="#algorithms-1">Algorithms</a></h2>
 <h3 id="fixed-window"><a class="header" href="#fixed-window">Fixed Window</a></h3>
 <p>Counts requests in fixed time intervals. Simple but can allow bursts at window boundaries.</p>
@@ -5459,6 +5602,7 @@ RateLimitConfig::new()
     .key_extractor(KeyExtractor::User)           // Per authenticated user
     .key_extractor(KeyExtractor::IpAndEndpoint)  // Per IP + endpoint
     .key_extractor(KeyExtractor::Header("X-API-Key".to_string()))  // Per API key</code></pre>
+<p><code>KeyExtractor::User</code> uses the username of the <code>User</code> the security middleware put in the request extensions, so the rate limiter must be wrapped inside <code>SecurityTransform</code> for that to apply. Without an authenticated user it uses the client IP. <code>KeyExtractor::Header</code> hashes the header value, so API keys are never kept in memory in clear text, and uses it only for authenticated requests; otherwise it also uses the client IP. A value the client can pick freely would give every request a fresh bucket. The limit is checked before the wrapped service runs. Outside <code>SecurityTransform</code>, a throttled request never reaches authentication or password hashing; inside it, authentication has already run, and requests the authorizer rejects with 401 or 403 never reach the limiter. To slow down password guessing, put an <code>IpAddress</code> limiter outside <code>SecurityTransform</code>, and add a per-user limiter inside it if needed. A <code>Custom</code> extractor returning <code>None</code> also falls back to the IP: a request is never exempt from limiting because it carries no key.</p>
 <h2 id="response-headers"><a class="header" href="#response-headers">Response Headers</a></h2>
 <p>When <code>add_headers</code> is enabled, the following headers are added:</p>
 <ul>
@@ -5506,8 +5650,8 @@ async fn login(
 
     // Check if account is locked
     let result = check_login(&amp;lock_manager, username).await;
-    if !result.is_allowed() {
-        return HttpResponse::Forbidden().body("Account locked");
+    if let Some(message) = result.client_message() {
+        return HttpResponse::Forbidden().body(message);
     }
 
     // Attempt authentication
@@ -5532,8 +5676,18 @@ async fn login(
     // Reset counter on successful login
     .reset_on_success(true)
 
-    // Progressive lockout (doubles duration each time)
-    .progressive_lockout(true)</code></pre>
+    // Progressive lockout (doubles duration each time, capped by max_lockout_duration)
+    .progressive_lockout(true)
+    .max_lockout_duration(Duration::from_secs(24 * 60 * 60))
+
+    // Permanent lock after N consecutive lockouts (default: None, disabled)
+    .permanent_lock_threshold(Some(10))
+
+    // Maximum number of account records kept in memory (default: 100_000)
+    .max_records(100_000)</code></pre>
+<p>Failed attempts recorded while an account is locked are ignored: they do not extend the lock, count towards the next one or add IP addresses to the record. A new lockout can only start once the previous one has expired, and each lockout clears the attempt counter.</p>
+<p><strong>Permanent locking is a denial-of-service lever.</strong> Anyone who knows a username can trigger temporary locks with wrong passwords, and with a threshold set, enough of them in a row lock the account for good. Leave <code>permanent_lock_threshold</code> at <code>None</code> unless an administrator can call <code>unlock()</code>. <code>LockConfig::strict()</code> sets it to <code>Some(5)</code>.</p>
+<p>When <code>max_records</code> is reached, the least recently updated records are evicted first. Locked records and records with recent failures or lock history are never evicted, so flooding the table with random usernames cannot unlock an account. When nothing can be evicted, a failure for a new identifier is reported as a temporary lock for that response, but it is not tracked: <code>check_login</code> and <code>is_locked</code> still see the identifier as unlocked. Size <code>max_records</code> for your traffic and put a rate limiter in front of the login endpoint. Each record keeps the ten most recent IP addresses.</p>
 <h2 id="preset-configurations-1"><a class="header" href="#preset-configurations-1">Preset Configurations</a></h2>
 <pre><code class="language-rust">// Strict: 3 attempts, 30 minute lockout
 LockConfig::strict()
@@ -5574,19 +5728,26 @@ lock_manager
     .lock_permanently(&amp;username, "Suspicious activity detected")
     .await;</code></pre>
 <h2 id="check-result"><a class="header" href="#check-result">Check Result</a></h2>
-<p>The <code>check_login</code> function returns detailed information:</p>
+<p>The <code>check_login</code> function returns detailed information. An expired temporary lock is reported as <code>Allowed</code>.</p>
 <pre><code class="language-rust">let result = check_login(&amp;lock_manager, &amp;username).await;
 
 match result {
     LoginCheckResult::Allowed { remaining_attempts } =&gt; {
         println!("{} attempts remaining", remaining_attempts);
     }
-    LoginCheckResult::Blocked { message, unlock_time } =&gt; {
-        println!("Blocked: {}", message);
-        if let Some(time) = unlock_time {
-            println!("Unlocks at: {:?}", time);
+    LoginCheckResult::Blocked { status, message } =&gt; {
+        // `message` says whether the lock is temporary or permanent and
+        // how long it lasts: log it, do not send it to the client.
+        log::warn!("login blocked: {}", message);
+        if let Some(remaining) = status.remaining_lock_duration() {
+            log::warn!("unlocks in {:?}", remaining);
         }
     }
+}
+
+// Same text for temporary and permanent locks, safe to return to the client.
+if let Some(text) = result.client_message() {
+    return HttpResponse::Forbidden().body(text);
 }</code></pre>
 <h2 id="spring-security-comparison-22"><a class="header" href="#spring-security-comparison-22">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
@@ -5648,10 +5809,10 @@ SecurityEventSeverity::Critical  // Security incidents</code></pre>
 let event = SecurityEvent::new(SecurityEventType::AuthenticationFailure)
     .username("admin")
     .ip_address("192.168.1.1")
-    .resource("/admin/dashboard")
+    .path("/admin/dashboard")
     .error("Invalid credentials")
     .severity(SecurityEventSeverity::Warning)
-    .add_detail("attempt_number", "3");
+    .detail("attempt_number", "3");
 
 logger.log(event);</code></pre>
 <h2 id="convenience-methods"><a class="header" href="#convenience-methods">Convenience Methods</a></h2>
@@ -5665,7 +5826,7 @@ logger.log_login_failure(&amp;username, &amp;ip, "Invalid password");
 logger.log(
     SecurityEvent::new(SecurityEventType::AccessDenied)
         .username(&amp;username)
-        .resource("/admin")
+        .path("/admin")
         .ip_address(&amp;ip)
 );</code></pre>
 <h2 id="event-handlers"><a class="header" href="#event-handlers">Event Handlers</a></h2>
@@ -5697,11 +5858,13 @@ logger.log_login_success("admin", "192.168.1.1");
 <p>Stores events in memory (useful for testing):</p>
 <pre><code class="language-rust">use actix_security::http::security::InMemoryEventStore;
 
-let store = InMemoryEventStore::new();
+let store = InMemoryEventStore::new().max_events(1000);
 let logger = AuditLogger::new().add_handler(store.clone());
 
-// Later, retrieve events
-let events = store.get_events();</code></pre>
+// Later, retrieve events (oldest first)
+let events = store.get_events();
+let failures = store.get_events_by_type(&amp;SecurityEventType::AuthenticationFailure);</code></pre>
+<p>The store records events synchronously, with or without a Tokio runtime, and drops the oldest event once <code>max_events</code> is reached.</p>
 <h3 id="custom-handler"><a class="header" href="#custom-handler">Custom Handler</a></h3>
 <p>Implement the <code>SecurityEventHandler</code> trait:</p>
 <pre><code class="language-rust">use actix_security::http::security::{SecurityEventHandler, SecurityEvent};
@@ -5722,18 +5885,20 @@ let logger = AuditLogger::new()
 <p>Set up a global logger accessible from anywhere:</p>
 <pre><code class="language-rust">use actix_security::http::security::{init_global_logger, audit_log, global_logger};
 
-// Initialize once at startup
-init_global_logger(AuditLogger::new().add_handler(StdoutHandler::new()));
+// Initialize once at startup, before the first audit_log() / global_logger() call
+init_global_logger(AuditLogger::new().add_handler(StdoutHandler::new()))
+    .expect("global audit logger already initialized");
 
 // Use anywhere
 audit_log(SecurityEvent::new(SecurityEventType::AccessGranted)
     .username("admin")
-    .resource("/api/users"));
+    .path("/api/users"));
 
 // Or get the logger instance
-if let Some(logger) = global_logger() {
-    logger.log_login_success("admin", "127.0.0.1");
-}</code></pre>
+global_logger().log_login_success("admin", "127.0.0.1");</code></pre>
+<p><code>audit_log()</code> and <code>global_logger()</code> lazily install a logger without handlers when none was set. A later <code>init_global_logger()</code> then returns <code>Err(AuditError::AlreadyInitialized)</code> and the new logger is discarded, so call it first.</p>
+<h2 id="log-line-format"><a class="header" href="#log-line-format">Log Line Format</a></h2>
+<p><code>SecurityEvent::to_log_line()</code> (used by <code>StdoutHandler</code>) writes one line per event: <code>[ERROR] [AUTHENTICATION_FAILURE] user=admin ip=192.168.1.1 error="Invalid password"</code>. Values come from untrusted input, so anything that is not a plain token (spaces, <code>=</code>, quotes, control characters) is quoted and escaped: a username containing a line break is rendered as <code>user="admin\n..."</code> and can not forge a second log line. <code>TracingHandler</code> formats the same fields with <code>Debug</code>, which escapes them too.</p>
 <h2 id="json-output"><a class="header" href="#json-output">JSON Output</a></h2>
 <p>Events can be serialized to JSON when serde is available (via <code>jwt</code>, <code>session</code>, or <code>oauth2</code> features):</p>
 <pre><code class="language-json">{
@@ -5761,6 +5926,7 @@ if let Some(logger) = global_logger() {
 <li><code>ACCESS_DENIED</code> - User lacks required permissions (warning level)</li>
 <li><code>AUTHENTICATION_REQUIRED</code> - Redirecting to login or returning 401</li>
 </ul>
+<p>The <code>ip</code> field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address.</p>
 <p>Example output with <code>tracing-subscriber</code>:</p>
 <pre><code>INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1" path="/api/users" method="GET"
 WARN actix_security::audit: Access denied: insufficient permissions event_type="ACCESS_DENIED" user="user1" path="/admin" required_roles=["ADMIN"]
@@ -5847,9 +6013,9 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     let secret_key = Key::generate();
 
     let remember_me = RememberMeServices::new(
-        RememberMeConfig::new()
-            .key("my-secret-key")
-            .validity_seconds(60 * 60 * 24 * 14)  // 14 days
+        // At least 32 random bytes, never committed to source control
+        RememberMeConfig::new(&amp;std::env::var("REMEMBER_ME_KEY").expect("REMEMBER_ME_KEY"))
+            .token_validity_days(14)
             .cookie_name("remember-me")
     );
 
@@ -5867,12 +6033,10 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     .await
 }</code></pre>
 <h2 id="configuration-options-5"><a class="header" href="#configuration-options-5">Configuration Options</a></h2>
-<pre><code class="language-rust">RememberMeConfig::new()
-    // Secret key for token generation
-    .key("your-secret-key-here")
-
+<pre><code class="language-rust">// The key (at least 32 bytes) is the HMAC-SHA256 signing key
+RememberMeConfig::new(&amp;remember_me_key)
     // Token validity period (default: 14 days)
-    .validity_seconds(60 * 60 * 24 * 14)
+    .token_validity_days(14)
 
     // Cookie name (default: "remember-me")
     .cookie_name("remember-me")
@@ -5943,8 +6107,11 @@ async fn check_remember_me(
         return Some(user);
     }
 
-    // Try to authenticate from remember-me cookie
-    if let Some(user) = remember_me.auto_login(&amp;req) {
+    // Try to authenticate from remember-me cookie. The lookup closure loads
+    // the current user so the token is checked against the current password
+    // hash: a password change invalidates outstanding tokens.
+    let cookie = req.cookie(remember_me.cookie_name())?;
+    if let Some(user) = remember_me.auto_login(cookie.value(), |username| find_user(username)) {
         // Create new session
         session.insert("user", &amp;user).ok();
         return Some(user);
@@ -5977,8 +6144,12 @@ async fn check_remember_me(
 <ul>
 <li><code>username</code>: The user's identifier</li>
 <li><code>expiration</code>: Unix timestamp when token expires</li>
-<li><code>signature</code>: HMAC-SHA256 of username + expiration + secret key</li>
+<li><code>signature</code>: HMAC-SHA256, keyed with the secret key, of the username, the
+expiration and the user's stored password hash</li>
 </ul>
+<p>The secret key must be at least 32 bytes, generated from a CSPRNG and loaded
+from the environment (<code>RememberMeConfig::new</code> panics on a shorter key).
+Signatures are compared in constant time.</p>
 <h2 id="html-form-example"><a class="header" href="#html-form-example">HTML Form Example</a></h2>
 <pre><code class="language-html">&lt;form method="POST" action="/login"&gt;
     &lt;input type="text" name="username" placeholder="Username"&gt;
@@ -6248,8 +6419,25 @@ async fn ws_handler(req: HttpRequest) -&gt; Result&lt;HttpResponse, Error&gt; {
     validator.validate(&amp;req)?;  // Returns 403 if origin invalid
     // ... upgrade to WebSocket
 }</code></pre>
+<h3 id="matching-rules"><a class="header" href="#matching-rules">Matching Rules</a></h3>
+<p>The <code>Origin</code> header is parsed into scheme, host and port (lowercased, default ports 80 and 443 dropped). A value that does not parse, including the literal <code>null</code> origin browsers send from sandboxed contexts, is rejected.</p>
+<div class="table-wrapper"><table><thead><tr><th>Allowed entry</th><th>Matches</th><th>Does not match</th></tr></thead><tbody>
+<tr><td><code>https://myapp.com</code></td><td><code>https://myapp.com</code>, <code>https://myapp.com:443</code></td><td><code>http://myapp.com</code>, <code>https://myapp.com:8443</code>, <code>https://api.myapp.com</code></td></tr>
+<tr><td><code>http://localhost:8080</code></td><td><code>http://localhost:8080</code></td><td><code>http://localhost</code>, <code>http://localhost:3000</code></td></tr>
+<tr><td><code>http://localhost:*</code></td><td><code>http://localhost</code> on any port</td><td><code>https://localhost:3000</code></td></tr>
+<tr><td><code>*.myapp.com</code></td><td><code>https://myapp.com</code>, <code>https://api.myapp.com</code>, <code>wss://api.myapp.com</code></td><td><code>http://api.myapp.com</code>, <code>https://evilmyapp.com</code>, <code>https://myapp.com.evil.com</code></td></tr>
+<tr><td><code>https://*.myapp.com</code></td><td><code>https://myapp.com</code> and subdomains</td><td><code>wss://api.myapp.com</code></td></tr>
+</tbody></table>
+</div>
+<p>A wildcard without a scheme accepts <code>https</code> and <code>wss</code> only. An entry that cannot be parsed never matches, so a typo in the allowlist denies rather than allows.</p>
+<p><code>allow_localhost_in_dev(true)</code> adds <code>http://localhost:*</code> and <code>http://127.0.0.1:*</code> in debug builds only; release builds ignore it.</p>
+<h3 id="disabling-the-check"><a class="header" href="#disabling-the-check">Disabling the Check</a></h3>
+<p><code>OriginValidator::allow_any()</code> accepts every origin, including a missing header.</p>
+<blockquote>
+<p><strong>Security:</strong> this removes CSWSH protection entirely. Any website can open an authenticated WebSocket with the visitor's cookies. Use it only for local development or for endpoints that carry no ambient credentials.</p>
+</blockquote>
 <h2 id="websocket-security-configuration"><a class="header" href="#websocket-security-configuration">WebSocket Security Configuration</a></h2>
-<p>For comprehensive security, use <code>WebSocketSecurityConfig</code>:</p>
+<p>For comprehensive security, use <code>WebSocketSecurityConfig</code>. Its default rejects every origin: a configuration that never sets <code>allowed_origins</code> or <code>origin_validator</code> fails closed. Authentication is not required unless <code>require_authentication</code>, <code>required_roles</code> or <code>required_authorities</code> is set.</p>
 <pre><code class="language-rust">use actix_security::http::security::websocket::WebSocketSecurityConfig;
 
 let ws_config = WebSocketSecurityConfig::new()
@@ -6275,8 +6463,8 @@ async fn ws_handler(
     // ... spawn handler with user
     Ok(response)
 }</code></pre>
-<h3 id="websocketupgraderesult"><a class="header" href="#websocketupgraderesult">WebSocketUpgradeResult</a></h3>
-<p>The <code>validate_upgrade()</code> method returns a <code>WebSocketUpgradeResult</code> with useful information:</p>
+<h3 id="websocketupgrade"><a class="header" href="#websocketupgrade">WebSocketUpgrade</a></h3>
+<p>The <code>validate_upgrade()</code> method returns a <code>WebSocketUpgrade</code> with useful information:</p>
 <pre><code class="language-rust">let upgrade = config.validate_upgrade(&amp;req)?;
 
 // Check if user is authenticated
@@ -6306,13 +6494,9 @@ let user = upgrade.into_user();</code></pre>
 <pre><code class="language-rust">// Example: Bad origin fails first, even if user is authenticated
 let err = config.validate_upgrade(&amp;bad_origin_request);
 assert!(matches!(err, WebSocketSecurityError::InvalidOrigin { .. }));</code></pre>
-<pre><code>
-## JWT Authentication for WebSocket
-
-Since browsers can't send custom headers with WebSocket, use JWT in the Authorization header:
-
-```rust
-use actix_security::http::security::{
+<h2 id="jwt-authentication-for-websocket"><a class="header" href="#jwt-authentication-for-websocket">JWT Authentication for WebSocket</a></h2>
+<p>Since browsers can't send custom headers with WebSocket, use JWT in the Authorization header:</p>
+<pre><code class="language-rust">use actix_security::http::security::{
     JwtAuthenticator, JwtConfig,
     websocket::OriginValidator,
 };
@@ -6377,8 +6561,7 @@ async fn ws_handler(
     });
 
     Ok(response)
-}
-</code></pre>
+}</code></pre>
 <h2 id="websocketuser-extractor"><a class="header" href="#websocketuser-extractor">WebSocketUser Extractor</a></h2>
 <p>For simpler extraction with role/authority checks:</p>
 <pre><code class="language-rust">use actix_security::http::security::websocket::WebSocketUser;
@@ -6395,13 +6578,16 @@ async fn ws_handler(req: HttpRequest, stream: web::Payload) -&gt; Result&lt;Http
 }</code></pre>
 <h2 id="client-side-usage"><a class="header" href="#client-side-usage">Client-Side Usage</a></h2>
 <h3 id="javascript-browser"><a class="header" href="#javascript-browser">JavaScript (Browser)</a></h3>
-<pre><code class="language-javascript">// Browsers don't support custom headers for WebSocket
-// Use public endpoints or pass token via query param (less secure)
+<pre><code class="language-javascript">// Browsers don't support custom headers for WebSocket.
+// Rely on the session cookie set at login, or use a public endpoint.
 const ws = new WebSocket('ws://localhost:8080/ws/public');
 ws.onopen = () =&gt; console.log('Connected');
 ws.onmessage = (e) =&gt; console.log('Received:', e.data);
 ws.send('Hello');
 </code></pre>
+<blockquote>
+<p><strong>Security:</strong> do not pass a bearer token in the URL (<code>/ws?token=...</code>). Query strings are written to server and proxy access logs, browser history and the <code>Referer</code> header of any request the page makes, so the token leaks to every one of those places. Prefer the session cookie (origin validation protects it against CSWSH), a short-lived single-use ticket fetched over an authenticated HTTPS request, or sending the token as the first WebSocket message over <code>wss://</code>.</p>
+</blockquote>
 <h3 id="command-line-websocat"><a class="header" href="#command-line-websocat">Command Line (websocat)</a></h3>
 <pre><code class="language-bash"># Get JWT token
 TOKEN=$(curl -s -X POST http://localhost:8080/login \
@@ -6453,9 +6639,13 @@ actix-security = { version = "0.2", features = ["api-key"] }
 <div class="table-wrapper"><table><thead><tr><th>Location</th><th>Example</th><th>Description</th></tr></thead><tbody>
 <tr><td>Header</td><td><code>X-API-Key: sk_live_abc123</code></td><td>Recommended - most secure</td></tr>
 <tr><td>Authorization Header</td><td><code>Authorization: ApiKey sk_live_abc123</code></td><td>Uses custom scheme</td></tr>
-<tr><td>Query Parameter</td><td><code>?api_key=sk_live_abc123</code></td><td>Less secure, for testing</td></tr>
+<tr><td>Query Parameter</td><td><code>?api_key=sk_live_abc123</code></td><td>Avoid: keys in URLs are logged</td></tr>
 </tbody></table>
 </div>
+<p>A key in the query string is written to web server and proxy access logs,
+browser history and the <code>Referer</code> header of outgoing links. Use the
+<code>Query</code> location only for clients that cannot set headers, over HTTPS, with
+short-lived keys.</p>
 <h2 id="basic-setup"><a class="header" href="#basic-setup">Basic Setup</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::api_key::{
     ApiKeyAuthenticator, InMemoryApiKeyRepository, ApiKeyConfig, ApiKey,
@@ -6497,6 +6687,7 @@ let config = ApiKeyConfig::new()
 <h2 id="api-key-model"><a class="header" href="#api-key-model">API Key Model</a></h2>
 <p>The <code>ApiKey</code> struct holds all metadata for a key:</p>
 <pre><code class="language-rust">let key = ApiKey::new("sk_live_abc123")
+    .id("key-42")                                   // Opaque id (random by default)
     .name("Production API Key")                     // Human-readable name
     .owner("service@example.com")                   // Owner identifier
     .roles(vec!["API_USER".into(), "ADMIN".into()]) // Roles for authorization
@@ -6504,6 +6695,12 @@ let config = ApiKeyConfig::new()
     .enabled(true)                                  // Enable/disable the key
     .expires_in(Duration::from_secs(86400 * 365))   // Set expiration
     .with_metadata("environment", "production");    // Custom metadata</code></pre>
+<h3 id="principal-name-1"><a class="header" href="#principal-name-1">Principal name</a></h3>
+<p>The username of the authenticated <code>User</code> is the key's name, else its owner,
+else its opaque id (<code>api-key-</code> followed by 16 random characters, or the value
+set with <code>.id(..)</code>). The key value itself is never used as the principal, so
+it does not leak into audit logs or handler output. <code>Debug</code> output of
+<code>ApiKey</code>, <code>ApiKeyBuilder</code> and <code>InMemoryApiKeyRepository</code> redacts key values.</p>
 <h3 id="builder-pattern"><a class="header" href="#builder-pattern">Builder Pattern</a></h3>
 <p>For more complex key creation:</p>
 <pre><code class="language-rust">let key = ApiKey::builder("sk_live_abc123")
@@ -6551,8 +6748,13 @@ assert!(!key.is_expired());  // Check if key hasn't expired
 // Combined validation (enabled AND not expired)
 assert!(key.is_valid());</code></pre>
 <h2 id="custom-repository"><a class="header" href="#custom-repository">Custom Repository</a></h2>
-<p>Implement <code>ApiKeyRepository</code> for custom storage backends:</p>
+<p>Implement <code>ApiKeyRepository</code> for custom storage backends. Treat keys like
+passwords: store a SHA-256 digest of each key and look it up by digest, so a
+leaked table does not leak usable credentials. Any direct comparison of the
+presented key against a stored value must use
+<code>actix_security::http::security::constant_time_eq_str</code>.</p>
 <pre><code class="language-rust">use actix_security::http::security::api_key::{ApiKey, ApiKeyRepository};
+use sha2::{Digest, Sha256};
 
 struct DatabaseApiKeyRepository {
     pool: DbPool,
@@ -6560,13 +6762,14 @@ struct DatabaseApiKeyRepository {
 
 impl ApiKeyRepository for DatabaseApiKeyRepository {
     fn find_by_key(&amp;self, key: &amp;str) -&gt; Option&lt;ApiKey&gt; {
-        // Query your database
+        let digest = hex::encode(Sha256::digest(key.as_bytes()));
         let row = self.pool.query_one(
-            "SELECT * FROM api_keys WHERE key_value = $1 AND enabled = true",
-            &amp;[&amp;key]
+            "SELECT * FROM api_keys WHERE key_sha256 = $1 AND enabled = true",
+            &amp;[&amp;digest]
         ).ok()?;
 
-        Some(ApiKey::new(row.get("key_value"))
+        Some(ApiKey::new(key)
+            .id(row.get::&lt;_, String&gt;("id"))
             .name(row.get("name"))
             .owner(row.get("owner"))
             .roles(row.get::&lt;_, Vec&lt;String&gt;&gt;("roles"))
@@ -6574,6 +6777,9 @@ impl ApiKeyRepository for DatabaseApiKeyRepository {
             .enabled(row.get("enabled")))
     }
 }</code></pre>
+<p>The bundled <code>InMemoryApiKeyRepository</code> keeps keys in clear text in memory and
+compares the presented key against every stored key in constant time; it is
+meant for development and tests.</p>
 <h2 id="validation-options"><a class="header" href="#validation-options">Validation Options</a></h2>
 <p>Control what validations are performed:</p>
 <pre><code class="language-rust">let config = ApiKeyConfig::default()
@@ -6652,7 +6858,9 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 <h2 id="security-best-practices-4"><a class="header" href="#security-best-practices-4">Security Best Practices</a></h2>
 <ol>
 <li><strong>Use HTTPS</strong> - API keys are transmitted in plaintext</li>
-<li><strong>Prefer Header Location</strong> - Query parameters may be logged</li>
+<li><strong>Prefer Header Location</strong> - Query parameters end up in access logs, history and <code>Referer</code> headers</li>
+<li><strong>Hash stored keys</strong> - Persist a SHA-256 digest, never the key itself</li>
+<li><strong>Name your keys</strong> - Set a name or owner so audit logs show who used a key</li>
 <li><strong>Rotate Keys Regularly</strong> - Implement key rotation policies</li>
 <li><strong>Limit Scope</strong> - Use roles/authorities to restrict key capabilities</li>
 <li><strong>Set Expiration</strong> - Don't use keys that never expire</li>
@@ -6692,6 +6900,17 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     .run()
     .await
 }</code></pre>
+<h2 id="injection-protection"><a class="header" href="#injection-protection">Injection Protection</a></h2>
+<p>The <code>{0}</code> placeholder is escaped before it is substituted:</p>
+<ul>
+<li><code>build_user_filter()</code> and <code>build_group_filter()</code> apply <code>escape_filter()</code> (RFC 4515): <code>\</code>, <code>*</code>, <code>(</code>, <code>)</code> and NUL become <code>\5c</code>, <code>\2a</code>, <code>\28</code>, <code>\29</code> and <code>\00</code>. A username of <code>*)(uid=*</code> yields <code>(uid=\2a\29\28uid=\2a)</code> and matches nothing.</li>
+<li><code>build_user_dn()</code> applies <code>escape_dn()</code> (RFC 4514): <code>,</code>, <code>+</code>, <code>"</code>, <code>\</code>, <code>&lt;</code>, <code>&gt;</code>, <code>;</code>, <code>=</code>, a leading <code>#</code>, leading and trailing spaces and NUL are backslash-escaped, so <code>admin,ou=admins</code> cannot climb out of the configured RDN.</li>
+</ul>
+<p>Both functions are public (<code>actix_security::http::security::ldap::{escape_filter, escape_dn}</code>) for custom <code>LdapOperations</code> implementations. They are the equivalents of Spring's <code>LdapEncoder.filterEncode</code> and <code>LdapEncoder.nameEncode</code>.</p>
+<h2 id="empty-passwords-and-unknown-users"><a class="header" href="#empty-passwords-and-unknown-users">Empty Passwords and Unknown Users</a></h2>
+<p><code>LdapAuthenticator::authenticate()</code> rejects an empty username or password before calling the client. A simple bind with an empty password is an anonymous bind (RFC 4513, section 5.1.2) that most servers accept, which would log anyone in as any user. Implementations of <code>LdapOperations</code> must apply the same rule in <code>bind()</code> and <code>authenticate()</code>; <code>MockLdapClient</code> does.</p>
+<p>An unknown user is reported as <code>LdapError::AuthenticationFailed</code> with the same message as a wrong password, so a login form cannot be used to enumerate accounts.</p>
+<p><code>LdapConfig</code> redacts <code>bind_password</code> in its <code>Debug</code> output.</p>
 <h2 id="configuration-options-8"><a class="header" href="#configuration-options-8">Configuration Options</a></h2>
 <pre><code class="language-rust">LdapConfig::new("ldap://ldap.example.com:389")
     // Base DN for user searches
@@ -6760,18 +6979,18 @@ mock.add_user(
     vec!["cn=users,ou=groups,dc=example,dc=com".into()],
 );
 
-let authenticator = LdapAuthenticator::with_client(config, mock);</code></pre>
+let authenticator = LdapAuthenticator::new(config, mock);</code></pre>
 <h2 id="error-handling-2"><a class="header" href="#error-handling-2">Error Handling</a></h2>
 <p>LDAP authentication can fail for various reasons:</p>
 <pre><code class="language-rust">use actix_security::http::security::LdapError;
 
 match result {
-    Err(LdapError::ConnectionFailed) =&gt; // LDAP server unreachable
-    Err(LdapError::BindFailed) =&gt; // Invalid service account credentials
-    Err(LdapError::UserNotFound) =&gt; // User not in directory
-    Err(LdapError::AuthenticationFailed) =&gt; // Invalid password
-    Err(LdapError::SearchFailed) =&gt; // LDAP search error
+    Err(LdapError::ConnectionFailed(_)) =&gt; // LDAP server unreachable
+    Err(LdapError::BindFailed(_)) =&gt; // Invalid service account credentials
+    Err(LdapError::AuthenticationFailed(_)) =&gt; // Invalid credentials (unknown user or wrong password)
+    Err(LdapError::SearchFailed(_)) =&gt; // LDAP search error
 }</code></pre>
+<p><code>LdapError::UserNotFound</code> can be returned by an <code>LdapOperations</code> client but never by <code>LdapAuthenticator::authenticate()</code>, which maps it to <code>AuthenticationFailed</code>.</p>
 <h2 id="spring-security-comparison-28"><a class="header" href="#spring-security-comparison-28">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>LdapAuthenticationProvider</code></td><td><code>LdapAuthenticator</code></td></tr>
@@ -6791,6 +7010,7 @@ match result {
 </ol>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="saml-20-authentication"><a class="header" href="#saml-20-authentication">SAML 2.0 Authentication</a></h1>
 <p>SAML 2.0 (Security Assertion Markup Language) enables Single Sign-On (SSO) with enterprise identity providers like Okta, Azure AD, ADFS, and Google Workspace.</p>
+<p><code>process_response</code> verifies the XML signature of the assertion (and of the response when present) with the configured <code>idp_certificate</code>, then checks status, <code>InResponseTo</code>, <code>Destination</code>, issuer, time conditions, audience, subject confirmation and replay. See <a href="features/saml.html#assertion-validation">Assertion Validation</a> for the details and for what is not supported (<code>EncryptedAssertion</code>, non-RSA keys).</p>
 <h2 id="enabling-saml-authentication"><a class="header" href="#enabling-saml-authentication">Enabling SAML Authentication</a></h2>
 <p>Add the <code>saml</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
@@ -6825,11 +7045,11 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 <p>Use preset configurations for common identity providers:</p>
 <h3 id="okta"><a class="header" href="#okta">Okta</a></h3>
 <pre><code class="language-rust">let config = SamlConfig::okta(
-    "dev-123456",                           // Okta org subdomain
+    "dev-123456.okta.com",                  // Okta domain
     "0oa1234567890abcdef",                  // App ID
     "https://myapp.example.com",            // SP Entity ID
-    "https://myapp.example.com/saml/acs",   // ACS URL
 )
+.acs_url("https://myapp.example.com/saml/acs")
 .idp_certificate(include_str!("okta_cert.pem"));</code></pre>
 <h3 id="azure-ad"><a class="header" href="#azure-ad">Azure AD</a></h3>
 <pre><code class="language-rust">let config = SamlConfig::azure_ad(
@@ -6837,6 +7057,7 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     "app-id-here",                          // Azure app ID
     "https://myapp.example.com",            // SP Entity ID
 )
+.acs_url("https://myapp.example.com/saml/acs")
 .idp_certificate(include_str!("azure_cert.pem"));</code></pre>
 <h3 id="google-workspace"><a class="header" href="#google-workspace">Google Workspace</a></h3>
 <pre><code class="language-rust">let config = SamlConfig::google_workspace(
@@ -6846,10 +7067,10 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 .idp_certificate(include_str!("google_cert.pem"));</code></pre>
 <h3 id="adfs"><a class="header" href="#adfs">ADFS</a></h3>
 <pre><code class="language-rust">let config = SamlConfig::adfs(
-    "https://adfs.company.com",             // ADFS server URL
+    "adfs.company.com",                     // ADFS host
     "https://myapp.example.com",            // SP Entity ID
-    "https://myapp.example.com/saml/acs",   // ACS URL
 )
+.acs_url("https://myapp.example.com/saml/acs")
 .idp_certificate(include_str!("adfs_cert.pem"));</code></pre>
 <h2 id="configuration-options-9"><a class="header" href="#configuration-options-9">Configuration Options</a></h2>
 <pre><code class="language-rust">SamlConfig::new()
@@ -6862,13 +7083,15 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     .idp_entity_id("https://idp.example.com")
     .idp_sso_url("https://idp.example.com/sso")
     .idp_slo_url("https://idp.example.com/slo")
-    .idp_certificate("-----BEGIN CERTIFICATE-----...")
+    .idp_certificate("-----BEGIN CERTIFICATE-----...") // or the bare base64 from the IdP metadata
 
     // Request settings
     .name_id_format(NameIdFormat::EmailAddress)
     .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
     .sign_authn_request(false)              // Sign outgoing AuthnRequest
-    .want_assertions_signed(true)           // Require signed assertions
+    .want_assertions_signed(true)           // Default: the assertion must carry a valid signature
+    .want_response_signed(false)            // Default: a response signature is verified when present
+    .allow_sha1(false)                      // Default: only rsa-sha256 / sha256
 
     // Attribute mapping
     .role_attribute("groups")               // Attribute containing roles</code></pre>
@@ -6886,8 +7109,10 @@ struct SamlResponseForm {
 
 // Initiate SAML login
 async fn saml_login(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpResponse {
-    // initiate_login creates and stores the AuthnRequest, returns redirect URL
-    let redirect_url = saml.initiate_login(None);
+    // initiate_login creates and stores the AuthnRequest, returns redirect URL.
+    // The relay state is handed back by process_response; it must be a
+    // relative path on this application, never a value taken from the request.
+    let redirect_url = saml.initiate_login(Some("/dashboard"));
 
     HttpResponse::Found()
         .insert_header(("Location", redirect_url))
@@ -6901,13 +7126,22 @@ async fn saml_acs(
 ) -&gt; HttpResponse {
     match saml.process_response(&amp;form.saml_response) {
         Ok(auth_result) =&gt; {
-            // auth_result contains: user, session_index, name_id, attributes
-            // Store user in session
+            // auth_result contains: user, session_index, name_id, attributes,
+            // relay_state. Store the user in the session, then redirect to
+            // the stored relay state after checking it is a relative path.
+            let target = auth_result
+                .relay_state
+                .filter(|s| s.starts_with('/') &amp;&amp; !s.starts_with("//"))
+                .unwrap_or_else(|| "/".to_string());
             HttpResponse::Found()
-                .insert_header(("Location", "/"))
+                .insert_header(("Location", target))
                 .finish()
         }
-        Err(e) =&gt; HttpResponse::Unauthorized().body(format!("SAML error: {:?}", e))
+        Err(e) =&gt; {
+            // The error says which check failed: log it, never send it back.
+            log::warn!("SAML authentication failed: {}", e);
+            HttpResponse::Unauthorized().body("SAML authentication failed")
+        }
     }
 }
 
@@ -6925,43 +7159,63 @@ async fn saml_metadata(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpRespo
         .body(metadata)
 }</code></pre>
 <h2 id="assertion-validation"><a class="header" href="#assertion-validation">Assertion Validation</a></h2>
-<p>The library validates SAML assertions for:</p>
+<p><code>process_response</code> runs these checks and fails closed on each of them:</p>
 <ul>
-<li><strong>Signature</strong>: Verifies IdP signature using configured certificate</li>
-<li><strong>Audience</strong>: Ensures assertion is intended for your SP</li>
-<li><strong>Timing</strong>: Checks NotBefore and NotOnOrAfter conditions</li>
-<li><strong>Replay</strong>: Validates InResponseTo matches pending request</li>
+<li><strong>Signature</strong>: with <code>want_assertions_signed(true)</code> (the default) the assertion must carry a valid enveloped XML signature; with <code>want_response_signed(true)</code> the response must. Every signature present is verified with the key from <code>idp_certificate</code> (<code>ds:KeyInfo</code> is ignored). An IdP that signs only the response needs <code>want_assertions_signed(false).want_response_signed(true)</code>. See <a href="features/saml.html#signature-verification">Signature verification</a>.</li>
+<li><strong>InResponseTo</strong>: must name a request stored by <code>initiate_login</code> or <code>store_pending_request</code> less than 10 minutes ago. The stored request is removed once the signatures verify, whatever happens next, so a rejected signed response cannot be retried; an unsigned or wrongly signed response leaves it in place. A response without <code>InResponseTo</code> is rejected unless <code>allow_unsolicited_responses(true)</code> is set.</li>
+<li><strong>Status</strong>: must be <code>urn:oasis:names:tc:SAML:2.0:status:Success</code>.</li>
+<li><strong>Destination</strong>: required, must equal <code>acs_url</code>.</li>
+<li><strong>Issuer</strong>: the response and assertion issuer must equal <code>idp_entity_id</code> when it is configured.</li>
+<li><strong>Timing</strong>: <code>Conditions/NotOnOrAfter</code> is required. It, <code>NotBefore</code> and <code>SessionNotOnOrAfter</code> must be valid <code>xs:dateTime</code> values (<code>SamlError::InvalidTimestamp</code> otherwise) and hold at the current time, within <code>max_clock_skew</code>.</li>
+<li><strong>Audience</strong>: the assertion must list <code>entity_id</code> in an <code>AudienceRestriction</code>; an assertion without one is rejected.</li>
+<li><strong>Subject confirmation</strong>: at least one <code>SubjectConfirmation</code> must use the <code>bearer</code> method, with <code>SubjectConfirmationData</code> whose <code>Recipient</code> equals <code>acs_url</code> and whose <code>NotOnOrAfter</code> (required) and <code>NotBefore</code> hold at the current time. Other confirmations are ignored. Any <code>InResponseTo</code> on a confirmation must equal the response's.</li>
+<li><strong>Replay</strong>: the response ID and the assertion ID are remembered until the assertion's <code>NotOnOrAfter</code> plus <code>max_clock_skew</code>, and a second response reusing either is rejected. Unexpired IDs are never evicted: when the cache (100,000 entries) is full, responses are rejected. The cache lives in the <code>SamlAuthenticator</code>, so it is per process; several instances behind a load balancer need sticky sessions or a shared replay store.</li>
 </ul>
+<p>The parser is namespace-aware (<code>roxmltree</code>, DTDs and entity expansion disabled, at most 64 levels of element nesting and 100,000 nodes) and matches elements by namespace URI, so the <code>samlp:</code>/<code>saml:</code> prefixes of ADFS and Keycloak, the <code>saml2p:</code>/<code>saml2:</code> prefixes of Okta and Azure AD, and default namespaces all work. Element text is the full text content, comments ignored: <code>alice&lt;!-- --&gt;@example.com</code> is <code>alice@example.com</code>, not <code>alice</code>. A <code>NameID</code> with child elements is rejected.</p>
+<h2 id="signature-verification"><a class="header" href="#signature-verification">Signature verification</a></h2>
+<p>Signatures are XML-DSig enveloped signatures, verified with the RSA public key taken from <code>idp_certificate</code>. The value can be a PEM <code>CERTIFICATE</code> block (with or without the <code>BEGIN</code>/<code>END</code> lines, so the <code>X509Certificate</code> text from the IdP metadata can be pasted as is) or a PEM <code>PUBLIC KEY</code> / <code>RSA PUBLIC KEY</code> block. <code>SamlAuthenticator::new</code> fails with <code>SamlError::Configuration</code> when it does not parse, is not RSA or is shorter than 2048 bits.</p>
+<p>Accepted algorithms: <code>SignatureMethod</code> <code>rsa-sha256</code> with <code>DigestMethod</code> <code>sha256</code>; <code>rsa-sha1</code> and <code>sha1</code> only with <code>allow_sha1(true)</code>. <code>CanonicalizationMethod</code> and the second <code>Transform</code> must be Exclusive XML Canonicalization 1.0 (<code>xml-exc-c14n#</code>, with an optional <code>InclusiveNamespaces</code> prefix list) or inclusive Canonical XML 1.0 (<code>REC-xml-c14n-20010315</code>); the <code>#WithComments</code> variants are rejected. The <code>Reference</code> must carry exactly two transforms, <code>enveloped-signature</code> then the canonicalization, and nothing else. Anything outside this list fails with <code>SamlError::SignatureVerificationFailed</code>.</p>
+<p>Signature wrapping is defeated structurally. The document must be a <code>samlp:Response</code> with at most one <code>saml:Assertion</code>, which must be a direct child of the response; an assertion anywhere else, a second assertion or an <code>EncryptedAssertion</code> is rejected before any signature is looked at. A <code>ds:Signature</code> only counts for the element that directly contains it, and its single <code>Reference</code> must point at that element's own <code>ID</code>. There is no lookup by ID over the document, so a valid signature cannot be moved onto another element.</p>
+<p>Not supported: <code>EncryptedAssertion</code> (rejected with <code>SamlError::DecryptionFailed</code>; <code>want_assertions_encrypted(true)</code> is a configuration error), non-RSA keys, RSA-PSS, signatures with <code>Object</code> or XPath transforms, and signatures over elements other than the response and its assertion.</p>
 <h2 id="error-handling-3"><a class="header" href="#error-handling-3">Error Handling</a></h2>
-<pre><code class="language-rust">use actix_security::http::security::SamlError;
+<p><code>SamlError</code> is the error type of <code>SamlAuthenticator::new</code> and <code>process_response</code>. Its <code>Display</code> output describes the failed check in fixed wording and never includes text from the response, so it is safe to log; do not return it to the client.</p>
+<pre><code class="language-rust">use actix_security::http::security::{SamlError, SamlStatusCode};
 
 match result {
-    Err(SamlError::InvalidSignature) =&gt; // Signature verification failed
-    Err(SamlError::AudienceMismatch) =&gt; // Wrong SP entity ID
-    Err(SamlError::AssertionExpired) =&gt; // Assertion timing invalid
-    Err(SamlError::InvalidRequest) =&gt; // Malformed SAML request
-    Err(SamlError::IdpError(msg)) =&gt; // IdP returned an error
+    Err(SamlError::Configuration(msg)) =&gt; {}               // invalid SamlConfig
+    Err(SamlError::SignatureVerificationFailed(msg)) =&gt; {} // missing, invalid or unsupported signature
+    Err(SamlError::DecryptionFailed(msg)) =&gt; {}            // EncryptedAssertion (not supported)
+    Err(SamlError::InvalidResponse(msg)) =&gt; {}             // InResponseTo, Destination, issuer, replay
+    Err(SamlError::XmlParsingError(msg)) =&gt; {}             // required element or attribute missing
+    Err(SamlError::InvalidTimestamp(attribute)) =&gt; {}      // NotBefore/NotOnOrAfter not an xs:dateTime
+    Err(SamlError::TimeConditionNotMet(msg)) =&gt; {}         // assertion expired or not yet valid
+    Err(SamlError::AudienceRestrictionNotMet(msg)) =&gt; {}   // entity_id not an audience
+    Err(SamlError::AssertionValidationFailed(msg)) =&gt; {}   // missing NotOnOrAfter or NameID, issuer mismatch
+    Err(SamlError::IdpError(SamlStatusCode::AuthnFailed, message)) =&gt; {} // IdP status
+    Err(other) =&gt; {}
+    Ok(auth_result) =&gt; {}
 }</code></pre>
 <h2 id="grouprole-mapping"><a class="header" href="#grouprole-mapping">Group/Role Mapping</a></h2>
-<p>Map SAML groups to application roles:</p>
+<p>Map SAML attributes to application roles and authorities:</p>
 <pre><code class="language-rust">let config = SamlConfig::new()
     // ... base configuration
-    .roles_attribute("groups")  // Attribute containing groups
-    .role_mapping("IdP-Admins", "ADMIN")
-    .role_mapping("IdP-Users", "USER");</code></pre>
+    .role_attribute("groups")          // each value becomes an upper-cased role
+    .authority_attribute("permissions") // each value becomes an authority
+    .default_roles(vec!["USER".to_string()]);</code></pre>
 <h2 id="single-logout-slo"><a class="header" href="#single-logout-slo">Single Logout (SLO)</a></h2>
 <p>Support for SAML Single Logout:</p>
-<pre><code class="language-rust">// Initiate logout
+<pre><code class="language-rust">// Initiate logout; returns None when idp_slo_url is not configured
 async fn saml_logout(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpResponse {
-    let logout_request = saml.create_logout_request(&amp;user);
-    let redirect_url = saml.get_slo_redirect_url(&amp;logout_request);
+    // name_id and session_index come from the SamlAuthResult stored at login
+    let redirect_url = saml.create_logout_request(&amp;name_id, session_index.as_deref());
 
     // Clear local session
     // ...
 
-    HttpResponse::Found()
-        .insert_header(("Location", redirect_url))
-        .finish()
+    match redirect_url {
+        Some(url) =&gt; HttpResponse::Found().insert_header(("Location", url)).finish(),
+        None =&gt; HttpResponse::Found().insert_header(("Location", "/")).finish(),
+    }
 }</code></pre>
 <h2 id="spring-security-comparison-29"><a class="header" href="#spring-security-comparison-29">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
@@ -6969,14 +7223,16 @@ async fn saml_logout(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpRespons
 <tr><td><code>RelyingPartyRegistration</code></td><td><code>SamlConfig</code> builder methods</td></tr>
 <tr><td><code>Saml2AuthenticationRequestResolver</code></td><td><code>create_authn_request()</code></td></tr>
 <tr><td><code>OpenSaml4AuthenticationProvider</code></td><td><code>SamlAuthenticator</code></td></tr>
-<tr><td><code>Saml2MetadataFilter</code></td><td><code>generate_sp_metadata()</code></td></tr>
+<tr><td><code>Saml2MetadataFilter</code></td><td><code>generate_metadata()</code></td></tr>
 </tbody></table>
 </div>
 <h2 id="security-considerations-3"><a class="header" href="#security-considerations-3">Security Considerations</a></h2>
 <ol>
+<li><strong>Keep signatures required</strong>: <code>want_assertions_signed(false)</code> without <code>want_response_signed(true)</code> accepts unsigned responses, so anyone who can post to the ACS URL picks the user. Only use it on a development machine.</li>
 <li><strong>Use HTTPS</strong>: Always use HTTPS for ACS URL in production</li>
-<li><strong>Validate Signatures</strong>: Never disable signature validation</li>
-<li><strong>Certificate Management</strong>: Keep IdP certificates up to date</li>
+<li><strong>Relay state</strong>: <code>SamlAuthResult::relay_state</code> is the value your application stored, not the form field posted by the IdP. Still check it is a relative path before redirecting.</li>
+<li><strong>Error responses</strong>: return a generic 401 and log the <code>SamlError</code>; its message names the failed check.</li>
+<li><strong>Certificate Management</strong>: Keep IdP certificates up to date; an IdP key rollover means updating <code>idp_certificate</code></li>
 <li><strong>Clock Synchronization</strong>: Ensure servers have synchronized time</li>
 <li><strong>Secure Storage</strong>: Protect SP private keys if using signed requests</li>
 </ol>
@@ -7075,30 +7331,25 @@ pub enum AuthorizationResult {
 
 core/                    # actix-security-core
 ├── http/
-│   ├── error.rs         # AuthError type
+│   ├── auth/access.rs   # Access type of the deprecated #[has_access] macro
+│   ├── error/auth_error.rs # AuthError type
 │   └── security/
-│       ├── mod.rs       # Public exports
+│       ├── mod.rs       # Public exports, feature gates
 │       ├── config.rs    # Traits (Authenticator, Authorizer)
-│       ├── user.rs      # User model
-│       ├── extractor.rs # AuthenticatedUser extractor
-│       ├── context.rs   # SecurityContext
 │       ├── middleware.rs# SecurityTransform, SecurityService
-│       ├── authenticator/
-│       │   └── memory.rs
-│       ├── authorizer/
-│       │   ├── access.rs
-│       │   └── request_matcher.rs
-│       ├── crypto/
-│       │   ├── argon2.rs
-│       │   ├── noop.rs
-│       │   └── delegating.rs
-│       ├── expression/
-│       │   ├── ast.rs
-│       │   ├── parser.rs
-│       │   ├── evaluator.rs
-│       │   └── root.rs
-│       ├── headers.rs   # SecurityHeaders middleware
-│       └── manager.rs   # Factory methods
+│       ├── firewall.rs  # Rejects non-canonical paths
+│       ├── manager.rs   # Factory methods
+│       ├── user.rs      # User model
+│       ├── extractor.rs # AuthenticatedUser, OptionalUser
+│       ├── context.rs   # SecurityContext
+│       ├── authenticator.rs # MemoryAuthenticator
+│       ├── authorizer.rs    # RequestMatcherAuthorizer, Access
+│       ├── crypto.rs        # Password encoders
+│       ├── constant_time.rs # Constant-time comparison
+│       ├── expression/      # Runtime expression language
+│       ├── headers.rs       # SecurityHeaders middleware
+│       ├── channel.rs       # HTTPS enforcement
+│       └── ...              # One module per feature (jwt.rs, saml/, ...)
 
 codegen/                 # actix-security-codegen
 ├── lib.rs              # Macro exports
@@ -8115,6 +8366,43 @@ Update security configuration to builder pattern</li>
 Add <code>AuthenticatedUser</code> parameter to secured handlers</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="migration-guide"><a class="header" href="#migration-guide">Migration Guide</a></h1>
+<h2 id="upgrading-from-02-to-03"><a class="header" href="#upgrading-from-02-to-03">Upgrading from 0.2 to 0.3</a></h2>
+<p>0.3 fixes the findings of a security audit. Most fixes are internal, but some change defaults or signatures. <code>CHANGELOG.md</code> has the full list; this section covers what can break a 0.2 application.</p>
+<p>Bump the dependency:</p>
+<pre><code class="language-toml">[dependencies]
+actix-security = "0.3"
+</code></pre>
+<p>The minimum supported Rust version is now 1.89.</p>
+<h3 id="authentication-3"><a class="header" href="#authentication-3">Authentication</a></h3>
+<p>With the default <code>argon2</code> feature, <code>MemoryAuthenticator::new()</code> now uses <code>DelegatingPasswordEncoder</code> instead of <code>NoOpPasswordEncoder</code>. Stored passwords must be encoded (<code>{argon2}...</code>, <code>{bcrypt}...</code>) or carry the <code>{noop}</code> prefix for plain text. Existing un-prefixed <code>$argon2...</code> and <code>$2...</code> hashes keep working. Any other value never matches; there is no plain-text fallback any more.</p>
+<p>Credentials sent in the <code>user_name</code> and <code>password</code> headers are ignored unless you call <code>allow_header_credentials()</code> on the authenticator.</p>
+<p>Users created by the SAML, LDAP and OAuth2 integrations carry the <code>{null}</code> password, which never matches under <code>DelegatingPasswordEncoder</code>. If you store them in a user store, don't verify passwords for them with <code>NoOpPasswordEncoder</code>.</p>
+<p><code>OAuth2Authenticator</code> is removed. It never authenticated a request. Use the OAuth2 login flow (<code>OAuth2Client</code>) and keep the user in the session, or <code>JwtAuthenticator</code> for tokens signed with a key you hold.</p>
+<h3 id="url-rules"><a class="header" href="#url-rules">URL rules</a></h3>
+<p>Patterns passed to <code>add_matcher</code> are anchored (<code>^(?:pattern)$</code>) and compiled when the rule is added. A pattern that relied on matching a substring, such as <code>"/admin"</code> to cover <code>/admin/users</code>, must now say so: <code>"/admin/.*"</code>. A request must also satisfy the rule for its path with the trailing slash toggled (<code>/api/admin/</code> and <code>/api/admin</code>); when the two rules differ, the stricter wins. <code>.</code> matches any character, newline included. An invalid pattern panics at startup instead of being ignored.</p>
+<p>Rules are evaluated in the order they are added and the first match wins. Put specific rules before general ones. <code>any_request(Access)</code> adds a catch-all at the end.</p>
+<p>Rules match the decoded path, and the firewall rejects non-canonical paths (<code>//</code>, <code>/./</code>, <code>/../</code>, <code>%2F</code>, <code>%2E</code>, <code>%25</code>, <code>%00</code>, <code>%5C</code>, backslashes) with <code>400 Bad Request</code> before authentication.</p>
+<h3 id="remember-me"><a class="header" href="#remember-me">Remember-me</a></h3>
+<p>Tokens are signed with HMAC-SHA256. Tokens issued by 0.2 no longer validate, so users log in again once. The key must be at least 32 bytes (<code>remember_me::MIN_KEY_LENGTH</code>); <code>RememberMeConfig::new</code> panics otherwise. <code>auto_login</code> takes a lookup closure and returns the user:</p>
+<pre><code class="language-rust">let user = services.auto_login(&amp;cookie_value, |username| store.find(username));</code></pre>
+<p><code>RememberMeConfig::get_key()</code> is removed.</p>
+<h3 id="csrf-and-form-login"><a class="header" href="#csrf-and-form-login">CSRF and form login</a></h3>
+<p><code>CsrfConfig::protected_methods</code> is replaced by <code>safe_methods</code>, the list of methods that skip the check. <code>CsrfTokenRepository::{save_token, load_token}</code>, <code>FormLoginHandler::on_authentication_success</code> and <code>FormLoginService::attempt_authentication*</code> take <code>&amp;HttpRequest</code>.</p>
+<h3 id="jwt"><a class="header" href="#jwt">JWT</a></h3>
+<p><code>validate_token</code> uses the configured algorithm, so RS256 setups work without <code>validate_token_rsa</code>, which is deprecated. Refresh tokens are rejected where an access token is expected (<code>JwtError::WrongTokenType</code>); use <code>validate_refresh_token</code> on your refresh endpoint. The <code>token_type</code> claim is required, so every token issued by 0.2 is rejected: users have to log in again. <code>disable_exp_validation</code> is deprecated in favour of <code>dangerous_disable_exp_validation</code>.</p>
+<h3 id="oauth2-and-saml"><a class="header" href="#oauth2-and-saml">OAuth2 and SAML</a></h3>
+<p><code>OAuth2Client::new</code> returns an error when OIDC discovery fails, and <code>exchange_code</code> requires the nonce on the OIDC path.</p>
+<p>SAML responses must be signed with the configured <code>idp_certificate</code>. <code>NotOnOrAfter</code>, <code>Destination</code> and <code>Recipient</code> are required, and <code>InResponseTo</code> must match a stored AuthnRequest. Assertions need a <code>bearer</code> subject confirmation, and <code>want_assertions_encrypted(true)</code> now fails at configuration time. <code>SamlAuthResult</code> has a new <code>relay_state</code> field and <code>SamlError</code> a new <code>InvalidTimestamp</code> variant, so exhaustive matches need updating.</p>
+<h3 id="channel-security-rate-limiting-websocket"><a class="header" href="#channel-security-rate-limiting-websocket">Channel security, rate limiting, WebSocket</a></h3>
+<p><code>X-Forwarded-Proto</code>, <code>X-Forwarded-Host</code> and <code>X-Forwarded-For</code> are ignored unless you opt in with <code>trust_proxy_headers(true)</code> on <code>ChannelSecurityConfig</code> or <code>RateLimitConfig</code>. Enable it only behind a proxy that overwrites these headers.</p>
+<p><code>KeyExtractor::extract</code> takes the <code>trust_proxy_headers</code> flag and returns a <code>String</code>. <code>RateLimitBuilder</code> is removed. <code>KeyExtractor::User</code> and <code>KeyExtractor::Header</code> key unauthenticated requests on the client IP, not on a hash of the header.</p>
+<p><code>WebSocketSecurityConfig::new()</code> and <code>Default</code> deny all origins. List the allowed origins, or call <code>OriginValidator::allow_any()</code> explicitly.</p>
+<h3 id="other-changes"><a class="header" href="#other-changes">Other changes</a></h3>
+<ul>
+<li><code>init_global_logger</code> returns <code>Result&lt;(), AuditError&gt;</code>; the <code>InMemoryEventStore</code> accessors are no longer <code>async</code>. <code>SecurityEvent::session_id</code> is removed. The middleware logs the socket peer address as <code>ip</code>, never <code>X-Forwarded-For</code>.</li>
+<li><code>LdapAuthenticator::with_config</code> is removed.</li>
+<li><code>SessionConfig::{maximum_sessions, timeout, expire_oldest_session}</code> are deprecated: they were never enforced. Set the session timeout on actix-session's <code>SessionMiddleware</code>.</li>
+</ul>
 <h2 id="migrating-from-spring-security"><a class="header" href="#migrating-from-spring-security">Migrating from Spring Security</a></h2>
 <p>This guide helps Spring Security developers transition to Actix Security.</p>
 <h3 id="step-1-update-dependencies"><a class="header" href="#step-1-update-dependencies">Step 1: Update Dependencies</a></h3>
@@ -8126,8 +8414,7 @@ Add <code>AuthenticatedUser</code> parameter to secured handlers</li>
 </code></pre>
 <p><strong>After (Cargo.toml):</strong></p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.2", features = ["argon2", "http-basic"] }
-actix-security = "0.2"
+actix-security = "0.3"
 </code></pre>
 <h3 id="step-2-update-annotations"><a class="header" href="#step-2-update-annotations">Step 2: Update Annotations</a></h3>
 <p><strong>Before (Java):</strong></p>

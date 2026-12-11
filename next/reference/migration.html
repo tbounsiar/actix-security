@@ -181,6 +181,43 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="migration-guide"><a class="header" href="#migration-guide">Migration Guide</a></h1>
+<h2 id="upgrading-from-02-to-03"><a class="header" href="#upgrading-from-02-to-03">Upgrading from 0.2 to 0.3</a></h2>
+<p>0.3 fixes the findings of a security audit. Most fixes are internal, but some change defaults or signatures. <code>CHANGELOG.md</code> has the full list; this section covers what can break a 0.2 application.</p>
+<p>Bump the dependency:</p>
+<pre><code class="language-toml">[dependencies]
+actix-security = "0.3"
+</code></pre>
+<p>The minimum supported Rust version is now 1.89.</p>
+<h3 id="authentication"><a class="header" href="#authentication">Authentication</a></h3>
+<p>With the default <code>argon2</code> feature, <code>MemoryAuthenticator::new()</code> now uses <code>DelegatingPasswordEncoder</code> instead of <code>NoOpPasswordEncoder</code>. Stored passwords must be encoded (<code>{argon2}...</code>, <code>{bcrypt}...</code>) or carry the <code>{noop}</code> prefix for plain text. Existing un-prefixed <code>$argon2...</code> and <code>$2...</code> hashes keep working. Any other value never matches; there is no plain-text fallback any more.</p>
+<p>Credentials sent in the <code>user_name</code> and <code>password</code> headers are ignored unless you call <code>allow_header_credentials()</code> on the authenticator.</p>
+<p>Users created by the SAML, LDAP and OAuth2 integrations carry the <code>{null}</code> password, which never matches under <code>DelegatingPasswordEncoder</code>. If you store them in a user store, don't verify passwords for them with <code>NoOpPasswordEncoder</code>.</p>
+<p><code>OAuth2Authenticator</code> is removed. It never authenticated a request. Use the OAuth2 login flow (<code>OAuth2Client</code>) and keep the user in the session, or <code>JwtAuthenticator</code> for tokens signed with a key you hold.</p>
+<h3 id="url-rules"><a class="header" href="#url-rules">URL rules</a></h3>
+<p>Patterns passed to <code>add_matcher</code> are anchored (<code>^(?:pattern)$</code>) and compiled when the rule is added. A pattern that relied on matching a substring, such as <code>"/admin"</code> to cover <code>/admin/users</code>, must now say so: <code>"/admin/.*"</code>. A request must also satisfy the rule for its path with the trailing slash toggled (<code>/api/admin/</code> and <code>/api/admin</code>); when the two rules differ, the stricter wins. <code>.</code> matches any character, newline included. An invalid pattern panics at startup instead of being ignored.</p>
+<p>Rules are evaluated in the order they are added and the first match wins. Put specific rules before general ones. <code>any_request(Access)</code> adds a catch-all at the end.</p>
+<p>Rules match the decoded path, and the firewall rejects non-canonical paths (<code>//</code>, <code>/./</code>, <code>/../</code>, <code>%2F</code>, <code>%2E</code>, <code>%25</code>, <code>%00</code>, <code>%5C</code>, backslashes) with <code>400 Bad Request</code> before authentication.</p>
+<h3 id="remember-me"><a class="header" href="#remember-me">Remember-me</a></h3>
+<p>Tokens are signed with HMAC-SHA256. Tokens issued by 0.2 no longer validate, so users log in again once. The key must be at least 32 bytes (<code>remember_me::MIN_KEY_LENGTH</code>); <code>RememberMeConfig::new</code> panics otherwise. <code>auto_login</code> takes a lookup closure and returns the user:</p>
+<pre><code class="language-rust">let user = services.auto_login(&amp;cookie_value, |username| store.find(username));</code></pre>
+<p><code>RememberMeConfig::get_key()</code> is removed.</p>
+<h3 id="csrf-and-form-login"><a class="header" href="#csrf-and-form-login">CSRF and form login</a></h3>
+<p><code>CsrfConfig::protected_methods</code> is replaced by <code>safe_methods</code>, the list of methods that skip the check. <code>CsrfTokenRepository::{save_token, load_token}</code>, <code>FormLoginHandler::on_authentication_success</code> and <code>FormLoginService::attempt_authentication*</code> take <code>&amp;HttpRequest</code>.</p>
+<h3 id="jwt"><a class="header" href="#jwt">JWT</a></h3>
+<p><code>validate_token</code> uses the configured algorithm, so RS256 setups work without <code>validate_token_rsa</code>, which is deprecated. Refresh tokens are rejected where an access token is expected (<code>JwtError::WrongTokenType</code>); use <code>validate_refresh_token</code> on your refresh endpoint. The <code>token_type</code> claim is required, so every token issued by 0.2 is rejected: users have to log in again. <code>disable_exp_validation</code> is deprecated in favour of <code>dangerous_disable_exp_validation</code>.</p>
+<h3 id="oauth2-and-saml"><a class="header" href="#oauth2-and-saml">OAuth2 and SAML</a></h3>
+<p><code>OAuth2Client::new</code> returns an error when OIDC discovery fails, and <code>exchange_code</code> requires the nonce on the OIDC path.</p>
+<p>SAML responses must be signed with the configured <code>idp_certificate</code>. <code>NotOnOrAfter</code>, <code>Destination</code> and <code>Recipient</code> are required, and <code>InResponseTo</code> must match a stored AuthnRequest. Assertions need a <code>bearer</code> subject confirmation, and <code>want_assertions_encrypted(true)</code> now fails at configuration time. <code>SamlAuthResult</code> has a new <code>relay_state</code> field and <code>SamlError</code> a new <code>InvalidTimestamp</code> variant, so exhaustive matches need updating.</p>
+<h3 id="channel-security-rate-limiting-websocket"><a class="header" href="#channel-security-rate-limiting-websocket">Channel security, rate limiting, WebSocket</a></h3>
+<p><code>X-Forwarded-Proto</code>, <code>X-Forwarded-Host</code> and <code>X-Forwarded-For</code> are ignored unless you opt in with <code>trust_proxy_headers(true)</code> on <code>ChannelSecurityConfig</code> or <code>RateLimitConfig</code>. Enable it only behind a proxy that overwrites these headers.</p>
+<p><code>KeyExtractor::extract</code> takes the <code>trust_proxy_headers</code> flag and returns a <code>String</code>. <code>RateLimitBuilder</code> is removed. <code>KeyExtractor::User</code> and <code>KeyExtractor::Header</code> key unauthenticated requests on the client IP, not on a hash of the header.</p>
+<p><code>WebSocketSecurityConfig::new()</code> and <code>Default</code> deny all origins. List the allowed origins, or call <code>OriginValidator::allow_any()</code> explicitly.</p>
+<h3 id="other-changes"><a class="header" href="#other-changes">Other changes</a></h3>
+<ul>
+<li><code>init_global_logger</code> returns <code>Result&lt;(), AuditError&gt;</code>; the <code>InMemoryEventStore</code> accessors are no longer <code>async</code>. <code>SecurityEvent::session_id</code> is removed. The middleware logs the socket peer address as <code>ip</code>, never <code>X-Forwarded-For</code>.</li>
+<li><code>LdapAuthenticator::with_config</code> is removed.</li>
+<li><code>SessionConfig::{maximum_sessions, timeout, expire_oldest_session}</code> are deprecated: they were never enforced. Set the session timeout on actix-session's <code>SessionMiddleware</code>.</li>
+</ul>
 <h2 id="migrating-from-spring-security"><a class="header" href="#migrating-from-spring-security">Migrating from Spring Security</a></h2>
 <p>This guide helps Spring Security developers transition to Actix Security.</p>
 <h3 id="step-1-update-dependencies"><a class="header" href="#step-1-update-dependencies">Step 1: Update Dependencies</a></h3>
@@ -192,8 +229,7 @@
 </code></pre>
 <p><strong>After (Cargo.toml):</strong></p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.2", features = ["argon2", "http-basic"] }
-actix-security = "0.2"
+actix-security = "0.3"
 </code></pre>
 <h3 id="step-2-update-annotations"><a class="header" href="#step-2-update-annotations">Step 2: Update Annotations</a></h3>
 <p><strong>Before (Java):</strong></p>

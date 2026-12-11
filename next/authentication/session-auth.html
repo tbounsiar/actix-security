@@ -227,11 +227,24 @@ App::new()
     )
     .app_data(web::Data::new(session_config))</code></pre>
 <h2 id="configuration"><a class="header" href="#configuration">Configuration</a></h2>
-<pre><code class="language-rust">let config = SessionConfig::new()
+<pre><code class="language-rust">use actix_security::http::security::session::{SessionConfig, SessionFixationStrategy};
+
+let config = SessionConfig::new()
     // Custom session key for user data (default: "security_user")
     .user_key("my_user")
     // Custom session key for auth flag (default: "security_authenticated")
-    .authenticated_key("my_auth");</code></pre>
+    .authenticated_key("my_auth")
+    // Session fixation protection applied by `login` (default: MigrateSession)
+    .fixation_strategy(SessionFixationStrategy::MigrateSession);</code></pre>
+<h3 id="session-fixation"><a class="header" href="#session-fixation">Session fixation</a></h3>
+<p><code>SessionAuthenticator::login</code> changes the session id so that an id an attacker planted before login is worthless afterwards:</p>
+<div class="table-wrapper"><table><thead><tr><th>Strategy</th><th>Effect on login</th></tr></thead><tbody>
+<tr><td><code>MigrateSession</code> (default)</td><td>New session id, existing attributes kept</td></tr>
+<tr><td><code>NewSession</code></td><td>New session id, all attributes dropped</td></tr>
+<tr><td><code>None</code></td><td>Nothing; only for tests</td></tr>
+</tbody></table>
+</div>
+<p>Session timeout is configured on <code>SessionMiddleware</code> (<code>session_lifecycle</code>), not on <code>SessionConfig</code>. The <code>maximum_sessions</code>, <code>timeout</code> and <code>expire_oldest_session</code> setters still exist but are deprecated: they were never enforced, as there is no registry of active sessions.</p>
 <h2 id="loginlogout"><a class="header" href="#loginlogout">Login/Logout</a></h2>
 <h3 id="login-handler"><a class="header" href="#login-handler">Login Handler</a></h3>
 <pre><code class="language-rust">use actix_session::Session;
@@ -270,18 +283,13 @@ async fn login(
     }
 }</code></pre>
 <h3 id="logout-handler"><a class="header" href="#logout-handler">Logout Handler</a></h3>
+<p><code>logout</code> purges the session: the state is deleted and a removal cookie is sent. Removing only the user keys would leave the session id valid.</p>
 <pre><code class="language-rust">#[post("/logout")]
 async fn logout(session: Session, config: web::Data&lt;SessionConfig&gt;) -&gt; impl Responder {
     SessionAuthenticator::logout(&amp;session, &amp;config);
     HttpResponse::Ok().body("Logged out")
-}
-
-// Or clear entire session
-#[post("/logout/all")]
-async fn logout_all(session: Session) -&gt; impl Responder {
-    SessionAuthenticator::clear_session(&amp;session);
-    HttpResponse::Ok().body("Session cleared")
 }</code></pre>
+<p>With <code>CookieSessionStore</code> the state lives inside the cookie, so a copy of the old cookie stays valid until it expires; a server-side store (Redis) drops the state immediately.</p>
 <h2 id="session-utilities"><a class="header" href="#session-utilities">Session Utilities</a></h2>
 <h3 id="check-authentication"><a class="header" href="#check-authentication">Check Authentication</a></h3>
 <pre><code class="language-rust">#[get("/status")]
@@ -426,9 +434,10 @@ SessionMiddleware::new(redis_store, secret_key)</code></pre>
 <li><strong>Use secure cookies</strong> - Set <code>cookie_secure(true)</code> in production</li>
 <li><strong>Use HTTP-only cookies</strong> - Prevents JavaScript access</li>
 <li><strong>Set appropriate expiration</strong> - Balance security and UX</li>
-<li><strong>Regenerate session on login</strong> - Prevent session fixation</li>
+<li><strong>Regenerate session on login</strong> - <code>login</code> does it with <code>MigrateSession</code> or <code>NewSession</code></li>
 <li><strong>Use HTTPS</strong> - Always use HTTPS in production</li>
-<li><strong>Implement CSRF protection</strong> - For form submissions</li>
+<li><strong>Implement CSRF protection</strong> - For form submissions, see <a href="../features/csrf-protection.html">CSRF Protection</a></li>
+<li><strong>Prefer a server-side store</strong> - With <code>CookieSessionStore</code>, logout cannot invalidate a copied cookie</li>
 </ol>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <p><strong>Spring Security:</strong></p>

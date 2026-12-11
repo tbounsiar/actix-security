@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Algorithm","JwtError"],"struct":["Claims","DefaultClaimsExtractor","JwtAuthenticator","JwtConfig","JwtTokenService","TokenPair"],"trait":["ClaimsExtractor"]};
+window.SIDEBAR_ITEMS = {"constant":["MIN_SECRET_LEN","TOKEN_TYPE_ACCESS","TOKEN_TYPE_REFRESH"],"enum":["Algorithm","JwtError"],"struct":["Claims","DefaultClaimsExtractor","JwtAuthenticator","JwtConfig","JwtTokenService","TokenPair"],"trait":["ClaimsExtractor"]};

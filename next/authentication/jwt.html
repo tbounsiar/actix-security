@@ -215,7 +215,7 @@ App::new()
             .config_authorizer(|| AuthorizationManager::request_matcher())
     )</code></pre>
 <h2 id="configuration-options"><a class="header" href="#configuration-options">Configuration Options</a></h2>
-<pre><code class="language-rust">let config = JwtConfig::new("your-secret-key")
+<pre><code class="language-rust">let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
     // Algorithm (default: HS256)
     .algorithm(Algorithm::HS512)
 
@@ -238,12 +238,23 @@ App::new()
 
     // Custom prefix (default: "Bearer ")
     .header_prefix("Token ");</code></pre>
+<h3 id="secret-length"><a class="header" href="#secret-length">Secret length</a></h3>
+<p><code>JwtConfig::new</code> panics when the HMAC secret is shorter than 32 bytes
+(<code>MIN_SECRET_LEN</code>). A short secret can be brute-forced offline, so this is
+treated as a startup misconfiguration. Load the secret from the environment
+or a secret store rather than hard-coding it.</p>
+<h3 id="expiration-validation"><a class="header" href="#expiration-validation">Expiration validation</a></h3>
+<p><code>exp</code> is required and <code>nbf</code> is enforced when present. The
+<code>dangerous_disable_exp_validation()</code> switch turns off <code>exp</code> checking: every
+token ever signed with the secret then stays valid forever, so keep it for
+offline debugging only. The former name <code>disable_exp_validation()</code> is
+deprecated.</p>
 <h2 id="token-generation"><a class="header" href="#token-generation">Token Generation</a></h2>
 <h3 id="generate-token-for-user"><a class="header" href="#generate-token-for-user">Generate Token for User</a></h3>
 <pre><code class="language-rust">use actix_security::http::security::jwt::{JwtAuthenticator, JwtConfig};
 use actix_security::http::security::User;
 
-let config = JwtConfig::new("secret").expiration_hours(24);
+let config = JwtConfig::new("your-256-bit-secret-key-minimum!").expiration_hours(24);
 let authenticator = JwtAuthenticator::new(config);
 
 // Create user
@@ -276,17 +287,35 @@ let claims = token_data.claims;
 println!("Username: {}", claims.sub);
 println!("Roles: {:?}", claims.roles);
 println!("Expires: {}", claims.exp);</code></pre>
+<p><code>validate_token</code> checks the signature, <code>exp</code>, <code>nbf</code>, and the configured
+<code>iss</code> and <code>aud</code>, then accepts only access tokens: a refresh token presented
+as a bearer token fails with <code>JwtError::WrongTokenType</code>. The decoding key
+follows the configured algorithm, so an RS256 configuration created with
+<code>JwtConfig::with_rsa_public_key</code> verifies RSA signatures directly.</p>
 <h2 id="token-service-access--refresh-tokens"><a class="header" href="#token-service-access--refresh-tokens">Token Service (Access + Refresh Tokens)</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::jwt::JwtTokenService;
 
 let service = JwtTokenService::new(config)
     .refresh_expiration_days(7);
 
-// Generate access token (short-lived, includes roles)
+// Generate access token (short-lived)
 let access_token = service.generate_token(&amp;user)?;
 
-// Generate refresh token (long-lived, minimal claims)
-let refresh_token = service.generate_refresh_token(&amp;user)?;</code></pre>
+// Generate refresh token (long-lived, token_type = "refresh")
+let refresh_token = service.generate_refresh_token(&amp;user)?;
+
+// Or both at once
+let pair = service.generate_token_pair(&amp;user)?;
+
+// Exchange a refresh token for a new pair; access tokens are rejected here
+let new_pair = service.refresh_tokens(pair.refresh_token.as_deref().unwrap())?;</code></pre>
+<p>Access and refresh tokens are not interchangeable. Both carry a <code>token_type</code>
+claim (<code>"access"</code> or <code>"refresh"</code>); the middleware and <code>validate_token</code> accept
+only access tokens, while <code>refresh_tokens</code> and <code>validate_refresh_token</code>
+accept only refresh tokens. Refresh tokens also carry the configured issuer
+and audience and the user's roles and authorities, so the refreshed access
+token keeps the same permissions. Tokens issued without a <code>token_type</code> claim
+are treated as access tokens.</p>
 <h2 id="complete-example"><a class="header" href="#complete-example">Complete Example</a></h2>
 <h3 id="login-endpoint"><a class="header" href="#login-endpoint">Login Endpoint</a></h3>
 <pre><code class="language-rust">use actix_web::{post, web, HttpResponse, Responder};
@@ -362,7 +391,8 @@ curl http://localhost:8080/api/profile \
   "exp": 1735689600,
   "iat": 1735686000,
   "roles": ["USER", "ADMIN"],
-  "authorities": ["posts:read", "posts:write"]
+  "authorities": ["posts:read", "posts:write"],
+  "token_type": "access"
 }
 </code></pre>
 <h2 id="algorithms"><a class="header" href="#algorithms">Algorithms</a></h2>
@@ -380,12 +410,13 @@ curl http://localhost:8080/api/profile \
 </div>
 <h2 id="security-best-practices"><a class="header" href="#security-best-practices">Security Best Practices</a></h2>
 <ol>
-<li><strong>Use strong secrets</strong> - At least 256 bits (32 characters) for HMAC</li>
+<li><strong>Use strong secrets</strong> - At least 256 bits (32 bytes) for HMAC; shorter secrets are rejected at startup</li>
 <li><strong>Set appropriate expiration</strong> - Short-lived tokens (15 min - 1 hour)</li>
 <li><strong>Use HTTPS</strong> - Always transmit tokens over HTTPS</li>
 <li><strong>Validate claims</strong> - Always validate issuer and audience</li>
 <li><strong>Store tokens securely</strong> - Never store in localStorage for web apps</li>
-<li><strong>Implement token refresh</strong> - Use refresh tokens for long sessions</li>
+<li><strong>Implement token refresh</strong> - Use refresh tokens for long sessions; they are only accepted by <code>refresh_tokens</code></li>
+<li><strong>Never disable expiration</strong> - <code>dangerous_disable_exp_validation()</code> is for offline debugging only</li>
 </ol>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <p><strong>Spring Security:</strong></p>
@@ -401,7 +432,7 @@ public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
 }
 </code></pre>
 <p><strong>Actix Security:</strong></p>
-<pre><code class="language-rust">let config = JwtConfig::new("secret-key")
+<pre><code class="language-rust">let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
     .issuer("my-app")
     .expiration_hours(1);
 

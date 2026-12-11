@@ -179,14 +179,14 @@ async fn test_check_login_blocked() {
 async fn test_expired_lock_unlocks() {
     let config = LockConfig::new()
         .max_attempts(1)
-        .lockout_duration(Duration::from_millis(20))
+        .lockout_duration(Duration::from_millis(500))
         .progressive_lockout(false);
     let manager = AccountLockManager::new(config);
 
     manager.record_failure("user@example.com").await;
     assert!(!check_login(&manager, "user@example.com").await.is_allowed());
 
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
 
     assert_eq!(
         manager.get_lock_status("user@example.com").await,

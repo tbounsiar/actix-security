@@ -744,7 +744,7 @@ mod tests {
     async fn test_permanent_lock() {
         let config = LockConfig::new()
             .max_attempts(2)
-            .lockout_duration(Duration::from_millis(20))
+            .lockout_duration(Duration::from_millis(500))
             .permanent_lock_threshold(Some(2));
         let manager = AccountLockManager::new(config);
 
@@ -752,7 +752,7 @@ mod tests {
         manager.record_failure("user@example.com").await;
         assert!(manager.is_locked("user@example.com").await);
 
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
 
         manager.record_failure("user@example.com").await;
         manager.record_failure("user@example.com").await;
@@ -831,12 +831,12 @@ mod tests {
         let manager = AccountLockManager::new(
             LockConfig::new()
                 .max_records(2)
-                .attempt_window(Duration::from_millis(30)),
+                .attempt_window(Duration::from_millis(500)),
         );
 
         manager.record_failure("first").await;
         manager.record_failure("second").await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
         manager.record_failure("first").await;
         manager.record_failure("third").await;
 
@@ -962,7 +962,7 @@ mod tests {
     async fn expired_lock_reports_unlocked() {
         let config = LockConfig::new()
             .max_attempts(1)
-            .lockout_duration(Duration::from_millis(20))
+            .lockout_duration(Duration::from_millis(500))
             .progressive_lockout(false);
         let manager = AccountLockManager::new(config);
 
@@ -973,7 +973,7 @@ mod tests {
         ));
         assert!(!check_login(&manager, "user@example.com").await.is_allowed());
 
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
 
         assert_eq!(
             manager.get_lock_status("user@example.com").await,

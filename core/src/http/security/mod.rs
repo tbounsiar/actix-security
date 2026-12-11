@@ -94,9 +94,7 @@ pub use ldap::{
 };
 pub use manager::{AuthenticationManager, AuthorizationManager};
 #[cfg(feature = "oauth2")]
-pub use oauth2::{
-    OAuth2Authenticator, OAuth2Client, OAuth2Config, OAuth2Provider, OAuth2User, OidcUser,
-};
+pub use oauth2::{OAuth2Client, OAuth2Config, OAuth2Provider, OAuth2User, OidcUser};
 #[cfg(feature = "rate-limit")]
 pub use rate_limit::{
     KeyExtractor, RateLimitAlgorithm, RateLimitConfig, RateLimitInfo, RateLimiter, RateLimiterState,

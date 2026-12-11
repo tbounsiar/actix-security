@@ -658,7 +658,8 @@ impl LdapAuthenticator {
     fn build_user_from_result(&self, username: &str, result: &LdapAuthResult) -> User {
         let roles = roles_from_groups(&result.groups, &self.config);
 
-        let mut user = User::new(username.to_string(), String::new());
+        // No local password; `{null}` never matches under `DelegatingPasswordEncoder`.
+        let mut user = User::with_encoded_password(username, "{null}".to_string());
 
         if !roles.is_empty() {
             user = user.roles(&roles);
@@ -770,7 +771,7 @@ pub struct DefaultLdapContextMapper;
 impl LdapContextMapper for DefaultLdapContextMapper {
     fn map_user(&self, username: &str, result: &LdapAuthResult, config: &LdapConfig) -> User {
         let roles = roles_from_groups(&result.groups, config);
-        User::new(username.to_string(), String::new()).roles(&roles)
+        User::with_encoded_password(username, "{null}".to_string()).roles(&roles)
     }
 }
 
@@ -1146,6 +1147,7 @@ mod tests {
 
         let user = DefaultLdapContextMapper.map_user("john", &result, &config);
         assert!(user.has_role("ROLE_ADMINS"));
+        assert_eq!(user.get_password(), "{null}");
     }
 
     #[test]

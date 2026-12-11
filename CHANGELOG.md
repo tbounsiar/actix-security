@@ -76,7 +76,7 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
 - `MemoryAuthenticator::allow_header_credentials()`.
 - `DelegatingPasswordEncoder` accepts un-prefixed `$argon2...` hashes for
   migration and treats `{null}` as a never-matching password.
-- `RememberMeConfig::MIN_KEY_LENGTH`.
+- `remember_me::MIN_KEY_LENGTH`.
 - `csrf::regenerate_token`, `CsrfTokenRepository::regenerate`,
   `CsrfConfig::{read_query_parameter, max_form_body_size}`;
   `form_login::is_safe_redirect`,
@@ -128,6 +128,10 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
   provider has no issuer; `exchange_code` requires the nonce on the OIDC path.
 - The Google and Keycloak examples validate `state` with `validate_state` and
   generate it with a CSPRNG.
+- `OAuth2User::to_user` and the LDAP authenticator and context mapper build
+  users with the `{null}` encoded password instead of an empty one, like SAML.
+- `OAuth2Client` fetches user info with the shared HTTP client, which does not
+  follow redirects, so the access token is never sent to a redirect target.
 - `KeyExtractor::extract` takes a `trust_proxy_headers` flag and returns
   `String` (never exempts a request);
   `RateLimitConfig` gains `trust_proxy_headers` and `max_entries`;
@@ -181,6 +185,9 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
 - `LdapAuthenticator::with_config`, which silently installed an empty mock client.
 - `RateLimitBuilder`, which was never wired to a middleware.
 - `SecurityEvent::session_id`.
+- `OAuth2Authenticator`: its `get_user` never authenticated anyone, since
+  validating a bearer token issued by an external provider needs an async
+  call. Bearer token validation will come with async authentication.
 
 ## [0.2.3] - 2026-02-03
 

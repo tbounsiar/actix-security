@@ -47,8 +47,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use actix_web::dev::ServiceRequest;
-use actix_web::http::header::AUTHORIZATION;
 use oauth2::basic::BasicClient;
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet,
@@ -63,7 +61,6 @@ use openidconnect::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::config::Authenticator;
 use super::constant_time::constant_time_eq_str;
 use super::user::User;
 
@@ -569,7 +566,8 @@ impl OAuth2User {
 
     /// Convert to a User for authentication
     pub fn to_user(&self) -> User {
-        User::new(self.username().to_string(), String::new())
+        // No local password; `{null}` never matches under `DelegatingPasswordEncoder`.
+        User::with_encoded_password(self.username(), "{null}".to_string())
             .roles(&["USER".to_string()])
             .authorities(&[format!("OAUTH2_USER_{}", self.provider.to_uppercase())])
     }
@@ -659,7 +657,7 @@ type DiscoveredCoreClient = CoreClient<
     EndpointMaybeSet,
 >;
 
-/// HTTP client used for discovery and token requests.
+/// HTTP client used for discovery, token and userinfo requests.
 ///
 /// Redirects are disabled: following them would let a provider send the token
 /// request, and the client secret with it, to an arbitrary host (SSRF).
@@ -962,8 +960,8 @@ impl OAuth2Client {
             .as_ref()
             .ok_or_else(|| OAuth2Error::UserInfo("Missing userinfo URI".to_string()))?;
 
-        let http_client = reqwest::Client::new();
-        let response = http_client
+        let response = self
+            .http_client
             .get(userinfo_url)
             .bearer_auth(access_token)
             .header("Accept", "application/json")
@@ -1088,77 +1086,6 @@ impl OAuth2ClientRepository {
     }
 }
 
-/// OAuth2 authenticator that validates OAuth2 access tokens
-///
-/// This authenticator checks for Bearer tokens in the Authorization header
-/// and validates them against the OAuth2 provider.
-#[derive(Clone)]
-pub struct OAuth2Authenticator {
-    /// Expected issuer for token validation
-    issuer: Option<String>,
-    /// JWKS for token validation
-    jwks_uri: Option<String>,
-    /// Attribute to use as username
-    username_attribute: String,
-}
-
-impl OAuth2Authenticator {
-    /// Create a new OAuth2 authenticator
-    pub fn new() -> Self {
-        Self {
-            issuer: None,
-            jwks_uri: None,
-            username_attribute: "sub".to_string(),
-        }
-    }
-
-    /// Set the expected issuer
-    pub fn issuer(mut self, issuer: impl Into<String>) -> Self {
-        self.issuer = Some(issuer.into());
-        self
-    }
-
-    /// Set the JWKS URI for token validation
-    pub fn jwks_uri(mut self, uri: impl Into<String>) -> Self {
-        self.jwks_uri = Some(uri.into());
-        self
-    }
-
-    /// Set the attribute to use as username
-    pub fn username_attribute(mut self, attr: impl Into<String>) -> Self {
-        self.username_attribute = attr.into();
-        self
-    }
-
-    /// Extract Bearer token from request
-    fn extract_token(&self, req: &ServiceRequest) -> Option<String> {
-        let auth_header = req.headers().get(AUTHORIZATION)?;
-        let auth_str = auth_header.to_str().ok()?;
-
-        auth_str
-            .strip_prefix("Bearer ")
-            .map(|token| token.to_string())
-    }
-}
-
-impl Default for OAuth2Authenticator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Authenticator for OAuth2Authenticator {
-    fn get_user(&self, req: &ServiceRequest) -> Option<User> {
-        // This is a simplified implementation
-        // In production, you would validate the token against JWKS
-        let _token = self.extract_token(req)?;
-
-        // For now, we return None as token validation requires async
-        // The actual validation should be done via OAuth2CallbackHandler
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1199,6 +1126,7 @@ mod tests {
         let auth_user = user.to_user();
         assert_eq!(auth_user.get_username(), "user123");
         assert!(auth_user.get_roles().contains(&"USER".to_string()));
+        assert_eq!(auth_user.get_password(), "{null}");
     }
 
     #[test]
@@ -1304,5 +1232,71 @@ mod tests {
 
         let client = OAuth2Client::new_basic(config).unwrap();
         assert!(!client.has_oidc());
+    }
+
+    #[tokio::test]
+    async fn userinfo_redirect_is_not_followed() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // The redirect target answers like a real userinfo endpoint, so a client
+        // that follows redirects gets a user back instead of hanging.
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit = target_hit.clone();
+        let target_server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = target.accept() {
+                    hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                    stream.set_nonblocking(false).unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"id":"victim"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+
+        let userinfo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let userinfo_addr = userinfo.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = userinfo.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::GitHub)
+            .userinfo_uri(format!("http://{userinfo_addr}/userinfo"));
+        let client = OAuth2Client::new_basic(config).unwrap();
+
+        let result = client.fetch_user_info("access-token").await;
+        server.join().unwrap();
+
+        target_server.join().unwrap();
+
+        assert!(matches!(result, Err(OAuth2Error::UserInfo(_))));
+        assert!(
+            !target_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "the access token must not be sent to the redirect target"
+        );
     }
 }

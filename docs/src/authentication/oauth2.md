@@ -122,6 +122,9 @@ let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
     // OIDC issuer for auto-discovery
     .issuer_uri("https://auth.example.com")
 
+    // Issuer in ID tokens, when it differs from issuer_uri (see below)
+    .public_issuer_uri("https://sso.example.com")
+
     // Scopes
     .scopes(vec!["openid", "email", "profile"])
     .add_scope("custom_scope")
@@ -148,6 +151,29 @@ discovery fails, `new` returns `OAuth2Error::Discovery`; an OIDC provider
 without any issuer returns `OAuth2Error::Configuration`. Use
 `OAuth2Client::new_basic` when you deliberately want an OAuth2-only client
 without ID token validation.
+
+### Internal and public issuer
+
+When the application reaches the provider through a different address than
+browsers do, for example Keycloak in Docker Compose, set `issuer_uri` to the
+address the application can reach and `public_issuer_uri` to the one in the
+`iss` claim of ID tokens:
+
+```rust
+let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
+    .provider(OAuth2Provider::Keycloak)
+    .issuer_uri("http://keycloak:8080/realms/demo")
+    .public_issuer_uri("https://sso.example.com/realms/demo");
+```
+
+Discovery fetches `http://keycloak:8080/realms/demo/.well-known/openid-configuration`
+and accepts a document whose `issuer` is either of the two URLs; any other
+issuer fails with `OAuth2Error::Discovery`. ID tokens must then carry
+`https://sso.example.com/realms/demo`. The endpoints come from the discovery
+document as is, so the provider must advertise an authorization endpoint
+browsers can reach and token and JWKS endpoints the application can reach
+(Keycloak 25 and later do this with `KC_HOSTNAME` set to the public URL and
+`KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true`).
 
 ## Authorization Code Flow
 

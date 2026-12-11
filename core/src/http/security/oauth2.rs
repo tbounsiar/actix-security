@@ -53,7 +53,9 @@ use oauth2::{
     EndpointNotSet, EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
     TokenResponse, TokenUrl,
 };
-use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
+use openidconnect::core::{
+    CoreAuthenticationFlow, CoreClient, CoreJsonWebKeySet, CoreProviderMetadata,
+};
 use openidconnect::{
     ClientId as OidcClientId, ClientSecret as OidcClientSecret, IssuerUrl, Nonce,
     RedirectUrl as OidcRedirectUrl, TokenResponse as OidcTokenResponse,
@@ -272,6 +274,8 @@ pub struct OAuth2Config {
     pub userinfo_uri: Option<String>,
     /// OIDC issuer URL (for discovery)
     pub issuer_uri: Option<String>,
+    /// Issuer expected in ID tokens when it differs from `issuer_uri`
+    pub public_issuer_uri: Option<String>,
     /// JWK Set URI (for ID token validation)
     pub jwk_set_uri: Option<String>,
     /// OAuth2 scopes
@@ -298,6 +302,7 @@ impl fmt::Debug for OAuth2Config {
             .field("token_uri", &self.token_uri)
             .field("userinfo_uri", &self.userinfo_uri)
             .field("issuer_uri", &self.issuer_uri)
+            .field("public_issuer_uri", &self.public_issuer_uri)
             .field("jwk_set_uri", &self.jwk_set_uri)
             .field("scopes", &self.scopes)
             .field("use_pkce", &self.use_pkce)
@@ -331,6 +336,7 @@ impl OAuth2Config {
             token_uri: None,
             userinfo_uri: None,
             issuer_uri: None,
+            public_issuer_uri: None,
             jwk_set_uri: None,
             scopes: vec!["openid".to_string()],
             use_pkce: true,
@@ -404,6 +410,19 @@ impl OAuth2Config {
     /// Set the OIDC issuer URL for auto-discovery
     pub fn issuer_uri(mut self, uri: impl Into<String>) -> Self {
         self.issuer_uri = Some(uri.into());
+        self
+    }
+
+    /// Set the issuer the provider puts in ID tokens, when it differs from
+    /// the [`issuer_uri`](Self::issuer_uri) used to reach discovery
+    ///
+    /// Typical case: the application reaches Keycloak through an internal
+    /// address (`http://keycloak:8080/realms/demo`) while browsers, and so
+    /// the `iss` claim, use the public one (`https://sso.example.com/realms/demo`).
+    /// Discovery then accepts a document advertising either URL, and ID
+    /// tokens must carry this issuer.
+    pub fn public_issuer_uri(mut self, uri: impl Into<String>) -> Self {
+        self.public_issuer_uri = Some(uri.into());
         self
     }
 
@@ -668,6 +687,59 @@ fn build_http_client() -> Result<reqwest::Client, OAuth2Error> {
         .map_err(|_| OAuth2Error::Configuration("failed to build HTTP client".to_string()))
 }
 
+fn discovery_failed() -> OAuth2Error {
+    OAuth2Error::Discovery("OIDC provider discovery failed".to_string())
+}
+
+/// OIDC discovery for a provider reached through `issuer_url` whose ID tokens
+/// carry `public_issuer_url`.
+///
+/// `CoreProviderMetadata::discover_async` requires the advertised issuer to
+/// equal the URL it fetched from, which fails when the provider advertises its
+/// public address. This accepts either configured URL and nothing else, then
+/// pins the issuer expected in ID tokens to `public_issuer_url`.
+async fn discover_with_public_issuer(
+    issuer_url: &IssuerUrl,
+    public_issuer_url: IssuerUrl,
+    http_client: &reqwest::Client,
+) -> Result<CoreProviderMetadata, OAuth2Error> {
+    let discovery_url = issuer_url
+        .join(".well-known/openid-configuration")
+        .map_err(|e| OAuth2Error::Configuration(e.to_string()))?;
+
+    let response = http_client
+        .get(discovery_url.as_str())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|_| discovery_failed())?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(discovery_failed());
+    }
+    let is_json = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return Err(discovery_failed());
+    }
+    let body = response.bytes().await.map_err(|_| discovery_failed())?;
+    let metadata: CoreProviderMetadata =
+        serde_json::from_slice(&body).map_err(|_| discovery_failed())?;
+
+    if metadata.issuer() != issuer_url && metadata.issuer() != &public_issuer_url {
+        return Err(discovery_failed());
+    }
+
+    let jwks = CoreJsonWebKeySet::fetch_async(metadata.jwks_uri(), http_client)
+        .await
+        .map_err(|_| discovery_failed())?;
+
+    Ok(metadata.set_jwks(jwks).set_issuer(public_issuer_url))
+}
+
 /// OAuth2 client for handling authorization flows
 ///
 /// Similar to Spring Security's `OAuth2AuthorizedClientService`.
@@ -775,9 +847,16 @@ impl OAuth2Client {
         let issuer_url = IssuerUrl::new(issuer_uri.to_string())
             .map_err(|e| OAuth2Error::Configuration(e.to_string()))?;
 
-        let provider_metadata = CoreProviderMetadata::discover_async(issuer_url, http_client)
-            .await
-            .map_err(|_| OAuth2Error::Discovery("OIDC provider discovery failed".to_string()))?;
+        let provider_metadata = match &config.public_issuer_uri {
+            None => CoreProviderMetadata::discover_async(issuer_url, http_client)
+                .await
+                .map_err(|_| discovery_failed())?,
+            Some(public_issuer_uri) => {
+                let public_issuer_url = IssuerUrl::new(public_issuer_uri.clone())
+                    .map_err(|e| OAuth2Error::Configuration(e.to_string()))?;
+                discover_with_public_issuer(&issuer_url, public_issuer_url, http_client).await?
+            }
+        };
 
         // Build OIDC client
         let client = CoreClient::from_provider_metadata(
@@ -1333,5 +1412,231 @@ mod tests {
             !target_hit.load(std::sync::atomic::Ordering::SeqCst),
             "the client secret must not be sent to the redirect target"
         );
+    }
+
+    /// Serves an OIDC discovery document advertising `advertised_issuer` (with
+    /// `{addr}` replaced by the server address) and an empty JWKS, for
+    /// `connections` requests.
+    fn spawn_oidc_provider(
+        advertised_issuer: &'static str,
+        connections: usize,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        spawn_oidc_provider_with(advertised_issuer, connections, "application/json", "certs")
+    }
+
+    fn spawn_oidc_provider_with(
+        advertised_issuer: &'static str,
+        connections: usize,
+        discovery_content_type: &'static str,
+        jwks_path: &'static str,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..connections {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let (content_type, body) = if request
+                    .starts_with("GET /realms/demo/.well-known/openid-configuration ")
+                {
+                    let issuer = advertised_issuer.replace("{addr}", &addr.to_string());
+                    (
+                        discovery_content_type,
+                        format!(
+                            r#"{{"issuer":"{issuer}","authorization_endpoint":"https://sso.example.com/realms/demo/auth","token_endpoint":"http://{addr}/realms/demo/token","jwks_uri":"http://{addr}/realms/demo/{jwks_path}","response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}}"#
+                        ),
+                    )
+                } else if request.starts_with("GET /realms/demo/certs ") {
+                    ("application/json", r#"{"keys":[]}"#.to_string())
+                } else {
+                    ("application/json", String::new())
+                };
+                let status = if body.is_empty() {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn discover(
+        addr: std::net::SocketAddr,
+        public_issuer: &str,
+    ) -> Result<CoreProviderMetadata, OAuth2Error> {
+        let issuer_url = IssuerUrl::new(format!("http://{addr}/realms/demo")).unwrap();
+        let public_issuer_url = IssuerUrl::new(public_issuer.to_string()).unwrap();
+        discover_with_public_issuer(&issuer_url, public_issuer_url, &build_http_client()?).await
+    }
+
+    #[actix_web::test]
+    async fn public_issuer_is_accepted_when_advertised() {
+        let (addr, server) = spawn_oidc_provider("https://sso.example.com/realms/demo", 2);
+
+        let metadata = discover(addr, "https://sso.example.com/realms/demo")
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            metadata.issuer().as_str(),
+            "https://sso.example.com/realms/demo"
+        );
+        assert_eq!(
+            metadata.token_endpoint().unwrap().as_str(),
+            format!("http://{addr}/realms/demo/token")
+        );
+    }
+
+    #[actix_web::test]
+    async fn id_tokens_must_carry_public_issuer_when_internal_one_is_advertised() {
+        let (addr, server) = spawn_oidc_provider("http://{addr}/realms/demo", 2);
+
+        let metadata = discover(addr, "https://sso.example.com/realms/demo")
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            metadata.issuer().as_str(),
+            "https://sso.example.com/realms/demo"
+        );
+    }
+
+    #[actix_web::test]
+    async fn unexpected_advertised_issuer_fails_discovery() {
+        let (addr, server) = spawn_oidc_provider("https://attacker.example.com/realms/demo", 1);
+
+        let result = discover(addr, "https://sso.example.com/realms/demo").await;
+        server.join().unwrap();
+
+        assert!(matches!(result, Err(OAuth2Error::Discovery(_))));
+    }
+
+    #[actix_web::test]
+    async fn public_issuer_does_not_relax_discovery_when_unset() {
+        let (addr, server) = spawn_oidc_provider("https://sso.example.com/realms/demo", 1);
+
+        let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::Keycloak)
+            .authorization_uri("https://sso.example.com/realms/demo/auth")
+            .token_uri(format!("http://{addr}/realms/demo/token"))
+            .issuer_uri(format!("http://{addr}/realms/demo"));
+        let result = OAuth2Client::new(config).await;
+        server.join().unwrap();
+
+        assert!(matches!(result, Err(OAuth2Error::Discovery(_))));
+    }
+
+    #[actix_web::test]
+    async fn client_builds_with_public_issuer_uri() {
+        let (addr, server) = spawn_oidc_provider("https://sso.example.com/realms/demo", 2);
+
+        let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::Keycloak)
+            .authorization_uri("https://sso.example.com/realms/demo/auth")
+            .token_uri(format!("http://{addr}/realms/demo/token"))
+            .issuer_uri(format!("http://{addr}/realms/demo"))
+            .public_issuer_uri("https://sso.example.com/realms/demo");
+        let client = OAuth2Client::new(config).await;
+        server.join().unwrap();
+
+        assert!(client.unwrap().oidc_client.is_some());
+    }
+
+    #[actix_web::test]
+    async fn discovery_error_status_fails_discovery() {
+        let (addr, server) = spawn_oidc_provider("https://sso.example.com/realms/demo", 1);
+
+        let issuer_url = IssuerUrl::new(format!("http://{addr}/realms/other")).unwrap();
+        let public_issuer_url =
+            IssuerUrl::new("https://sso.example.com/realms/other".to_string()).unwrap();
+        let result = discover_with_public_issuer(
+            &issuer_url,
+            public_issuer_url,
+            &build_http_client().unwrap(),
+        )
+        .await;
+        server.join().unwrap();
+
+        assert!(matches!(result, Err(OAuth2Error::Discovery(_))));
+    }
+
+    #[actix_web::test]
+    async fn discovery_without_json_content_type_fails() {
+        let (addr, server) = spawn_oidc_provider_with(
+            "https://sso.example.com/realms/demo",
+            1,
+            "text/html",
+            "certs",
+        );
+
+        let result = discover(addr, "https://sso.example.com/realms/demo").await;
+        server.join().unwrap();
+
+        assert!(matches!(result, Err(OAuth2Error::Discovery(_))));
+    }
+
+    #[actix_web::test]
+    async fn discovery_content_type_parameters_are_ignored() {
+        let (addr, server) = spawn_oidc_provider_with(
+            "https://sso.example.com/realms/demo",
+            2,
+            "application/json; charset=utf-8",
+            "certs",
+        );
+
+        let result = discover(addr, "https://sso.example.com/realms/demo").await;
+        server.join().unwrap();
+
+        assert!(result.is_ok());
+    }
+
+    #[actix_web::test]
+    async fn jwks_failure_fails_discovery() {
+        let (addr, server) = spawn_oidc_provider_with(
+            "https://sso.example.com/realms/demo",
+            2,
+            "application/json",
+            "missing-certs",
+        );
+
+        let result = discover(addr, "https://sso.example.com/realms/demo").await;
+        server.join().unwrap();
+
+        assert!(matches!(result, Err(OAuth2Error::Discovery(_))));
+    }
+
+    #[actix_web::test]
+    async fn discovery_redirect_is_not_followed() {
+        let (target_addr, target_hit, target_server) = spawn_redirect_target();
+        let (addr, server) = spawn_redirector("302 Found", target_addr);
+
+        let issuer_url = IssuerUrl::new(format!("http://{addr}/realms/demo")).unwrap();
+        let public_issuer_url =
+            IssuerUrl::new("https://sso.example.com/realms/demo".to_string()).unwrap();
+        let result = discover_with_public_issuer(
+            &issuer_url,
+            public_issuer_url,
+            &build_http_client().unwrap(),
+        )
+        .await;
+        server.join().unwrap();
+        target_server.join().unwrap();
+
+        assert!(matches!(result, Err(OAuth2Error::Discovery(_))));
+        assert!(!target_hit.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

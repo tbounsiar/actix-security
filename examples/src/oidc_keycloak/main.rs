@@ -31,6 +31,7 @@
 //! Open http://localhost:8080 in a browser.
 //! Click "Login with Keycloak" to start the OIDC flow.
 
+use actix_security::http::security::oauth2::{generate_state, validate_state};
 use actix_security::http::security::OAuth2Config;
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{cookie::Key, get, web, App, HttpResponse, HttpServer, Responder};
@@ -187,7 +188,7 @@ async fn index(session: Session) -> impl Responder {
 #[get("/auth/login")]
 async fn login(session: Session, data: web::Data<Arc<AppState>>) -> impl Responder {
     // Generate state for CSRF protection
-    let state = uuid_simple();
+    let state = generate_state();
     session.insert("oauth2_state", &state).ok();
 
     // Build authorization URL
@@ -211,15 +212,22 @@ async fn callback(
     data: web::Data<Arc<AppState>>,
     query: web::Query<CallbackQuery>,
 ) -> impl Responder {
-    // Verify state
+    // Verify state: both sides must be present and match in constant time
     let stored_state: Option<String> = session.get("oauth2_state").ok().flatten();
-    if stored_state.as_ref() != Some(&query.state) {
+    session.remove("oauth2_state");
+    if !validate_state(stored_state.as_deref(), query.state.as_deref()) {
         return HttpResponse::BadRequest().body("Invalid state parameter");
     }
-    session.remove("oauth2_state");
 
     // Exchange code for tokens
-    let client = reqwest::Client::new();
+    // A 307/308 would resend the form, client secret included, to the new location.
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return HttpResponse::InternalServerError().body("HTTP client error"),
+    };
     let token_response = client
         .post(data.config.token_endpoint())
         .form(&[
@@ -233,16 +241,15 @@ async fn callback(
         .await;
 
     let tokens: TokenResponse = match token_response {
-        Ok(resp) => match resp.json().await {
+        Ok(resp) if resp.status().is_success() => match resp.json().await {
             Ok(t) => t,
-            Err(e) => {
-                return HttpResponse::InternalServerError()
-                    .body(format!("Token parse error: {}", e))
-            }
+            Err(_) => return HttpResponse::BadGateway().body("Token exchange failed"),
         },
-        Err(e) => {
-            return HttpResponse::InternalServerError().body(format!("Token exchange error: {}", e))
+        Ok(resp) => {
+            log::warn!("token exchange failed with HTTP {}", resp.status());
+            return HttpResponse::BadGateway().body("Token exchange failed");
         }
+        Err(_) => return HttpResponse::BadGateway().body("Token exchange failed"),
     };
 
     // Get user info
@@ -255,14 +262,9 @@ async fn callback(
     let userinfo: UserInfoResponse = match userinfo_response {
         Ok(resp) => match resp.json().await {
             Ok(u) => u,
-            Err(e) => {
-                return HttpResponse::InternalServerError()
-                    .body(format!("Userinfo parse error: {}", e))
-            }
+            Err(_) => return HttpResponse::BadGateway().body("Userinfo request failed"),
         },
-        Err(e) => {
-            return HttpResponse::InternalServerError().body(format!("Userinfo error: {}", e))
-        }
+        Err(_) => return HttpResponse::BadGateway().body("Userinfo request failed"),
     };
 
     // Extract roles from Keycloak token (realm_access.roles or resource_access)
@@ -306,7 +308,7 @@ async fn logout(session: Session, data: web::Data<Arc<AppState>>) -> impl Respon
 #[derive(Deserialize)]
 struct CallbackQuery {
     code: String,
-    state: String,
+    state: Option<String>,
 }
 
 /// Token response from Keycloak
@@ -335,16 +337,6 @@ struct UserInfoResponse {
     email: Option<String>,
     #[serde(default)]
     email_verified: Option<bool>,
-}
-
-/// Simple UUID generator (for state parameter)
-fn uuid_simple() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{:032x}", timestamp)
 }
 
 /// Extract roles from JWT access token (Keycloak format)

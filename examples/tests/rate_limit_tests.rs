@@ -1,9 +1,37 @@
 //! Integration tests for rate limiting.
 
 use actix_security::http::security::rate_limit::{
-    KeyExtractor, RateLimitAlgorithm, RateLimitConfig, RateLimiterState,
+    KeyExtractor, RateLimitAlgorithm, RateLimitConfig, RateLimiter, RateLimiterState,
 };
+use actix_security::http::security::web::RequestMatcherAuthorizer;
+use actix_security::http::security::{
+    middleware::SecurityTransform, Authenticator, AuthorizationManager, User,
+};
+use actix_web::dev::{Service, ServiceRequest, ServiceResponse};
+use actix_web::http::StatusCode;
+use actix_web::test::{init_service, try_call_service, TestRequest};
+use actix_web::{web, App, Error};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+fn peer(ip: &str) -> SocketAddr {
+    format!("{}:4000", ip).parse().unwrap()
+}
+
+async fn status_of<S, R, B>(app: &S, req: R) -> StatusCode
+where
+    S: Service<R, Response = ServiceResponse<B>, Error = Error>,
+{
+    match try_call_service(app, req).await {
+        Ok(resp) => resp.status(),
+        Err(err) => err.error_response().status(),
+    }
+}
+
+async fn ok_handler() -> &'static str {
+    "ok"
+}
 
 #[tokio::test]
 async fn test_fixed_window_rate_limit() {
@@ -91,6 +119,14 @@ fn test_config_builder() {
     assert_eq!(config.burst_size, 10);
     assert!(config.add_headers);
     assert_eq!(config.excluded_paths.len(), 2);
+    assert!(!config.trust_proxy_headers);
+    assert_eq!(config.max_entries, 100_000);
+}
+
+#[test]
+#[should_panic(expected = "window must be greater than zero")]
+fn test_zero_window_rejected() {
+    let _ = RateLimitConfig::new().window(Duration::ZERO);
 }
 
 #[test]
@@ -126,4 +162,174 @@ async fn test_rate_limit_info() {
     let info = state.check("test-key").await.unwrap();
     assert_eq!(info.limit, 10);
     assert_eq!(info.remaining, 9);
+}
+
+#[actix_web::test]
+async fn test_spoofed_forwarded_for_does_not_bypass() {
+    let app = init_service(
+        App::new()
+            .wrap(RateLimiter::new(RateLimitConfig::new().max_requests(1)))
+            .route("/login", web::post().to(ok_handler)),
+    )
+    .await;
+
+    for (i, forged) in ["1.1.1.1", "2.2.2.2", "3.3.3.3"].iter().enumerate() {
+        let req = TestRequest::post()
+            .uri("/login")
+            .peer_addr(peer("10.0.0.1"))
+            .insert_header(("X-Forwarded-For", *forged))
+            .to_request();
+        let expected = if i == 0 {
+            StatusCode::OK
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(status_of(&app, req).await, expected);
+    }
+}
+
+#[actix_web::test]
+async fn test_trust_proxy_headers_opt_in() {
+    let app = init_service(
+        App::new()
+            .wrap(RateLimiter::new(
+                RateLimitConfig::new()
+                    .max_requests(1)
+                    .trust_proxy_headers(true),
+            ))
+            .route("/login", web::post().to(ok_handler)),
+    )
+    .await;
+
+    for forwarded in ["1.1.1.1", "2.2.2.2"] {
+        let req = TestRequest::post()
+            .uri("/login")
+            .peer_addr(peer("10.0.0.1"))
+            .insert_header(("X-Forwarded-For", forwarded))
+            .to_request();
+        assert_eq!(status_of(&app, req).await, StatusCode::OK);
+    }
+}
+
+#[actix_web::test]
+async fn test_missing_api_key_header_is_still_limited() {
+    let app = init_service(
+        App::new()
+            .wrap(RateLimiter::new(
+                RateLimitConfig::new()
+                    .max_requests(1)
+                    .key_extractor(KeyExtractor::Header("X-API-Key".to_string())),
+            ))
+            .route("/api", web::get().to(ok_handler)),
+    )
+    .await;
+
+    let first = TestRequest::get()
+        .uri("/api")
+        .peer_addr(peer("10.0.0.2"))
+        .to_request();
+    assert_eq!(status_of(&app, first).await, StatusCode::OK);
+    let second = TestRequest::get()
+        .uri("/api")
+        .peer_addr(peer("10.0.0.2"))
+        .to_request();
+    assert_eq!(status_of(&app, second).await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[actix_web::test]
+async fn test_excluded_path_is_exact_match() {
+    let app = init_service(
+        App::new()
+            .wrap(RateLimiter::new(
+                RateLimitConfig::new()
+                    .max_requests(1)
+                    .exclude_paths(vec!["/health"]),
+            ))
+            .route("/health", web::get().to(ok_handler))
+            .route("/healthz", web::get().to(ok_handler)),
+    )
+    .await;
+
+    for _ in 0..3 {
+        let req = TestRequest::get()
+            .uri("/health")
+            .peer_addr(peer("10.0.0.3"))
+            .to_request();
+        assert_eq!(status_of(&app, req).await, StatusCode::OK);
+    }
+    let first = TestRequest::get()
+        .uri("/healthz")
+        .peer_addr(peer("10.0.0.3"))
+        .to_request();
+    assert_eq!(status_of(&app, first).await, StatusCode::OK);
+    let second = TestRequest::get()
+        .uri("/healthz")
+        .peer_addr(peer("10.0.0.3"))
+        .to_request();
+    assert_eq!(status_of(&app, second).await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn test_max_entries_bounds_memory() {
+    let state = RateLimiterState::new(RateLimitConfig::new().max_entries(5));
+    for i in 0..50 {
+        assert!(state.check(&format!("key-{}", i)).await.is_ok());
+    }
+    assert!(state.entry_count().await <= 5);
+}
+
+static AUTHENTICATOR_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts how often authentication runs; never authenticates anyone.
+struct CountingAuthenticator;
+
+impl Authenticator for CountingAuthenticator {
+    fn get_user(&self, _req: &ServiceRequest) -> Option<User> {
+        AUTHENTICATOR_CALLS.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+}
+
+fn counting_authenticator() -> CountingAuthenticator {
+    CountingAuthenticator
+}
+
+fn permit_all_authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher().http_basic()
+}
+
+#[actix_web::test]
+async fn test_throttled_request_never_reaches_authenticator() {
+    let app = init_service(
+        App::new()
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(counting_authenticator)
+                    .config_authorizer(permit_all_authorizer),
+            )
+            .wrap(RateLimiter::new(
+                RateLimitConfig::new()
+                    .max_requests(1)
+                    .key_extractor(KeyExtractor::User),
+            ))
+            .route("/login", web::post().to(ok_handler)),
+    )
+    .await;
+
+    let before = AUTHENTICATOR_CALLS.load(Ordering::SeqCst);
+    let mut statuses = Vec::new();
+    for i in 0..4 {
+        let req = TestRequest::post()
+            .uri("/login")
+            .peer_addr(peer("10.2.0.1"))
+            .insert_header(("Authorization", format!("Basic guess-{}", i)))
+            .to_request();
+        statuses.push(status_of(&app, req).await);
+    }
+
+    assert_ne!(statuses[0], StatusCode::TOO_MANY_REQUESTS);
+    assert!(statuses[1..]
+        .iter()
+        .all(|s| *s == StatusCode::TOO_MANY_REQUESTS));
+    assert_eq!(AUTHENTICATOR_CALLS.load(Ordering::SeqCst) - before, 1);
 }

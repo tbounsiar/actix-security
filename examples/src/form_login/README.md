@@ -18,10 +18,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ## Features
 
 - HTML form-based authentication
-- CSRF protection
-- Custom login/logout pages
-- Success/failure redirects
-- Remember-me support
+- CSRF protection: the token is read from the hidden `_csrf` form field
+- Session fixation protection and CSRF token regeneration on login
+- Session invalidation on logout
+- Success/failure redirects restricted to local paths
 
 ## Running the Example
 
@@ -39,12 +39,11 @@ The server will start at `http://localhost:8080`.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/` | GET | Home page (redirects based on auth status) |
-| `/login` | GET | Login form page |
-| `/login` | POST | Process login |
-| `/logout` | POST | Process logout |
-| `/dashboard` | GET | Protected dashboard (requires auth) |
-| `/admin` | GET | Admin area (requires ADMIN role) |
+| `/` | GET | Home page (redirects to `/login` when not logged in) |
+| `/login` | GET | Login form page with the CSRF token |
+| `/login` | POST | Process login (`_csrf` field required) |
+| `/login-error` | GET | Login form with an error message |
+| `/logout` | POST | Invalidate the session (`_csrf` field required) |
 
 ## Test Users
 
@@ -60,12 +59,27 @@ The server will start at `http://localhost:8080`.
 1. Navigate to `http://localhost:8080`
 2. You'll be redirected to the login page
 3. Enter credentials (admin/admin or user/user)
-4. After successful login, you'll see the dashboard
-5. Try accessing `/admin` with different users
+4. After successful login, you'll see the home page with a logout button
+
+### curl
+
+```bash
+# Fetch the login page: the session cookie and the CSRF token
+curl -c cookies.txt -s http://localhost:8080/login | grep _csrf
+# <input type="hidden" name="_csrf" value="...">
+
+# Login with the token in the form body: 302 to /
+curl -b cookies.txt -c cookies.txt -i -X POST http://localhost:8080/login \
+  -d "username=admin&password=admin&_csrf=<token>"
+
+# Without the token: 403
+curl -b cookies.txt -i -X POST http://localhost:8080/login \
+  -d "username=admin&password=admin"
+```
 
 ### CSRF Protection
 
-The login form includes a hidden CSRF token:
+The login form includes a hidden CSRF token read from the request extensions:
 
 ```html
 <form method="POST" action="/login">
@@ -83,17 +97,25 @@ The login form includes a hidden CSRF token:
 let form_login = FormLoginConfig::new()
     .login_page("/login")
     .login_processing_url("/login")
-    .default_success_url("/dashboard")
-    .failure_url("/login?error")
+    .default_success_url("/")
+    .failure_url("/login-error")
     .logout_url("/logout")
-    .logout_success_url("/login?logout")
-    .username_parameter("username")
-    .password_parameter("password");
+    .logout_success_url("/login");
 
-// CSRF configuration
-let csrf = CsrfConfig::new()
-    .token_parameter("_csrf")
-    .header_name("X-CSRF-TOKEN");
+let handler = FormLoginHandler::new(form_login, SessionConfig::new());
+
+// CSRF middleware, registered before the session middleware so that the
+// session wraps it
+App::new()
+    .wrap(CsrfProtection::new(CsrfConfig::new()))
+    .wrap(SessionMiddleware::new(CookieSessionStore::default(), secret_key.clone()));
+
+// In the POST /login handler: stores the user (new session id),
+// regenerates the CSRF token and redirects
+handler.on_authentication_success(&req, &user, None)
+
+// In the POST /logout handler: purges the session and redirects
+handler.on_logout(&session)
 ```
 
 ## CSRF Token Usage
@@ -158,6 +180,9 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
 | `failure_url` | Redirect after failure | "/login?error" |
 | `logout_url` | URL to submit logout | "/logout" |
 | `logout_success_url` | Redirect after logout | "/login?logout" |
+| `remember_me_cookie_name` | Remember-me cookie cleared on logout | none |
+
+A saved request URL (`on_authentication_success(.., Some(url))` or `save_request`) is followed only if it is a local path: `//evil.example`, `https://evil.example` or `javascript:` targets fall back to `default_success_url`.
 
 ## Related Examples
 

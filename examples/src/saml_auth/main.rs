@@ -27,16 +27,20 @@
 //!
 //! ## Configuration
 //!
-//! Set these environment variables:
+//! `SAML_IDP_CERTIFICATE` is required: it points at the IdP signing
+//! certificate (PEM, or the bare base64 from the IdP metadata) used to
+//! verify the signature of every assertion posted to `/saml/acs`.
+//!
 //! ```bash
 //! export SAML_ENTITY_ID=https://myapp.example.com/saml/metadata
 //! export SAML_IDP_SSO_URL=https://idp.example.com/saml/sso
+//! export SAML_IDP_ENTITY_ID=https://idp.example.com
 //! export SAML_ACS_URL=http://localhost:8080/saml/acs
 //! export SAML_IDP_CERTIFICATE=/path/to/idp-cert.pem
 //! ```
 
 use actix_security::http::security::{
-    AuthnContextClass, NameIdFormat, SamlAuthenticator, SamlBinding, SamlConfig,
+    is_safe_redirect, AuthnContextClass, NameIdFormat, SamlAuthenticator, SamlBinding, SamlConfig,
 };
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{cookie::Key, get, post, web, App, HttpResponse, HttpServer, Responder};
@@ -139,10 +143,12 @@ async fn index(session: Session) -> impl Responder {
         </ul>
 
         <h3>Configuration:</h3>
-        <p>This example uses demo configuration. For real SAML, set environment variables:</p>
+        <p>Set these environment variables before starting the example:</p>
         <ul>
+            <li><code>SAML_IDP_CERTIFICATE</code> - Path to the IdP signing certificate (required)</li>
             <li><code>SAML_ENTITY_ID</code> - Your SP entity ID</li>
             <li><code>SAML_IDP_SSO_URL</code> - IdP SSO URL</li>
+            <li><code>SAML_IDP_ENTITY_ID</code> - IdP entity ID (issuer)</li>
             <li><code>SAML_ACS_URL</code> - Your ACS URL</li>
         </ul>
     </div>
@@ -168,11 +174,15 @@ async fn saml_login(session: Session, data: web::Data<Arc<AppState>>) -> impl Re
     // Generate AuthnRequest
     let authn_request = data.saml_authenticator.create_authn_request();
 
-    // Store the request ID for validation (relay state)
+    // Remember the request so the response's InResponseTo can be checked.
+    // The relay state is where to send the user afterwards; it must be a
+    // relative path, never a value taken from the request.
+    data.saml_authenticator
+        .store_pending_request(&authn_request, Some("/".to_string()));
     session.insert("saml_request_id", &authn_request.id).ok();
 
     // Get redirect URL with encoded AuthnRequest
-    let redirect_url = authn_request.to_redirect_url(None);
+    let redirect_url = authn_request.to_redirect_url(Some("/"));
 
     println!("SAML AuthnRequest generated:");
     println!("  ID: {}", authn_request.id);
@@ -264,14 +274,21 @@ async fn acs(
 
             println!("SAML authentication successful for: {}", saml_user.name_id);
 
-            // Redirect to home
+            // Only follow the relay state we stored ourselves, and only when
+            // it is a relative path (an absolute URL would be an open redirect).
+            let target = auth_result
+                .relay_state
+                .filter(|s| is_safe_redirect(s))
+                .unwrap_or_else(|| "/".to_string());
+
             HttpResponse::Found()
-                .append_header(("Location", "/"))
+                .append_header(("Location", target))
                 .finish()
         }
         Err(e) => {
-            println!("SAML validation error: {:?}", e);
-            HttpResponse::BadRequest().body(format!("SAML validation failed: {:?}", e))
+            // The error names the failed check: log it, never return it.
+            log::warn!("SAML validation error: {}", e);
+            HttpResponse::Unauthorized().body("SAML authentication failed")
         }
     }
 }
@@ -339,8 +356,12 @@ struct AcsForm {
     relay_state: Option<String>,
 }
 
-fn create_saml_config() -> SamlConfig {
-    // Load from environment or use defaults
+/// Builds the configuration from the environment.
+///
+/// `SAML_IDP_CERTIFICATE` has no fallback: without the IdP certificate no
+/// signature can be verified, and the example refuses to start rather than
+/// accept unsigned responses.
+fn create_saml_config() -> Result<SamlConfig, String> {
     let entity_id = env::var("SAML_ENTITY_ID")
         .unwrap_or_else(|_| "http://localhost:8080/saml/metadata".to_string());
     let idp_sso_url = env::var("SAML_IDP_SSO_URL")
@@ -348,24 +369,56 @@ fn create_saml_config() -> SamlConfig {
     let acs_url =
         env::var("SAML_ACS_URL").unwrap_or_else(|_| "http://localhost:8080/saml/acs".to_string());
 
-    SamlConfig::new()
+    let certificate_path = env::var("SAML_IDP_CERTIFICATE").map_err(|_| {
+        "SAML_IDP_CERTIFICATE is not set. Point it at the IdP signing certificate \
+         (PEM, or the base64 from the IdP metadata); signatures cannot be verified without it."
+            .to_string()
+    })?;
+    let certificate = std::fs::read_to_string(&certificate_path).map_err(|e| {
+        format!(
+            "cannot read SAML_IDP_CERTIFICATE {}: {}",
+            certificate_path, e
+        )
+    })?;
+
+    let mut config = SamlConfig::new()
         .entity_id(&entity_id)
         .idp_sso_url(&idp_sso_url)
         .assertion_consumer_service_url(&acs_url)
+        .idp_certificate(certificate)
+        .want_assertions_signed(true)
         .name_id_format(NameIdFormat::EmailAddress)
         .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
         .sso_binding(SamlBinding::HttpRedirect)
-        .sign_authn_request(false) // Set to true in production with proper certificates
-        .want_assertions_signed(true)
+        .sign_authn_request(false); // Set to true in production with proper certificates
+
+    if let Ok(idp_entity_id) = env::var("SAML_IDP_ENTITY_ID") {
+        config = config.idp_entity_id(idp_entity_id);
+    }
+
+    Ok(config)
 }
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
-    let saml_config = create_saml_config();
-    let saml_authenticator =
-        SamlAuthenticator::new(saml_config.clone()).expect("Failed to create SAML authenticator");
+    let saml_config = match create_saml_config() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("error: {}", message);
+            std::process::exit(1);
+        }
+    };
+    let saml_authenticator = match SamlAuthenticator::new(saml_config.clone()) {
+        Ok(authenticator) => authenticator,
+        Err(e) => {
+            // SamlError::Configuration names the offending option, e.g. an
+            // unreadable or non-RSA certificate.
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     let state = Arc::new(AppState {
         saml_config: saml_config.clone(),
@@ -381,6 +434,7 @@ async fn main() -> std::io::Result<()> {
     println!("  Entity ID (SP): {}", saml_config.entity_id);
     println!("  IdP SSO URL: {}", saml_config.idp_sso_url);
     println!("  ACS URL: {}", saml_config.acs_url);
+    println!("  Signed assertions required: responses are verified with SAML_IDP_CERTIFICATE");
     println!();
     println!("Endpoints:");
     println!("  GET  /                  - Home page");

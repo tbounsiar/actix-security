@@ -60,28 +60,35 @@ assert!(encoder.matches("password", "password"));
 
 ### DelegatingPasswordEncoder
 
-Supports multiple encoding formats, useful for password migration.
+Verifies passwords stored in several formats, selected by an `{id}` prefix on
+the stored hash, and encodes new passwords with Argon2 by default. It is the
+default encoder of `MemoryAuthenticator`.
 
 ```rust
-use actix_security::http::security::{
-    DelegatingPasswordEncoder, Argon2PasswordEncoder, NoOpPasswordEncoder, PasswordEncoder
-};
+use actix_security::http::security::{DelegatingPasswordEncoder, PasswordEncoder};
 
-let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .with_encoder("noop", Box::new(NoOpPasswordEncoder::new()))
-    .default_encoder("argon2");
+let encoder = DelegatingPasswordEncoder::new();
 
-// New passwords use argon2
-let encoded = encoder.encode("password");
-// Output: {argon2}$argon2id$v=19$...
+// New passwords are encoded with Argon2
+let hash = encoder.encode("password");
+assert!(hash.starts_with("{argon2}"));
+assert!(encoder.matches("password", &hash));
 
-// Can still verify old noop passwords
-assert!(encoder.matches("old_password", "{noop}old_password"));
+// Explicitly marked formats are accepted
+assert!(encoder.matches("old_password", "{noop}old_password"));   // testing only
+assert!(encoder.matches("password", "{bcrypt}$2b$12$..."));        // bcrypt feature
 
-// Can verify new argon2 passwords
-assert!(encoder.matches("password", &encoded));
+// Anything else never matches: no plain-text fallback
+assert!(!encoder.matches("password", "password"));
+assert!(!encoder.matches("{null}", "{null}"));
 ```
+
+Supported prefixes: `{argon2}`, `{bcrypt}` (with the `bcrypt` feature),
+`{noop}` (plain text, for tests) and `{null}` (never matches, for accounts
+that authenticate externally through SAML, OAuth2 or LDAP). Un-prefixed
+`$argon2...` and `$2...` hashes are accepted to ease migration of existing
+stores. Any other stored value is rejected, as Spring's
+`DelegatingPasswordEncoder` does for an unknown id.
 
 ## Best Practices
 

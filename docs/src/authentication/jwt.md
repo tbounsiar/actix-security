@@ -45,7 +45,7 @@ App::new()
 ## Configuration Options
 
 ```rust
-let config = JwtConfig::new("your-secret-key")
+let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
     // Algorithm (default: HS256)
     .algorithm(Algorithm::HS512)
 
@@ -70,6 +70,21 @@ let config = JwtConfig::new("your-secret-key")
     .header_prefix("Token ");
 ```
 
+### Secret length
+
+`JwtConfig::new` panics when the HMAC secret is shorter than 32 bytes
+(`MIN_SECRET_LEN`). A short secret can be brute-forced offline, so this is
+treated as a startup misconfiguration. Load the secret from the environment
+or a secret store rather than hard-coding it.
+
+### Expiration validation
+
+`exp` is required and `nbf` is enforced when present. The
+`dangerous_disable_exp_validation()` switch turns off `exp` checking: every
+token ever signed with the secret then stays valid forever, so keep it for
+offline debugging only. The former name `disable_exp_validation()` is
+deprecated.
+
 ## Token Generation
 
 ### Generate Token for User
@@ -78,7 +93,7 @@ let config = JwtConfig::new("your-secret-key")
 use actix_security::http::security::jwt::{JwtAuthenticator, JwtConfig};
 use actix_security::http::security::User;
 
-let config = JwtConfig::new("secret").expiration_hours(24);
+let config = JwtConfig::new("your-256-bit-secret-key-minimum!").expiration_hours(24);
 let authenticator = JwtAuthenticator::new(config);
 
 // Create user
@@ -121,6 +136,12 @@ println!("Roles: {:?}", claims.roles);
 println!("Expires: {}", claims.exp);
 ```
 
+`validate_token` checks the signature, `exp`, `nbf`, and the configured
+`iss` and `aud`, then accepts only access tokens: a refresh token presented
+as a bearer token fails with `JwtError::WrongTokenType`. The decoding key
+follows the configured algorithm, so an RS256 configuration created with
+`JwtConfig::with_rsa_public_key` verifies RSA signatures directly.
+
 ## Token Service (Access + Refresh Tokens)
 
 ```rust
@@ -129,12 +150,26 @@ use actix_security::http::security::jwt::JwtTokenService;
 let service = JwtTokenService::new(config)
     .refresh_expiration_days(7);
 
-// Generate access token (short-lived, includes roles)
+// Generate access token (short-lived)
 let access_token = service.generate_token(&user)?;
 
-// Generate refresh token (long-lived, minimal claims)
+// Generate refresh token (long-lived, token_type = "refresh")
 let refresh_token = service.generate_refresh_token(&user)?;
+
+// Or both at once
+let pair = service.generate_token_pair(&user)?;
+
+// Exchange a refresh token for a new pair; access tokens are rejected here
+let new_pair = service.refresh_tokens(pair.refresh_token.as_deref().unwrap())?;
 ```
+
+Access and refresh tokens are not interchangeable. Both carry a `token_type`
+claim (`"access"` or `"refresh"`); the middleware and `validate_token` accept
+only access tokens, while `refresh_tokens` and `validate_refresh_token`
+accept only refresh tokens. Refresh tokens also carry the configured issuer
+and audience and the user's roles and authorities, so the refreshed access
+token keeps the same permissions. Tokens issued without a `token_type` claim
+are treated as access tokens.
 
 ## Complete Example
 
@@ -225,7 +260,8 @@ curl http://localhost:8080/api/profile \
   "exp": 1735689600,
   "iat": 1735686000,
   "roles": ["USER", "ADMIN"],
-  "authorities": ["posts:read", "posts:write"]
+  "authorities": ["posts:read", "posts:write"],
+  "token_type": "access"
 }
 ```
 
@@ -246,12 +282,13 @@ Supported algorithms:
 
 ## Security Best Practices
 
-1. **Use strong secrets** - At least 256 bits (32 characters) for HMAC
+1. **Use strong secrets** - At least 256 bits (32 bytes) for HMAC; shorter secrets are rejected at startup
 2. **Set appropriate expiration** - Short-lived tokens (15 min - 1 hour)
 3. **Use HTTPS** - Always transmit tokens over HTTPS
 4. **Validate claims** - Always validate issuer and audience
 5. **Store tokens securely** - Never store in localStorage for web apps
-6. **Implement token refresh** - Use refresh tokens for long sessions
+6. **Implement token refresh** - Use refresh tokens for long sessions; they are only accepted by `refresh_tokens`
+7. **Never disable expiration** - `dangerous_disable_exp_validation()` is for offline debugging only
 
 ## Spring Security Comparison
 
@@ -271,7 +308,7 @@ public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
 
 **Actix Security:**
 ```rust
-let config = JwtConfig::new("secret-key")
+let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
     .issuer("my-app")
     .expiration_hours(1);
 

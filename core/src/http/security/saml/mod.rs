@@ -1,0 +1,3435 @@
+//! SAML 2.0 Authentication Module
+//!
+//! Provides SAML 2.0 Single Sign-On (SSO) authentication support.
+//! This module implements the Service Provider (SP) side of SAML authentication.
+//!
+//! # Features
+//!
+//! - **SAML AuthnRequest Generation**: Create authentication requests to IdP
+//!   (HTTP-Redirect binding with DEFLATE, or HTTP-POST)
+//! - **SAML Response Validation**: namespace-aware parsing, XML signature
+//!   verification against the configured IdP certificate, status,
+//!   `InResponseTo`, `Destination`, issuer, time conditions, audience,
+//!   subject confirmation and replay checks
+//! - **Assertion Processing**: Extract user information from SAML assertions
+//! - **Metadata Support**: Generate SP metadata
+//!
+//! # Signature verification
+//!
+//! Responses are parsed with a namespace-aware XML parser (no DTD, no
+//! entity expansion) and signatures are verified as XML-DSig enveloped
+//! signatures with the key from [`SamlConfig::idp_certificate`] only; an
+//! embedded `ds:KeyInfo` is ignored. Supported algorithms are
+//! `rsa-sha256` / `sha256` (and `rsa-sha1` / `sha1` only with
+//! [`SamlConfig::allow_sha1`]), Exclusive XML Canonicalization 1.0 (with
+//! `InclusiveNamespaces`) and inclusive Canonical XML 1.0, both without
+//! comments. RSA keys must be at least 2048 bits. Everything else is
+//! rejected.
+//!
+//! A signature only counts for the element that directly contains it: the
+//! single `ds:Reference` must name that element's own `ID`, and the
+//! `Assertion` that is consumed must be the only one in the document and a
+//! direct child of the `Response`. This is what defeats XML signature
+//! wrapping. `EncryptedAssertion` and non-RSA keys are not supported and
+//! are rejected.
+//!
+//! By default ([`SamlConfig::want_assertions_signed`] `true`) the assertion
+//! must be signed; a signed response is verified too when present.
+//! [`SamlConfig::want_response_signed`] accepts a response-level signature
+//! alone. Disabling both is an explicit, insecure opt-out for development.
+//!
+//! # Example
+//!
+//! ```rust,ignore
+//! use actix_security::http::security::saml::{SamlConfig, SamlAuthenticator};
+//!
+//! let config = SamlConfig::new()
+//!     .entity_id("https://myapp.example.com/saml/metadata")
+//!     .idp_sso_url("https://idp.example.com/saml/sso")
+//!     .idp_certificate(include_str!("../idp-cert.pem"))
+//!     .sp_private_key(include_str!("../sp-key.pem"))
+//!     .assertion_consumer_service_url("https://myapp.example.com/saml/acs");
+//!
+//! let authenticator = SamlAuthenticator::new(config);
+//! ```
+//!
+//! # SAML Flow
+//!
+//! 1. User accesses protected resource
+//! 2. SP generates AuthnRequest and redirects to IdP
+//! 3. User authenticates at IdP
+//! 4. IdP sends SAML Response back to SP's ACS URL
+//! 5. SP validates response and creates session
+//!
+//! # Spring Security Comparison
+//!
+//! `SamlConfig` plays the role of `RelyingPartyRegistration`,
+//! `SamlAuthenticator` the role of `OpenSaml4AuthenticationProvider` plus
+//! `Saml2AuthenticationRequestResolver`. Spring verifies signatures through
+//! OpenSAML with the registration's verification credentials; this module
+//! does the same with `idp_certificate`.
+
+mod c14n;
+mod signature;
+mod xml;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use rand::RngCore;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use crate::http::security::User;
+use signature::IdpVerifyingKey;
+
+/// How long a stored AuthnRequest may wait for its response.
+const PENDING_REQUEST_TTL: Duration = Duration::from_secs(600);
+
+/// Maximum number of unexpired response and assertion IDs kept for replay
+/// detection; when it is reached, responses are rejected until entries
+/// expire.
+const CONSUMED_ID_CAPACITY: usize = 100_000;
+
+/// `SubjectConfirmation/@Method` of the Web Browser SSO profile.
+const BEARER_METHOD: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
+
+/// SAML 2.0 name ID formats
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NameIdFormat {
+    /// Unspecified format
+    #[default]
+    Unspecified,
+    /// Email address format
+    EmailAddress,
+    /// X.509 subject name format
+    X509SubjectName,
+    /// Windows domain qualified name
+    WindowsDomainQualifiedName,
+    /// Kerberos principal name
+    Kerberos,
+    /// Persistent identifier
+    Persistent,
+    /// Transient identifier
+    Transient,
+    /// Custom format
+    Custom(String),
+}
+
+impl NameIdFormat {
+    /// Get the URN for this name ID format
+    pub fn as_urn(&self) -> &str {
+        match self {
+            NameIdFormat::Unspecified => "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
+            NameIdFormat::EmailAddress => "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+            NameIdFormat::X509SubjectName => {
+                "urn:oasis:names:tc:SAML:1.1:nameid-format:X509SubjectName"
+            }
+            NameIdFormat::WindowsDomainQualifiedName => {
+                "urn:oasis:names:tc:SAML:1.1:nameid-format:WindowsDomainQualifiedName"
+            }
+            NameIdFormat::Kerberos => "urn:oasis:names:tc:SAML:2.0:nameid-format:kerberos",
+            NameIdFormat::Persistent => "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent",
+            NameIdFormat::Transient => "urn:oasis:names:tc:SAML:2.0:nameid-format:transient",
+            NameIdFormat::Custom(urn) => urn,
+        }
+    }
+
+    /// Parse a name ID format from URN
+    pub fn from_urn(urn: &str) -> Self {
+        match urn {
+            "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified" => NameIdFormat::Unspecified,
+            "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress" => NameIdFormat::EmailAddress,
+            "urn:oasis:names:tc:SAML:1.1:nameid-format:X509SubjectName" => {
+                NameIdFormat::X509SubjectName
+            }
+            "urn:oasis:names:tc:SAML:1.1:nameid-format:WindowsDomainQualifiedName" => {
+                NameIdFormat::WindowsDomainQualifiedName
+            }
+            "urn:oasis:names:tc:SAML:2.0:nameid-format:kerberos" => NameIdFormat::Kerberos,
+            "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent" => NameIdFormat::Persistent,
+            "urn:oasis:names:tc:SAML:2.0:nameid-format:transient" => NameIdFormat::Transient,
+            other => NameIdFormat::Custom(other.to_string()),
+        }
+    }
+}
+
+/// SAML 2.0 binding types
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SamlBinding {
+    /// HTTP Redirect binding (GET with query parameters)
+    #[default]
+    HttpRedirect,
+    /// HTTP POST binding (form submission)
+    HttpPost,
+    /// HTTP Artifact binding
+    HttpArtifact,
+    /// SOAP binding
+    Soap,
+}
+
+impl SamlBinding {
+    /// Get the URN for this binding
+    pub fn as_urn(&self) -> &str {
+        match self {
+            SamlBinding::HttpRedirect => "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
+            SamlBinding::HttpPost => "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST",
+            SamlBinding::HttpArtifact => "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Artifact",
+            SamlBinding::Soap => "urn:oasis:names:tc:SAML:2.0:bindings:SOAP",
+        }
+    }
+}
+
+/// SAML 2.0 authentication context classes
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AuthnContextClass {
+    /// Unspecified authentication
+    #[default]
+    Unspecified,
+    /// Password authentication
+    Password,
+    /// Password protected transport
+    PasswordProtectedTransport,
+    /// X.509 certificate
+    X509,
+    /// Kerberos authentication
+    Kerberos,
+    /// Multi-factor authentication
+    MultiFactor,
+    /// Custom authentication context
+    Custom(String),
+}
+
+impl AuthnContextClass {
+    /// Get the URN for this authentication context
+    pub fn as_urn(&self) -> &str {
+        match self {
+            AuthnContextClass::Unspecified => "urn:oasis:names:tc:SAML:2.0:ac:classes:unspecified",
+            AuthnContextClass::Password => "urn:oasis:names:tc:SAML:2.0:ac:classes:Password",
+            AuthnContextClass::PasswordProtectedTransport => {
+                "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"
+            }
+            AuthnContextClass::X509 => "urn:oasis:names:tc:SAML:2.0:ac:classes:X509",
+            AuthnContextClass::Kerberos => "urn:oasis:names:tc:SAML:2.0:ac:classes:Kerberos",
+            AuthnContextClass::MultiFactor => "urn:oasis:names:tc:SAML:2.0:ac:classes:MultiFactor",
+            AuthnContextClass::Custom(urn) => urn,
+        }
+    }
+}
+
+/// SAML Status codes
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SamlStatusCode {
+    /// Authentication succeeded
+    Success,
+    /// Request could not be performed due to an error
+    Requester,
+    /// Request could not be performed due to an error on the responding provider
+    Responder,
+    /// SAML responder or SAML authority is able to process the request but has chosen not to respond
+    VersionMismatch,
+    /// The SAML responder cannot properly authenticate the requesting party
+    AuthnFailed,
+    /// The responding provider cannot or will not support the requested name identifier policy
+    InvalidNameIdPolicy,
+    /// The specified authentication context requirements cannot be met
+    NoAuthnContext,
+    /// Unknown status code
+    Unknown(String),
+}
+
+impl SamlStatusCode {
+    /// Parse status code from URN
+    pub fn from_urn(urn: &str) -> Self {
+        match urn {
+            "urn:oasis:names:tc:SAML:2.0:status:Success" => SamlStatusCode::Success,
+            "urn:oasis:names:tc:SAML:2.0:status:Requester" => SamlStatusCode::Requester,
+            "urn:oasis:names:tc:SAML:2.0:status:Responder" => SamlStatusCode::Responder,
+            "urn:oasis:names:tc:SAML:2.0:status:VersionMismatch" => SamlStatusCode::VersionMismatch,
+            "urn:oasis:names:tc:SAML:2.0:status:AuthnFailed" => SamlStatusCode::AuthnFailed,
+            "urn:oasis:names:tc:SAML:2.0:status:InvalidNameIDPolicy" => {
+                SamlStatusCode::InvalidNameIdPolicy
+            }
+            "urn:oasis:names:tc:SAML:2.0:status:NoAuthnContext" => SamlStatusCode::NoAuthnContext,
+            other => SamlStatusCode::Unknown(other.to_string()),
+        }
+    }
+
+    /// Check if this status indicates success
+    pub fn is_success(&self) -> bool {
+        matches!(self, SamlStatusCode::Success)
+    }
+}
+
+/// SAML Service Provider configuration
+#[derive(Debug, Clone)]
+pub struct SamlConfig {
+    /// SP Entity ID (unique identifier)
+    pub entity_id: String,
+    /// IdP SSO URL (where to send AuthnRequest)
+    pub idp_sso_url: String,
+    /// IdP Single Logout URL (optional)
+    pub idp_slo_url: Option<String>,
+    /// IdP Entity ID
+    pub idp_entity_id: Option<String>,
+    /// IdP certificate or public key used to verify signatures.
+    ///
+    /// PEM (`CERTIFICATE`, `PUBLIC KEY` or `RSA PUBLIC KEY`) or the bare
+    /// base64 DER found in IdP metadata. Must hold an RSA key of at least
+    /// 2048 bits; see [`SamlConfig::idp_certificate`].
+    pub idp_certificate: Option<String>,
+    /// SP private key for signing requests (PEM format)
+    pub sp_private_key: Option<String>,
+    /// SP certificate (PEM format)
+    pub sp_certificate: Option<String>,
+    /// Assertion Consumer Service URL
+    pub acs_url: String,
+    /// Single Logout Service URL
+    pub sls_url: Option<String>,
+    /// Preferred binding for SSO
+    pub sso_binding: SamlBinding,
+    /// Preferred binding for SLO
+    pub slo_binding: SamlBinding,
+    /// Name ID format to request
+    pub name_id_format: NameIdFormat,
+    /// Authentication context class to request
+    pub authn_context_class: Option<AuthnContextClass>,
+    /// Whether to sign AuthnRequest
+    pub sign_authn_request: bool,
+    /// Whether the assertion must carry a valid signature (default `true`).
+    /// See [`SamlConfig::want_assertions_signed`].
+    pub want_assertions_signed: bool,
+    /// Whether the response must carry a valid signature (default `false`).
+    /// See [`SamlConfig::want_response_signed`].
+    pub want_response_signed: bool,
+    /// Whether `rsa-sha1` signatures and `sha1` digests are accepted
+    /// (default `false`). See [`SamlConfig::allow_sha1`].
+    pub allow_sha1: bool,
+    /// Whether to require encrypted assertions. Encrypted assertions are not
+    /// supported: `true` makes [`SamlConfig::validate`] fail.
+    pub want_assertions_encrypted: bool,
+    /// Maximum allowed clock skew
+    pub max_clock_skew: Duration,
+    /// Attribute mapping (SAML attribute name -> User field)
+    pub attribute_mapping: HashMap<String, String>,
+    /// Role attribute name
+    pub role_attribute: Option<String>,
+    /// Authority attribute name
+    pub authority_attribute: Option<String>,
+    /// Default roles for authenticated users
+    pub default_roles: Vec<String>,
+    /// Allow unsolicited responses (IdP-initiated SSO)
+    pub allow_unsolicited_responses: bool,
+    /// Session timeout
+    pub session_timeout: Duration,
+}
+
+impl SamlConfig {
+    /// Create a new SAML configuration with minimal required fields
+    pub fn new() -> Self {
+        Self {
+            entity_id: String::new(),
+            idp_sso_url: String::new(),
+            idp_slo_url: None,
+            idp_entity_id: None,
+            idp_certificate: None,
+            sp_private_key: None,
+            sp_certificate: None,
+            acs_url: String::new(),
+            sls_url: None,
+            sso_binding: SamlBinding::HttpRedirect,
+            slo_binding: SamlBinding::HttpRedirect,
+            name_id_format: NameIdFormat::Unspecified,
+            authn_context_class: None,
+            sign_authn_request: false,
+            want_assertions_signed: true,
+            want_response_signed: false,
+            allow_sha1: false,
+            want_assertions_encrypted: false,
+            max_clock_skew: Duration::from_secs(120),
+            attribute_mapping: HashMap::new(),
+            role_attribute: None,
+            authority_attribute: None,
+            default_roles: vec!["USER".to_string()],
+            allow_unsolicited_responses: false,
+            session_timeout: Duration::from_secs(3600),
+        }
+    }
+
+    /// Set the SP entity ID
+    pub fn entity_id(mut self, entity_id: impl Into<String>) -> Self {
+        self.entity_id = entity_id.into();
+        self
+    }
+
+    /// Set the IdP SSO URL
+    pub fn idp_sso_url(mut self, url: impl Into<String>) -> Self {
+        self.idp_sso_url = url.into();
+        self
+    }
+
+    /// Set the IdP SLO URL
+    pub fn idp_slo_url(mut self, url: impl Into<String>) -> Self {
+        self.idp_slo_url = Some(url.into());
+        self
+    }
+
+    /// Set the IdP entity ID
+    pub fn idp_entity_id(mut self, entity_id: impl Into<String>) -> Self {
+        self.idp_entity_id = Some(entity_id.into());
+        self
+    }
+
+    /// Set the IdP certificate or public key used to verify signatures.
+    ///
+    /// Accepts a PEM `CERTIFICATE` block (with or without the `BEGIN`/`END`
+    /// lines, so the `X509Certificate` value of the IdP metadata can be
+    /// pasted as is), or a PEM `PUBLIC KEY` / `RSA PUBLIC KEY` block. The
+    /// value is parsed by [`SamlConfig::validate`], which fails when it is
+    /// unreadable, not RSA or shorter than 2048 bits.
+    pub fn idp_certificate(mut self, cert: impl Into<String>) -> Self {
+        self.idp_certificate = Some(cert.into());
+        self
+    }
+
+    /// Set the SP private key (PEM format)
+    pub fn sp_private_key(mut self, key: impl Into<String>) -> Self {
+        self.sp_private_key = Some(key.into());
+        self
+    }
+
+    /// Set the SP certificate (PEM format)
+    pub fn sp_certificate(mut self, cert: impl Into<String>) -> Self {
+        self.sp_certificate = Some(cert.into());
+        self
+    }
+
+    /// Set the Assertion Consumer Service URL
+    pub fn acs_url(mut self, url: impl Into<String>) -> Self {
+        self.acs_url = url.into();
+        self
+    }
+
+    /// Alias for acs_url
+    pub fn assertion_consumer_service_url(self, url: impl Into<String>) -> Self {
+        self.acs_url(url)
+    }
+
+    /// Set the Single Logout Service URL
+    pub fn sls_url(mut self, url: impl Into<String>) -> Self {
+        self.sls_url = Some(url.into());
+        self
+    }
+
+    /// Set the SSO binding
+    pub fn sso_binding(mut self, binding: SamlBinding) -> Self {
+        self.sso_binding = binding;
+        self
+    }
+
+    /// Set the SLO binding
+    pub fn slo_binding(mut self, binding: SamlBinding) -> Self {
+        self.slo_binding = binding;
+        self
+    }
+
+    /// Set the Name ID format
+    pub fn name_id_format(mut self, format: NameIdFormat) -> Self {
+        self.name_id_format = format;
+        self
+    }
+
+    /// Set the authentication context class
+    pub fn authn_context_class(mut self, class: AuthnContextClass) -> Self {
+        self.authn_context_class = Some(class);
+        self
+    }
+
+    /// Set whether to sign AuthnRequest
+    pub fn sign_authn_request(mut self, sign: bool) -> Self {
+        self.sign_authn_request = sign;
+        self
+    }
+
+    /// Set whether the assertion must carry a valid signature.
+    ///
+    /// With the default (`true`), [`SamlAuthenticator::process_response`]
+    /// rejects a response whose assertion is unsigned or whose signature
+    /// does not verify with [`idp_certificate`]. A signature on the
+    /// response itself is verified as well whenever it is present.
+    ///
+    /// # Security
+    ///
+    /// Setting this to `false` without [`want_response_signed`]`(true)`
+    /// makes the authenticator accept unsigned responses. Nothing then ties
+    /// a response to the IdP: anyone who can post a form to the ACS URL
+    /// chooses the `NameID`, the roles and every attribute of the resulting
+    /// [`User`]. Only do this in a development setup that is unreachable
+    /// from untrusted networks.
+    ///
+    /// [`idp_certificate`]: SamlConfig::idp_certificate
+    /// [`want_response_signed`]: SamlConfig::want_response_signed
+    pub fn want_assertions_signed(mut self, signed: bool) -> Self {
+        self.want_assertions_signed = signed;
+        self
+    }
+
+    /// Set whether the response must carry a valid signature.
+    ///
+    /// Default `false`. Combined with [`want_assertions_signed`]`(false)`
+    /// this accepts IdPs that sign only the `Response` element (the
+    /// signature then covers the assertion as part of the response).
+    /// Combined with `want_assertions_signed(true)` both signatures are
+    /// required.
+    ///
+    /// [`want_assertions_signed`]: SamlConfig::want_assertions_signed
+    pub fn want_response_signed(mut self, signed: bool) -> Self {
+        self.want_response_signed = signed;
+        self
+    }
+
+    /// Set whether `rsa-sha1` signatures and `sha1` digests are accepted.
+    ///
+    /// Default `false`: only `rsa-sha256` and `sha256` verify. Enable it
+    /// only for an IdP that cannot be moved off SHA-1.
+    pub fn allow_sha1(mut self, allow: bool) -> Self {
+        self.allow_sha1 = allow;
+        self
+    }
+
+    /// Set whether assertions must be encrypted.
+    ///
+    /// Encrypted assertions (`EncryptedAssertion`) are not supported and are
+    /// always rejected, so `true` is a configuration error:
+    /// [`SamlConfig::validate`] and [`SamlAuthenticator::new`] fail with
+    /// [`SamlError::Configuration`] rather than silently accepting plain
+    /// assertions. Keep the default `false`.
+    pub fn want_assertions_encrypted(mut self, encrypted: bool) -> Self {
+        self.want_assertions_encrypted = encrypted;
+        self
+    }
+
+    /// Set maximum clock skew tolerance
+    pub fn max_clock_skew(mut self, skew: Duration) -> Self {
+        self.max_clock_skew = skew;
+        self
+    }
+
+    /// Add an attribute mapping
+    pub fn map_attribute(
+        mut self,
+        saml_attribute: impl Into<String>,
+        user_field: impl Into<String>,
+    ) -> Self {
+        self.attribute_mapping
+            .insert(saml_attribute.into(), user_field.into());
+        self
+    }
+
+    /// Set the role attribute name
+    pub fn role_attribute(mut self, attr: impl Into<String>) -> Self {
+        self.role_attribute = Some(attr.into());
+        self
+    }
+
+    /// Set the authority attribute name
+    pub fn authority_attribute(mut self, attr: impl Into<String>) -> Self {
+        self.authority_attribute = Some(attr.into());
+        self
+    }
+
+    /// Set default roles for authenticated users
+    pub fn default_roles(mut self, roles: Vec<String>) -> Self {
+        self.default_roles = roles;
+        self
+    }
+
+    /// Set whether to allow unsolicited responses
+    pub fn allow_unsolicited_responses(mut self, allow: bool) -> Self {
+        self.allow_unsolicited_responses = allow;
+        self
+    }
+
+    /// Set session timeout
+    pub fn session_timeout(mut self, timeout: Duration) -> Self {
+        self.session_timeout = timeout;
+        self
+    }
+
+    /// Create configuration preset for Okta
+    pub fn okta(
+        okta_domain: impl Into<String>,
+        app_id: impl Into<String>,
+        sp_entity_id: impl Into<String>,
+    ) -> Self {
+        let domain = okta_domain.into();
+        let app = app_id.into();
+        Self::new()
+            .entity_id(sp_entity_id)
+            .idp_sso_url(format!("https://{}/app/{}/sso/saml", domain, app))
+            .idp_entity_id(format!("http://www.okta.com/{}", app))
+            .name_id_format(NameIdFormat::EmailAddress)
+            .sso_binding(SamlBinding::HttpPost)
+    }
+
+    /// Create configuration preset for Azure AD
+    pub fn azure_ad(
+        tenant_id: impl Into<String>,
+        _app_id: impl Into<String>,
+        sp_entity_id: impl Into<String>,
+    ) -> Self {
+        let tenant = tenant_id.into();
+        Self::new()
+            .entity_id(sp_entity_id)
+            .idp_sso_url(format!(
+                "https://login.microsoftonline.com/{}/saml2",
+                tenant
+            ))
+            .idp_entity_id(format!("https://sts.windows.net/{}/", tenant))
+            .name_id_format(NameIdFormat::EmailAddress)
+            .sso_binding(SamlBinding::HttpRedirect)
+            .map_attribute(
+                "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
+                "email",
+            )
+            .map_attribute(
+                "http://schemas.microsoft.com/ws/2008/06/identity/claims/groups",
+                "groups",
+            )
+    }
+
+    /// Create configuration preset for Google Workspace
+    pub fn google_workspace(sp_entity_id: impl Into<String>, acs_url: impl Into<String>) -> Self {
+        Self::new()
+            .entity_id(sp_entity_id)
+            .idp_sso_url("https://accounts.google.com/o/saml2/idp")
+            .acs_url(acs_url)
+            .name_id_format(NameIdFormat::EmailAddress)
+            .sso_binding(SamlBinding::HttpRedirect)
+    }
+
+    /// Create configuration preset for ADFS
+    pub fn adfs(adfs_host: impl Into<String>, sp_entity_id: impl Into<String>) -> Self {
+        let host = adfs_host.into();
+        Self::new()
+            .entity_id(sp_entity_id)
+            .idp_sso_url(format!("https://{}/adfs/ls/", host))
+            .idp_entity_id(format!("http://{}/adfs/services/trust", host))
+            .name_id_format(NameIdFormat::Unspecified)
+            .sso_binding(SamlBinding::HttpPost)
+    }
+
+    /// Validate the configuration
+    pub fn validate(&self) -> Result<(), SamlError> {
+        if self.entity_id.is_empty() {
+            return Err(SamlError::Configuration("entity_id is required".into()));
+        }
+        if self.idp_sso_url.is_empty() {
+            return Err(SamlError::Configuration("idp_sso_url is required".into()));
+        }
+        if self.acs_url.is_empty() {
+            return Err(SamlError::Configuration("acs_url is required".into()));
+        }
+        if self.sign_authn_request && self.sp_private_key.is_none() {
+            return Err(SamlError::Configuration(
+                "sp_private_key is required when sign_authn_request is true".into(),
+            ));
+        }
+        if self.want_assertions_encrypted {
+            return Err(SamlError::Configuration(
+                "encrypted assertions are not supported; want_assertions_encrypted must be false"
+                    .into(),
+            ));
+        }
+        match self.idp_certificate.as_deref() {
+            Some(certificate) => {
+                IdpVerifyingKey::parse(certificate)?;
+            }
+            None if self.wants_signature() => {
+                return Err(SamlError::Configuration(
+                    "idp_certificate is required when want_assertions_signed or \
+                     want_response_signed is true"
+                        .into(),
+                ));
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Whether at least one signature is required.
+    fn wants_signature(&self) -> bool {
+        self.want_assertions_signed || self.want_response_signed
+    }
+}
+
+impl Default for SamlConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// SAML authentication error.
+///
+/// The payload strings are fixed descriptions chosen by this module; the
+/// `Display` output never contains text taken from the response, so it can
+/// be logged. Do not send it to the client: it names the check that failed.
+#[derive(Debug, Clone)]
+pub enum SamlError {
+    /// Configuration error
+    Configuration(String),
+    /// Invalid SAML response
+    InvalidResponse(String),
+    /// Signature verification failed
+    SignatureVerificationFailed(String),
+    /// Assertion validation failed
+    AssertionValidationFailed(String),
+    /// Time condition not met
+    TimeConditionNotMet(String),
+    /// A timestamp attribute (named in the payload) is not a valid `xs:dateTime`
+    InvalidTimestamp(String),
+    /// Audience restriction not met
+    AudienceRestrictionNotMet(String),
+    /// Required attribute missing
+    MissingAttribute(String),
+    /// IdP returned an error status, with the IdP's `StatusMessage` if any
+    IdpError(SamlStatusCode, Option<String>),
+    /// Decryption failed
+    DecryptionFailed(String),
+    /// XML parsing error
+    XmlParsingError(String),
+    /// Network error
+    NetworkError(String),
+}
+
+impl std::fmt::Display for SamlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SamlError::Configuration(msg) => write!(f, "SAML configuration error: {}", msg),
+            SamlError::InvalidResponse(msg) => write!(f, "Invalid SAML response: {}", msg),
+            SamlError::SignatureVerificationFailed(msg) => {
+                write!(f, "SAML signature verification failed: {}", msg)
+            }
+            SamlError::AssertionValidationFailed(msg) => {
+                write!(f, "SAML assertion validation failed: {}", msg)
+            }
+            SamlError::TimeConditionNotMet(msg) => {
+                write!(f, "SAML time condition not met: {}", msg)
+            }
+            SamlError::InvalidTimestamp(attr) => {
+                write!(f, "SAML attribute {} is not a valid timestamp", attr)
+            }
+            SamlError::AudienceRestrictionNotMet(msg) => {
+                write!(f, "SAML audience restriction not met: {}", msg)
+            }
+            SamlError::MissingAttribute(attr) => {
+                write!(f, "Required SAML attribute missing: {}", attr)
+            }
+            // The status code and message come from the response body.
+            SamlError::IdpError(_, _) => write!(f, "IdP returned an error status"),
+            SamlError::DecryptionFailed(msg) => write!(f, "SAML decryption failed: {}", msg),
+            SamlError::XmlParsingError(msg) => write!(f, "XML parsing error: {}", msg),
+            SamlError::NetworkError(msg) => write!(f, "Network error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for SamlError {}
+
+/// SAML AuthnRequest
+#[derive(Debug, Clone)]
+pub struct AuthnRequest {
+    /// Request ID
+    pub id: String,
+    /// Issue instant (ISO 8601)
+    pub issue_instant: String,
+    /// SP Entity ID
+    pub issuer: String,
+    /// Destination (IdP SSO URL)
+    pub destination: String,
+    /// Assertion Consumer Service URL
+    pub acs_url: String,
+    /// Protocol binding for response
+    pub protocol_binding: SamlBinding,
+    /// Name ID policy format
+    pub name_id_format: NameIdFormat,
+    /// Requested authentication context
+    pub authn_context: Option<AuthnContextClass>,
+    /// Force re-authentication
+    pub force_authn: bool,
+    /// Passive authentication (no user interaction)
+    pub is_passive: bool,
+}
+
+impl AuthnRequest {
+    /// Create a new AuthnRequest with generated ID
+    pub fn new(config: &SamlConfig) -> Self {
+        Self {
+            id: generate_id(),
+            issue_instant: saml_instant_now(),
+            issuer: config.entity_id.clone(),
+            destination: config.idp_sso_url.clone(),
+            acs_url: config.acs_url.clone(),
+            protocol_binding: SamlBinding::HttpPost,
+            name_id_format: config.name_id_format.clone(),
+            authn_context: config.authn_context_class.clone(),
+            force_authn: false,
+            is_passive: false,
+        }
+    }
+
+    /// Set force re-authentication
+    pub fn force_authn(mut self, force: bool) -> Self {
+        self.force_authn = force;
+        self
+    }
+
+    /// Set passive authentication
+    pub fn is_passive(mut self, passive: bool) -> Self {
+        self.is_passive = passive;
+        self
+    }
+
+    /// Generate XML for this AuthnRequest
+    pub fn to_xml(&self) -> String {
+        let mut xml = String::new();
+        xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+        xml.push_str(&format!(
+            r#"<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{}" Version="2.0" IssueInstant="{}" Destination="{}" AssertionConsumerServiceURL="{}" ProtocolBinding="{}""#,
+            escape_xml(&self.id),
+            escape_xml(&self.issue_instant),
+            escape_xml(&self.destination),
+            escape_xml(&self.acs_url),
+            self.protocol_binding.as_urn()
+        ));
+
+        if self.force_authn {
+            xml.push_str(r#" ForceAuthn="true""#);
+        }
+        if self.is_passive {
+            xml.push_str(r#" IsPassive="true""#);
+        }
+
+        xml.push('>');
+
+        // Issuer
+        xml.push_str(&format!(
+            r#"<saml:Issuer>{}</saml:Issuer>"#,
+            escape_xml(&self.issuer)
+        ));
+
+        // NameIDPolicy
+        xml.push_str(&format!(
+            r#"<samlp:NameIDPolicy Format="{}" AllowCreate="true"/>"#,
+            escape_xml(self.name_id_format.as_urn())
+        ));
+
+        // RequestedAuthnContext
+        if let Some(ref authn_context) = self.authn_context {
+            xml.push_str(r#"<samlp:RequestedAuthnContext Comparison="exact">"#);
+            xml.push_str(&format!(
+                r#"<saml:AuthnContextClassRef>{}</saml:AuthnContextClassRef>"#,
+                escape_xml(authn_context.as_urn())
+            ));
+            xml.push_str(r#"</samlp:RequestedAuthnContext>"#);
+        }
+
+        xml.push_str(r#"</samlp:AuthnRequest>"#);
+        xml
+    }
+
+    /// Get the URL for HTTP Redirect binding (deflated and base64-encoded)
+    pub fn to_redirect_url(&self, relay_state: Option<&str>) -> String {
+        let xml = self.to_xml();
+        let deflated = deflate_and_encode(&xml);
+
+        let mut url = format!(
+            "{}?SAMLRequest={}",
+            self.destination,
+            urlencoding::encode(&deflated)
+        );
+
+        if let Some(state) = relay_state {
+            url.push_str(&format!("&RelayState={}", urlencoding::encode(state)));
+        }
+
+        url
+    }
+}
+
+/// A `SubjectConfirmation` with the attributes of its
+/// `SubjectConfirmationData`, each `None` when absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubjectConfirmationData {
+    /// `SubjectConfirmation/@Method`
+    pub method: Option<String>,
+    /// `Recipient`: the ACS URL the assertion was issued for
+    pub recipient: Option<String>,
+    /// `NotBefore`
+    pub not_before: Option<String>,
+    /// `NotOnOrAfter`
+    pub not_on_or_after: Option<String>,
+    /// `InResponseTo`: the ID of the `AuthnRequest`
+    pub in_response_to: Option<String>,
+}
+
+/// SAML Assertion
+#[derive(Debug, Clone)]
+pub struct SamlAssertion {
+    /// Assertion ID
+    pub id: String,
+    /// Issue instant
+    pub issue_instant: String,
+    /// Issuer (IdP Entity ID)
+    pub issuer: String,
+    /// Subject NameID
+    pub name_id: String,
+    /// Subject NameID format
+    pub name_id_format: NameIdFormat,
+    /// `SubjectConfirmation` elements, in document order
+    pub subject_confirmations: Vec<SubjectConfirmationData>,
+    /// Session index
+    pub session_index: Option<String>,
+    /// Session not on or after
+    pub session_not_on_or_after: Option<String>,
+    /// Not before condition
+    pub not_before: Option<String>,
+    /// Not on or after condition
+    pub not_on_or_after: Option<String>,
+    /// Audience restrictions
+    pub audiences: Vec<String>,
+    /// Authentication context class
+    pub authn_context_class: Option<String>,
+    /// Attributes
+    pub attributes: HashMap<String, Vec<String>>,
+}
+
+impl SamlAssertion {
+    /// Get a single-valued attribute
+    pub fn get_attribute(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .get(name)
+            .and_then(|values| values.first())
+            .map(|s| s.as_str())
+    }
+
+    /// Get a multi-valued attribute
+    pub fn get_attribute_values(&self, name: &str) -> Option<&Vec<String>> {
+        self.attributes.get(name)
+    }
+
+    /// Validate the assertion against configuration.
+    ///
+    /// Fails closed: `NotOnOrAfter` is required, every timestamp present
+    /// must parse as an RFC 3339 / `xs:dateTime` value, the assertion must
+    /// name `config.entity_id` as an audience when one is configured, and
+    /// at least one `SubjectConfirmation` must use the bearer method
+    /// (`urn:oasis:names:tc:SAML:2.0:cm:bearer`) with a
+    /// `SubjectConfirmationData` whose `Recipient` is `config.acs_url` and
+    /// whose `NotOnOrAfter` (required) and `NotBefore` (optional) hold.
+    /// Other confirmations are ignored. When no bearer confirmation is
+    /// valid, the error of the first one that failed is returned. Its
+    /// `InResponseTo` is checked by [`SamlAuthenticator::process_response`].
+    pub fn validate(&self, config: &SamlConfig) -> Result<(), SamlError> {
+        self.validate_at(config, OffsetDateTime::now_utc().unix_timestamp())
+            .map(|_| ())
+    }
+
+    /// [`SamlAssertion::validate`] at `now` (Unix seconds). Returns the Unix
+    /// time after which the assertion can no longer pass this check, clock
+    /// skew included: the replay cache must remember its ID until then.
+    fn validate_at(&self, config: &SamlConfig, now: i64) -> Result<i64, SamlError> {
+        let skew = i64::try_from(config.max_clock_skew.as_secs()).unwrap_or(i64::MAX);
+
+        if let Some(ref not_before) = self.not_before {
+            let nb_time = parse_saml_instant(not_before, "NotBefore")?.unix_timestamp();
+            if now.saturating_add(skew) < nb_time {
+                return Err(SamlError::TimeConditionNotMet(
+                    "assertion is not yet valid".into(),
+                ));
+            }
+        }
+
+        let not_on_or_after = self.not_on_or_after.as_deref().ok_or_else(|| {
+            SamlError::AssertionValidationFailed("Conditions/NotOnOrAfter is missing".into())
+        })?;
+        let noa_time = parse_saml_instant(not_on_or_after, "NotOnOrAfter")?.unix_timestamp();
+        if now.saturating_sub(skew) >= noa_time {
+            return Err(SamlError::TimeConditionNotMet(
+                "assertion has expired".into(),
+            ));
+        }
+
+        if let Some(ref session_end) = self.session_not_on_or_after {
+            let end_time = parse_saml_instant(session_end, "SessionNotOnOrAfter")?.unix_timestamp();
+            if now.saturating_sub(skew) >= end_time {
+                return Err(SamlError::TimeConditionNotMet("session has expired".into()));
+            }
+        }
+
+        if !config.entity_id.is_empty() {
+            if self.audiences.is_empty() {
+                return Err(SamlError::AudienceRestrictionNotMet(
+                    "assertion has no AudienceRestriction".into(),
+                ));
+            }
+            if !self.audiences.contains(&config.entity_id) {
+                return Err(SamlError::AudienceRestrictionNotMet(
+                    "SP entity ID is not an allowed audience".into(),
+                ));
+            }
+        }
+
+        if let Some(ref expected_issuer) = config.idp_entity_id {
+            if &self.issuer != expected_issuer {
+                return Err(SamlError::AssertionValidationFailed(
+                    "assertion issuer does not match idp_entity_id".into(),
+                ));
+            }
+        }
+
+        if self.name_id.is_empty() {
+            return Err(SamlError::AssertionValidationFailed(
+                "Subject/NameID is missing".into(),
+            ));
+        }
+
+        let mut first_error = None;
+        let mut confirmed = false;
+        for confirmation in self
+            .subject_confirmations
+            .iter()
+            .filter(|c| c.method.as_deref() == Some(BEARER_METHOD))
+        {
+            match confirmation.validate_bearer(config, now, skew) {
+                Ok(()) => {
+                    confirmed = true;
+                    break;
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if !confirmed {
+            return Err(first_error.unwrap_or_else(|| {
+                SamlError::AssertionValidationFailed(
+                    "no bearer SubjectConfirmation in the assertion".into(),
+                )
+            }));
+        }
+
+        // Conditions/NotOnOrAfter bounds every acceptance of this assertion,
+        // whichever bearer confirmation is used, so it bounds replays too.
+        Ok(noa_time.saturating_add(skew))
+    }
+}
+
+impl SubjectConfirmationData {
+    /// Checks a bearer confirmation as SAML 2.0 Profiles 4.1.4.2 requires:
+    /// `Recipient` equal to the ACS URL, `NotOnOrAfter` present and not
+    /// passed, `NotBefore` (if any) reached.
+    fn validate_bearer(&self, config: &SamlConfig, now: i64, skew: i64) -> Result<(), SamlError> {
+        match self.recipient.as_deref() {
+            Some(recipient) if recipient == config.acs_url => {}
+            Some(_) => {
+                return Err(SamlError::AssertionValidationFailed(
+                    "SubjectConfirmationData/Recipient does not match acs_url".into(),
+                ));
+            }
+            None => {
+                return Err(SamlError::AssertionValidationFailed(
+                    "SubjectConfirmationData/Recipient is missing".into(),
+                ));
+            }
+        }
+        if let Some(ref not_before) = self.not_before {
+            let nb_time = parse_saml_instant(not_before, "SubjectConfirmationData/NotBefore")?
+                .unix_timestamp();
+            if now.saturating_add(skew) < nb_time {
+                return Err(SamlError::TimeConditionNotMet(
+                    "subject confirmation is not yet valid".into(),
+                ));
+            }
+        }
+        let not_on_or_after = self.not_on_or_after.as_deref().ok_or_else(|| {
+            SamlError::AssertionValidationFailed(
+                "SubjectConfirmationData/NotOnOrAfter is missing".into(),
+            )
+        })?;
+        let noa_time = parse_saml_instant(not_on_or_after, "SubjectConfirmationData/NotOnOrAfter")?
+            .unix_timestamp();
+        if now.saturating_sub(skew) >= noa_time {
+            return Err(SamlError::TimeConditionNotMet(
+                "subject confirmation has expired".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// SAML Response
+#[derive(Debug, Clone)]
+pub struct SamlResponse {
+    /// Response ID
+    pub id: String,
+    /// In response to (AuthnRequest ID)
+    pub in_response_to: Option<String>,
+    /// Issue instant
+    pub issue_instant: String,
+    /// Destination
+    pub destination: Option<String>,
+    /// Issuer (IdP Entity ID)
+    pub issuer: String,
+    /// Status code
+    pub status_code: SamlStatusCode,
+    /// Status message
+    pub status_message: Option<String>,
+    /// Assertion(s)
+    pub assertions: Vec<SamlAssertion>,
+}
+
+impl SamlResponse {
+    /// Parse a SAML Response from base64-encoded XML.
+    ///
+    /// Parsing verifies no signature; use
+    /// [`SamlAuthenticator::process_response`] to authenticate a response.
+    pub fn from_base64(encoded: &str) -> Result<Self, SamlError> {
+        let xml = decode_base64_xml(encoded)?;
+        Self::from_xml(&xml)
+    }
+
+    /// Parse a SAML Response from an XML string.
+    ///
+    /// Parsing verifies no signature but enforces the document structure
+    /// described in the module documentation (single assertion, direct
+    /// child of the response, no `EncryptedAssertion`).
+    pub fn from_xml(xml: &str) -> Result<Self, SamlError> {
+        let doc = xml::parse_document(xml)?;
+        Ok(xml::ParsedResponse::from_document(&doc)?.data)
+    }
+
+    /// Check if the response indicates success
+    pub fn is_success(&self) -> bool {
+        self.status_code.is_success()
+    }
+
+    /// Get the first assertion (most common case)
+    pub fn assertion(&self) -> Option<&SamlAssertion> {
+        self.assertions.first()
+    }
+}
+
+/// SAML Authenticator for actix-web
+#[derive(Clone)]
+pub struct SamlAuthenticator {
+    config: Arc<SamlConfig>,
+    idp_key: Option<IdpVerifyingKey>,
+    pending_requests: Arc<RwLock<HashMap<String, PendingRequest>>>,
+    consumed_ids: Arc<Mutex<ConsumedIds>>,
+}
+
+/// A pending authentication request
+#[derive(Debug, Clone)]
+struct PendingRequest {
+    /// When the request was stored
+    created_at: Instant,
+    /// Relay state (redirect path after auth)
+    relay_state: Option<String>,
+}
+
+/// Consumed response and assertion IDs, each kept until the Unix time after
+/// which its assertion fails validation anyway.
+#[derive(Debug)]
+struct ConsumedIds {
+    capacity: usize,
+    expiry_by_id: HashMap<String, i64>,
+    by_expiry: BTreeSet<(i64, String)>,
+}
+
+impl Default for ConsumedIds {
+    fn default() -> Self {
+        Self::with_capacity(CONSUMED_ID_CAPACITY)
+    }
+}
+
+impl ConsumedIds {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            expiry_by_id: HashMap::new(),
+            by_expiry: BTreeSet::new(),
+        }
+    }
+
+    /// Records `ids` until `expires_at`, after dropping the entries expired
+    /// at `now`. Records nothing and fails when one of them is already
+    /// recorded, or when there is no room left.
+    fn consume(&mut self, ids: &[&str], expires_at: i64, now: i64) -> Result<(), SamlError> {
+        self.purge(now);
+        if ids.iter().any(|id| self.expiry_by_id.contains_key(*id)) {
+            return Err(SamlError::InvalidResponse(
+                "response or assertion ID was already consumed".into(),
+            ));
+        }
+        let new_ids: HashSet<&str> = ids.iter().copied().collect();
+        // Evicting an unexpired ID would make its assertion replayable, so a
+        // full cache rejects instead.
+        if self.expiry_by_id.len().saturating_add(new_ids.len()) > self.capacity {
+            return Err(SamlError::InvalidResponse("replay cache is full".into()));
+        }
+        for id in new_ids {
+            self.expiry_by_id.insert(id.to_string(), expires_at);
+            self.by_expiry.insert((expires_at, id.to_string()));
+        }
+        Ok(())
+    }
+
+    fn purge(&mut self, now: i64) {
+        while let Some((expires_at, _)) = self.by_expiry.first() {
+            if *expires_at > now {
+                break;
+            }
+            if let Some((_, id)) = self.by_expiry.pop_first() {
+                self.expiry_by_id.remove(&id);
+            }
+        }
+    }
+}
+
+impl SamlAuthenticator {
+    /// Create a new SAML authenticator.
+    ///
+    /// Fails with [`SamlError::Configuration`] when the configuration is
+    /// incomplete or `idp_certificate` cannot be parsed.
+    pub fn new(config: SamlConfig) -> Result<Self, SamlError> {
+        config.validate()?;
+        let idp_key = config
+            .idp_certificate
+            .as_deref()
+            .map(IdpVerifyingKey::parse)
+            .transpose()?;
+        Ok(Self {
+            config: Arc::new(config),
+            idp_key,
+            pending_requests: Arc::new(RwLock::new(HashMap::new())),
+            consumed_ids: Arc::new(Mutex::new(ConsumedIds::default())),
+        })
+    }
+
+    /// Get the configuration
+    pub fn config(&self) -> &SamlConfig {
+        &self.config
+    }
+
+    /// Create a new AuthnRequest
+    pub fn create_authn_request(&self) -> AuthnRequest {
+        AuthnRequest::new(&self.config)
+    }
+
+    /// Store a pending request.
+    ///
+    /// `relay_state` is handed back by [`process_response`] for the matching
+    /// response. It must be a relative path on this SP (such as
+    /// `/dashboard`); never store a value taken from the request without
+    /// checking it, or the ACS becomes an open redirect.
+    ///
+    /// [`process_response`]: SamlAuthenticator::process_response
+    pub fn store_pending_request(&self, request: &AuthnRequest, relay_state: Option<String>) {
+        let mut pending = self
+            .pending_requests
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.retain(|_, req| req.created_at.elapsed() <= PENDING_REQUEST_TTL);
+        pending.insert(
+            request.id.clone(),
+            PendingRequest {
+                created_at: Instant::now(),
+                relay_state,
+            },
+        );
+    }
+
+    /// Initiate SAML login (returns redirect URL).
+    ///
+    /// See [`store_pending_request`] for the constraints on `relay_state`.
+    ///
+    /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
+    pub fn initiate_login(&self, relay_state: Option<&str>) -> String {
+        let request = self.create_authn_request();
+        self.store_pending_request(&request, relay_state.map(|s| s.to_string()));
+        request.to_redirect_url(relay_state)
+    }
+
+    /// Process a SAML Response posted to the ACS URL and extract the user.
+    ///
+    /// Checks, in order: base64 and XML parsing (structure rules included),
+    /// `InResponseTo` against the pending requests (looked up, not yet
+    /// removed), status, presence of an assertion, the signatures required
+    /// by [`SamlConfig::want_assertions_signed`] and
+    /// [`SamlConfig::want_response_signed`] (every signature present is
+    /// verified). Once the signatures verify, the pending request is removed
+    /// whatever the outcome of the remaining checks: `Destination`, issuer,
+    /// the assertion's conditions and bearer subject confirmation, and that
+    /// neither the response ID nor the assertion ID was consumed before. A
+    /// forged or unsigned response therefore cannot use up a user's pending
+    /// request, and a signed response that fails cannot be retried.
+    ///
+    /// Replay protection is per process: consumed IDs live in memory in
+    /// this authenticator (shared by its clones) until the assertion's
+    /// `Conditions/NotOnOrAfter` plus the clock skew. Several instances
+    /// behind a load balancer each keep their own cache, so a response
+    /// could be replayed against another instance; such deployments need
+    /// sticky sessions on the ACS URL or a shared store. When the cache
+    /// holds 100 000 unexpired IDs, responses are rejected
+    /// until entries expire.
+    ///
+    /// The returned [`SamlAuthResult::relay_state`] is the value stored by
+    /// [`store_pending_request`], not the `RelayState` form field posted by
+    /// the IdP.
+    ///
+    /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
+    pub fn process_response(&self, encoded_response: &str) -> Result<SamlAuthResult, SamlError> {
+        let xml_text = decode_base64_xml(encoded_response)?;
+        let doc = xml::parse_document(&xml_text)?;
+        let parsed = xml::ParsedResponse::from_document(&doc)?;
+        let response = &parsed.data;
+
+        self.check_pending_request(response)?;
+
+        if !response.is_success() {
+            return Err(SamlError::IdpError(
+                response.status_code.clone(),
+                response.status_message.clone(),
+            ));
+        }
+
+        let assertion = response
+            .assertion()
+            .ok_or_else(|| SamlError::InvalidResponse("No assertion in response".into()))?;
+
+        self.verify_signatures(&doc, &parsed)?;
+
+        let pending = self.take_pending_request(response)?;
+
+        self.validate_response(response)?;
+
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let replay_expiry = assertion.validate_at(&self.config, now)?;
+
+        for confirmation in &assertion.subject_confirmations {
+            if confirmation.in_response_to.is_some()
+                && confirmation.in_response_to != response.in_response_to
+            {
+                return Err(SamlError::AssertionValidationFailed(
+                    "SubjectConfirmationData/InResponseTo does not match the response".into(),
+                ));
+            }
+        }
+
+        self.consumed_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .consume(
+                &[response.id.as_str(), assertion.id.as_str()],
+                replay_expiry,
+                now,
+            )?;
+
+        let user = self.map_assertion_to_user(assertion)?;
+
+        Ok(SamlAuthResult {
+            user,
+            session_index: assertion.session_index.clone(),
+            name_id: assertion.name_id.clone(),
+            name_id_format: assertion.name_id_format.clone(),
+            attributes: assertion.attributes.clone(),
+            relay_state: pending.and_then(|p| p.relay_state),
+        })
+    }
+
+    /// Verifies the signatures the policy requires and every signature
+    /// present, each against the element that directly contains it.
+    fn verify_signatures(
+        &self,
+        doc: &roxmltree::Document<'_>,
+        parsed: &xml::ParsedResponse<'_, '_>,
+    ) -> Result<(), SamlError> {
+        let fail = |msg: &str| SamlError::SignatureVerificationFailed(msg.to_string());
+
+        if self.config.want_assertions_signed && parsed.assertion_signature.is_none() {
+            return Err(fail("assertion is not signed"));
+        }
+        if self.config.want_response_signed && parsed.response_signature.is_none() {
+            return Err(fail("response is not signed"));
+        }
+        // Without a key nothing can be verified; this is only reachable
+        // through the explicit opt-out, which trusts the sender entirely.
+        let Some(key) = self.idp_key.as_ref() else {
+            return Ok(());
+        };
+
+        if let (Some(assertion), Some(signature)) = (parsed.assertion, parsed.assertion_signature) {
+            signature::verify_enveloped_signature(
+                doc,
+                assertion,
+                signature,
+                key,
+                self.config.allow_sha1,
+            )?;
+        }
+        if let Some(signature) = parsed.response_signature {
+            signature::verify_enveloped_signature(
+                doc,
+                parsed.response,
+                signature,
+                key,
+                self.config.allow_sha1,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Checks, without removing it, that `InResponseTo` names a live pending
+    /// request (or that the response is an allowed unsolicited one).
+    ///
+    /// This runs before signature verification, so it must not consume the
+    /// request: an unauthenticated response would otherwise cancel a user's
+    /// login. Only an expired entry is removed.
+    fn check_pending_request(&self, response: &SamlResponse) -> Result<(), SamlError> {
+        let Some(in_response_to) = response.in_response_to.as_deref() else {
+            if self.config.allow_unsolicited_responses {
+                return Ok(());
+            }
+            return Err(SamlError::InvalidResponse(
+                "Unsolicited responses are not allowed".into(),
+            ));
+        };
+
+        let created_at = self
+            .pending_requests
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(in_response_to)
+            .map(|request| request.created_at);
+
+        match created_at {
+            Some(created_at) if created_at.elapsed() <= PENDING_REQUEST_TTL => Ok(()),
+            Some(_) => {
+                self.pending_requests
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(in_response_to);
+                Err(SamlError::InvalidResponse(
+                    "InResponseTo refers to an expired request".into(),
+                ))
+            }
+            None => Err(SamlError::InvalidResponse(
+                "InResponseTo does not match any pending request".into(),
+            )),
+        }
+    }
+
+    /// Removes and returns the pending request named by `InResponseTo`.
+    ///
+    /// Called once the signatures have verified, before the remaining
+    /// checks, so that a rejected response cannot be retried against the
+    /// same request ID. A request removed in the meantime (two responses
+    /// racing for it) is an error.
+    fn take_pending_request(
+        &self,
+        response: &SamlResponse,
+    ) -> Result<Option<PendingRequest>, SamlError> {
+        let Some(in_response_to) = response.in_response_to.as_deref() else {
+            if self.config.allow_unsolicited_responses {
+                return Ok(None);
+            }
+            return Err(SamlError::InvalidResponse(
+                "Unsolicited responses are not allowed".into(),
+            ));
+        };
+
+        let removed = self
+            .pending_requests
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(in_response_to);
+
+        match removed {
+            Some(request) if request.created_at.elapsed() <= PENDING_REQUEST_TTL => {
+                Ok(Some(request))
+            }
+            Some(_) => Err(SamlError::InvalidResponse(
+                "InResponseTo refers to an expired request".into(),
+            )),
+            None => Err(SamlError::InvalidResponse(
+                "InResponseTo does not match any pending request".into(),
+            )),
+        }
+    }
+
+    /// Validate the response envelope: status, destination and issuer.
+    fn validate_response(&self, response: &SamlResponse) -> Result<(), SamlError> {
+        if !response.is_success() {
+            return Err(SamlError::IdpError(
+                response.status_code.clone(),
+                response.status_message.clone(),
+            ));
+        }
+
+        match response.destination.as_deref() {
+            Some(destination) if destination == self.config.acs_url => {}
+            Some(_) => {
+                return Err(SamlError::InvalidResponse(
+                    "Destination does not match acs_url".into(),
+                ));
+            }
+            None => {
+                return Err(SamlError::InvalidResponse("Destination is missing".into()));
+            }
+        }
+
+        if let Some(ref expected_issuer) = self.config.idp_entity_id {
+            if &response.issuer != expected_issuer {
+                return Err(SamlError::InvalidResponse(
+                    "response issuer does not match idp_entity_id".into(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Map SAML assertion to User
+    fn map_assertion_to_user(&self, assertion: &SamlAssertion) -> Result<User, SamlError> {
+        let username = assertion.name_id.clone();
+
+        // SAML users have no local password; `{null}` never matches.
+        let mut user = User::with_encoded_password(&username, "{null}".to_string());
+
+        // Map attributes
+        for (saml_attr, user_field) in &self.config.attribute_mapping {
+            if let Some(values) = assertion.attributes.get(saml_attr) {
+                if let Some(value) = values.first() {
+                    match user_field.as_str() {
+                        "email" => {
+                            // Store email in attributes (User doesn't have email field directly)
+                            user = user.authorities(&[format!("email:{}", value)]);
+                        }
+                        "display_name" | "name" => {
+                            // Could extend User model for this
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Extract roles
+        let mut roles: Vec<String> = self.config.default_roles.clone();
+        if let Some(ref role_attr) = self.config.role_attribute {
+            if let Some(values) = assertion.attributes.get(role_attr) {
+                roles.extend(values.iter().map(|r| r.to_uppercase()));
+            }
+        }
+        user = user.roles(&roles);
+
+        // Extract authorities
+        if let Some(ref auth_attr) = self.config.authority_attribute {
+            if let Some(values) = assertion.attributes.get(auth_attr) {
+                user = user.authorities(values);
+            }
+        }
+
+        Ok(user)
+    }
+
+    /// Generate SP metadata XML
+    pub fn generate_metadata(&self) -> String {
+        let mut xml = String::new();
+        xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+        xml.push_str(&format!(
+            r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{}">"#,
+            escape_xml(&self.config.entity_id)
+        ));
+
+        xml.push_str(r#"<md:SPSSODescriptor AuthnRequestsSigned=""#);
+        xml.push_str(if self.config.sign_authn_request {
+            "true"
+        } else {
+            "false"
+        });
+        xml.push_str(r#"" WantAssertionsSigned=""#);
+        xml.push_str(if self.config.want_assertions_signed {
+            "true"
+        } else {
+            "false"
+        });
+        xml.push_str(r#"" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">"#);
+
+        // NameIDFormat
+        xml.push_str(&format!(
+            r#"<md:NameIDFormat>{}</md:NameIDFormat>"#,
+            escape_xml(self.config.name_id_format.as_urn())
+        ));
+
+        // ACS
+        xml.push_str(&format!(
+            r#"<md:AssertionConsumerService Binding="{}" Location="{}" index="0"/>"#,
+            SamlBinding::HttpPost.as_urn(),
+            escape_xml(&self.config.acs_url)
+        ));
+
+        // SLS (if configured)
+        if let Some(ref sls_url) = self.config.sls_url {
+            xml.push_str(&format!(
+                r#"<md:SingleLogoutService Binding="{}" Location="{}"/>"#,
+                self.config.slo_binding.as_urn(),
+                escape_xml(sls_url)
+            ));
+        }
+
+        xml.push_str(r#"</md:SPSSODescriptor></md:EntityDescriptor>"#);
+        xml
+    }
+
+    /// Create logout request URL
+    pub fn create_logout_request(
+        &self,
+        name_id: &str,
+        session_index: Option<&str>,
+    ) -> Option<String> {
+        let slo_url = self.config.idp_slo_url.as_ref()?;
+
+        let id = generate_id();
+        let issue_instant = saml_instant_now();
+
+        let mut xml = String::new();
+        xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+        xml.push_str(&format!(
+            r#"<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{}" Version="2.0" IssueInstant="{}" Destination="{}">"#,
+            id,
+            issue_instant,
+            escape_xml(slo_url)
+        ));
+
+        xml.push_str(&format!(
+            r#"<saml:Issuer>{}</saml:Issuer>"#,
+            escape_xml(&self.config.entity_id)
+        ));
+
+        xml.push_str(&format!(
+            r#"<saml:NameID Format="{}">{}</saml:NameID>"#,
+            escape_xml(self.config.name_id_format.as_urn()),
+            escape_xml(name_id)
+        ));
+
+        if let Some(session_idx) = session_index {
+            xml.push_str(&format!(
+                r#"<samlp:SessionIndex>{}</samlp:SessionIndex>"#,
+                escape_xml(session_idx)
+            ));
+        }
+
+        xml.push_str(r#"</samlp:LogoutRequest>"#);
+
+        let deflated = deflate_and_encode(&xml);
+        Some(format!(
+            "{}?SAMLRequest={}",
+            slo_url,
+            urlencoding::encode(&deflated)
+        ))
+    }
+}
+
+/// Result of successful SAML authentication
+#[derive(Debug, Clone)]
+pub struct SamlAuthResult {
+    /// Authenticated user
+    pub user: User,
+    /// Session index from IdP
+    pub session_index: Option<String>,
+    /// Name ID from assertion
+    pub name_id: String,
+    /// Name ID format
+    pub name_id_format: NameIdFormat,
+    /// All attributes from assertion
+    pub attributes: HashMap<String, Vec<String>>,
+    /// Relay state stored with the AuthnRequest this response answers.
+    ///
+    /// This is the application's own value, not the `RelayState` form field
+    /// posted back by the IdP. Still, only redirect to it after checking it
+    /// is a relative path.
+    pub relay_state: Option<String>,
+}
+
+// ============================================================================
+// Helper functions
+// ============================================================================
+
+/// Generate a random XML ID: `_` followed by 32 hex characters.
+fn generate_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+
+    // An xs:ID must not start with a digit, hence the underscore.
+    let mut id = String::with_capacity(33);
+    id.push('_');
+    for byte in bytes {
+        let _ = write!(id, "{:02x}", byte);
+    }
+    id
+}
+
+/// Current UTC time as an `xs:dateTime` with second precision.
+fn saml_instant_now() -> String {
+    let now = OffsetDateTime::now_utc();
+    now.replace_nanosecond(0)
+        .unwrap_or(now)
+        .format(&Rfc3339)
+        .unwrap_or_default()
+}
+
+/// Parse an `xs:dateTime` attribute value.
+fn parse_saml_instant(value: &str, attribute: &str) -> Result<OffsetDateTime, SamlError> {
+    OffsetDateTime::parse(value, &Rfc3339)
+        .map_err(|_| SamlError::InvalidTimestamp(attribute.to_string()))
+}
+
+/// Escape text for use as XML character data or attribute value.
+fn escape_xml(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Decodes the base64 `SAMLResponse` form field, ignoring embedded
+/// whitespace, into the XML text.
+fn decode_base64_xml(encoded: &str) -> Result<String, SamlError> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+    let decoded = STANDARD
+        .decode(compact)
+        .map_err(|_| SamlError::InvalidResponse("response is not valid base64".into()))?;
+    String::from_utf8(decoded)
+        .map_err(|_| SamlError::InvalidResponse("response is not valid UTF-8".into()))
+}
+
+/// DEFLATE (raw, no zlib header) and base64-encode XML for the
+/// HTTP-Redirect binding.
+fn deflate_and_encode(xml: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    // Writing to a Vec cannot fail; an error would only leave an empty
+    // payload that the IdP rejects.
+    let _ = encoder.write_all(xml.as_bytes());
+    let deflated = encoder.finish().unwrap_or_default();
+    STANDARD.encode(deflated)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::signature::test_signer::{sign_document, SignOptions};
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use rsa::pkcs8::EncodePublicKey;
+    use rsa::RsaPrivateKey;
+    use std::sync::OnceLock;
+
+    const SP: &str = "https://sp.example.com";
+    const ACS: &str = "https://sp.example.com/acs";
+    const IDP: &str = "https://idp.example.com";
+
+    const ASSERTION_MARKER: &str = "<!--assertion-signature-->";
+    const RESPONSE_MARKER: &str = "<!--response-signature-->";
+
+    static IDP_KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+    static ATTACKER_KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+
+    /// The test IdP's signing key, generated once per test binary.
+    fn idp_key() -> &'static RsaPrivateKey {
+        IDP_KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+    }
+
+    /// A key the SP does not trust.
+    fn attacker_key() -> &'static RsaPrivateKey {
+        ATTACKER_KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+    }
+
+    /// SPKI PEM of a key's public half.
+    fn public_key_pem(key: &RsaPrivateKey) -> String {
+        key.to_public_key()
+            .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+    }
+
+    /// DER X.509 certificate (base64) for `key` with a placeholder
+    /// self-signature; the verifier never checks the certificate's own
+    /// signature, only the key it carries.
+    fn certificate_base64(key: &RsaPrivateKey) -> String {
+        use x509_cert::der::asn1::{BitString, UtcTime};
+        use x509_cert::der::oid::ObjectIdentifier;
+        use x509_cert::der::{Decode, Encode};
+        use x509_cert::name::Name;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+        use x509_cert::time::{Time, Validity};
+        use x509_cert::{Certificate, TbsCertificate, Version};
+
+        let spki_der = key.to_public_key().to_public_key_der().unwrap();
+        let spki = SubjectPublicKeyInfoOwned::from_der(spki_der.as_bytes()).unwrap();
+        let algorithm = AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11"),
+            parameters: None,
+        };
+        let name: Name = "CN=Test IdP".parse().unwrap();
+        let validity = Validity {
+            not_before: Time::UtcTime(
+                UtcTime::from_unix_duration(Duration::from_secs(1_700_000_000)).unwrap(),
+            ),
+            not_after: Time::UtcTime(
+                UtcTime::from_unix_duration(Duration::from_secs(2_000_000_000)).unwrap(),
+            ),
+        };
+        let certificate = Certificate {
+            tbs_certificate: TbsCertificate {
+                version: Version::V3,
+                serial_number: SerialNumber::new(&[1]).unwrap(),
+                signature: algorithm.clone(),
+                issuer: name.clone(),
+                validity,
+                subject: name,
+                subject_public_key_info: spki,
+                issuer_unique_id: None,
+                subject_unique_id: None,
+                extensions: None,
+            },
+            signature_algorithm: algorithm,
+            signature: BitString::from_bytes(&[0u8; 256]).unwrap(),
+        };
+        STANDARD.encode(certificate.to_der().unwrap())
+    }
+
+    /// RFC 3339 timestamp `offset_secs` from now.
+    fn instant(offset_secs: i64) -> String {
+        (OffsetDateTime::now_utc() + time::Duration::seconds(offset_secs))
+            .replace_nanosecond(0)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap()
+    }
+
+    fn unsigned_config() -> SamlConfig {
+        SamlConfig::new()
+            .entity_id(SP)
+            .idp_sso_url("https://idp.example.com/sso")
+            .idp_entity_id(IDP)
+            .acs_url(ACS)
+            .want_assertions_signed(false)
+    }
+
+    fn signed_config() -> SamlConfig {
+        unsigned_config()
+            .want_assertions_signed(true)
+            .idp_certificate(public_key_pem(idp_key()))
+    }
+
+    /// Namespace layout of the generated response.
+    #[derive(Clone, Copy)]
+    enum Namespaces {
+        /// `samlp:` / `saml:` (ADFS, Keycloak)
+        Adfs,
+        /// `saml2p:` / `saml2:` (Okta, Azure AD)
+        Okta,
+        /// Default namespaces on `Response` and `Assertion`
+        Default,
+    }
+
+    struct ResponseBuilder {
+        response_id: String,
+        assertion_id: String,
+        in_response_to: Option<String>,
+        destination: Option<String>,
+        not_on_or_after: Option<String>,
+        audience: Option<String>,
+        status: String,
+        namespaces: Namespaces,
+        name_id: String,
+        subject_confirmation: Option<SubjectConfirmationData>,
+        /// Raw XML inserted after the response `Status`
+        extra_response_content: String,
+        /// Raw XML inserted at the end of the assertion
+        extra_assertion_content: String,
+        sign_assertion: bool,
+        sign_response: bool,
+        signing_key: &'static RsaPrivateKey,
+        sign_options: SignOptions<'static>,
+    }
+
+    impl ResponseBuilder {
+        fn new(in_response_to: Option<&str>) -> Self {
+            Self {
+                response_id: "_resp1".into(),
+                assertion_id: "_assert1".into(),
+                in_response_to: in_response_to.map(String::from),
+                destination: Some(ACS.into()),
+                not_on_or_after: Some(instant(300)),
+                audience: Some(SP.into()),
+                status: "urn:oasis:names:tc:SAML:2.0:status:Success".into(),
+                namespaces: Namespaces::Adfs,
+                name_id: "user@example.com".into(),
+                subject_confirmation: Some(bearer_confirmation(in_response_to)),
+                extra_response_content: String::new(),
+                extra_assertion_content: String::new(),
+                sign_assertion: false,
+                sign_response: false,
+                signing_key: idp_key(),
+                sign_options: SignOptions::default(),
+            }
+        }
+
+        /// A builder whose assertion is signed by the test IdP.
+        fn signed(in_response_to: &str) -> Self {
+            let mut builder = Self::new(Some(in_response_to));
+            builder.sign_assertion = true;
+            builder
+        }
+
+        /// The XML before signing, with the signature markers in place.
+        fn xml(&self) -> String {
+            let (p, s, xmlns_response, xmlns_assertion) = match self.namespaces {
+                Namespaces::Adfs => (
+                    "samlp:",
+                    "saml:",
+                    r#" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion""#,
+                    "",
+                ),
+                Namespaces::Okta => (
+                    "saml2p:",
+                    "saml2:",
+                    r#" xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol""#,
+                    r#" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion""#,
+                ),
+                Namespaces::Default => (
+                    "",
+                    "",
+                    r#" xmlns="urn:oasis:names:tc:SAML:2.0:protocol""#,
+                    r#" xmlns="urn:oasis:names:tc:SAML:2.0:assertion""#,
+                ),
+            };
+            let attr = |name: &str, value: &Option<String>| {
+                value
+                    .as_ref()
+                    .map(|v| format!(r#" {}="{}""#, name, v))
+                    .unwrap_or_default()
+            };
+            let audience = self
+                .audience
+                .as_ref()
+                .map(|a| {
+                    format!(
+                        "<{s}AudienceRestriction><{s}Audience>{}</{s}Audience></{s}AudienceRestriction>",
+                        a
+                    )
+                })
+                .unwrap_or_default();
+            let subject_confirmation = self
+                .subject_confirmation
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        r#"<{s}SubjectConfirmation{}><{s}SubjectConfirmationData{}{}{}{}/></{s}SubjectConfirmation>"#,
+                        attr("Method", &c.method),
+                        attr("Recipient", &c.recipient),
+                        attr("NotBefore", &c.not_before),
+                        attr("NotOnOrAfter", &c.not_on_or_after),
+                        attr("InResponseTo", &c.in_response_to),
+                    )
+                })
+                .unwrap_or_default();
+            // The Issuer under the Response declares the assertion namespace
+            // itself in the Okta and default layouts, as Okta does.
+            let issuer_ns = match self.namespaces {
+                Namespaces::Adfs => "",
+                Namespaces::Okta => r#" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion""#,
+                Namespaces::Default => r#" xmlns="urn:oasis:names:tc:SAML:2.0:assertion""#,
+            };
+            format!(
+                r#"<{p}Response{xmlns_response} ID="{rid}"{irt} Version="2.0" IssueInstant="{now}"{dest}>
+<{s}Issuer{issuer_ns}>{idp}</{s}Issuer>{response_marker}
+<{p}Status><{p}StatusCode Value="{status}"/><{p}StatusMessage>idp says hi</{p}StatusMessage></{p}Status>{extra_response}
+<{s}Assertion{xmlns_assertion} ID="{aid}" IssueInstant="{now}" Version="2.0">
+<{s}Issuer>{idp}</{s}Issuer>{assertion_marker}
+<{s}Subject><{s}NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{name_id}</{s}NameID>{subject_confirmation}</{s}Subject>
+<{s}Conditions NotBefore="{nb}"{noa}>{audience}</{s}Conditions>
+<{s}AuthnStatement SessionIndex="_sess1"><{s}AuthnContext><{s}AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</{s}AuthnContextClassRef></{s}AuthnContext></{s}AuthnStatement>
+<{s}AttributeStatement>
+<{s}Attribute Name="groups"><{s}AttributeValue>admins</{s}AttributeValue><{s}AttributeValue>devs</{s}AttributeValue></{s}Attribute>
+</{s}AttributeStatement>{extra_assertion}
+</{s}Assertion>
+</{p}Response>"#,
+                rid = self.response_id,
+                irt = attr("InResponseTo", &self.in_response_to),
+                now = instant(0),
+                dest = attr("Destination", &self.destination),
+                idp = IDP,
+                response_marker = RESPONSE_MARKER,
+                status = self.status,
+                extra_response = self.extra_response_content,
+                aid = self.assertion_id,
+                assertion_marker = ASSERTION_MARKER,
+                name_id = self.name_id,
+                nb = instant(-60),
+                noa = attr("NotOnOrAfter", &self.not_on_or_after),
+                extra_assertion = self.extra_assertion_content,
+            )
+        }
+
+        /// The XML with the requested signatures in place of the markers.
+        fn signed_xml(&self) -> String {
+            let mut xml = self.xml();
+            if self.sign_assertion {
+                xml = sign_document(
+                    &xml,
+                    ASSERTION_MARKER,
+                    &self.assertion_id,
+                    self.signing_key,
+                    &self.sign_options,
+                );
+            }
+            if self.sign_response {
+                xml = sign_document(
+                    &xml,
+                    RESPONSE_MARKER,
+                    &self.response_id,
+                    self.signing_key,
+                    &self.sign_options,
+                );
+            }
+            xml
+        }
+
+        fn encoded(&self) -> String {
+            STANDARD.encode(self.signed_xml())
+        }
+    }
+
+    /// A bearer confirmation that passes every check.
+    fn bearer_confirmation(in_response_to: Option<&str>) -> SubjectConfirmationData {
+        SubjectConfirmationData {
+            method: Some(BEARER_METHOD.into()),
+            recipient: Some(ACS.into()),
+            not_before: None,
+            not_on_or_after: Some(instant(300)),
+            in_response_to: in_response_to.map(String::from),
+        }
+    }
+
+    /// Authenticator with one stored request; returns its ID.
+    fn authenticator_with_request(config: SamlConfig) -> (SamlAuthenticator, String) {
+        let authenticator = SamlAuthenticator::new(config).unwrap();
+        let request = authenticator.create_authn_request();
+        authenticator.store_pending_request(&request, Some("/dashboard".into()));
+        (authenticator, request.id)
+    }
+
+    /// Runs a signed builder against `config`.
+    fn process(
+        config: SamlConfig,
+        build: impl FnOnce(&str) -> ResponseBuilder,
+    ) -> Result<SamlAuthResult, SamlError> {
+        let (authenticator, request_id) = authenticator_with_request(config);
+        let builder = build(&request_id);
+        authenticator.process_response(&builder.encoded())
+    }
+
+    /// Runs already-built XML against `config` with `request_id` pending.
+    fn process_xml(config: SamlConfig, xml: &str) -> Result<SamlAuthResult, SamlError> {
+        let authenticator = SamlAuthenticator::new(config).unwrap();
+        let request_id = xml
+            .split("InResponseTo=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        authenticator.pending_requests.write().unwrap().insert(
+            request_id.to_string(),
+            PendingRequest {
+                created_at: Instant::now(),
+                relay_state: None,
+            },
+        );
+        authenticator.process_response(&STANDARD.encode(xml))
+    }
+
+    /// The `<open ... </close>` slice of `xml` (first occurrence).
+    fn extract(xml: &str, open: &str, close: &str) -> String {
+        let start = xml.find(open).unwrap();
+        let end = xml[start..].find(close).unwrap() + start + close.len();
+        xml[start..end].to_string()
+    }
+
+    fn assert_signature_failure(result: Result<SamlAuthResult, SamlError>) {
+        assert!(
+            matches!(result, Err(SamlError::SignatureVerificationFailed(_))),
+            "{:?}",
+            result.map(|r| r.name_id)
+        );
+    }
+
+    #[test]
+    fn test_name_id_format() {
+        assert_eq!(
+            NameIdFormat::EmailAddress.as_urn(),
+            "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"
+        );
+
+        let parsed = NameIdFormat::from_urn("urn:oasis:names:tc:SAML:2.0:nameid-format:persistent");
+        assert_eq!(parsed, NameIdFormat::Persistent);
+    }
+
+    #[test]
+    fn test_saml_binding() {
+        assert_eq!(
+            SamlBinding::HttpPost.as_urn(),
+            "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+        );
+    }
+
+    #[test]
+    fn test_status_code() {
+        let success = SamlStatusCode::from_urn("urn:oasis:names:tc:SAML:2.0:status:Success");
+        assert!(success.is_success());
+
+        let failure = SamlStatusCode::from_urn("urn:oasis:names:tc:SAML:2.0:status:AuthnFailed");
+        assert!(!failure.is_success());
+    }
+
+    #[test]
+    fn test_config_builder() {
+        let config = SamlConfig::new()
+            .entity_id("https://sp.example.com/saml/metadata")
+            .idp_sso_url("https://idp.example.com/saml/sso")
+            .acs_url("https://sp.example.com/saml/acs")
+            .name_id_format(NameIdFormat::EmailAddress)
+            .want_assertions_signed(true)
+            .want_response_signed(true)
+            .allow_sha1(true);
+
+        assert_eq!(config.entity_id, "https://sp.example.com/saml/metadata");
+        assert_eq!(config.name_id_format, NameIdFormat::EmailAddress);
+        assert!(config.want_response_signed);
+        assert!(config.allow_sha1);
+    }
+
+    #[test]
+    fn test_config_validation() {
+        let incomplete = SamlConfig::new();
+        assert!(incomplete.validate().is_err());
+
+        let valid = SamlConfig::new()
+            .entity_id("https://sp.example.com")
+            .idp_sso_url("https://idp.example.com/sso")
+            .acs_url("https://sp.example.com/acs")
+            .want_assertions_signed(false);
+        assert!(valid.validate().is_ok());
+
+        let missing_certificate = valid.clone().want_assertions_signed(true);
+        assert!(matches!(
+            missing_certificate.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+        let missing_certificate = valid.clone().want_response_signed(true);
+        assert!(matches!(
+            missing_certificate.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+
+        let garbage = valid
+            .clone()
+            .want_assertions_signed(true)
+            .idp_certificate("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----");
+        assert!(matches!(
+            garbage.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+
+        // A configured certificate must parse even when no signature is wanted.
+        let garbage_unwanted = valid.clone().idp_certificate("not a certificate");
+        assert!(matches!(
+            garbage_unwanted.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+
+        let short_key = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let too_short = valid
+            .clone()
+            .want_assertions_signed(true)
+            .idp_certificate(public_key_pem(&short_key));
+        assert!(matches!(
+            too_short.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+
+        assert!(signed_config().validate().is_ok());
+    }
+
+    #[test]
+    fn test_certificate_formats_accepted() {
+        let certificate = certificate_base64(idp_key());
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            certificate
+                .as_bytes()
+                .chunks(64)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        for text in [certificate.clone(), pem, format!("  {}\n", certificate)] {
+            let config = signed_config().idp_certificate(text);
+            let result = process(config, ResponseBuilder::signed).unwrap();
+            assert_eq!(result.name_id, "user@example.com");
+        }
+
+        let attacker = signed_config().idp_certificate(certificate_base64(attacker_key()));
+        assert_signature_failure(process(attacker, ResponseBuilder::signed));
+    }
+
+    #[test]
+    fn test_config_presets() {
+        let okta = SamlConfig::okta("myorg.okta.com", "app123", "https://myapp.com");
+        assert!(okta.idp_sso_url.contains("okta.com"));
+
+        let azure = SamlConfig::azure_ad("tenant-id", "app-id", "https://myapp.com");
+        assert!(azure.idp_sso_url.contains("microsoftonline.com"));
+
+        let adfs = SamlConfig::adfs("adfs.company.com", "https://myapp.com");
+        assert!(adfs.idp_sso_url.contains("adfs"));
+    }
+
+    #[test]
+    fn test_authn_request_generation() {
+        let config = SamlConfig::new()
+            .entity_id("https://sp.example.com")
+            .idp_sso_url("https://idp.example.com/sso")
+            .acs_url("https://sp.example.com/acs")
+            .name_id_format(NameIdFormat::EmailAddress);
+
+        let request = AuthnRequest::new(&config);
+        let xml = request.to_xml();
+
+        assert!(xml.contains("AuthnRequest"));
+        assert!(xml.contains("https://sp.example.com"));
+        assert!(xml.contains("emailAddress"));
+    }
+
+    #[test]
+    fn test_authn_request_url() {
+        let config = SamlConfig::new()
+            .entity_id("https://sp.example.com")
+            .idp_sso_url("https://idp.example.com/sso")
+            .acs_url("https://sp.example.com/acs");
+
+        let request = AuthnRequest::new(&config);
+        let url = request.to_redirect_url(Some("/dashboard"));
+
+        assert!(url.starts_with("https://idp.example.com/sso?"));
+        assert!(url.contains("SAMLRequest="));
+        assert!(url.contains("RelayState="));
+    }
+
+    #[test]
+    fn test_redirect_binding_uses_raw_deflate() {
+        use flate2::read::DeflateDecoder;
+        use std::io::Read;
+
+        let xml = AuthnRequest::new(&unsigned_config()).to_xml();
+        let encoded = deflate_and_encode(&xml);
+        let deflated = STANDARD.decode(&encoded).unwrap();
+        assert!(deflated.len() < xml.len());
+
+        let mut inflated = String::new();
+        DeflateDecoder::new(&deflated[..])
+            .take(1024 * 1024)
+            .read_to_string(&mut inflated)
+            .unwrap();
+        assert_eq!(inflated, xml);
+    }
+
+    #[test]
+    fn test_generated_ids_are_random_xml_ids() {
+        let a = generate_id();
+        let b = generate_id();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 33);
+        assert!(a.starts_with('_'));
+        assert!(a[1..].chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    fn assertion(not_before: Option<String>, not_on_or_after: Option<String>) -> SamlAssertion {
+        SamlAssertion {
+            id: "_test".to_string(),
+            issue_instant: saml_instant_now(),
+            issuer: IDP.to_string(),
+            name_id: "user@example.com".to_string(),
+            name_id_format: NameIdFormat::EmailAddress,
+            subject_confirmations: vec![bearer_confirmation(None)],
+            session_index: Some("_session123".to_string()),
+            session_not_on_or_after: None,
+            not_before,
+            not_on_or_after,
+            audiences: vec![SP.to_string()],
+            authn_context_class: None,
+            attributes: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn test_assertion_validation() {
+        let config = unsigned_config().max_clock_skew(Duration::from_secs(300));
+        let assertion = assertion(Some(instant(-30)), Some(instant(300)));
+        assert!(assertion.validate(&config).is_ok());
+    }
+
+    #[test]
+    fn test_assertion_audience_validation() {
+        let config = unsigned_config();
+
+        let mut wrong = assertion(None, Some(instant(300)));
+        wrong.audiences = vec!["https://other-sp.example.com".to_string()];
+        assert!(matches!(
+            wrong.validate(&config),
+            Err(SamlError::AudienceRestrictionNotMet(_))
+        ));
+
+        let mut none = assertion(None, Some(instant(300)));
+        none.audiences.clear();
+        assert!(matches!(
+            none.validate(&config),
+            Err(SamlError::AudienceRestrictionNotMet(_))
+        ));
+    }
+
+    #[test]
+    fn test_assertion_missing_not_on_or_after_rejected() {
+        let result = assertion(None, None).validate(&unsigned_config());
+        assert!(matches!(
+            result,
+            Err(SamlError::AssertionValidationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_assertion_expired_rejected() {
+        let config = unsigned_config().max_clock_skew(Duration::from_secs(0));
+        let result = assertion(None, Some(instant(-10))).validate(&config);
+        assert!(matches!(result, Err(SamlError::TimeConditionNotMet(_))));
+    }
+
+    #[test]
+    fn test_assertion_not_yet_valid_rejected() {
+        let config = unsigned_config().max_clock_skew(Duration::from_secs(0));
+        let result = assertion(Some(instant(600)), Some(instant(900))).validate(&config);
+        assert!(matches!(result, Err(SamlError::TimeConditionNotMet(_))));
+    }
+
+    #[test]
+    fn test_unparseable_timestamps_rejected() {
+        let config = unsigned_config();
+        for bad in [
+            "not a date",
+            "2024-00-00T00:00:00Z",
+            "2024-01-15",
+            "",
+            "é€𝄞-01-15T10:30:00Z",
+        ] {
+            let result = assertion(None, Some(bad.to_string())).validate(&config);
+            assert!(
+                matches!(result, Err(SamlError::InvalidTimestamp(ref a)) if a == "NotOnOrAfter"),
+                "{bad:?}: {result:?}"
+            );
+
+            let result = assertion(Some(bad.to_string()), Some(instant(300))).validate(&config);
+            assert!(
+                matches!(result, Err(SamlError::InvalidTimestamp(ref a)) if a == "NotBefore"),
+                "{bad:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_authenticator_creation() {
+        let config = SamlConfig::new()
+            .entity_id("https://sp.example.com")
+            .idp_sso_url("https://idp.example.com/sso")
+            .acs_url("https://sp.example.com/acs")
+            .want_assertions_signed(false);
+
+        let authenticator = SamlAuthenticator::new(config);
+        assert!(authenticator.is_ok());
+    }
+
+    #[test]
+    fn test_unsigned_assertion_rejected_by_default() {
+        let result = process(signed_config(), |id| ResponseBuilder::new(Some(id)));
+        assert_signature_failure(result);
+    }
+
+    #[test]
+    fn test_signed_assertion_accepted_with_each_namespace_layout() {
+        for namespaces in [Namespaces::Adfs, Namespaces::Okta, Namespaces::Default] {
+            let result = process(signed_config().role_attribute("groups"), |id| {
+                let mut builder = ResponseBuilder::signed(id);
+                builder.namespaces = namespaces;
+                builder
+            })
+            .unwrap();
+            assert_eq!(result.name_id, "user@example.com");
+            assert_eq!(result.user.get_username(), "user@example.com");
+            assert_eq!(result.user.get_password(), "{null}");
+            assert!(result.user.get_roles().contains(&"ADMINS".to_string()));
+            assert_eq!(
+                result.attributes.get("groups"),
+                Some(&vec!["admins".to_string(), "devs".to_string()])
+            );
+            assert_eq!(result.session_index.as_deref(), Some("_sess1"));
+            assert_eq!(result.relay_state.as_deref(), Some("/dashboard"));
+        }
+    }
+
+    #[test]
+    fn test_signature_with_default_ds_namespace_accepted() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.ds_prefix = "";
+            builder
+        });
+        assert_eq!(result.unwrap().name_id, "user@example.com");
+    }
+
+    #[test]
+    fn test_signature_with_inclusive_c14n_accepted() {
+        for namespaces in [Namespaces::Adfs, Namespaces::Okta] {
+            let result = process(signed_config(), |id| {
+                let mut builder = ResponseBuilder::signed(id);
+                builder.namespaces = namespaces;
+                builder.sign_options.inclusive_c14n = true;
+                builder
+            });
+            assert_eq!(result.unwrap().name_id, "user@example.com");
+        }
+    }
+
+    #[test]
+    fn test_signature_with_inclusive_namespaces_prefix_list_accepted() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.namespaces = Namespaces::Okta;
+            builder.sign_options.prefix_list = Some("xs saml2p");
+            builder
+        });
+        assert_eq!(result.unwrap().name_id, "user@example.com");
+    }
+
+    #[test]
+    fn test_both_signatures_accepted_and_required() {
+        let both = |id: &str| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_response = true;
+            builder
+        };
+        let config = signed_config().want_response_signed(true);
+        assert_eq!(
+            process(config.clone(), both).unwrap().name_id,
+            "user@example.com"
+        );
+
+        // Response signature wanted but only the assertion is signed.
+        assert_signature_failure(process(config, ResponseBuilder::signed));
+    }
+
+    #[test]
+    fn test_response_signature_only_needs_want_response_signed() {
+        let response_only = |id: &str| {
+            let mut builder = ResponseBuilder::new(Some(id));
+            builder.sign_response = true;
+            builder
+        };
+        assert_signature_failure(process(signed_config(), response_only));
+
+        let config = signed_config()
+            .want_assertions_signed(false)
+            .want_response_signed(true);
+        let result = process(config, response_only).unwrap();
+        assert_eq!(result.name_id, "user@example.com");
+
+        // A response-level signature by the wrong key is still rejected.
+        let config = signed_config()
+            .want_assertions_signed(false)
+            .want_response_signed(true);
+        assert_signature_failure(process(config, |id| {
+            let mut builder = response_only(id);
+            builder.signing_key = attacker_key();
+            builder
+        }));
+    }
+
+    #[test]
+    fn test_present_signature_verified_even_when_not_required() {
+        // Opt-out with a certificate: a bad signature is still a failure.
+        let config = signed_config().want_assertions_signed(false);
+        assert_signature_failure(process(config, |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.signing_key = attacker_key();
+            builder
+        }));
+
+        // Opt-out without a certificate: nothing can be verified.
+        let result = process(unsigned_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.signing_key = attacker_key();
+            builder
+        });
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_wrong_key_rejected() {
+        assert_signature_failure(process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.signing_key = attacker_key();
+            builder
+        }));
+    }
+
+    #[test]
+    fn test_tampered_name_id_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let xml = ResponseBuilder::signed(&request_id)
+            .signed_xml()
+            .replace("user@example.com", "admin@example.com");
+        assert!(xml.contains("admin@example.com"));
+        assert_signature_failure(authenticator.process_response(&STANDARD.encode(xml)));
+    }
+
+    #[test]
+    fn test_tampered_attribute_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let xml = ResponseBuilder::signed(&request_id)
+            .signed_xml()
+            .replace("<saml:AttributeValue>devs<", "<saml:AttributeValue>root<");
+        assert!(xml.contains("root"));
+        assert_signature_failure(authenticator.process_response(&STANDARD.encode(xml)));
+    }
+
+    #[test]
+    fn test_reference_to_other_id_rejected() {
+        assert_signature_failure(process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.reference_uri = Some("#_resp1");
+            builder
+        }));
+        assert_signature_failure(process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.reference_uri = Some("");
+            builder
+        }));
+    }
+
+    #[test]
+    fn test_signature_wrapping_rejected() {
+        let (_, request_id) = authenticator_with_request(signed_config());
+        let genuine = ResponseBuilder::signed(&request_id).signed_xml();
+        let signed_assertion = extract(&genuine, "<saml:Assertion", "</saml:Assertion>");
+        let evil_assertion = ResponseBuilder::new(Some(&request_id));
+        let evil_assertion = {
+            let mut builder = evil_assertion;
+            builder.assertion_id = "_evil".into();
+            builder.name_id = "admin@example.com".into();
+            extract(&builder.xml(), "<saml:Assertion", "</saml:Assertion>")
+        };
+
+        // Signed assertion moved into Extensions, attacker assertion in its place.
+        let wrapped = genuine.replace(
+            &signed_assertion,
+            &format!(
+                "<samlp:Extensions>{}</samlp:Extensions>{}",
+                signed_assertion, evil_assertion
+            ),
+        );
+        let result = process_xml(signed_config(), &wrapped);
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+
+        // Signed assertion nested inside the attacker assertion.
+        let nested_evil = evil_assertion.replace(
+            "</saml:Assertion>",
+            &format!(
+                "<saml:Advice>{}</saml:Advice></saml:Assertion>",
+                signed_assertion
+            ),
+        );
+        let wrapped = genuine.replace(&signed_assertion, &nested_evil);
+        let result = process_xml(signed_config(), &wrapped);
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+
+        // Both assertions as siblings.
+        let wrapped = genuine.replace(
+            &signed_assertion,
+            &format!("{}{}", evil_assertion, signed_assertion),
+        );
+        let result = process_xml(signed_config(), &wrapped);
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+
+        // Genuine signature copied into the attacker assertion.
+        let signature = extract(&signed_assertion, "<ds:Signature", "</ds:Signature>");
+        let evil_with_signature = evil_assertion.replace(ASSERTION_MARKER, &signature);
+        let wrapped = genuine.replace(&signed_assertion, &evil_with_signature);
+        assert_signature_failure(process_xml(signed_config(), &wrapped));
+
+        // Same, with the attacker assertion reusing the signed ID.
+        let wrapped = genuine.replace(
+            &signed_assertion,
+            &evil_with_signature.replace("ID=\"_evil\"", "ID=\"_assert1\""),
+        );
+        assert_signature_failure(process_xml(signed_config(), &wrapped));
+    }
+
+    #[test]
+    fn test_two_signatures_on_assertion_rejected() {
+        let (_, request_id) = authenticator_with_request(signed_config());
+        let genuine = ResponseBuilder::signed(&request_id).signed_xml();
+        let signature = extract(&genuine, "<ds:Signature", "</ds:Signature>");
+        let doubled = genuine.replacen(&signature, &format!("{0}{0}", signature), 1);
+        assert_signature_failure(process_xml(signed_config(), &doubled));
+    }
+
+    #[test]
+    fn test_two_assertions_rejected() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.extra_response_content = format!(
+                r#"<saml:Assertion ID="_second" IssueInstant="{}" Version="2.0"><saml:Issuer>{}</saml:Issuer><saml:Subject><saml:NameID>admin@example.com</saml:NameID></saml:Subject></saml:Assertion>"#,
+                instant(0),
+                IDP
+            );
+            builder
+        });
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_encrypted_assertion_rejected() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.extra_response_content =
+                r#"<saml:EncryptedAssertion><xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"/></saml:EncryptedAssertion>"#.into();
+            builder
+        });
+        assert!(
+            matches!(result, Err(SamlError::DecryptionFailed(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_sha1_rejected_unless_allowed() {
+        let sha1 = |id: &str| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.sha1 = true;
+            builder
+        };
+        assert_signature_failure(process(signed_config(), sha1));
+        let result = process(signed_config().allow_sha1(true), sha1);
+        assert_eq!(result.unwrap().name_id, "user@example.com");
+    }
+
+    #[test]
+    fn test_unsupported_algorithms_rejected() {
+        let (_, request_id) = authenticator_with_request(signed_config());
+        let genuine = ResponseBuilder::signed(&request_id).signed_xml();
+        for (from, to) in [
+            (
+                "http://www.w3.org/2001/10/xml-exc-c14n#\"",
+                "http://www.w3.org/2001/10/xml-exc-c14n#WithComments\"",
+            ),
+            (
+                "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+                "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512",
+            ),
+            (
+                "http://www.w3.org/2001/04/xmlenc#sha256",
+                "http://www.w3.org/2001/04/xmlenc#sha512",
+            ),
+            (
+                "http://www.w3.org/2000/09/xmldsig#enveloped-signature",
+                "http://www.w3.org/TR/1999/REC-xpath-19991116",
+            ),
+        ] {
+            assert!(genuine.contains(from), "{from}");
+            assert_signature_failure(process_xml(signed_config(), &genuine.replace(from, to)));
+        }
+    }
+
+    #[test]
+    fn test_key_info_is_ignored() {
+        let attacker_certificate = certificate_base64(attacker_key());
+
+        // Genuine signature with a foreign certificate attached: still valid.
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.sign_options.key_info_certificate = Some(attacker_certificate.clone());
+            builder
+        });
+        assert_eq!(result.unwrap().name_id, "user@example.com");
+
+        // Attacker signature with the attacker's certificate attached: rejected.
+        assert_signature_failure(process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.signing_key = attacker_key();
+            builder.sign_options.key_info_certificate = Some(attacker_certificate.clone());
+            builder
+        }));
+    }
+
+    #[test]
+    fn test_comment_in_name_id_yields_full_text() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.name_id = "alice<!--x-->@evil.com".into();
+            builder
+        })
+        .unwrap();
+        assert_eq!(result.name_id, "alice@evil.com");
+    }
+
+    #[test]
+    fn test_name_id_with_child_element_rejected() {
+        let result = process(signed_config(), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.name_id = "alice<saml:X/>@evil.com".into();
+            builder
+        });
+        assert!(
+            matches!(result, Err(SamlError::XmlParsingError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_entities_and_cdata_in_values() {
+        let result = process(signed_config().role_attribute("groups"), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.name_id = "a&amp;b&lt;c".into();
+            builder.extra_assertion_content =
+                r#"<saml:AttributeStatement><saml:Attribute Name="display"><saml:AttributeValue><![CDATA[<b>Bob</b>]]></saml:AttributeValue></saml:Attribute></saml:AttributeStatement>"#.into();
+            builder
+        })
+        .unwrap();
+        assert_eq!(result.name_id, "a&b<c");
+        assert_eq!(
+            result.attributes.get("display"),
+            Some(&vec!["<b>Bob</b>".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_elements_in_foreign_namespace_are_ignored() {
+        let (_, request_id) = authenticator_with_request(signed_config());
+        let xml = ResponseBuilder::signed(&request_id).signed_xml().replace(
+            r#"xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion""#,
+            r#"xmlns:saml="urn:example:not-saml""#,
+        );
+        let result = process_xml(signed_config(), &xml);
+        assert!(
+            matches!(result, Err(SamlError::XmlParsingError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_subject_confirmation_data_checks() {
+        let with = |id: &str, data: SubjectConfirmationData| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.subject_confirmation = Some(data);
+            builder
+        };
+
+        let valid = |id: &str| bearer_confirmation(Some(id));
+        let result = process(signed_config(), |id| with(id, valid(id))).unwrap();
+        assert_eq!(result.name_id, "user@example.com");
+
+        let result = process(signed_config(), |id| {
+            with(
+                id,
+                SubjectConfirmationData {
+                    recipient: Some("https://evil.example.com/acs".into()),
+                    ..valid(id)
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::AssertionValidationFailed(_))),
+            "{result:?}"
+        );
+
+        let result = process(signed_config().max_clock_skew(Duration::ZERO), |id| {
+            with(
+                id,
+                SubjectConfirmationData {
+                    not_on_or_after: Some(instant(-5)),
+                    ..valid(id)
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::TimeConditionNotMet(_))),
+            "{result:?}"
+        );
+
+        let result = process(signed_config(), |id| {
+            with(
+                id,
+                SubjectConfirmationData {
+                    not_on_or_after: Some("yesterday".into()),
+                    ..valid(id)
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::InvalidTimestamp(_))),
+            "{result:?}"
+        );
+
+        let result = process(signed_config(), |id| {
+            with(
+                id,
+                SubjectConfirmationData {
+                    in_response_to: Some("_other".into()),
+                    ..valid(id)
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::AssertionValidationFailed(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_bearer_subject_confirmation_required() {
+        let with = |id: &str, confirmation: Option<SubjectConfirmationData>| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.subject_confirmation = confirmation;
+            builder
+        };
+        let expect_assertion_failure = |result: Result<SamlAuthResult, SamlError>| {
+            assert!(
+                matches!(result, Err(SamlError::AssertionValidationFailed(_))),
+                "{result:?}"
+            );
+        };
+
+        expect_assertion_failure(process(signed_config(), |id| with(id, None)));
+
+        expect_assertion_failure(process(signed_config(), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    method: Some("urn:oasis:names:tc:SAML:2.0:cm:holder-of-key".into()),
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        }));
+
+        expect_assertion_failure(process(signed_config(), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    method: None,
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        }));
+
+        expect_assertion_failure(process(signed_config(), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    recipient: None,
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        }));
+
+        expect_assertion_failure(process(signed_config(), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    not_on_or_after: None,
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        }));
+
+        let result = process(signed_config().max_clock_skew(Duration::ZERO), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    not_before: Some(instant(600)),
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::TimeConditionNotMet(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_any_valid_bearer_confirmation_is_enough() {
+        let config = unsigned_config();
+        let wrong_recipient = SubjectConfirmationData {
+            recipient: Some("https://evil.example.com/acs".into()),
+            ..bearer_confirmation(None)
+        };
+        let holder_of_key = SubjectConfirmationData {
+            method: Some("urn:oasis:names:tc:SAML:2.0:cm:holder-of-key".into()),
+            ..bearer_confirmation(None)
+        };
+
+        let mut assertion = assertion(None, Some(instant(300)));
+        assertion.subject_confirmations = vec![
+            holder_of_key.clone(),
+            wrong_recipient.clone(),
+            bearer_confirmation(None),
+        ];
+        assert!(assertion.validate(&config).is_ok());
+
+        assertion.subject_confirmations = vec![holder_of_key, wrong_recipient];
+        assert!(matches!(
+            assertion.validate(&config),
+            Err(SamlError::AssertionValidationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_want_assertions_encrypted_is_a_configuration_error() {
+        let config = signed_config().want_assertions_encrypted(true);
+        assert!(matches!(
+            config.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+        assert!(matches!(
+            SamlAuthenticator::new(config),
+            Err(SamlError::Configuration(_))
+        ));
+    }
+
+    #[test]
+    fn test_deeply_nested_response_rejected_without_crashing() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let signed = ResponseBuilder::signed(&request_id).signed_xml();
+        let depth = 10_000;
+        let nested = format!("{}{}", "<x>".repeat(depth), "</x>".repeat(depth));
+        let xml = signed.replace("</saml:Assertion>", &format!("{nested}</saml:Assertion>"));
+        let result = authenticator.process_response(&STANDARD.encode(&xml));
+        assert!(
+            matches!(result, Err(SamlError::XmlParsingError(_))),
+            "{result:?}"
+        );
+
+        // Attribute values that look like empty-element tags do not hide
+        // the nesting from the pre-scan.
+        let nested = format!(
+            "{}{}",
+            r#"<x a="/>" b='/>'>"#.repeat(depth),
+            "</x>".repeat(depth)
+        );
+        let xml = signed.replace("</saml:Assertion>", &format!("{nested}</saml:Assertion>"));
+        let result = authenticator.process_response(&STANDARD.encode(&xml));
+        assert!(
+            matches!(result, Err(SamlError::XmlParsingError(_))),
+            "{result:?}"
+        );
+
+        // The pending request survived both attempts.
+        assert!(authenticator
+            .process_response(&ResponseBuilder::signed(&request_id).encoded())
+            .is_ok());
+    }
+
+    #[test]
+    fn test_unsigned_response_does_not_consume_pending_request() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+
+        let unsigned = ResponseBuilder::new(Some(&request_id));
+        assert_signature_failure(authenticator.process_response(&unsigned.encoded()));
+
+        let mut forged = ResponseBuilder::signed(&request_id);
+        forged.signing_key = attacker_key();
+        assert_signature_failure(authenticator.process_response(&forged.encoded()));
+
+        let result = authenticator
+            .process_response(&ResponseBuilder::signed(&request_id).encoded())
+            .unwrap();
+        assert_eq!(result.relay_state.as_deref(), Some("/dashboard"));
+    }
+
+    #[test]
+    fn test_signed_response_failing_later_consumes_pending_request() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+
+        let mut bad = ResponseBuilder::signed(&request_id);
+        bad.destination = Some("https://evil.example.com/acs".into());
+        assert!(matches!(
+            authenticator.process_response(&bad.encoded()),
+            Err(SamlError::InvalidResponse(_))
+        ));
+
+        let mut good = ResponseBuilder::signed(&request_id);
+        good.response_id = "_resp2".into();
+        good.assertion_id = "_assert2".into();
+        let result = authenticator.process_response(&good.encoded());
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_tampered_name_id_in_signed_response_rejected() {
+        let config = signed_config()
+            .want_assertions_signed(false)
+            .want_response_signed(true);
+        let (authenticator, request_id) = authenticator_with_request(config);
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.sign_response = true;
+        let xml = builder
+            .signed_xml()
+            .replace(">user@example.com<", ">admin@example.com<");
+        assert_signature_failure(authenticator.process_response(&STANDARD.encode(xml)));
+    }
+
+    #[test]
+    fn test_signed_but_expired_assertion_rejected() {
+        let result = process(signed_config().max_clock_skew(Duration::ZERO), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.not_on_or_after = Some(instant(-10));
+            builder
+        });
+        assert!(
+            matches!(result, Err(SamlError::TimeConditionNotMet(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_base64_with_whitespace_accepted() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let encoded = ResponseBuilder::signed(&request_id).encoded();
+        let wrapped: String = encoded
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert!(authenticator.process_response(&wrapped).is_ok());
+    }
+
+    #[test]
+    fn test_unsigned_flow_returns_user_and_relay_state() {
+        let (authenticator, request_id) =
+            authenticator_with_request(unsigned_config().role_attribute("groups"));
+
+        let result = authenticator
+            .process_response(&ResponseBuilder::new(Some(&request_id)).encoded())
+            .unwrap();
+
+        assert_eq!(result.name_id, "user@example.com");
+        assert_eq!(result.user.get_username(), "user@example.com");
+        assert_eq!(result.user.get_password(), "{null}");
+        assert!(result.user.get_roles().contains(&"ADMINS".to_string()));
+        assert_eq!(result.session_index.as_deref(), Some("_sess1"));
+        assert_eq!(result.relay_state.as_deref(), Some("/dashboard"));
+    }
+
+    #[test]
+    fn test_replayed_in_response_to_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let encoded = ResponseBuilder::signed(&request_id).encoded();
+
+        assert!(authenticator.process_response(&encoded).is_ok());
+        assert!(matches!(
+            authenticator.process_response(&encoded),
+            Err(SamlError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn test_failed_response_consumes_pending_request() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+
+        let mut bad = ResponseBuilder::new(Some(&request_id));
+        bad.destination = None;
+        assert!(authenticator.process_response(&bad.encoded()).is_err());
+
+        let good = ResponseBuilder::new(Some(&request_id));
+        assert!(matches!(
+            authenticator.process_response(&good.encoded()),
+            Err(SamlError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn test_replayed_assertion_id_rejected() {
+        let (authenticator, first_id) = authenticator_with_request(signed_config());
+        let second = authenticator.create_authn_request();
+        authenticator.store_pending_request(&second, None);
+
+        assert!(authenticator
+            .process_response(&ResponseBuilder::signed(&first_id).encoded())
+            .is_ok());
+
+        let mut replay = ResponseBuilder::signed(&second.id);
+        replay.response_id = "_resp2".into();
+        assert!(matches!(
+            authenticator.process_response(&replay.encoded()),
+            Err(SamlError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn test_consumed_ids_expire_and_never_evict_unexpired() {
+        let mut consumed = ConsumedIds::with_capacity(4);
+        assert!(consumed.consume(&["_r1", "_a1"], 100, 0).is_ok());
+        assert!(matches!(
+            consumed.consume(&["_r2", "_a1"], 100, 50),
+            Err(SamlError::InvalidResponse(_))
+        ));
+        assert!(consumed.consume(&["_r3", "_a3"], 200, 50).is_ok());
+
+        // Full of unexpired entries: rejected, nothing evicted or recorded.
+        assert!(matches!(
+            consumed.consume(&["_r4", "_a4"], 300, 99),
+            Err(SamlError::InvalidResponse(_))
+        ));
+        assert_eq!(consumed.expiry_by_id.len(), 4);
+        assert!(consumed.consume(&["_a1"], 300, 99).is_err());
+
+        // At its expiry an entry is dropped and room is made.
+        assert!(consumed.consume(&["_r4", "_a4"], 300, 100).is_ok());
+        assert!(!consumed.expiry_by_id.contains_key("_a1"));
+        assert_eq!(consumed.expiry_by_id.len(), 4);
+        assert_eq!(consumed.by_expiry.len(), 4);
+    }
+
+    #[test]
+    fn test_full_replay_cache_rejects_response() {
+        let (mut authenticator, request_id) = authenticator_with_request(signed_config());
+        let mut full = ConsumedIds::with_capacity(2);
+        let far = OffsetDateTime::now_utc().unix_timestamp() + 3600;
+        full.consume(&["_x", "_y"], far, 0).unwrap();
+        authenticator.consumed_ids = Arc::new(Mutex::new(full));
+
+        let result =
+            authenticator.process_response(&ResponseBuilder::signed(&request_id).encoded());
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_replay_entry_lasts_until_assertion_expiry() {
+        let (authenticator, request_id) =
+            authenticator_with_request(signed_config().max_clock_skew(Duration::from_secs(60)));
+        let mut builder = ResponseBuilder::signed(&request_id);
+        builder.not_on_or_after = Some(instant(120));
+        authenticator.process_response(&builder.encoded()).unwrap();
+
+        let consumed = authenticator.consumed_ids.lock().unwrap();
+        let expiry = consumed.expiry_by_id["_assert1"];
+        let expected = OffsetDateTime::now_utc().unix_timestamp() + 180;
+        assert!((expected - 5..=expected + 5).contains(&expiry), "{expiry}");
+        assert_eq!(consumed.expiry_by_id["_resp1"], expiry);
+    }
+
+    #[test]
+    fn test_expired_pending_request_rejected() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let Some(created_at) =
+            Instant::now().checked_sub(PENDING_REQUEST_TTL + Duration::from_secs(1))
+        else {
+            return;
+        };
+        authenticator.pending_requests.write().unwrap().insert(
+            "_old".into(),
+            PendingRequest {
+                created_at,
+                relay_state: None,
+            },
+        );
+
+        let result = authenticator.process_response(&ResponseBuilder::new(Some("_old")).encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+        assert!(authenticator.pending_requests.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_unknown_in_response_to_rejected() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let result =
+            authenticator.process_response(&ResponseBuilder::new(Some("_unknown")).encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+    }
+
+    #[test]
+    fn test_unsolicited_response_rejected_by_default() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let result = authenticator.process_response(&ResponseBuilder::new(None).encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+
+        let allowing =
+            SamlAuthenticator::new(unsigned_config().allow_unsolicited_responses(true)).unwrap();
+        let result = allowing.process_response(&ResponseBuilder::new(None).encoded());
+        assert!(result.is_ok());
+        assert!(result.unwrap().relay_state.is_none());
+    }
+
+    #[test]
+    fn test_missing_destination_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.destination = None;
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+    }
+
+    #[test]
+    fn test_wrong_destination_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.destination = Some("https://evil.example.com/acs".into());
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
+    }
+
+    #[test]
+    fn test_unparseable_not_on_or_after_in_response_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.not_on_or_after = Some("2024-13-99T99:99:99Z".into());
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(result, Err(SamlError::InvalidTimestamp(_))));
+    }
+
+    #[test]
+    fn test_multibyte_timestamp_does_not_panic() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.not_on_or_after = Some("日本語の日付です".into());
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(result, Err(SamlError::InvalidTimestamp(_))));
+    }
+
+    #[test]
+    fn test_missing_not_on_or_after_in_response_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.not_on_or_after = None;
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(
+            result,
+            Err(SamlError::AssertionValidationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_missing_audience_in_response_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.audience = None;
+        let result = authenticator.process_response(&builder.encoded());
+        assert!(matches!(
+            result,
+            Err(SamlError::AudienceRestrictionNotMet(_))
+        ));
+    }
+
+    #[test]
+    fn test_idp_error_status_rejected_and_display_is_generic() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.status = "urn:oasis:names:tc:SAML:2.0:status:AuthnFailed".into();
+        let err = authenticator
+            .process_response(&builder.encoded())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SamlError::IdpError(SamlStatusCode::AuthnFailed, _)
+        ));
+        assert!(!err.to_string().contains("idp says hi"));
+    }
+
+    #[test]
+    fn test_missing_assertion_id_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(unsigned_config());
+        let xml = ResponseBuilder::new(Some(&request_id))
+            .xml()
+            .replace(r#"<saml:Assertion ID="_assert1""#, "<saml:Assertion");
+        let result = authenticator.process_response(&STANDARD.encode(xml));
+        assert!(matches!(result, Err(SamlError::XmlParsingError(_))));
+    }
+
+    #[test]
+    fn test_garbage_input_does_not_panic() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let inputs = [
+            "",
+            "not base64!",
+            &STANDARD.encode("<"),
+            &STANDARD.encode("<Response"),
+            &STANDARD.encode("<Response ID=\""),
+            &STANDARD.encode("<Response ID=\"x\" IssueInstant=\"y\"><Issuer>z</Issuer><Assertion"),
+            &STANDARD.encode("<Response ID=\"é\" IssueInstant=\"€\"><Issuer>𝄞</Issuer><Assertion ID=\"日\"><NameID>本</NameID></Assertion></Response>"),
+            &STANDARD.encode("<Response ID=\"x\"></Response><Response>"),
+            &STANDARD.encode("<!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><Response>&x;</Response>"),
+            &STANDARD.encode(vec![0xffu8, 0xfe, 0x3c]),
+        ];
+        for input in inputs {
+            assert!(authenticator.process_response(input).is_err());
+        }
+    }
+
+    #[test]
+    fn test_metadata_generation() {
+        let config = SamlConfig::new()
+            .entity_id("https://sp.example.com")
+            .idp_sso_url("https://idp.example.com/sso")
+            .acs_url("https://sp.example.com/acs")
+            .sls_url("https://sp.example.com/sls")
+            .want_assertions_signed(false);
+
+        let authenticator = SamlAuthenticator::new(config).unwrap();
+        let metadata = authenticator.generate_metadata();
+
+        assert!(metadata.contains("EntityDescriptor"));
+        assert!(metadata.contains("https://sp.example.com"));
+        assert!(metadata.contains("AssertionConsumerService"));
+        assert!(metadata.contains("SingleLogoutService"));
+    }
+
+    #[test]
+    fn test_iso8601_generation() {
+        let now = saml_instant_now();
+        assert!(now.contains("T"));
+        assert!(now.ends_with("Z"));
+        assert_eq!(now.len(), 20);
+        assert!(parse_saml_instant(&now, "now").is_ok());
+    }
+
+    #[test]
+    fn test_iso8601_parsing() {
+        assert!(parse_saml_instant("2024-01-15T10:30:00Z", "t").is_ok());
+        assert!(parse_saml_instant("2024-01-15T10:30:00.123Z", "t").is_ok());
+        assert!(parse_saml_instant("2024-01-15T10:30:00+02:00", "t").is_ok());
+        assert!(parse_saml_instant("invalid", "t").is_err());
+    }
+
+    #[test]
+    fn test_response_parsing_from_xml() {
+        let mut builder = ResponseBuilder::new(Some("_req"));
+        builder.namespaces = Namespaces::Okta;
+        let response = SamlResponse::from_xml(&builder.xml()).unwrap();
+        assert_eq!(response.id, "_resp1");
+        assert_eq!(response.in_response_to.as_deref(), Some("_req"));
+        assert_eq!(response.issuer, IDP);
+        assert_eq!(response.status_message.as_deref(), Some("idp says hi"));
+        assert!(response.is_success());
+
+        let assertion = response.assertion().unwrap();
+        assert_eq!(assertion.id, "_assert1");
+        assert_eq!(assertion.issuer, IDP);
+        assert_eq!(assertion.name_id_format, NameIdFormat::EmailAddress);
+        assert_eq!(assertion.audiences, vec![SP.to_string()]);
+        assert_eq!(
+            assertion.authn_context_class.as_deref(),
+            Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password")
+        );
+        assert_eq!(
+            assertion.attributes.get("groups"),
+            Some(&vec!["admins".to_string(), "devs".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_saml_error_display() {
+        let err = SamlError::Configuration("test error".to_string());
+        let display = format!("{}", err);
+        assert!(display.contains("test error"));
+
+        let idp = SamlError::IdpError(
+            SamlStatusCode::Unknown("urn:attacker".into()),
+            Some("<script>".into()),
+        );
+        let display = idp.to_string();
+        assert!(!display.contains("attacker"));
+        assert!(!display.contains("script"));
+    }
+
+    #[test]
+    fn test_escape_xml() {
+        assert_eq!(escape_xml(r#"a&b<c>"d'"#), "a&amp;b&lt;c&gt;&quot;d&apos;");
+    }
+
+    #[test]
+    fn test_logout_request() {
+        let config = SamlConfig::new()
+            .entity_id("https://sp.example.com")
+            .idp_sso_url("https://idp.example.com/sso")
+            .idp_slo_url("https://idp.example.com/slo")
+            .acs_url("https://sp.example.com/acs")
+            .want_assertions_signed(false);
+
+        let authenticator = SamlAuthenticator::new(config).unwrap();
+        let logout_url =
+            authenticator.create_logout_request("user@example.com", Some("_session123"));
+
+        assert!(logout_url.is_some());
+        let url = logout_url.unwrap();
+        assert!(url.contains("SAMLRequest="));
+    }
+}

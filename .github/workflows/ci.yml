@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        rust: [stable, beta, 1.85.0]
+        rust: [stable, beta, 1.89.0]
     steps:
       - uses: actions/checkout@v4
 
@@ -129,6 +129,17 @@ jobs:
       - name: Build examples
         run: cargo build -p actix-security-examples --bins
 
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit dependencies
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
@@ -142,7 +153,9 @@ jobs:
         run: cargo install cargo-tarpaulin
 
       - name: Generate coverage
-        run: cargo tarpaulin --workspace --all-features --out xml
+        # Argon2 verification is slow under instrumentation; the default
+        # 60 s per-test timeout is too short for the integration tests.
+        run: cargo tarpaulin --workspace --all-features --timeout 300 --out xml
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4

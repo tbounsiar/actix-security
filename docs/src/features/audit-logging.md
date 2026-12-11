@@ -72,10 +72,10 @@ use actix_security::http::security::SecurityEvent;
 let event = SecurityEvent::new(SecurityEventType::AuthenticationFailure)
     .username("admin")
     .ip_address("192.168.1.1")
-    .resource("/admin/dashboard")
+    .path("/admin/dashboard")
     .error("Invalid credentials")
     .severity(SecurityEventSeverity::Warning)
-    .add_detail("attempt_number", "3");
+    .detail("attempt_number", "3");
 
 logger.log(event);
 ```
@@ -93,7 +93,7 @@ logger.log_login_failure(&username, &ip, "Invalid password");
 logger.log(
     SecurityEvent::new(SecurityEventType::AccessDenied)
         .username(&username)
-        .resource("/admin")
+        .path("/admin")
         .ip_address(&ip)
 );
 ```
@@ -140,12 +140,15 @@ Stores events in memory (useful for testing):
 ```rust
 use actix_security::http::security::InMemoryEventStore;
 
-let store = InMemoryEventStore::new();
+let store = InMemoryEventStore::new().max_events(1000);
 let logger = AuditLogger::new().add_handler(store.clone());
 
-// Later, retrieve events
+// Later, retrieve events (oldest first)
 let events = store.get_events();
+let failures = store.get_events_by_type(&SecurityEventType::AuthenticationFailure);
 ```
+
+The store records events synchronously, with or without a Tokio runtime, and drops the oldest event once `max_events` is reached.
 
 ### Custom Handler
 
@@ -175,19 +178,24 @@ Set up a global logger accessible from anywhere:
 ```rust
 use actix_security::http::security::{init_global_logger, audit_log, global_logger};
 
-// Initialize once at startup
-init_global_logger(AuditLogger::new().add_handler(StdoutHandler::new()));
+// Initialize once at startup, before the first audit_log() / global_logger() call
+init_global_logger(AuditLogger::new().add_handler(StdoutHandler::new()))
+    .expect("global audit logger already initialized");
 
 // Use anywhere
 audit_log(SecurityEvent::new(SecurityEventType::AccessGranted)
     .username("admin")
-    .resource("/api/users"));
+    .path("/api/users"));
 
 // Or get the logger instance
-if let Some(logger) = global_logger() {
-    logger.log_login_success("admin", "127.0.0.1");
-}
+global_logger().log_login_success("admin", "127.0.0.1");
 ```
+
+`audit_log()` and `global_logger()` lazily install a logger without handlers when none was set. A later `init_global_logger()` then returns `Err(AuditError::AlreadyInitialized)` and the new logger is discarded, so call it first.
+
+## Log Line Format
+
+`SecurityEvent::to_log_line()` (used by `StdoutHandler`) writes one line per event: `[ERROR] [AUTHENTICATION_FAILURE] user=admin ip=192.168.1.1 error="Invalid password"`. Values come from untrusted input, so anything that is not a plain token (spaces, `=`, quotes, control characters) is quoted and escaped: a username containing a line break is rendered as `user="admin\n..."` and can not forge a second log line. `TracingHandler` formats the same fields with `Debug`, which escapes them too.
 
 ## JSON Output
 
@@ -219,6 +227,8 @@ When the `audit` feature is enabled, the security middleware automatically emits
 - `ACCESS_GRANTED` - User has required permissions (debug level)
 - `ACCESS_DENIED` - User lacks required permissions (warning level)
 - `AUTHENTICATION_REQUIRED` - Redirecting to login or returning 401
+
+The `ip` field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address.
 
 Example output with `tracing-subscriber`:
 

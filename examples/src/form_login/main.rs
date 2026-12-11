@@ -1,7 +1,7 @@
 //! Form-based Login Example
 //!
-//! This example demonstrates form-based login with redirect support,
-//! similar to Spring Security's formLogin().
+//! This example demonstrates form-based login with CSRF protection and
+//! redirect support, similar to Spring Security's formLogin() + csrf().
 //!
 //! # Run
 //! ```bash
@@ -14,11 +14,14 @@
 //! Login with admin:admin or user:user.
 
 use actix_security::http::security::{
-    Argon2PasswordEncoder, FormLoginConfig, FormLoginHandler, PasswordEncoder,
-    SessionAuthenticator, SessionConfig, SessionFixationStrategy, User,
+    Argon2PasswordEncoder, CsrfConfig, CsrfProtection, CsrfToken, FormLoginConfig,
+    FormLoginHandler, PasswordEncoder, SessionAuthenticator, SessionConfig,
+    SessionFixationStrategy, User,
 };
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
-use actix_web::{cookie::Key, get, post, web, App, HttpResponse, HttpServer, Responder};
+use actix_web::{
+    cookie::Key, get, post, web, App, HttpMessage, HttpRequest, HttpResponse, HttpServer, Responder,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -27,8 +30,14 @@ use std::sync::Arc;
 struct LoginForm {
     username: String,
     password: String,
-    #[serde(default)]
-    _remember_me: bool, // TODO: Implement remember-me functionality
+}
+
+/// CSRF token stored in the request by `CsrfProtection`, for the hidden form field.
+fn csrf_token(req: &HttpRequest) -> String {
+    req.extensions()
+        .get::<CsrfToken>()
+        .map(|t| t.value().to_string())
+        .unwrap_or_default()
 }
 
 /// Application state
@@ -41,7 +50,11 @@ struct AppState {
 
 /// Home page - requires authentication
 #[get("/")]
-async fn index(session: Session, data: web::Data<Arc<AppState>>) -> impl Responder {
+async fn index(
+    req: HttpRequest,
+    session: Session,
+    data: web::Data<Arc<AppState>>,
+) -> impl Responder {
     match SessionAuthenticator::get_session_user(&session, &data.session_config) {
         Some(user) => {
             let html = format!(
@@ -52,12 +65,14 @@ async fn index(session: Session, data: web::Data<Arc<AppState>>) -> impl Respond
     <h1>Welcome, {}!</h1>
     <p>Roles: {:?}</p>
     <form action="/logout" method="post">
+        <input type="hidden" name="_csrf" value="{}">
         <button type="submit">Logout</button>
     </form>
 </body>
 </html>"#,
                 user.get_username(),
-                user.get_roles()
+                user.get_roles(),
+                csrf_token(&req)
             );
             HttpResponse::Ok().content_type("text/html").body(html)
         }
@@ -72,7 +87,11 @@ async fn index(session: Session, data: web::Data<Arc<AppState>>) -> impl Respond
 
 /// Login page (GET)
 #[get("/login")]
-async fn login_page(session: Session, data: web::Data<Arc<AppState>>) -> impl Responder {
+async fn login_page(
+    req: HttpRequest,
+    session: Session,
+    data: web::Data<Arc<AppState>>,
+) -> impl Responder {
     // If already logged in, redirect to home
     if SessionAuthenticator::get_session_user(&session, &data.session_config).is_some() {
         return HttpResponse::Found()
@@ -97,24 +116,22 @@ async fn login_page(session: Session, data: web::Data<Arc<AppState>>) -> impl Re
 <body>
     <h1>Login</h1>
     <form action="/login" method="post">
+        <input type="hidden" name="_csrf" value="CSRF_TOKEN">
         <input type="text" name="username" placeholder="Username" required>
         <input type="password" name="password" placeholder="Password" required>
-        <label>
-            <input type="checkbox" name="remember_me" value="true">
-            Remember me
-        </label>
         <button type="submit">Sign In</button>
     </form>
     <p class="info">Test accounts: admin:admin, user:user</p>
 </body>
-</html>"#;
+</html>"#
+    .replace("CSRF_TOKEN", &csrf_token(&req));
 
     HttpResponse::Ok().content_type("text/html").body(html)
 }
 
 /// Login page with error
 #[get("/login-error")]
-async fn login_error() -> impl Responder {
+async fn login_error(req: HttpRequest) -> impl Responder {
     let html = r#"<!DOCTYPE html>
 <html>
 <head>
@@ -131,20 +148,24 @@ async fn login_error() -> impl Responder {
     <h1>Login</h1>
     <p class="error">Invalid username or password</p>
     <form action="/login" method="post">
+        <input type="hidden" name="_csrf" value="CSRF_TOKEN">
         <input type="text" name="username" placeholder="Username" required>
         <input type="password" name="password" placeholder="Password" required>
         <button type="submit">Sign In</button>
     </form>
 </body>
-</html>"#;
+</html>"#
+    .replace("CSRF_TOKEN", &csrf_token(&req));
 
     HttpResponse::Ok().content_type("text/html").body(html)
 }
 
 /// Login processing (POST)
+///
+/// `CsrfProtection` has already checked the `_csrf` field of the form body.
 #[post("/login")]
 async fn login_submit(
-    session: Session,
+    req: HttpRequest,
     data: web::Data<Arc<AppState>>,
     form: web::Form<LoginForm>,
 ) -> impl Responder {
@@ -156,9 +177,9 @@ async fn login_submit(
 
     match user {
         Some(user) if data.encoder.matches(&form.password, user.get_password()) => {
-            // Use FormLoginHandler for success response
+            // Stores the user, regenerates the CSRF token, redirects to "/"
             data.form_login_handler
-                .on_authentication_success(&session, user, None)
+                .on_authentication_success(&req, user, None)
         }
         _ => {
             // Redirect to login page with error
@@ -167,13 +188,10 @@ async fn login_submit(
     }
 }
 
-/// Logout
+/// Logout: invalidates the session and redirects to the logout success URL
 #[post("/logout")]
 async fn logout(session: Session, data: web::Data<Arc<AppState>>) -> impl Responder {
-    SessionAuthenticator::logout(&session, &data.session_config);
-    HttpResponse::Found()
-        .append_header(("Location", "/login"))
-        .finish()
+    data.form_login_handler.on_logout(&session)
 }
 
 #[actix_web::main]
@@ -223,6 +241,9 @@ async fn main() -> std::io::Result<()> {
 
     HttpServer::new(move || {
         App::new()
+            // Middlewares run in reverse registration order: the session
+            // middleware must wrap CSRF protection, so it is registered last.
+            .wrap(CsrfProtection::new(CsrfConfig::new()))
             .wrap(
                 SessionMiddleware::builder(CookieSessionStore::default(), secret_key.clone())
                     .cookie_secure(false)

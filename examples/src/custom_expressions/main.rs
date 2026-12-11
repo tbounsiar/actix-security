@@ -206,7 +206,7 @@ pub async fn get_resource(
 
 /// Handler with Query parameter validation.
 ///
-/// The `#query` references the Query<SearchQuery> extractor parameter.
+/// The `#query` references the `Query<SearchQuery>` extractor parameter.
 #[pre_authorize("can_search_premium(#query)")]
 #[get("/products/search")]
 pub async fn search_products(
@@ -224,7 +224,7 @@ pub async fn search_products(
 
 /// Handler with Json body parameter validation.
 ///
-/// The `#body` references the Json<CreateOrderRequest> extractor parameter.
+/// The `#body` references the `Json<CreateOrderRequest>` extractor parameter.
 #[pre_authorize("can_create_order(#body)")]
 #[post("/orders")]
 pub async fn create_order(

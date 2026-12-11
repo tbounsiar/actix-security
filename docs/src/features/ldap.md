@@ -41,6 +41,23 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
+## Injection Protection
+
+The `{0}` placeholder is escaped before it is substituted:
+
+- `build_user_filter()` and `build_group_filter()` apply `escape_filter()` (RFC 4515): `\`, `*`, `(`, `)` and NUL become `\5c`, `\2a`, `\28`, `\29` and `\00`. A username of `*)(uid=*` yields `(uid=\2a\29\28uid=\2a)` and matches nothing.
+- `build_user_dn()` applies `escape_dn()` (RFC 4514): `,`, `+`, `"`, `\`, `<`, `>`, `;`, `=`, a leading `#`, leading and trailing spaces and NUL are backslash-escaped, so `admin,ou=admins` cannot climb out of the configured RDN.
+
+Both functions are public (`actix_security::http::security::ldap::{escape_filter, escape_dn}`) for custom `LdapOperations` implementations. They are the equivalents of Spring's `LdapEncoder.filterEncode` and `LdapEncoder.nameEncode`.
+
+## Empty Passwords and Unknown Users
+
+`LdapAuthenticator::authenticate()` rejects an empty username or password before calling the client. A simple bind with an empty password is an anonymous bind (RFC 4513, section 5.1.2) that most servers accept, which would log anyone in as any user. Implementations of `LdapOperations` must apply the same rule in `bind()` and `authenticate()`; `MockLdapClient` does.
+
+An unknown user is reported as `LdapError::AuthenticationFailed` with the same message as a wrong password, so a login form cannot be used to enumerate accounts.
+
+`LdapConfig` redacts `bind_password` in its `Debug` output.
+
 ## Configuration Options
 
 ```rust
@@ -130,7 +147,7 @@ mock.add_user(
     vec!["cn=users,ou=groups,dc=example,dc=com".into()],
 );
 
-let authenticator = LdapAuthenticator::with_client(config, mock);
+let authenticator = LdapAuthenticator::new(config, mock);
 ```
 
 ## Error Handling
@@ -141,13 +158,14 @@ LDAP authentication can fail for various reasons:
 use actix_security::http::security::LdapError;
 
 match result {
-    Err(LdapError::ConnectionFailed) => // LDAP server unreachable
-    Err(LdapError::BindFailed) => // Invalid service account credentials
-    Err(LdapError::UserNotFound) => // User not in directory
-    Err(LdapError::AuthenticationFailed) => // Invalid password
-    Err(LdapError::SearchFailed) => // LDAP search error
+    Err(LdapError::ConnectionFailed(_)) => // LDAP server unreachable
+    Err(LdapError::BindFailed(_)) => // Invalid service account credentials
+    Err(LdapError::AuthenticationFailed(_)) => // Invalid credentials (unknown user or wrong password)
+    Err(LdapError::SearchFailed(_)) => // LDAP search error
 }
 ```
+
+`LdapError::UserNotFound` can be returned by an `LdapOperations` client but never by `LdapAuthenticator::authenticate()`, which maps it to `AuthenticationFailed`.
 
 ## Spring Security Comparison
 

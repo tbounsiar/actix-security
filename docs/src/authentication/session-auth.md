@@ -57,12 +57,28 @@ App::new()
 ## Configuration
 
 ```rust
+use actix_security::http::security::session::{SessionConfig, SessionFixationStrategy};
+
 let config = SessionConfig::new()
     // Custom session key for user data (default: "security_user")
     .user_key("my_user")
     // Custom session key for auth flag (default: "security_authenticated")
-    .authenticated_key("my_auth");
+    .authenticated_key("my_auth")
+    // Session fixation protection applied by `login` (default: MigrateSession)
+    .fixation_strategy(SessionFixationStrategy::MigrateSession);
 ```
+
+### Session fixation
+
+`SessionAuthenticator::login` changes the session id so that an id an attacker planted before login is worthless afterwards:
+
+| Strategy | Effect on login |
+|----------|-----------------|
+| `MigrateSession` (default) | New session id, existing attributes kept |
+| `NewSession` | New session id, all attributes dropped |
+| `None` | Nothing; only for tests |
+
+Session timeout is configured on `SessionMiddleware` (`session_lifecycle`), not on `SessionConfig`. The `maximum_sessions`, `timeout` and `expire_oldest_session` setters still exist but are deprecated: they were never enforced, as there is no registry of active sessions.
 
 ## Login/Logout
 
@@ -108,20 +124,17 @@ async fn login(
 
 ### Logout Handler
 
+`logout` purges the session: the state is deleted and a removal cookie is sent. Removing only the user keys would leave the session id valid.
+
 ```rust
 #[post("/logout")]
 async fn logout(session: Session, config: web::Data<SessionConfig>) -> impl Responder {
     SessionAuthenticator::logout(&session, &config);
     HttpResponse::Ok().body("Logged out")
 }
-
-// Or clear entire session
-#[post("/logout/all")]
-async fn logout_all(session: Session) -> impl Responder {
-    SessionAuthenticator::clear_session(&session);
-    HttpResponse::Ok().body("Session cleared")
-}
 ```
+
+With `CookieSessionStore` the state lives inside the cookie, so a copy of the old cookie stays valid until it expires; a server-side store (Redis) drops the state immediately.
 
 ## Session Utilities
 
@@ -287,9 +300,10 @@ SessionMiddleware::new(redis_store, secret_key)
 1. **Use secure cookies** - Set `cookie_secure(true)` in production
 2. **Use HTTP-only cookies** - Prevents JavaScript access
 3. **Set appropriate expiration** - Balance security and UX
-4. **Regenerate session on login** - Prevent session fixation
+4. **Regenerate session on login** - `login` does it with `MigrateSession` or `NewSession`
 5. **Use HTTPS** - Always use HTTPS in production
-6. **Implement CSRF protection** - For form submissions
+6. **Implement CSRF protection** - For form submissions, see [CSRF Protection](../features/csrf-protection.md)
+7. **Prefer a server-side store** - With `CookieSessionStore`, logout cannot invalidate a copied cookie
 
 ## Spring Security Comparison
 

@@ -27,9 +27,13 @@
 //! }
 //! ```
 
+#[cfg(feature = "argon2")]
+use crate::http::security::crypto::Argon2PasswordEncoder;
 use crate::http::security::crypto::PasswordEncoder;
 use crate::http::security::User;
 use async_trait::async_trait;
+use rand::distributions::Alphanumeric;
+use rand::{thread_rng, Rng};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -162,10 +166,15 @@ pub trait UserDetailsManager: UserDetailsService {
 
     /// Change user's password.
     ///
+    /// Implementations must verify `old_password` against the stored
+    /// credential and return [`UserDetailsError::InvalidCredentials`] on
+    /// mismatch; `new_password` is the raw password and is encoded before
+    /// being stored.
+    ///
     /// # Arguments
     /// * `username` - The username
-    /// * `old_password` - The current password (for verification)
-    /// * `new_password` - The new password (should be encoded)
+    /// * `old_password` - The current raw password (for verification)
+    /// * `new_password` - The new raw password
     async fn change_password(
         &self,
         username: &str,
@@ -180,12 +189,17 @@ pub trait UserDetailsManager: UserDetailsService {
 
 /// In-memory implementation of UserDetailsService.
 ///
-/// Useful for testing or small applications.
+/// Useful for testing or small applications. Stored users must carry
+/// passwords encoded with the service's [`PasswordEncoder`]
+/// (`User::with_encoded_password`), which is what
+/// [`UserDetailsManager::change_password`] verifies against.
 #[derive(Clone)]
 pub struct InMemoryUserDetailsService {
     users: Arc<RwLock<HashMap<String, User>>>,
+    encoder: Arc<dyn PasswordEncoder>,
 }
 
+#[cfg(feature = "argon2")]
 impl Default for InMemoryUserDetailsService {
     fn default() -> Self {
         Self::new()
@@ -193,11 +207,23 @@ impl Default for InMemoryUserDetailsService {
 }
 
 impl InMemoryUserDetailsService {
-    /// Create a new in-memory service.
+    /// Create a new in-memory service using [`Argon2PasswordEncoder`].
+    #[cfg(feature = "argon2")]
     pub fn new() -> Self {
+        Self::with_encoder(Argon2PasswordEncoder::new())
+    }
+
+    /// Create a new in-memory service with the given password encoder.
+    pub fn with_encoder<E: PasswordEncoder + 'static>(encoder: E) -> Self {
         Self {
             users: Arc::new(RwLock::new(HashMap::new())),
+            encoder: Arc::new(encoder),
         }
+    }
+
+    /// The password encoder used to verify and store passwords.
+    pub fn encoder(&self) -> &dyn PasswordEncoder {
+        self.encoder.as_ref()
     }
 
     /// Add a user.
@@ -259,21 +285,20 @@ impl UserDetailsManager for InMemoryUserDetailsService {
     async fn change_password(
         &self,
         username: &str,
-        _old_password: &str,
+        old_password: &str,
         new_password: &str,
     ) -> Result<(), UserDetailsError> {
         let mut users = self.users.write().await;
-        match users.get_mut(username) {
-            Some(user) => {
-                // Create new user with updated password
-                let updated = User::new(user.get_username().to_string(), new_password.to_string())
-                    .roles(user.get_roles())
-                    .authorities(user.get_authorities());
-                *user = updated;
-                Ok(())
-            }
-            None => Err(UserDetailsError::NotFound),
+        let user = users.get_mut(username).ok_or(UserDetailsError::NotFound)?;
+        if !self.encoder.matches(old_password, user.get_password()) {
+            return Err(UserDetailsError::InvalidCredentials);
         }
+        let encoded = self.encoder.encode(new_password);
+        let updated = User::with_encoded_password(user.get_username(), encoded)
+            .roles(user.get_roles())
+            .authorities(user.get_authorities());
+        *user = updated;
+        Ok(())
     }
 }
 
@@ -291,11 +316,23 @@ struct CachedUser {
 ///
 /// Caches loaded users for a configurable duration to reduce database calls.
 ///
+/// # Invalidation
+///
+/// When the inner service is a [`UserDetailsManager`], the wrapper is one
+/// too: every write (`create_user`, `update_user`, `delete_user`,
+/// `change_password`) goes to the inner service and then drops the cached
+/// entry for that username, so the next lookup sees the change. Writes
+/// made directly on the inner service, or by another process, are not
+/// seen until the entry expires or [`invalidate`](Self::invalidate) /
+/// [`clear_cache`](Self::clear_cache) is called. Expired entries are
+/// evicted on every cache miss.
+///
 /// # Example
 /// ```rust,ignore
 /// let cached_service = CachingUserDetailsService::new(my_service)
 ///     .ttl(Duration::from_secs(300));  // Cache for 5 minutes
 /// ```
+#[derive(Clone)]
 pub struct CachingUserDetailsService<S>
 where
     S: UserDetailsService,
@@ -336,6 +373,16 @@ where
         cache.remove(username);
     }
 
+    /// Access the wrapped service.
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    /// Number of entries currently cached, expired ones included.
+    pub async fn cached_count(&self) -> usize {
+        self.cache.read().await.len()
+    }
+
     /// Check if a cached entry is still valid.
     fn is_valid(&self, entry: &CachedUser) -> bool {
         entry.cached_at.elapsed() < self.ttl
@@ -361,22 +408,64 @@ where
             }
         }
 
-        // Load from inner service
         let result = self.inner.load_user_by_username(username).await?;
 
-        // Cache the result if found
-        if let Some(ref user) = result {
-            let mut cache = self.cache.write().await;
-            cache.insert(
-                username.to_string(),
-                CachedUser {
-                    user: user.clone(),
-                    cached_at: Instant::now(),
-                },
-            );
+        let mut cache = self.cache.write().await;
+        cache.retain(|_, entry| self.is_valid(entry));
+        match result {
+            Some(ref user) => {
+                cache.insert(
+                    username.to_string(),
+                    CachedUser {
+                        user: user.clone(),
+                        cached_at: Instant::now(),
+                    },
+                );
+            }
+            None => {
+                cache.remove(username);
+            }
         }
 
         Ok(result)
+    }
+}
+
+#[async_trait]
+impl<S> UserDetailsManager for CachingUserDetailsService<S>
+where
+    S: UserDetailsManager + Send + Sync,
+{
+    async fn create_user(&self, user: &User) -> Result<(), UserDetailsError> {
+        let result = self.inner.create_user(user).await;
+        self.invalidate(user.get_username()).await;
+        result
+    }
+
+    async fn update_user(&self, user: &User) -> Result<(), UserDetailsError> {
+        let result = self.inner.update_user(user).await;
+        self.invalidate(user.get_username()).await;
+        result
+    }
+
+    async fn delete_user(&self, username: &str) -> Result<(), UserDetailsError> {
+        let result = self.inner.delete_user(username).await;
+        self.invalidate(username).await;
+        result
+    }
+
+    async fn change_password(
+        &self,
+        username: &str,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<(), UserDetailsError> {
+        let result = self
+            .inner
+            .change_password(username, old_password, new_password)
+            .await;
+        self.invalidate(username).await;
+        result
     }
 }
 
@@ -385,6 +474,12 @@ where
 // =============================================================================
 
 /// Authenticator that uses a UserDetailsService for credential validation.
+///
+/// An unknown username and a wrong password both yield
+/// [`UserDetailsError::InvalidCredentials`], and the unknown-user path
+/// still runs one password verification against a hash computed at
+/// construction, so response time does not reveal whether the account
+/// exists.
 ///
 /// # Spring Equivalent
 /// Similar to `DaoAuthenticationProvider` in Spring Security.
@@ -407,6 +502,9 @@ where
 {
     service: Arc<S>,
     encoder: Arc<E>,
+    /// Hash of a random password, verified against when the user does not
+    /// exist so that path costs as much as a real password check.
+    dummy_hash: Arc<String>,
 }
 
 impl<S, E> UserDetailsAuthenticator<S, E>
@@ -415,31 +513,39 @@ where
     E: PasswordEncoder + Clone,
 {
     /// Create a new authenticator with the given service and encoder.
+    ///
+    /// Encodes one random password with `encoder`, so construction costs
+    /// one hash computation.
     pub fn new(service: S, encoder: E) -> Self {
+        let random: String = thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(32)
+            .map(char::from)
+            .collect();
+        let dummy_hash = encoder.encode(&random);
         Self {
             service: Arc::new(service),
             encoder: Arc::new(encoder),
+            dummy_hash: Arc::new(dummy_hash),
         }
     }
 
     /// Authenticate a user with username and password.
+    ///
+    /// Returns [`UserDetailsError::InvalidCredentials`] for both an unknown
+    /// username and a wrong password. Storage errors are passed through.
     pub async fn authenticate(
         &self,
         username: &str,
         password: &str,
     ) -> Result<User, UserDetailsError> {
-        // Load user
-        let user = self
-            .service
-            .load_user_by_username(username)
-            .await?
-            .ok_or(UserDetailsError::NotFound)?;
-
-        // Verify password
-        if self.encoder.matches(password, user.get_password()) {
-            Ok(user)
-        } else {
-            Err(UserDetailsError::InvalidCredentials)
+        match self.service.load_user_by_username(username).await? {
+            Some(user) if self.encoder.matches(password, user.get_password()) => Ok(user),
+            Some(_) => Err(UserDetailsError::InvalidCredentials),
+            None => {
+                std::hint::black_box(self.encoder.matches(password, &self.dummy_hash));
+                Err(UserDetailsError::InvalidCredentials)
+            }
         }
     }
 
@@ -457,6 +563,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::security::crypto::NoOpPasswordEncoder;
+
+    fn service() -> InMemoryUserDetailsService {
+        InMemoryUserDetailsService::with_encoder(NoOpPasswordEncoder)
+    }
 
     fn test_user() -> User {
         User::new("testuser".to_string(), "password".to_string())
@@ -466,36 +577,30 @@ mod tests {
 
     #[tokio::test]
     async fn test_in_memory_service() {
-        let service = InMemoryUserDetailsService::new();
+        let service = service();
         let user = test_user();
 
-        // Add user
         service.add_user(user.clone()).await;
 
-        // Load user
         let loaded = service.load_user_by_username("testuser").await.unwrap();
         assert!(loaded.is_some());
         assert_eq!(loaded.unwrap().get_username(), "testuser");
 
-        // User exists
         assert!(service.user_exists("testuser").await.unwrap());
         assert!(!service.user_exists("unknown").await.unwrap());
     }
 
     #[tokio::test]
     async fn test_in_memory_manager() {
-        let service = InMemoryUserDetailsService::new();
+        let service = service();
         let user = test_user();
 
-        // Create user
         service.create_user(&user).await.unwrap();
         assert!(service.user_exists("testuser").await.unwrap());
 
-        // Duplicate create fails
         let result = service.create_user(&user).await;
         assert!(matches!(result, Err(UserDetailsError::AlreadyExists)));
 
-        // Update user
         let updated =
             User::new("testuser".to_string(), "newpass".to_string()).roles(&["ADMIN".into()]);
         service.update_user(&updated).await.unwrap();
@@ -507,35 +612,213 @@ mod tests {
             .unwrap();
         assert!(loaded.has_role("ADMIN"));
 
-        // Delete user
         service.delete_user("testuser").await.unwrap();
         assert!(!service.user_exists("testuser").await.unwrap());
 
-        // Delete non-existent fails
         let result = service.delete_user("testuser").await;
         assert!(matches!(result, Err(UserDetailsError::NotFound)));
     }
 
     #[tokio::test]
+    async fn change_password_rejects_wrong_old_password() {
+        let service = service();
+        service.add_user(test_user()).await;
+
+        let result = service
+            .change_password("testuser", "not-the-password", "newpass")
+            .await;
+        assert!(matches!(result, Err(UserDetailsError::InvalidCredentials)));
+
+        let user = service
+            .load_user_by_username("testuser")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(service.encoder().matches("password", user.get_password()));
+    }
+
+    #[tokio::test]
+    async fn change_password_verifies_old_and_encodes_new() {
+        let service = service();
+        service.add_user(test_user()).await;
+
+        service
+            .change_password("testuser", "password", "newpass")
+            .await
+            .unwrap();
+
+        let user = service
+            .load_user_by_username("testuser")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(service.encoder().matches("newpass", user.get_password()));
+        assert!(!service.encoder().matches("password", user.get_password()));
+        assert!(user.has_role("USER"));
+        assert_eq!(user.get_authorities(), ["read".to_string()]);
+
+        let result = service.change_password("nobody", "x", "y").await;
+        assert!(matches!(result, Err(UserDetailsError::NotFound)));
+    }
+
+    #[cfg(feature = "argon2")]
+    #[tokio::test]
+    async fn change_password_with_argon2_encoder() {
+        let service = InMemoryUserDetailsService::new();
+        let encoded = service.encoder().encode("s3cret");
+        service
+            .add_user(User::with_encoded_password("alice", encoded))
+            .await;
+
+        assert!(matches!(
+            service.change_password("alice", "wrong", "other").await,
+            Err(UserDetailsError::InvalidCredentials)
+        ));
+        service
+            .change_password("alice", "s3cret", "other")
+            .await
+            .unwrap();
+        let user = service
+            .load_user_by_username("alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(user.get_password().starts_with("$argon2"));
+        assert!(service.encoder().matches("other", user.get_password()));
+    }
+
+    #[tokio::test]
     async fn test_caching_service() {
-        let inner = InMemoryUserDetailsService::new();
+        let inner = service();
         inner.add_user(test_user()).await;
 
         let cached = CachingUserDetailsService::new(inner).ttl(Duration::from_secs(60));
 
-        // First load (from inner)
         let user1 = cached.load_user_by_username("testuser").await.unwrap();
         assert!(user1.is_some());
 
-        // Second load (from cache)
         let user2 = cached.load_user_by_username("testuser").await.unwrap();
         assert!(user2.is_some());
 
-        // Invalidate cache
         cached.invalidate("testuser").await;
 
-        // Load again (from inner after invalidation)
         let user3 = cached.load_user_by_username("testuser").await.unwrap();
         assert!(user3.is_some());
+    }
+
+    #[tokio::test]
+    async fn caching_service_serves_stale_entry_for_direct_inner_writes() {
+        let inner = service();
+        inner.add_user(test_user()).await;
+        let cached = CachingUserDetailsService::new(inner.clone()).ttl(Duration::from_secs(60));
+
+        cached.load_user_by_username("testuser").await.unwrap();
+        inner.delete_user("testuser").await.unwrap();
+
+        assert!(cached
+            .load_user_by_username("testuser")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn caching_service_invalidates_on_writes() {
+        let inner = service();
+        inner.add_user(test_user()).await;
+        let cached = CachingUserDetailsService::new(inner).ttl(Duration::from_secs(60));
+
+        let before = cached
+            .load_user_by_username("testuser")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!before.has_role("ADMIN"));
+
+        let updated =
+            User::new("testuser".to_string(), "password".to_string()).roles(&["ADMIN".into()]);
+        cached.update_user(&updated).await.unwrap();
+        let after = cached
+            .load_user_by_username("testuser")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after.has_role("ADMIN"));
+
+        cached
+            .change_password("testuser", "password", "newpass")
+            .await
+            .unwrap();
+        let after = cached
+            .load_user_by_username("testuser")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.get_password(), "newpass");
+
+        cached.delete_user("testuser").await.unwrap();
+        assert!(cached
+            .load_user_by_username("testuser")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(cached.cached_count().await, 0);
+
+        cached
+            .create_user(&User::new("fresh".into(), "pw".into()))
+            .await
+            .unwrap();
+        assert!(cached
+            .load_user_by_username("fresh")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn caching_service_evicts_expired_entries_on_miss() {
+        let inner = service();
+        inner.add_user(test_user()).await;
+        inner.add_user(User::new("other".into(), "pw".into())).await;
+        let cached = CachingUserDetailsService::new(inner).ttl(Duration::from_millis(10));
+
+        cached.load_user_by_username("testuser").await.unwrap();
+        assert_eq!(cached.cached_count().await, 1);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cached.load_user_by_username("other").await.unwrap();
+
+        assert_eq!(cached.cached_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn authenticator_hides_unknown_users() {
+        let service = service();
+        service.add_user(test_user()).await;
+        let authenticator = UserDetailsAuthenticator::new(service, NoOpPasswordEncoder);
+
+        let ok = authenticator.authenticate("testuser", "password").await;
+        assert!(ok.is_ok());
+
+        let wrong = authenticator.authenticate("testuser", "nope").await;
+        let unknown = authenticator.authenticate("ghost", "password").await;
+        assert!(matches!(wrong, Err(UserDetailsError::InvalidCredentials)));
+        assert!(matches!(unknown, Err(UserDetailsError::InvalidCredentials)));
+        assert_eq!(
+            wrong.unwrap_err().to_string(),
+            unknown.unwrap_err().to_string()
+        );
+    }
+
+    #[cfg(feature = "argon2")]
+    #[tokio::test]
+    async fn authenticator_dummy_hash_is_a_real_argon2_hash() {
+        let service = service();
+        let authenticator = UserDetailsAuthenticator::new(service, Argon2PasswordEncoder::new());
+        assert!(authenticator.dummy_hash.starts_with("$argon2"));
+        assert!(matches!(
+            authenticator.authenticate("ghost", "password").await,
+            Err(UserDetailsError::InvalidCredentials)
+        ));
     }
 }

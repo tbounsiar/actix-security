@@ -6,6 +6,15 @@ pub enum ApiKeyLocation {
     /// Look for the API key in a header (e.g., "X-API-Key").
     Header(String),
     /// Look for the API key in a query parameter (e.g., "?api_key=...").
+    ///
+    /// # Security
+    /// A key sent in the query string is written to web server and proxy
+    /// access logs, browser history, and the `Referer` header of any
+    /// outgoing link, so it is exposed to every party that sees the URL.
+    /// Prefer [`Header`](Self::Header) or
+    /// [`AuthorizationHeader`](Self::AuthorizationHeader); use this location
+    /// only for clients that cannot set headers, over HTTPS, with short-lived
+    /// keys.
     Query(String),
     /// Look for the API key in the Authorization header with a custom scheme.
     /// Example: `Authorization: ApiKey sk_live_abc123`
@@ -25,6 +34,8 @@ impl ApiKeyLocation {
     }
 
     /// Creates a query parameter-based location.
+    ///
+    /// See the security note on [`ApiKeyLocation::Query`].
     pub fn query(name: impl Into<String>) -> Self {
         Self::Query(name.into())
     }
@@ -74,6 +85,8 @@ impl ApiKeyConfig {
     }
 
     /// Creates a configuration that looks for the API key in a query parameter.
+    ///
+    /// See the security note on [`ApiKeyLocation::Query`].
     pub fn query(name: impl Into<String>) -> Self {
         Self {
             locations: vec![ApiKeyLocation::Query(name.into())],

@@ -7,7 +7,7 @@ use actix_security_examples::TestUsers;
 
 /// Create JWT service for tests.
 fn create_jwt_service() -> JwtTokenService {
-    let jwt_config = JwtConfig::new("test-secret-key-for-jwt")
+    let jwt_config = JwtConfig::new("test-secret-key-for-jwt-at-least-32-bytes")
         .issuer("test-issuer")
         .audience("test-audience")
         .expiration_secs(3600);
@@ -51,7 +51,7 @@ async fn test_validate_token() {
     let token = jwt_service.generate_token(&users.admin).unwrap();
 
     // Validate token
-    let jwt_config = JwtConfig::new("test-secret-key-for-jwt")
+    let jwt_config = JwtConfig::new("test-secret-key-for-jwt-at-least-32-bytes")
         .issuer("test-issuer")
         .audience("test-audience");
     let authenticator = JwtAuthenticator::new(jwt_config);
@@ -74,7 +74,7 @@ async fn test_validate_token_with_wrong_secret() {
     let token = jwt_service.generate_token(&users.admin).unwrap();
 
     // Try to validate with wrong secret
-    let jwt_config = JwtConfig::new("wrong-secret-key")
+    let jwt_config = JwtConfig::new("wrong-secret-key-that-is-also-32-bytes-long")
         .issuer("test-issuer")
         .audience("test-audience");
     let authenticator = JwtAuthenticator::new(jwt_config);
@@ -98,8 +98,10 @@ async fn test_refresh_token_flow() {
 
     let new_pair = result.unwrap();
     assert!(!new_pair.access_token.is_empty());
-    // New access token should be different
-    assert_ne!(new_pair.access_token, pair.access_token);
+    assert!(new_pair.refresh_token.is_some());
+    // The new access token is a valid access token for the same user
+    let claims = jwt_service.validate_token(&new_pair.access_token).unwrap();
+    assert_eq!(claims.sub, "admin");
 }
 
 #[actix_web::test]
@@ -117,7 +119,7 @@ async fn test_token_contains_user_info() {
 
     let pair = jwt_service.generate_token_pair(&users.user).unwrap();
 
-    let jwt_config = JwtConfig::new("test-secret-key-for-jwt")
+    let jwt_config = JwtConfig::new("test-secret-key-for-jwt-at-least-32-bytes")
         .issuer("test-issuer")
         .audience("test-audience");
     let authenticator = JwtAuthenticator::new(jwt_config);
@@ -131,4 +133,47 @@ async fn test_token_contains_user_info() {
         .claims
         .authorities
         .contains(&"users:read".to_string()));
+}
+
+#[actix_web::test]
+async fn test_refresh_token_rejected_as_access_token() {
+    let users = TestUsers::new();
+    let jwt_service = create_jwt_service();
+
+    let pair = jwt_service.generate_token_pair(&users.admin).unwrap();
+    let refresh_token = pair.refresh_token.unwrap();
+
+    let jwt_config = JwtConfig::new("test-secret-key-for-jwt-at-least-32-bytes")
+        .issuer("test-issuer")
+        .audience("test-audience");
+    let authenticator = JwtAuthenticator::new(jwt_config);
+
+    assert!(authenticator.validate_token(&refresh_token).is_err());
+    assert!(jwt_service.validate_token(&refresh_token).is_err());
+}
+
+#[actix_web::test]
+async fn test_access_token_rejected_by_refresh() {
+    let users = TestUsers::new();
+    let jwt_service = create_jwt_service();
+
+    let pair = jwt_service.generate_token_pair(&users.admin).unwrap();
+
+    assert!(jwt_service.refresh_tokens(&pair.access_token).is_err());
+}
+
+#[actix_web::test]
+async fn test_refreshed_access_token_keeps_roles() {
+    let users = TestUsers::new();
+    let jwt_service = create_jwt_service();
+
+    let pair = jwt_service.generate_token_pair(&users.admin).unwrap();
+    let new_pair = jwt_service
+        .refresh_tokens(&pair.refresh_token.unwrap())
+        .unwrap();
+
+    let claims = jwt_service.validate_token(&new_pair.access_token).unwrap();
+    assert_eq!(claims.sub, "admin");
+    assert!(claims.roles.contains(&"ADMIN".to_string()));
+    assert_eq!(claims.iss.as_deref(), Some("test-issuer"));
 }

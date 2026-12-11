@@ -13,7 +13,8 @@
 //! API keys can be extracted from:
 //! - **Header** (recommended): `X-API-Key: your-api-key`
 //! - **Authorization header**: `Authorization: ApiKey your-api-key`
-//! - **Query parameter**: `?api_key=your-api-key` (less secure)
+//! - **Query parameter**: `?api_key=your-api-key` (avoid: keys in URLs end up
+//!   in access logs, browser history and `Referer` headers)
 //!
 //! # Usage
 //!
@@ -72,6 +73,10 @@
 //! 3. **Limit scope** - Use authorities to restrict key capabilities
 //! 4. **Rate limit** - Prevent abuse with rate limiting per key
 //! 5. **Audit** - Log API key usage for security monitoring
+//! 6. **Hash stored keys** - Persist a SHA-256 digest, not the key (see
+//!    [`ApiKeyRepository`])
+//! 7. **Name your keys** - The principal reported to handlers is the key's
+//!    name, owner or opaque id, never the key value
 //!
 //! # Example with Middleware
 //!

@@ -313,7 +313,7 @@ Coming from Spring Security? See our [Migration Guide](./docs/src/reference/migr
 | Session Management | `session` feature | Complete |
 | Remember-Me | `remember-me` feature | Complete |
 | CSRF Protection | `csrf` feature | Complete |
-| JWT (OAuth2 Resource Server) | `jwt` feature | Complete |
+| JWT (locally configured keys) | `jwt` feature | Complete |
 | OAuth2 Login | `oauth2` feature | Complete |
 | LDAP Authentication | `ldap` feature | Complete |
 | SAML 2.0 | `saml` feature | Complete |

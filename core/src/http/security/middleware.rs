@@ -8,18 +8,21 @@ use std::rc::Rc;
 use actix_service::{Service, Transform};
 use actix_web::body::EitherBody;
 use actix_web::dev::{ServiceRequest, ServiceResponse};
-use actix_web::{Error, HttpMessage};
+use actix_web::{Error, HttpMessage, ResponseError};
 use futures_util::future::{ok, LocalBoxFuture, Ready};
 
 use crate::http::security::config::{Authenticator, Authorizer};
+use crate::http::security::firewall::check_path;
 
-/// Helper function to get client IP from request
+/// IP address recorded in audit events: the socket peer, or `-` if unknown.
+///
+/// `X-Forwarded-For` and `Forwarded` are ignored because any client can set
+/// them; behind a reverse proxy the audit log shows the proxy's address.
 #[cfg(feature = "audit")]
 fn get_client_ip(req: &ServiceRequest) -> String {
-    req.connection_info()
-        .realip_remote_addr()
-        .unwrap_or("-")
-        .to_string()
+    req.peer_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 /// Security middleware factory.
@@ -118,6 +121,13 @@ where
     fn call(&self, req: ServiceRequest) -> Self::Future {
         let service = Rc::clone(&self.service);
 
+        // Step 0: Reject paths whose encoding could differ between the
+        // router and the authorization rules
+        if let Err(err) = check_path(req.path()) {
+            let response = err.error_response().map_into_right_body();
+            return Box::pin(async move { Ok(req.into_response(response)) });
+        }
+
         // Step 1: Authenticate - extract user from request
         let user = self
             .authenticator
@@ -176,5 +186,32 @@ where
                 Ok(res.map_into_left_body())
             })
         }
+    }
+}
+
+#[cfg(all(test, feature = "audit"))]
+mod tests {
+    use super::*;
+    use actix_web::test::TestRequest;
+
+    #[test]
+    fn audit_ip_is_socket_peer_not_forwarded_header() {
+        let req = TestRequest::default()
+            .peer_addr("192.0.2.10:4321".parse().unwrap())
+            .insert_header(("X-Forwarded-For", "203.0.113.66"))
+            .insert_header(("Forwarded", "for=198.51.100.7"))
+            .insert_header(("X-Real-IP", "198.51.100.8"))
+            .to_srv_request();
+
+        assert_eq!(get_client_ip(&req), "192.0.2.10");
+    }
+
+    #[test]
+    fn audit_ip_without_peer_is_dash_even_with_forwarded_header() {
+        let req = TestRequest::default()
+            .insert_header(("X-Forwarded-For", "203.0.113.66"))
+            .to_srv_request();
+
+        assert_eq!(get_client_ip(&req), "-");
     }
 }

@@ -3,13 +3,11 @@
 //! # Spring Security Equivalent
 //! `org.springframework.security.web.access.intercept.RequestMatcherDelegatingAuthorizationManager`
 
-use std::collections::HashMap;
-
 use actix_web::body::EitherBody;
 use actix_web::dev::{ServiceRequest, ServiceResponse};
 use actix_web::{http, Error, HttpResponse};
 use futures_util::future::LocalBoxFuture;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 
 use crate::http::security::config::Authorizer;
 use crate::http::security::user::User;
@@ -34,7 +32,10 @@ use crate::http::security::http_basic::HttpBasicConfig;
 /// ```
 pub struct RequestMatcherAuthorizer {
     login_url: &'static str,
-    matchers: HashMap<String, Access>,
+    /// Rules in insertion order; the first whose pattern matches the whole
+    /// decoded path (or that path without its trailing slashes) wins.
+    matchers: Vec<(Regex, Access)>,
+    any_request: Option<Access>,
     #[cfg(feature = "http-basic")]
     http_basic: Option<HttpBasicConfig>,
 }
@@ -44,7 +45,8 @@ impl RequestMatcherAuthorizer {
     pub fn new() -> Self {
         RequestMatcherAuthorizer {
             login_url: "/login",
-            matchers: HashMap::new(),
+            matchers: Vec::new(),
+            any_request: None,
             #[cfg(feature = "http-basic")]
             http_basic: None,
         }
@@ -52,11 +54,49 @@ impl RequestMatcherAuthorizer {
 
     /// Adds a URL pattern with access requirements.
     ///
+    /// The pattern is a regex matched against the whole percent-decoded
+    /// request path (it is anchored as `^(?:pattern)$`), so `/admin/.*`
+    /// covers `/admin/users` but not `/admin` or `/public/admin`. Rules are
+    /// evaluated in the order they were added and the first match wins, so
+    /// add the most specific patterns first.
+    ///
+    /// A request must also satisfy the rule for its path with the trailing
+    /// slash toggled (`/api/admin/` is checked against the rules for both
+    /// `/api/admin/` and `/api/admin`, and the other way round), because
+    /// `NormalizePath` may send both forms to the same handler. Where the two
+    /// rules differ, the stricter one wins. `.` in a pattern matches any
+    /// character, newlines included.
+    ///
+    /// # Panics
+    /// Panics when the pattern is not a valid regex: a rule that cannot be
+    /// compiled must not silently disappear.
+    ///
     /// # Arguments
     /// * `url_regex` - A regex pattern to match URLs
     /// * `access` - The access requirements for matching URLs
     pub fn add_matcher(mut self, url_regex: &'static str, access: Access) -> Self {
-        self.matchers.insert(String::from(url_regex), access);
+        let anchored = format!("^(?:{url_regex})$");
+        // `.` must match `\n` too: a rule like `/admin/.*` must not stop
+        // short of a decoded newline in the path.
+        let regex = RegexBuilder::new(&anchored)
+            .dot_matches_new_line(true)
+            .build()
+            .unwrap_or_else(|e| panic!("invalid authorization pattern {url_regex:?}: {e}"));
+        self.matchers.push((regex, access));
+        self
+    }
+
+    /// Sets the access required for every request that matches no pattern.
+    ///
+    /// Without it, authenticated users reach unmatched routes (method-level
+    /// macros such as `#[secured]` can still protect them). With it, the
+    /// catch-all applies: `Access::new().authenticated()` requires only a login,
+    /// `Access::new()` denies everyone.
+    ///
+    /// # Spring Security Equivalent
+    /// `anyRequest().authenticated()` / `anyRequest().denyAll()`
+    pub fn any_request(mut self, access: Access) -> Self {
+        self.any_request = Some(access);
         self
     }
 
@@ -90,20 +130,44 @@ impl RequestMatcherAuthorizer {
         self
     }
 
-    /// Checks if a path matches any registered pattern.
+    /// Returns the access rule for a decoded path: the first matching pattern
+    /// in insertion order, else the `any_request` rule if configured.
     pub fn matches(&self, path: &str) -> Option<&Access> {
-        for (pattern, access) in &self.matchers {
-            if let Ok(re) = Regex::new(pattern) {
-                if re.is_match(path) {
-                    return Some(access);
-                }
-            }
+        self.matchers
+            .iter()
+            .find(|(regex, _)| regex.is_match(path))
+            .map(|(_, access)| access)
+            .or(self.any_request.as_ref())
+    }
+
+    /// Rules a request must satisfy: the one for `path` and the one for `path`
+    /// with its trailing slash toggled.
+    fn required_access(&self, path: &str) -> Vec<&Access> {
+        // `NormalizePath` inside the security middleware routes `/x` and `/x/`
+        // to the same handler, so the stricter of the two rules has to hold.
+        let toggled = if path == "/" {
+            None
+        } else if path.ends_with('/') {
+            let trimmed = path.trim_end_matches('/');
+            Some(if trimmed.is_empty() {
+                "/".to_string()
+            } else {
+                trimmed.to_string()
+            })
+        } else {
+            Some(format!("{path}/"))
+        };
+        let mut rules: Vec<&Access> = self.matches(path).into_iter().collect();
+        if let Some(other) = toggled.as_deref().and_then(|p| self.matches(p)) {
+            rules.push(other);
         }
-        None
+        rules
     }
 
     fn check_access(&self, user: &User, access: &Access) -> bool {
-        user.has_authorities(&access.authorities) || user.has_roles(&access.roles)
+        access.authenticated
+            || user.has_authorities(&access.authorities)
+            || user.has_roles(&access.roles)
     }
 }
 
@@ -121,7 +185,9 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
         next: impl FnOnce(ServiceRequest) -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>>
             + 'static,
     ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>> {
-        let path = req.path().to_string();
+        // The router dispatches on the percent-decoded path, so rules must
+        // see the same string or `/%61dmin` would escape a `/admin` rule.
+        let path = req.match_info().get_ref().path().to_string();
         let login_url = self.login_url;
         #[cfg(feature = "http-basic")]
         let http_basic = self.http_basic.clone();
@@ -142,7 +208,12 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                 }
 
                 // Check if user has required access
-                if let Some(access) = self.matches(&path) {
+                let rules = self.required_access(&path);
+                if let Some(&access) = rules
+                    .iter()
+                    .find(|a| !self.check_access(u, a))
+                    .or(rules.first())
+                {
                     if self.check_access(u, access) {
                         // User has access, forward to inner service
                         #[cfg(feature = "audit")]
@@ -150,7 +221,7 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                             target: "actix_security::audit",
                             event_type = "ACCESS_GRANTED",
                             user = %u.get_username(),
-                            path = %path,
+                            path = ?path,
                             "Access granted"
                         );
                         return Box::pin(async move {
@@ -164,7 +235,7 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                             target: "actix_security::audit",
                             event_type = "ACCESS_DENIED",
                             user = %u.get_username(),
-                            path = %path,
+                            path = ?path,
                             required_roles = ?access.roles,
                             required_authorities = ?access.authorities,
                             "Access denied: insufficient permissions"
@@ -200,7 +271,7 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                         tracing::debug!(
                             target: "actix_security::audit",
                             event_type = "AUTHENTICATION_REQUIRED",
-                            path = %path,
+                            path = ?path,
                             auth_method = "http_basic",
                             "Authentication required (HTTP Basic challenge)"
                         );
@@ -220,7 +291,7 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                     tracing::debug!(
                         target: "actix_security::audit",
                         event_type = "AUTHENTICATION_REQUIRED",
-                        path = %path,
+                        path = ?path,
                         redirect_to = %login_url,
                         "Authentication required (redirecting to login)"
                     );
@@ -260,20 +331,43 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
 ///
 /// // Require ADMIN or MANAGER role
 /// let management_access = Access::new().roles(vec!["ADMIN", "MANAGER"]);
+///
+/// // Any authenticated user
+/// let user_access = Access::new().authenticated();
 /// ```
-#[derive(Default)]
+#[derive(Default, Debug, Clone)]
 pub struct Access {
     pub(crate) roles: Vec<String>,
     pub(crate) authorities: Vec<String>,
+    pub(crate) authenticated: bool,
 }
 
 impl Access {
-    /// Creates a new empty access configuration.
+    /// Creates a new empty access configuration, which denies everyone until
+    /// roles or authorities are added.
     pub fn new() -> Self {
         Access {
             roles: Vec::new(),
             authorities: Vec::new(),
+            authenticated: false,
         }
+    }
+
+    /// Grants access to any authenticated user, whatever their roles.
+    ///
+    /// # Spring Security Equivalent
+    /// `authenticated()`
+    pub fn authenticated(mut self) -> Self {
+        self.authenticated = true;
+        self
+    }
+
+    /// Denies every request, authenticated or not.
+    ///
+    /// # Spring Security Equivalent
+    /// `denyAll()`
+    pub fn deny_all(self) -> Self {
+        Access::new()
     }
 
     /// Requires any of the specified roles.
@@ -302,5 +396,82 @@ impl Access {
             }
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roles_of(access: Option<&Access>) -> Option<Vec<String>> {
+        access.map(|a| a.roles.clone())
+    }
+
+    #[test]
+    fn dot_matches_a_decoded_newline() {
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]));
+        for path in ["/admin/x\n", "/admin/\nx", "/admin/x\r\n", "/admin/x\t"] {
+            assert_eq!(
+                roles_of(authorizer.matches(path)),
+                Some(vec!["ADMIN".to_string()]),
+                "{path:?}"
+            );
+        }
+    }
+
+    fn required_roles(authorizer: &RequestMatcherAuthorizer, path: &str) -> Vec<Vec<String>> {
+        authorizer
+            .required_access(path)
+            .into_iter()
+            .map(|a| a.roles.clone())
+            .collect()
+    }
+
+    #[test]
+    fn trailing_slash_does_not_escape_an_exact_rule() {
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher("/api/admin", Access::new().roles(vec!["ADMIN"]));
+        for path in ["/api/admin", "/api/admin/", "/api/admin//"] {
+            assert_eq!(
+                required_roles(&authorizer, path),
+                vec![vec!["ADMIN".to_string()]],
+                "{path}"
+            );
+        }
+        assert!(authorizer.required_access("/api/admin/x").is_empty());
+        assert!(authorizer.required_access("/api/adminx/").is_empty());
+    }
+
+    #[test]
+    fn rule_written_with_trailing_slash_covers_the_path_without_it() {
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher("/api/admin/", Access::new().roles(vec!["ADMIN"]));
+        assert_eq!(
+            required_roles(&authorizer, "/api/admin"),
+            vec![vec!["ADMIN".to_string()]]
+        );
+    }
+
+    #[test]
+    fn stricter_rule_wins_when_trailing_slash_forms_differ() {
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher("/api/public", Access::new().authenticated())
+            .add_matcher("/api/.*", Access::new().roles(vec!["ADMIN"]));
+        let rules = authorizer.required_access("/api/public/");
+        assert_eq!(rules.len(), 2);
+
+        let user = User::new("bob".to_string(), String::new()).roles(&["USER".into()]);
+        assert!(rules.iter().any(|a| !authorizer.check_access(&user, a)));
+        let admin = User::new("root".to_string(), String::new()).roles(&["ADMIN".into()]);
+        assert!(rules.iter().all(|a| authorizer.check_access(&admin, a)));
+    }
+
+    #[test]
+    fn root_path_is_not_trimmed() {
+        let authorizer = RequestMatcherAuthorizer::new().add_matcher("", Access::new());
+        assert!(authorizer.required_access("/").is_empty());
+        let authorizer = RequestMatcherAuthorizer::new().add_matcher("/", Access::new());
+        assert_eq!(authorizer.required_access("/").len(), 1);
     }
 }

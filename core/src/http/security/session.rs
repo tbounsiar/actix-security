@@ -6,9 +6,12 @@
 //! # Features
 //! - Store user in session after login
 //! - Session fixation protection (migrate, new session, or none)
-//! - Configurable session timeout
-//! - Maximum sessions per user support
+//! - Session invalidation on logout
 //! - Integration with actix-session
+//!
+//! Session timeout is configured on `SessionMiddleware` (`session_lifecycle`),
+//! not here. Concurrent session limits (Spring's `maximumSessions`) are not
+//! implemented.
 //!
 //! # Example
 //! ```rust,ignore
@@ -142,8 +145,7 @@ impl From<SessionUser> for User {
 /// ```rust,ignore
 /// let config = SessionConfig::new()
 ///     .user_key("user")
-///     .fixation_strategy(SessionFixationStrategy::MigrateSession)
-///     .maximum_sessions(1);  // Only one session per user
+///     .fixation_strategy(SessionFixationStrategy::MigrateSession);
 /// ```
 #[derive(Clone)]
 pub struct SessionConfig {
@@ -155,11 +157,11 @@ pub struct SessionConfig {
     saved_request_key: String,
     /// Session fixation protection strategy
     fixation_strategy: SessionFixationStrategy,
-    /// Maximum number of concurrent sessions per user (None = unlimited)
+    /// Deprecated, never enforced
     maximum_sessions: Option<usize>,
-    /// Session timeout duration (used for reference, actual timeout configured in SessionMiddleware)
+    /// Deprecated, never enforced
     timeout: Option<Duration>,
-    /// Whether to expire the oldest session when max sessions exceeded
+    /// Deprecated, never enforced
     expire_oldest_session: bool,
 }
 
@@ -210,26 +212,33 @@ impl SessionConfig {
         self
     }
 
-    /// Set the maximum number of concurrent sessions per user.
+    /// Store a maximum number of concurrent sessions per user.
     ///
-    /// # Spring Equivalent
-    /// `sessionManagement().maximumSessions(1)`
+    /// Not enforced: the library has no registry of active sessions, so this
+    /// value is informational only. Spring's `maximumSessions(1)` has no
+    /// equivalent yet.
+    #[deprecated(
+        note = "not enforced; the value is stored but no concurrent session limit is applied"
+    )]
     pub fn maximum_sessions(mut self, max: usize) -> Self {
         self.maximum_sessions = Some(max);
         self
     }
 
-    /// Set the session timeout duration.
-    /// Note: This is informational; actual timeout is configured in SessionMiddleware.
+    /// Store a session timeout duration.
+    ///
+    /// Not enforced: configure the timeout on `SessionMiddleware` with
+    /// `session_lifecycle(...)`.
+    #[deprecated(note = "not enforced; configure the timeout on actix-session's SessionMiddleware")]
     pub fn timeout(mut self, duration: Duration) -> Self {
         self.timeout = Some(duration);
         self
     }
 
-    /// Whether to expire the oldest session when maximum sessions exceeded.
+    /// Store whether to expire the oldest session when the maximum is exceeded.
     ///
-    /// # Spring Equivalent
-    /// `sessionManagement().maximumSessions(1).expiredSessionStrategy(...)`
+    /// Not enforced, see [`SessionConfig::maximum_sessions`].
+    #[deprecated(note = "not enforced; no concurrent session limit is applied")]
     pub fn expire_oldest_session(mut self, expire: bool) -> Self {
         self.expire_oldest_session = expire;
         self
@@ -255,17 +264,20 @@ impl SessionConfig {
         self.fixation_strategy
     }
 
-    /// Get maximum sessions.
+    /// Get maximum sessions (informational, not enforced).
+    #[deprecated(note = "not enforced")]
     pub fn get_maximum_sessions(&self) -> Option<usize> {
         self.maximum_sessions
     }
 
-    /// Get timeout.
+    /// Get timeout (informational, not enforced).
+    #[deprecated(note = "not enforced")]
     pub fn get_timeout(&self) -> Option<Duration> {
         self.timeout
     }
 
-    /// Check if oldest session should be expired.
+    /// Check if oldest session should be expired (informational, not enforced).
+    #[deprecated(note = "not enforced")]
     pub fn should_expire_oldest(&self) -> bool {
         self.expire_oldest_session
     }
@@ -383,8 +395,10 @@ impl SessionAuthenticator {
                 session.renew();
             }
             SessionFixationStrategy::NewSession => {
-                // Clear all session data and regenerate
-                session.purge();
+                // Not purge(): actix-session ignores every insert on a purged
+                // session, so the user would never be stored.
+                session.clear();
+                session.renew();
             }
             SessionFixationStrategy::None => {
                 // No protection - do nothing
@@ -393,7 +407,15 @@ impl SessionAuthenticator {
         Ok(())
     }
 
-    /// Remove user from session (logout).
+    /// Invalidate the session (logout).
+    ///
+    /// The whole session is purged: the server-side state is deleted and the
+    /// cookie is removed from the client, so a captured session cookie is
+    /// useless afterwards. Removing only the user keys would leave the
+    /// session id valid.
+    ///
+    /// # Spring Equivalent
+    /// `logout().invalidateHttpSession(true)` (the default).
     ///
     /// # Example
     /// ```rust,ignore
@@ -402,13 +424,11 @@ impl SessionAuthenticator {
     ///     HttpResponse::Ok().body("Logged out")
     /// }
     /// ```
-    pub fn logout(session: &actix_session::Session, config: &SessionConfig) {
-        session.remove(&config.user_key);
-        session.remove(&config.authenticated_key);
-        session.remove(&config.saved_request_key);
+    pub fn logout(session: &actix_session::Session, _config: &SessionConfig) {
+        session.purge();
     }
 
-    /// Clear entire session (logout + clear all data).
+    /// Clear entire session. Same effect as [`SessionAuthenticator::logout`].
     pub fn clear_session(session: &actix_session::Session) {
         session.purge();
     }
@@ -435,6 +455,10 @@ impl SessionAuthenticator {
     }
 
     /// Save the current request URL for redirect after login.
+    ///
+    /// The URL is stored as given. Whoever redirects to it must check it is a
+    /// local path first (see `form_login::is_safe_redirect`); the form login
+    /// handler does.
     ///
     /// # Spring Equivalent
     /// Similar to `SavedRequest` in Spring Security.
@@ -585,7 +609,7 @@ where
         SessionAuthenticator::login(session, user, &self.config)
     }
 
-    /// Logout - remove user from session.
+    /// Logout: invalidate the session.
     pub fn logout(&self, session: &actix_session::Session) {
         SessionAuthenticator::logout(session, &self.config);
     }
@@ -655,8 +679,7 @@ mod tests {
         let config = SessionConfig::new()
             .user_key("my_user")
             .authenticated_key("my_auth")
-            .fixation_strategy(SessionFixationStrategy::NewSession)
-            .maximum_sessions(2);
+            .fixation_strategy(SessionFixationStrategy::NewSession);
 
         assert_eq!(config.get_user_key(), "my_user");
         assert_eq!(config.get_authenticated_key(), "my_auth");
@@ -664,7 +687,6 @@ mod tests {
             config.get_fixation_strategy(),
             SessionFixationStrategy::NewSession
         );
-        assert_eq!(config.get_maximum_sessions(), Some(2));
     }
 
     #[test]
@@ -688,6 +710,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_session_config_builder() {
         use std::time::Duration;
 
@@ -710,5 +733,152 @@ mod tests {
         assert_eq!(config.get_maximum_sessions(), Some(1));
         assert_eq!(config.get_timeout(), Some(Duration::from_secs(3600)));
         assert!(config.should_expire_oldest());
+    }
+
+    mod integration {
+        use super::super::*;
+        use actix_session::storage::CookieSessionStore;
+        use actix_session::{Session, SessionMiddleware};
+        use actix_web::cookie::{Cookie, Key};
+        use actix_web::dev::ServiceResponse;
+        use actix_web::http::StatusCode;
+        use actix_web::test::{call_service, init_service, read_body, TestRequest};
+        use actix_web::{web, App, HttpResponse};
+
+        fn user() -> User {
+            User::new("alice".to_string(), String::new()).roles(&["USER".into()])
+        }
+
+        async fn seed(session: Session) -> HttpResponse {
+            session.insert("seed", "before-login").unwrap();
+            HttpResponse::Ok().finish()
+        }
+
+        async fn login(session: Session, config: web::Data<SessionConfig>) -> HttpResponse {
+            match SessionAuthenticator::login(&session, &user(), &config) {
+                Ok(()) => HttpResponse::Ok().finish(),
+                Err(_) => HttpResponse::InternalServerError().finish(),
+            }
+        }
+
+        async fn me(session: Session, config: web::Data<SessionConfig>) -> HttpResponse {
+            let seed = session
+                .get::<String>("seed")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            match SessionAuthenticator::get_session_user(&session, &config) {
+                Some(u) if SessionAuthenticator::is_authenticated(&session, &config) => {
+                    HttpResponse::Ok().body(format!("{}|{}", u.get_username(), seed))
+                }
+                _ => HttpResponse::Unauthorized().body(seed),
+            }
+        }
+
+        async fn logout(session: Session, config: web::Data<SessionConfig>) -> HttpResponse {
+            SessionAuthenticator::logout(&session, &config);
+            HttpResponse::Ok().finish()
+        }
+
+        macro_rules! app {
+            ($config:expr) => {
+                init_service(
+                    App::new()
+                        .wrap(
+                            SessionMiddleware::builder(
+                                CookieSessionStore::default(),
+                                Key::generate(),
+                            )
+                            .cookie_secure(false)
+                            .build(),
+                        )
+                        .app_data(web::Data::new($config))
+                        .route("/seed", web::get().to(seed))
+                        .route("/login", web::post().to(login))
+                        .route("/me", web::get().to(me))
+                        .route("/logout", web::post().to(logout)),
+                )
+                .await
+            };
+        }
+
+        fn session_cookie<B>(resp: &ServiceResponse<B>) -> Option<Cookie<'static>> {
+            resp.response()
+                .cookies()
+                .find(|c| c.name() == "id")
+                .map(|c| c.into_owned())
+        }
+
+        async fn login_flow(strategy: SessionFixationStrategy) -> (String, String, String) {
+            let app = app!(SessionConfig::new().fixation_strategy(strategy));
+
+            let resp = call_service(&app, TestRequest::get().uri("/seed").to_request()).await;
+            let before = session_cookie(&resp).expect("seed cookie");
+
+            let req = TestRequest::post()
+                .uri("/login")
+                .cookie(before.clone())
+                .to_request();
+            let resp = call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let after = session_cookie(&resp).expect("login cookie");
+
+            let req = TestRequest::get()
+                .uri("/me")
+                .cookie(after.clone())
+                .to_request();
+            let resp = call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
+            (before.value().to_string(), after.value().to_string(), body)
+        }
+
+        #[actix_web::test]
+        async fn login_with_migrate_session_keeps_data_and_changes_cookie() {
+            let (before, after, body) = login_flow(SessionFixationStrategy::MigrateSession).await;
+            assert_ne!(before, after);
+            assert_eq!(body, "alice|before-login");
+        }
+
+        #[actix_web::test]
+        async fn login_with_new_session_drops_data_and_changes_cookie() {
+            let (before, after, body) = login_flow(SessionFixationStrategy::NewSession).await;
+            assert_ne!(before, after);
+            assert_eq!(body, "alice|");
+        }
+
+        #[actix_web::test]
+        async fn login_with_none_keeps_data() {
+            let (_, _, body) = login_flow(SessionFixationStrategy::None).await;
+            assert_eq!(body, "alice|before-login");
+        }
+
+        #[actix_web::test]
+        async fn unauthenticated_request_has_no_user() {
+            let app = app!(SessionConfig::new());
+            let resp = call_service(&app, TestRequest::get().uri("/me").to_request()).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        #[actix_web::test]
+        async fn logout_purges_the_session() {
+            let app = app!(SessionConfig::new());
+
+            let resp = call_service(&app, TestRequest::post().uri("/login").to_request()).await;
+            let cookie = session_cookie(&resp).expect("login cookie");
+
+            let req = TestRequest::post()
+                .uri("/logout")
+                .cookie(cookie.clone())
+                .to_request();
+            let resp = call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cleared = session_cookie(&resp).expect("clearing cookie");
+            assert_eq!(cleared.value(), "");
+            assert!(cleared
+                .max_age()
+                .map(|age| age.is_zero() || age.is_negative())
+                .unwrap_or(false));
+        }
     }
 }

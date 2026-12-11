@@ -7,6 +7,236 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release fixes the findings of a security audit. Several fixes change
+behaviour or public APIs; they are listed under **Changed** and **Removed**.
+
+### Security
+- **Authorization bypass via percent-encoded paths**: `RequestMatcherAuthorizer`
+  matched rules against the raw URI path while the router dispatches on the
+  decoded path, so `/%61dmin/x` reached the `/admin/x` handler without the
+  `ADMIN` rule applying. Rules now match the decoded path, and a request
+  firewall rejects non-canonical paths (`%2F`, `%2E`, `%25`, `%00`, `%5C`,
+  `\`, `//`, `/./`, `/../`) and encoded control characters (`%0A`, `%0D`,
+  `%09`, any `%00`-`%1F` and `%7F`, which `.` in a rule would not match) with
+  `400 Bad Request` before authentication (`firewall::check_path`, applied by
+  `SecurityTransform`, `ChannelSecurity`, CSRF ignored paths and rate limit
+  exclusions). Rule patterns are anchored, `.` matches a newline, and a
+  request must satisfy the rules for its path both with and without a
+  trailing slash, so `/api/admin/` cannot slip past an exact `/api/admin`
+  rule when `NormalizePath` runs inside `SecurityTransform`.
+- **Non-deterministic rule precedence**: matchers were stored in a `HashMap`,
+  so overlapping patterns resolved differently from one process to another.
+  Rules are now evaluated in insertion order, first match wins.
+- **Remember-me tokens were not cryptographically signed**: the signature was
+  a 64-bit `DefaultHasher` digest. Tokens are now signed with HMAC-SHA256,
+  bound to the user's stored password hash, compared in constant time, and the
+  key must be at least 32 bytes.
+- **Plain-text password fallback**: `DelegatingPasswordEncoder` compared the
+  submitted password with the stored value whenever the prefix was unknown,
+  which made a leaked hash usable as a password. Unknown formats never match.
+- **HTTPS enforcement and redirect host trusted client headers**:
+  `ChannelSecurity` read `X-Forwarded-Proto` and `X-Forwarded-Host` from any
+  client. Forwarded headers are now ignored unless `trust_proxy_headers(true)`
+  is set; `canonical_host(..)` pins the redirect host; IPv6 hosts are handled.
+- **Username enumeration by timing** in `MemoryAuthenticator`: unknown users
+  now cost a password verification against a dummy hash.
+- `User` and `RememberMeToken` no longer print the password hash or the
+  signature in `Debug` output.
+- All comparisons of secrets go through `constant_time::constant_time_eq`.
+- **LDAP injection**: the `{0}` placeholder is now escaped per RFC 4515 in
+  search filters (`escape_filter`) and per RFC 4514 in the user DN pattern
+  (`escape_dn`).
+- **LDAP empty-password bind**: `LdapAuthenticator::authenticate` rejects empty
+  usernames and passwords before the bind (an empty simple bind is an anonymous
+  bind, RFC 4513); unknown users get the same `AuthenticationFailed` error as a
+  wrong password; `LdapConfig`'s `Debug` output redacts `bind_password`.
+- **SAML signatures were never verified**: `idp_certificate` was only checked
+  for presence, so a forged response authenticated any user with any role.
+  Assertions and responses are now verified with XML-DSig (rsa-sha256,
+  exclusive C14N with `InclusiveNamespaces` and inclusive C14N 1.0) against
+  the configured certificate only (`KeyInfo` is ignored), and the signature
+  must sit directly inside the element it covers with a `Reference` to that
+  element's `ID`, which defeats signature wrapping. Responses are parsed with
+  a namespace-aware XML parser (`roxmltree`, DTDs and entity expansion
+  disabled); a response with several assertions, a nested assertion or an
+  `EncryptedAssertion` is rejected. Time, audience, destination and
+  `SubjectConfirmationData` checks fail closed (`NotOnOrAfter`, `Destination`
+  and `Recipient` required, unparseable timestamps rejected with
+  `SamlError::InvalidTimestamp`), at least one `bearer` subject
+  confirmation with a matching `Recipient` and a valid `NotOnOrAfter` is
+  required, the pending request matched by `InResponseTo` (10 minute TTL) is
+  consumed once the signatures verify, so unsigned responses cannot burn it,
+  consumed response and assertion IDs are remembered until the assertion
+  expires (a full cache rejects instead of evicting), XML nesting is capped at
+  64 levels so a deeply nested response cannot overflow the stack, request
+  IDs come from a CSPRNG, and error `Display` output no longer echoes text
+  from the response. `want_assertions_encrypted(true)` is a configuration
+  error, since encrypted assertions are not supported.
+- **WebSocket origin matching**: `*.myapp.com` no longer matches
+  `evilmyapp.com` or `myapp.com.evil.com`; exact origins require the same
+  scheme and port; scheme-less wildcards accept only `https`/`wss`; `null` or
+  malformed origins are rejected. `WebSocketSecurityConfig::new()` and
+  `Default` now deny all origins, `OriginValidator::allow_any()` is an explicit
+  opt-in.
+- **Account lockout reset by flooding**: once `max_records` was reached, the
+  least recently seen records were evicted, temporarily locked ones included,
+  so failures on many random usernames unlocked a victim and reset its
+  progressive lockout. Locked records and records with recent failures or
+  lock history are no longer evicted; when nothing can be evicted the failure
+  is reported as a temporary lock for that response only, without tracking
+  the new identifier.
+- **Rate limiter ran the request before the limit**: a throttled request still
+  went through authentication (a full password hash for HTTP Basic) and
+  produced audit events. The limit is now checked before the inner service is
+  called; place an `IpAddress` limiter outside `SecurityTransform` to protect
+  authentication. `IpAndEndpoint` keys on the decoded path, so re-encoding
+  the path no longer gives a fresh bucket.
+- **Rate limit keys chosen by the client**: `KeyExtractor::User` and
+  `KeyExtractor::Header` keyed unauthenticated requests on a hash of the
+  `Authorization` or configured header, so a new value per request got a new
+  bucket. Unauthenticated requests are now keyed on the client IP. Rate limit
+  exclusions and CSRF ignored paths go through the request firewall and match
+  the decoded path.
+- **JWT tokens without `token_type` were accepted as access tokens**, which
+  let long-lived refresh tokens issued by 0.2 act as bearer tokens. The claim
+  is now required: every token issued before 0.3 is rejected.
+- **Spoofable audit IP**: the audit middleware read `X-Forwarded-For` and
+  `Forwarded` from any client. It now logs the socket peer address.
+
+### Added
+- `firewall` module (`check_path`, `FirewallError`) and `constant_time` module.
+- `RequestMatcherAuthorizer::any_request(Access)` catch-all rule;
+  `Access::authenticated()` and `Access::deny_all()`.
+- `ChannelSecurityConfig::trust_proxy_headers(bool)` and `canonical_host(..)`.
+- `MemoryAuthenticator::allow_header_credentials()`.
+- `DelegatingPasswordEncoder` accepts un-prefixed `$argon2...` hashes for
+  migration and treats `{null}` as a never-matching password.
+- `remember_me::MIN_KEY_LENGTH`.
+- `csrf::regenerate_token`, `CsrfTokenRepository::regenerate`,
+  `CsrfConfig::{read_query_parameter, max_form_body_size}`;
+  `form_login::is_safe_redirect`,
+  `FormLoginConfig::remember_me_cookie_{name, path, secure, http_only}`.
+- `jwt::{MIN_SECRET_LEN, TOKEN_TYPE_ACCESS, TOKEN_TYPE_REFRESH}`,
+  `Claims::{token_type, is_access_token, is_refresh_token}`,
+  `JwtTokenService::validate_refresh_token`, `JwtError::WrongTokenType`,
+  `JwtConfig::dangerous_disable_exp_validation`.
+- `oauth2::{validate_state, generate_state}` for hand-written callbacks;
+  `OAuth2Config::use_email_as_username`.
+- `ApiKey::{id, get_id, principal_name}` and `ApiKeyBuilder::id`.
+- `rate_limit::client_ip`, `RateLimiterState::{config, is_excluded, entry_count}`;
+  `AccountLockManager::{config, record_count}`, `LockConfig::lockout_duration_for`;
+  `InMemoryEventStore::{len, is_empty}`; `CachingUserDetailsService::{inner,
+  cached_count}` and its `UserDetailsManager` impl;
+  `InMemoryUserDetailsService::encoder`; `csrf::DEFAULT_MAX_FORM_BODY_SIZE`.
+- `ldap::escape_filter` and `ldap::escape_dn`; `OriginValidator::deny_all()`;
+  `http://localhost:*` port-wildcard origins (used by `allow_localhost_in_dev`).
+
+### Changed
+- `add_matcher` patterns are anchored (`^(?:pattern)$`) and compiled when the
+  rule is added; an invalid pattern panics instead of being ignored.
+- `MemoryAuthenticator::new()` defaults to `DelegatingPasswordEncoder` instead
+  of `NoOpPasswordEncoder`; plain passwords must use the `{noop}` prefix.
+- Credentials in the `user_name`/`password` headers are only accepted after
+  `allow_header_credentials()`.
+- `RememberMeServices::auto_login(cookie, lookup)` takes a user lookup closure
+  and returns the `User`; `RememberMeToken::new`/`validate` take the password
+  hash; `RememberMeConfig::new` panics on keys shorter than 32 bytes.
+- `SamlConfig::want_response_signed` and `SamlConfig::allow_sha1`;
+  `saml::SubjectConfirmationData` and `SamlAssertion::subject_confirmations`;
+  `idp_certificate` accepts PEM certificates, the bare base64 from IdP
+  metadata and SPKI or PKCS#1 public keys, parsed and checked (RSA, 2048 bits
+  minimum) at configuration time; the HTTP-Redirect binding now
+  DEFLATE-compresses requests.
+- `SamlAuthResult` has a new `relay_state` field returning the value stored
+  with the AuthnRequest (must be a relative path); `SamlError` has a new
+  `InvalidTimestamp` variant; SAML users are created with the `{null}` encoded
+  password instead of `{saml}external`.
+- `CsrfTokenRepository::{save_token, load_token}` take `&HttpRequest`;
+  `CsrfConfig::protected_methods` is replaced by `safe_methods`.
+- `FormLoginHandler::on_authentication_success` and
+  `FormLoginService::attempt_authentication*` take `&HttpRequest`.
+- `validate_token` picks the decoding key from the configured algorithm, so
+  RS256 configurations no longer reject every token; refresh tokens carry the
+  configured issuer and audience plus roles and authorities; expiry arithmetic
+  saturates.
+- `OAuth2Client::new` returns an error when OIDC discovery fails or the
+  provider has no issuer; `exchange_code` requires the nonce on the OIDC path.
+- The Google and Keycloak examples validate `state` with `validate_state` and
+  generate it with a CSPRNG.
+- `OAuth2User::to_user` and the LDAP authenticator and context mapper build
+  users with the `{null}` encoded password instead of an empty one, like SAML.
+- `OAuth2Client` fetches user info with the shared HTTP client, which does not
+  follow redirects, so the access token is never sent to a redirect target.
+- `KeyExtractor::extract` takes a `trust_proxy_headers` flag and returns
+  `String` (never exempts a request);
+  `RateLimitConfig` gains `trust_proxy_headers` and `max_entries`;
+  `excluded_paths` are Ant patterns matched exactly; a zero `window` panics at
+  configuration time.
+- `LockConfig` gains `max_records` (ten IPs kept per record);
+  `LoginCheckResult::client_message()` gives a generic message safe for clients.
+- `init_global_logger` returns `Result<(), AuditError>`; `InMemoryEventStore`
+  records synchronously with a bounded queue and its accessors are no longer
+  `async`.
+- `InMemoryUserDetailsService` takes a `PasswordEncoder` (`with_encoder`;
+  `new()`/`Default` use Argon2 and require the `argon2` feature).
+- `OAuth2User` has a new public `use_email_as_username` field.
+- `Claims` no longer deserializes without `token_type`; tokens issued by 0.2
+  must be reissued.
+- `KeyExtractor::User` puts all unauthenticated clients of one IP in a single
+  bucket. Use the user and header extractors with the limiter inside
+  `SecurityTransform`.
+- `OriginValidator::new` and the builder panic on an entry that is not an
+  origin or a `*.domain` pattern instead of silently dropping it.
+- LDAP group DN to role mapping honours `group_role_attribute` and escaped
+  commas instead of a hard-coded `cn`.
+- Upgrade `oauth2` to 5 and `openidconnect` to 4 (`oauth2` feature). The HTTP
+  stack is now a single `reqwest 0.12` / `rustls 0.23` / `hyper 1`; the
+  duplicate `reqwest 0.11` / `rustls 0.21` / `hyper 0.14` dependencies are
+  gone. Token and discovery requests share one `reqwest::Client` that does
+  not follow redirects.
+- Raise the minimum supported Rust version to 1.89, the MSRV of `actix-web`
+  4.18. This lifts the `time` pin (RUSTSEC-2026-0009, stack exhaustion when
+  parsing dates, fixed in 0.3.47) and the `openidconnect` pin, whose 4.1
+  release moves to `crypto-bigint` 0.7 (RUSTSEC-2026-0387). The resolver is
+  configured to prefer dependency versions compatible with the MSRV.
+- CI runs `cargo audit`; `.cargo/audit.toml` lists the ignored advisories with
+  their justification (`rsa` is used for signature verification only, `h2`
+  0.3 and `cookie` 0.16 come from actix-web).
+- `Cargo.lock` is committed so the audit checks the resolved versions. The
+  lockfile pulls patched `actix-http` 3.22, `actix-web` 4.22, `serde_json`,
+  `url`, `cookie` 0.18 and `curve25519-dalek` (RUSTSEC-2026-0446, -0447,
+  -0448, -0455, -0552, -0553, -0554, -0592, -0620, -0649, -0650, -0659).
+  `cookie` 0.16, still pulled by actix-web, stays on the ignore list
+  (RUSTSEC-2026-0594).
+
+### Fixed
+- With `SessionFixationStrategy::NewSession`, form login redirected to the
+  default URL instead of the saved request, because the session was cleared
+  before the saved request was read.
+- `OAuth2Client::exchange_code` returns `OAuth2Error::Configuration` instead
+  of failing at request time when the discovered provider metadata has no
+  token endpoint.
+- SAML response parser accepts namespace-prefixed elements (`<samlp:Response>`,
+  `<saml:Assertion>`), reads the assertion `ID`, and escapes values in
+  generated AuthnRequest, LogoutRequest and metadata XML. The `saml_auth`
+  example requires `SAML_IDP_CERTIFICATE`, has no unsigned demo mode, and
+  stores the AuthnRequest so `InResponseTo` can be checked.
+
+### Deprecated
+- `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` and
+  their getters: they were never enforced.
+- `JwtConfig::disable_exp_validation` (use `dangerous_disable_exp_validation`)
+  and `JwtAuthenticator::validate_token_rsa` (use `validate_token`).
+
+### Removed
+- `RememberMeConfig::get_key()`.
+- `LdapAuthenticator::with_config`, which silently installed an empty mock client.
+- `RateLimitBuilder`, which was never wired to a middleware.
+- `SecurityEvent::session_id`.
+- `OAuth2Authenticator`: its `get_user` never authenticated anyone, since
+  validating a bearer token issued by an external provider needs an async
+  call. Bearer token validation will come with async authentication.
+
 ## [0.2.3] - 2026-02-03
 
 ### Added

@@ -6,10 +6,9 @@
 //! # Features
 //! - POST-based login form processing
 //! - Configurable login/logout URLs
-//! - Saved request redirect after login
-//! - Session fixation protection
-//! - CSRF integration
-//! - Remember-me support
+//! - Saved request redirect after login, restricted to local paths
+//! - Session fixation protection and CSRF token regeneration on login
+//! - Session invalidation and remember-me cookie removal on logout
 //!
 //! # Example
 //! ```rust,ignore
@@ -27,13 +26,39 @@
 //! // and redirects on success/failure
 //! ```
 
+use crate::http::security::csrf::regenerate_token;
 use crate::http::security::session::{
     CredentialAuthenticator, SessionAuthenticator, SessionConfig,
 };
 use crate::http::security::User;
+use actix_session::SessionExt;
+use actix_web::cookie::{Cookie, SameSite};
 use actix_web::http::header::LOCATION;
-use actix_web::HttpResponse;
+use actix_web::{HttpRequest, HttpResponse};
 use serde::Deserialize;
+
+/// Returns `true` if `url` is a local path safe to redirect to.
+///
+/// Accepted: paths starting with a single `/` (query strings allowed).
+/// Rejected: protocol-relative URLs (`//evil`), backslash variants (`/\evil`,
+/// browsers treat `\` as `/`), absolute URLs and schemes (`https://evil`,
+/// `javascript:`), and anything containing control characters.
+///
+/// # Spring Security Equivalent
+/// The check `DefaultRedirectStrategy` relies on when
+/// `SavedRequestAwareAuthenticationSuccessHandler` replays a saved request:
+/// only server-relative targets are followed.
+pub fn is_safe_redirect(url: &str) -> bool {
+    let mut chars = url.chars();
+    if chars.next() != Some('/') {
+        return false;
+    }
+    if matches!(chars.next(), Some('/') | Some('\\')) {
+        return false;
+    }
+    !url.chars()
+        .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
+}
 
 // =============================================================================
 // Form Login Configuration
@@ -76,6 +101,14 @@ pub struct FormLoginConfig {
     logout_success_url: String,
     /// Form parameter name for remember-me checkbox
     remember_me_parameter: Option<String>,
+    /// Name of the remember-me cookie to clear on logout
+    remember_me_cookie_name: Option<String>,
+    /// Path of the remember-me cookie
+    remember_me_cookie_path: String,
+    /// Whether the remember-me cookie carries the Secure attribute
+    remember_me_cookie_secure: bool,
+    /// Whether the remember-me cookie carries the HttpOnly attribute
+    remember_me_cookie_http_only: bool,
 }
 
 impl Default for FormLoginConfig {
@@ -98,6 +131,10 @@ impl FormLoginConfig {
             logout_url: "/logout".to_string(),
             logout_success_url: "/login?logout".to_string(),
             remember_me_parameter: None,
+            remember_me_cookie_name: None,
+            remember_me_cookie_path: "/".to_string(),
+            remember_me_cookie_secure: true,
+            remember_me_cookie_http_only: true,
         }
     }
 
@@ -188,6 +225,41 @@ impl FormLoginConfig {
         self
     }
 
+    /// Name of the remember-me cookie to clear on logout.
+    ///
+    /// Use the same name as `RememberMeConfig::cookie_name`. The clearing
+    /// cookie must carry the same path and `Secure` flag as the original or
+    /// browsers keep the old one: see [`remember_me_cookie_path`] and
+    /// [`remember_me_cookie_secure`].
+    ///
+    /// [`remember_me_cookie_path`]: FormLoginConfig::remember_me_cookie_path
+    /// [`remember_me_cookie_secure`]: FormLoginConfig::remember_me_cookie_secure
+    ///
+    /// # Spring Equivalent
+    /// `logout().deleteCookies("remember-me")`
+    pub fn remember_me_cookie_name(mut self, name: &str) -> Self {
+        self.remember_me_cookie_name = Some(name.to_string());
+        self
+    }
+
+    /// Path of the remember-me cookie (default: `/`).
+    pub fn remember_me_cookie_path(mut self, path: &str) -> Self {
+        self.remember_me_cookie_path = path.to_string();
+        self
+    }
+
+    /// Whether the remember-me cookie is `Secure` (default: `true`).
+    pub fn remember_me_cookie_secure(mut self, secure: bool) -> Self {
+        self.remember_me_cookie_secure = secure;
+        self
+    }
+
+    /// Whether the remember-me cookie is `HttpOnly` (default: `true`).
+    pub fn remember_me_cookie_http_only(mut self, http_only: bool) -> Self {
+        self.remember_me_cookie_http_only = http_only;
+        self
+    }
+
     // Getters
 
     /// Get the login page URL.
@@ -239,6 +311,24 @@ impl FormLoginConfig {
     pub fn get_remember_me_parameter(&self) -> Option<&str> {
         self.remember_me_parameter.as_deref()
     }
+
+    /// Get the remember-me cookie name cleared on logout.
+    pub fn get_remember_me_cookie_name(&self) -> Option<&str> {
+        self.remember_me_cookie_name.as_deref()
+    }
+
+    /// Build the cookie that removes the remember-me cookie, if configured.
+    fn remember_me_clearing_cookie(&self) -> Option<Cookie<'static>> {
+        let name = self.remember_me_cookie_name.clone()?;
+        let mut cookie = Cookie::build(name, "")
+            .path(self.remember_me_cookie_path.clone())
+            .secure(self.remember_me_cookie_secure)
+            .http_only(self.remember_me_cookie_http_only)
+            .same_site(SameSite::Lax)
+            .finish();
+        cookie.make_removal();
+        Some(cookie)
+    }
 }
 
 // =============================================================================
@@ -247,8 +337,9 @@ impl FormLoginConfig {
 
 /// Login form data structure.
 ///
-/// This is the expected form data for login requests.
-#[derive(Debug, Deserialize)]
+/// This is the expected form data for login requests. `Debug` output redacts
+/// the password.
+#[derive(Deserialize)]
 pub struct LoginForm {
     /// Username from form
     pub username: String,
@@ -257,6 +348,16 @@ pub struct LoginForm {
     /// Remember-me checkbox (optional)
     #[serde(default)]
     pub remember_me: Option<String>,
+}
+
+impl std::fmt::Debug for LoginForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginForm")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("remember_me", &self.remember_me)
+            .finish()
+    }
 }
 
 impl LoginForm {
@@ -290,14 +391,14 @@ impl LoginForm {
 ///
 /// // In your login route handler
 /// async fn login(
-///     session: Session,
+///     req: HttpRequest,
 ///     form: Form<LoginForm>,
 ///     authenticator: Data<MemoryAuthenticator>,
 ///     handler: Data<FormLoginHandler>,
 /// ) -> impl Responder {
 ///     // Validate credentials
 ///     if let Some(user) = authenticator.verify_credentials(&form.username, &form.password) {
-///         handler.on_authentication_success(&session, &user, None)
+///         handler.on_authentication_success(&req, &user, None)
 ///     } else {
 ///         handler.on_authentication_failure()
 ///     }
@@ -321,35 +422,55 @@ impl FormLoginHandler {
     /// Handle successful authentication.
     ///
     /// This method:
-    /// 1. Stores user in session
-    /// 2. Redirects to saved request URL or default success URL
+    /// 1. Stores user in the request's session (with fixation protection)
+    /// 2. Regenerates the CSRF token when `CsrfProtection` wraps the request
+    /// 3. Redirects to the saved request URL or the default success URL
+    ///
+    /// The redirect target is taken from `saved_url`, then from the session
+    /// (`SessionAuthenticator::save_request`). The saved request is read and
+    /// removed before the session is renewed, so it survives
+    /// `SessionFixationStrategy::NewSession`. Either is used only if
+    /// [`is_safe_redirect`] accepts it; otherwise the default success URL is
+    /// used, so a login link such as `?redirect=//evil.example` cannot send
+    /// the user off-site.
     ///
     /// # Arguments
-    /// * `session` - The actix session
+    /// * `req` - The current request (the session is read from it)
     /// * `user` - The authenticated user
     /// * `saved_url` - Optional saved URL from before login redirect
     pub fn on_authentication_success(
         &self,
-        session: &actix_session::Session,
+        req: &HttpRequest,
         user: &User,
         saved_url: Option<String>,
     ) -> HttpResponse {
-        // Store user in session with fixation protection
-        if SessionAuthenticator::login(session, user, &self.session_config).is_err() {
+        let session = req.get_session();
+
+        let saved_request_key = self.session_config.get_saved_request_key();
+        let session_saved_url = session.get::<String>(saved_request_key).ok().flatten();
+        session.remove(saved_request_key);
+
+        if SessionAuthenticator::login(&session, user, &self.session_config).is_err() {
+            if let Some(url) = &session_saved_url {
+                let _ = session.insert(saved_request_key, url);
+            }
             return self.on_authentication_failure();
         }
 
-        // Determine redirect URL
+        if regenerate_token(req).is_err() {
+            // The session now holds the user but no usable CSRF token: every
+            // later form post would fail, so do not report a successful login.
+            SessionAuthenticator::logout(&session, &self.session_config);
+            return self.on_authentication_failure();
+        }
+
         let redirect_url = if self.config.always_use_default_success_url {
             self.config.default_success_url.clone()
         } else {
-            saved_url.unwrap_or_else(|| {
-                SessionAuthenticator::get_saved_request(
-                    session,
-                    &self.session_config,
-                    &self.config.default_success_url,
-                )
-            })
+            match saved_url.or(session_saved_url) {
+                Some(candidate) if is_safe_redirect(&candidate) => candidate,
+                _ => self.config.default_success_url.clone(),
+            }
         };
 
         HttpResponse::Found()
@@ -369,21 +490,31 @@ impl FormLoginHandler {
     /// Handle logout.
     ///
     /// This method:
-    /// 1. Removes user from session
-    /// 2. Redirects to logout success URL
+    /// 1. Invalidates the session (`SessionAuthenticator::logout`)
+    /// 2. Clears the remember-me cookie if `remember_me_cookie_name` is set
+    /// 3. Redirects to logout success URL
+    ///
+    /// # Spring Equivalent
+    /// `logout().invalidateHttpSession(true).deleteCookies(...)`
     pub fn on_logout(&self, session: &actix_session::Session) -> HttpResponse {
         SessionAuthenticator::logout(session, &self.session_config);
 
-        HttpResponse::Found()
-            .insert_header((LOCATION, self.config.logout_success_url.clone()))
-            .finish()
+        let mut response = HttpResponse::Found();
+        response.insert_header((LOCATION, self.config.logout_success_url.clone()));
+        if let Some(cookie) = self.config.remember_me_clearing_cookie() {
+            response.cookie(cookie);
+        }
+        response.finish()
     }
 
     /// Save the current request URL for redirect after login.
     ///
-    /// Call this before redirecting to the login page.
+    /// Call this before redirecting to the login page. URLs rejected by
+    /// [`is_safe_redirect`] are not saved.
     pub fn save_request(&self, session: &actix_session::Session, url: &str) {
-        let _ = SessionAuthenticator::save_request(session, url, &self.session_config);
+        if is_safe_redirect(url) {
+            let _ = SessionAuthenticator::save_request(session, url, &self.session_config);
+        }
     }
 
     /// Get the login page URL.
@@ -443,11 +574,11 @@ impl FormLoginHandler {
 ///
 /// // In login handler
 /// async fn login(
-///     session: Session,
+///     req: HttpRequest,
 ///     form: Form<LoginForm>,
 ///     service: Data<FormLoginService<MemoryAuthenticator>>,
 /// ) -> impl Responder {
-///     service.attempt_authentication(&session, &form.username, &form.password)
+///     service.attempt_authentication(&req, &form.username, &form.password)
 /// }
 /// ```
 #[derive(Clone)]
@@ -476,12 +607,12 @@ where
     /// Returns an HTTP response (redirect to success or failure URL).
     pub fn attempt_authentication(
         &self,
-        session: &actix_session::Session,
+        req: &HttpRequest,
         username: &str,
         password: &str,
     ) -> HttpResponse {
         match self.authenticator.authenticate(username, password) {
-            Some(user) => self.handler.on_authentication_success(session, &user, None),
+            Some(user) => self.handler.on_authentication_success(req, &user, None),
             None => self.handler.on_authentication_failure(),
         }
     }
@@ -489,10 +620,10 @@ where
     /// Attempt authentication with login form data.
     pub fn attempt_authentication_with_form(
         &self,
-        session: &actix_session::Session,
+        req: &HttpRequest,
         form: &LoginForm,
     ) -> HttpResponse {
-        self.attempt_authentication(session, &form.username, &form.password)
+        self.attempt_authentication(req, &form.username, &form.password)
     }
 
     /// Handle logout.
@@ -620,5 +751,376 @@ mod tests {
 
         assert!(handler.is_logout_url("/logout"));
         assert!(!handler.is_logout_url("/login"));
+    }
+
+    #[test]
+    fn test_is_safe_redirect_accepts_local_paths() {
+        assert!(is_safe_redirect("/"));
+        assert!(is_safe_redirect("/dashboard"));
+        assert!(is_safe_redirect("/account/settings?tab=1&x=y"));
+        assert!(is_safe_redirect("/a/b#frag"));
+    }
+
+    #[test]
+    fn test_is_safe_redirect_rejects_offsite_targets() {
+        for url in [
+            "",
+            "//evil.example",
+            "//evil.example/path",
+            "/\\evil.example",
+            "\\evil.example",
+            "https://evil.example",
+            "http://evil.example/",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "evil.example",
+            "dashboard",
+            "/ok\\evil",
+            "/ok\r\nSet-Cookie: x=y",
+            "/ok\n",
+            "/ok\0",
+            "/ok evil",
+            "/ok\tevil",
+            " /ok",
+        ] {
+            assert!(!is_safe_redirect(url), "{:?} must be rejected", url);
+        }
+    }
+
+    #[test]
+    fn test_login_form_debug_redacts_password() {
+        let form = LoginForm {
+            username: "user".to_string(),
+            password: "hunter2".to_string(),
+            remember_me: None,
+        };
+        let debug = format!("{:?}", form);
+        assert!(debug.contains("user"));
+        assert!(!debug.contains("hunter2"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_remember_me_clearing_cookie() {
+        let config = FormLoginConfig::new();
+        assert!(config.remember_me_clearing_cookie().is_none());
+
+        let config = FormLoginConfig::new()
+            .remember_me_cookie_name("remember-me")
+            .remember_me_cookie_path("/app")
+            .remember_me_cookie_secure(false)
+            .remember_me_cookie_http_only(true);
+        let cookie = config.remember_me_clearing_cookie().unwrap();
+        assert_eq!(cookie.name(), "remember-me");
+        assert_eq!(cookie.value(), "");
+        assert_eq!(cookie.path(), Some("/app"));
+        assert_eq!(cookie.secure(), Some(false));
+        assert_eq!(cookie.http_only(), Some(true));
+        assert!(cookie
+            .max_age()
+            .map(|age| age.is_zero() || age.is_negative())
+            .unwrap_or(false));
+    }
+
+    mod integration {
+        use super::super::*;
+        use crate::http::security::csrf::{CsrfConfig, CsrfProtection, CsrfToken};
+        use crate::http::security::session::SessionFixationStrategy;
+        use actix_session::storage::CookieSessionStore;
+        use actix_session::{Session, SessionMiddleware};
+        use actix_web::cookie::{Cookie, Key};
+        use actix_web::dev::ServiceResponse;
+        use actix_web::http::StatusCode;
+        use actix_web::test::{call_service, init_service, read_body, TestRequest};
+        use actix_web::{web, App, HttpMessage, HttpResponse};
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        struct Next {
+            next: Option<String>,
+        }
+
+        fn handler() -> FormLoginHandler {
+            handler_with(SessionConfig::new())
+        }
+
+        fn handler_with(session_config: SessionConfig) -> FormLoginHandler {
+            FormLoginHandler::new(
+                FormLoginConfig::new()
+                    .default_success_url("/home")
+                    .failure_url("/login?error")
+                    .logout_success_url("/login?logout")
+                    .remember_me_cookie_name("remember-me")
+                    .remember_me_cookie_secure(false),
+                session_config,
+            )
+        }
+
+        async fn login_page(req: HttpRequest) -> HttpResponse {
+            let token = req
+                .extensions()
+                .get::<CsrfToken>()
+                .map(|t| t.value().to_string())
+                .unwrap_or_default();
+            HttpResponse::Ok().body(token)
+        }
+
+        async fn login(
+            req: HttpRequest,
+            query: web::Query<Next>,
+            handler: web::Data<FormLoginHandler>,
+        ) -> HttpResponse {
+            let user = User::new("alice".to_string(), String::new());
+            handler.on_authentication_success(&req, &user, query.next.clone())
+        }
+
+        async fn remember(
+            session: Session,
+            query: web::Query<Next>,
+            handler: web::Data<FormLoginHandler>,
+        ) -> HttpResponse {
+            handler.save_request(&session, query.next.as_deref().unwrap_or(""));
+            HttpResponse::Ok().finish()
+        }
+
+        async fn me(req: HttpRequest, handler: web::Data<FormLoginHandler>) -> HttpResponse {
+            let session = req.get_session();
+            let token = req
+                .extensions()
+                .get::<CsrfToken>()
+                .map(|t| t.value().to_string())
+                .unwrap_or_default();
+            match SessionAuthenticator::get_session_user(&session, handler.session_config()) {
+                Some(u) => HttpResponse::Ok().body(format!("{}|{}", u.get_username(), token)),
+                None => HttpResponse::Unauthorized().finish(),
+            }
+        }
+
+        async fn logout(session: Session, handler: web::Data<FormLoginHandler>) -> HttpResponse {
+            handler.on_logout(&session)
+        }
+
+        macro_rules! app {
+            () => {
+                app!(handler())
+            };
+            ($handler:expr) => {
+                init_service(
+                    App::new()
+                        .wrap(CsrfProtection::new(CsrfConfig::new()))
+                        .wrap(
+                            SessionMiddleware::builder(
+                                CookieSessionStore::default(),
+                                Key::generate(),
+                            )
+                            .cookie_secure(false)
+                            .build(),
+                        )
+                        .app_data(web::Data::new($handler))
+                        .route("/login", web::get().to(login_page))
+                        .route("/login", web::post().to(login))
+                        .route("/remember", web::get().to(remember))
+                        .route("/me", web::get().to(me))
+                        .route("/logout", web::post().to(logout)),
+                )
+                .await
+            };
+        }
+
+        fn session_cookie<B>(resp: &ServiceResponse<B>) -> Option<Cookie<'static>> {
+            resp.response()
+                .cookies()
+                .find(|c| c.name() == "id")
+                .map(|c| c.into_owned())
+        }
+
+        fn location<B>(resp: &ServiceResponse<B>) -> String {
+            resp.headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        }
+
+        macro_rules! fetch_token {
+            ($app:expr) => {{
+                let resp = call_service(&$app, TestRequest::get().uri("/login").to_request()).await;
+                let cookie = session_cookie(&resp).expect("session cookie");
+                let token = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
+                (cookie, token)
+            }};
+        }
+
+        /// POST /login with the token and an optional `next`; evaluates to the response.
+        macro_rules! do_login {
+            ($app:expr, $cookie:expr, $token:expr, $next:expr) => {{
+                let next: Option<&str> = $next;
+                let uri = match next {
+                    Some(n) => format!("/login?next={}", urlencoding::encode(n)),
+                    None => "/login".to_string(),
+                };
+                let req = TestRequest::post()
+                    .uri(&uri)
+                    .cookie($cookie.clone())
+                    .insert_header(("X-CSRF-TOKEN", $token.to_string()))
+                    .to_request();
+                call_service(&$app, req).await
+            }};
+        }
+
+        #[actix_web::test]
+        async fn success_redirects_to_default_and_stores_user() {
+            let app = app!();
+            let (cookie, token) = fetch_token!(app);
+            let resp = do_login!(app, cookie, token, None);
+            assert_eq!(resp.status(), StatusCode::FOUND);
+            assert_eq!(location(&resp), "/home");
+            let cookie = session_cookie(&resp).expect("login cookie");
+
+            let resp = call_service(
+                &app,
+                TestRequest::get().uri("/me").cookie(cookie).to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
+            let (name, new_token) = body.split_once('|').unwrap();
+            assert_eq!(name, "alice");
+            assert_eq!(new_token.len(), 64);
+            assert_ne!(new_token, token, "CSRF token must be regenerated on login");
+        }
+
+        #[actix_web::test]
+        async fn success_follows_safe_saved_url_only() {
+            let app = app!();
+            let (cookie, token) = fetch_token!(app);
+            let resp = do_login!(app, cookie, token, Some("/orders/42?tab=x"));
+            assert_eq!(location(&resp), "/orders/42?tab=x");
+
+            for unsafe_url in [
+                "//evil.example",
+                "/\\evil.example",
+                "https://evil.example",
+                "javascript:alert(1)",
+            ] {
+                let (cookie, token) = fetch_token!(app);
+                let resp = do_login!(app, cookie, token, Some(unsafe_url));
+                assert_eq!(resp.status(), StatusCode::FOUND);
+                assert_eq!(
+                    location(&resp),
+                    "/home",
+                    "{:?} must not be followed",
+                    unsafe_url
+                );
+            }
+        }
+
+        #[actix_web::test]
+        async fn saved_request_in_session_is_validated() {
+            for strategy in [
+                SessionFixationStrategy::MigrateSession,
+                SessionFixationStrategy::NewSession,
+            ] {
+                let app = app!(handler_with(
+                    SessionConfig::new().fixation_strategy(strategy)
+                ));
+                for (saved, expected) in [("/reports", "/reports"), ("//evil.example", "/home")] {
+                    let (cookie, _) = fetch_token!(app);
+                    let uri = format!("/remember?next={}", urlencoding::encode(saved));
+                    let resp = call_service(
+                        &app,
+                        TestRequest::get()
+                            .uri(&uri)
+                            .cookie(cookie.clone())
+                            .to_request(),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let cookie = session_cookie(&resp).unwrap_or(cookie);
+
+                    let resp = call_service(
+                        &app,
+                        TestRequest::get()
+                            .uri("/login")
+                            .cookie(cookie.clone())
+                            .to_request(),
+                    )
+                    .await;
+                    let token = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
+                    let resp = do_login!(app, cookie, token, None);
+                    assert_eq!(
+                        location(&resp),
+                        expected,
+                        "saved {:?} with {:?}",
+                        saved,
+                        strategy
+                    );
+                }
+            }
+        }
+
+        #[actix_web::test]
+        async fn login_without_csrf_token_is_rejected() {
+            let app = app!();
+            let (cookie, _) = fetch_token!(app);
+            let resp = call_service(
+                &app,
+                TestRequest::post()
+                    .uri("/login")
+                    .cookie(cookie)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        #[actix_web::test]
+        async fn logout_purges_session_and_clears_remember_me_cookie() {
+            let app = app!();
+            let (cookie, token) = fetch_token!(app);
+            let resp = do_login!(app, cookie, token, None);
+            let cookie = session_cookie(&resp).expect("login cookie");
+
+            let resp = call_service(
+                &app,
+                TestRequest::get()
+                    .uri("/me")
+                    .cookie(cookie.clone())
+                    .to_request(),
+            )
+            .await;
+            let body = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
+            let token = body.split_once('|').unwrap().1.to_string();
+
+            let req = TestRequest::post()
+                .uri("/logout")
+                .cookie(cookie.clone())
+                .insert_header(("X-CSRF-TOKEN", token))
+                .to_request();
+            let resp = call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::FOUND);
+            assert_eq!(location(&resp), "/login?logout");
+
+            let cleared: Vec<Cookie<'static>> =
+                resp.response().cookies().map(|c| c.into_owned()).collect();
+            let remember = cleared
+                .iter()
+                .find(|c| c.name() == "remember-me")
+                .expect("remember-me clearing cookie");
+            assert_eq!(remember.value(), "");
+            assert_eq!(remember.path(), Some("/"));
+            assert!(remember
+                .max_age()
+                .map(|a| a.is_zero() || a.is_negative())
+                .unwrap_or(false));
+            // With CookieSessionStore the state lives in the cookie itself, so
+            // only the removal cookie can be checked here; a server-side store
+            // also drops the state.
+            let session = cleared
+                .iter()
+                .find(|c| c.name() == "id")
+                .expect("session clearing cookie");
+            assert_eq!(session.value(), "");
+        }
     }
 }

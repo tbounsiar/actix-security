@@ -1,5 +1,74 @@
 # Migration Guide
 
+## Upgrading from 0.2 to 0.3
+
+0.3 fixes the findings of a security audit. Most fixes are internal, but some change defaults or signatures. `CHANGELOG.md` has the full list; this section covers what can break a 0.2 application.
+
+Bump the dependency:
+
+```toml
+[dependencies]
+actix-security = "0.3"
+```
+
+The minimum supported Rust version is now 1.89.
+
+### Authentication
+
+With the default `argon2` feature, `MemoryAuthenticator::new()` now uses `DelegatingPasswordEncoder` instead of `NoOpPasswordEncoder`. Stored passwords must be encoded (`{argon2}...`, `{bcrypt}...`) or carry the `{noop}` prefix for plain text. Existing un-prefixed `$argon2...` and `$2...` hashes keep working. Any other value never matches; there is no plain-text fallback any more.
+
+Credentials sent in the `user_name` and `password` headers are ignored unless you call `allow_header_credentials()` on the authenticator.
+
+Users created by the SAML, LDAP and OAuth2 integrations carry the `{null}` password, which never matches under `DelegatingPasswordEncoder`. If you store them in a user store, don't verify passwords for them with `NoOpPasswordEncoder`.
+
+`OAuth2Authenticator` is removed. It never authenticated a request. Use the OAuth2 login flow (`OAuth2Client`) and keep the user in the session, or `JwtAuthenticator` for tokens signed with a key you hold.
+
+### URL rules
+
+Patterns passed to `add_matcher` are anchored (`^(?:pattern)$`) and compiled when the rule is added. A pattern that relied on matching a substring, such as `"/admin"` to cover `/admin/users`, must now say so: `"/admin/.*"`. A request must also satisfy the rule for its path with the trailing slash toggled (`/api/admin/` and `/api/admin`); when the two rules differ, the stricter wins. `.` matches any character, newline included. An invalid pattern panics at startup instead of being ignored.
+
+Rules are evaluated in the order they are added and the first match wins. Put specific rules before general ones. `any_request(Access)` adds a catch-all at the end.
+
+Rules match the decoded path, and the firewall rejects non-canonical paths (`//`, `/./`, `/../`, `%2F`, `%2E`, `%25`, `%00`, `%5C`, backslashes) with `400 Bad Request` before authentication.
+
+### Remember-me
+
+Tokens are signed with HMAC-SHA256. Tokens issued by 0.2 no longer validate, so users log in again once. The key must be at least 32 bytes (`remember_me::MIN_KEY_LENGTH`); `RememberMeConfig::new` panics otherwise. `auto_login` takes a lookup closure and returns the user:
+
+```rust
+let user = services.auto_login(&cookie_value, |username| store.find(username));
+```
+
+`RememberMeConfig::get_key()` is removed.
+
+### CSRF and form login
+
+`CsrfConfig::protected_methods` is replaced by `safe_methods`, the list of methods that skip the check. `CsrfTokenRepository::{save_token, load_token}`, `FormLoginHandler::on_authentication_success` and `FormLoginService::attempt_authentication*` take `&HttpRequest`.
+
+### JWT
+
+`validate_token` uses the configured algorithm, so RS256 setups work without `validate_token_rsa`, which is deprecated. Refresh tokens are rejected where an access token is expected (`JwtError::WrongTokenType`); use `validate_refresh_token` on your refresh endpoint. The `token_type` claim is required, so every token issued by 0.2 is rejected: users have to log in again. `disable_exp_validation` is deprecated in favour of `dangerous_disable_exp_validation`.
+
+### OAuth2 and SAML
+
+`OAuth2Client::new` returns an error when OIDC discovery fails, and `exchange_code` requires the nonce on the OIDC path.
+
+SAML responses must be signed with the configured `idp_certificate`. `NotOnOrAfter`, `Destination` and `Recipient` are required, and `InResponseTo` must match a stored AuthnRequest. Assertions need a `bearer` subject confirmation, and `want_assertions_encrypted(true)` now fails at configuration time. `SamlAuthResult` has a new `relay_state` field and `SamlError` a new `InvalidTimestamp` variant, so exhaustive matches need updating.
+
+### Channel security, rate limiting, WebSocket
+
+`X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For` are ignored unless you opt in with `trust_proxy_headers(true)` on `ChannelSecurityConfig` or `RateLimitConfig`. Enable it only behind a proxy that overwrites these headers.
+
+`KeyExtractor::extract` takes the `trust_proxy_headers` flag and returns a `String`. `RateLimitBuilder` is removed. `KeyExtractor::User` and `KeyExtractor::Header` key unauthenticated requests on the client IP, not on a hash of the header.
+
+`WebSocketSecurityConfig::new()` and `Default` deny all origins. List the allowed origins, or call `OriginValidator::allow_any()` explicitly.
+
+### Other changes
+
+- `init_global_logger` returns `Result<(), AuditError>`; the `InMemoryEventStore` accessors are no longer `async`. `SecurityEvent::session_id` is removed. The middleware logs the socket peer address as `ip`, never `X-Forwarded-For`.
+- `LdapAuthenticator::with_config` is removed.
+- `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` are deprecated: they were never enforced. Set the session timeout on actix-session's `SessionMiddleware`.
+
 ## Migrating from Spring Security
 
 This guide helps Spring Security developers transition to Actix Security.
@@ -17,8 +86,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = { version = "0.2", features = ["argon2", "http-basic"] }
-actix-security = "0.2"
+actix-security = "0.3"
 ```
 
 ### Step 2: Update Annotations

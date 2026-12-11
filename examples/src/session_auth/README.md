@@ -18,10 +18,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ## Features
 
 - Cookie-based session management
-- Session fixation protection
-- Remember-me functionality
-- Session timeout configuration
-- Secure session handling
+- Session fixation protection on login
+- Session invalidation on logout
 
 ## Running the Example
 
@@ -92,8 +90,7 @@ curl -b cookies.txt -c cookies.txt -X POST http://localhost:8080/logout
 ```rust
 // Session configuration
 let session_config = SessionConfig::new()
-    .session_key("user")
-    .timeout(Duration::from_secs(3600))
+    .user_key("user")
     .fixation_strategy(SessionFixationStrategy::MigrateSession);
 
 // Session authenticator
@@ -116,9 +113,11 @@ The library supports three session fixation strategies:
 
 | Strategy | Description |
 |----------|-------------|
-| `MigrateSession` | Creates new session, copies attributes (recommended) |
-| `NewSession` | Creates completely new session |
+| `MigrateSession` | New session id, attributes kept (recommended) |
+| `NewSession` | New session id, attributes dropped |
 | `None` | No protection (not recommended) |
+
+`SessionAuthenticator::logout` purges the session: state deleted, removal cookie sent.
 
 ## Spring Security Equivalent
 
@@ -149,9 +148,11 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `session_key` | Key for storing user in session | "user" |
-| `timeout` | Session inactivity timeout | 30 minutes |
+| `user_key` | Key for storing user in session | "security_user" |
+| `authenticated_key` | Key for the authenticated flag | "security_authenticated" |
 | `fixation_strategy` | Session fixation protection | MigrateSession |
+
+Session timeout is configured on `SessionMiddleware` (`session_lifecycle`), not on `SessionConfig`.
 
 ## Related Examples
 

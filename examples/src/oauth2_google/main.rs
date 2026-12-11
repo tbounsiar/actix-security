@@ -4,7 +4,7 @@
 //!
 //! ## Prerequisites
 //!
-//! 1. Create a Google Cloud project at https://console.cloud.google.com
+//! 1. Create a Google Cloud project at <https://console.cloud.google.com>
 //! 2. Enable the Google+ API or Google Identity API
 //! 3. Create OAuth2 credentials (Web application type)
 //! 4. Add authorized redirect URI: http://localhost:8080/auth/callback
@@ -22,6 +22,7 @@
 //!
 //! Open http://localhost:8080 in your browser and click "Login with Google"
 
+use actix_security::http::security::oauth2::{generate_state, validate_state};
 use actix_security::http::security::{OAuth2Config, OAuth2Provider};
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{cookie::Key, get, web, App, HttpResponse, HttpServer, Responder};
@@ -243,15 +244,22 @@ async fn callback(
         None => return HttpResponse::BadRequest().body("Missing authorization code"),
     };
 
-    // Verify state
+    // Verify state: both sides must be present and match in constant time
     let stored_state: Option<String> = session.get("oauth2_state").ok().flatten();
-    if stored_state.as_ref() != query.state.as_ref() {
+    session.remove("oauth2_state");
+    if !validate_state(stored_state.as_deref(), query.state.as_deref()) {
         return HttpResponse::BadRequest().body("Invalid state parameter");
     }
-    session.remove("oauth2_state");
 
     // Exchange code for tokens
-    let client = reqwest::Client::new();
+    // A 307/308 would resend the form, client secret included, to the new location.
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return HttpResponse::InternalServerError().body("HTTP client error"),
+    };
     let token_response = client
         .post("https://oauth2.googleapis.com/token")
         .form(&[
@@ -267,21 +275,17 @@ async fn callback(
     let tokens: TokenResponse = match token_response {
         Ok(resp) => {
             if !resp.status().is_success() {
-                let error_text = resp.text().await.unwrap_or_default();
-                return HttpResponse::InternalServerError()
-                    .body(format!("Token exchange failed: {}", error_text));
+                log::warn!("token exchange failed with HTTP {}", resp.status());
+                return HttpResponse::BadGateway().body("Token exchange failed");
             }
             match resp.json().await {
                 Ok(t) => t,
-                Err(e) => {
-                    return HttpResponse::InternalServerError()
-                        .body(format!("Token parse error: {}", e))
+                Err(_) => {
+                    return HttpResponse::BadGateway().body("Token exchange failed");
                 }
             }
         }
-        Err(e) => {
-            return HttpResponse::InternalServerError().body(format!("Token exchange error: {}", e))
-        }
+        Err(_) => return HttpResponse::BadGateway().body("Token exchange failed"),
     };
 
     // Get user info
@@ -294,14 +298,9 @@ async fn callback(
     let userinfo: UserInfoResponse = match userinfo_response {
         Ok(resp) => match resp.json().await {
             Ok(u) => u,
-            Err(e) => {
-                return HttpResponse::InternalServerError()
-                    .body(format!("Userinfo parse error: {}", e))
-            }
+            Err(_) => return HttpResponse::BadGateway().body("Userinfo request failed"),
         },
-        Err(e) => {
-            return HttpResponse::InternalServerError().body(format!("Userinfo error: {}", e))
-        }
+        Err(_) => return HttpResponse::BadGateway().body("Userinfo request failed"),
     };
 
     // Store user in session
@@ -363,16 +362,6 @@ struct UserInfoResponse {
     picture: Option<String>,
     #[serde(default)]
     verified_email: Option<bool>,
-}
-
-/// Generate a random state string
-fn generate_state() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{:032x}", timestamp)
 }
 
 #[actix_web::main]

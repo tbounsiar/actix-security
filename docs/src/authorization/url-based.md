@@ -71,9 +71,26 @@ Access::new().authenticated()
 Access::new().deny_all()
 ```
 
+## Pattern Semantics
+
+Each pattern is a regular expression matched against the **whole** request
+path, after percent-decoding. The library anchors it as `^(?:pattern)$`, so:
+
+- `/admin/.*` matches `/admin/users` but not `/admin` or `/public/admin`;
+- `/%61dmin/users` is decoded to `/admin/users` before matching, exactly as
+  the router decodes it, so encoding a path cannot escape a rule;
+- an invalid pattern panics when the authorizer is built, never silently
+  disappears.
+
+Paths that the router and the rules could read differently are rejected with
+`400 Bad Request` before authentication: encoded slashes (`%2F`), encoded dots
+(`%2E`), encoded percent signs (`%25`), null bytes, backslashes, `//`, `/./`
+and `/../`. This mirrors Spring Security's `StrictHttpFirewall`.
+
 ## Pattern Order
 
-Patterns are matched in the order they're added. First match wins.
+Patterns are matched in the order they're added. First match wins, so add the
+most specific patterns first.
 
 ```rust
 AuthorizationManager::request_matcher()
@@ -84,6 +101,23 @@ AuthorizationManager::request_matcher()
 With this configuration:
 - `/admin/public/info` → Any authenticated user
 - `/admin/users` → Only ADMIN role
+
+## Unmatched Paths
+
+Unauthenticated requests are always challenged (401 or a redirect to the
+login page), whatever the path. Authenticated users reach paths that match no
+pattern, which lets method-level macros such as `#[secured]` protect them.
+To require something for every other path, add a catch-all rule:
+
+```rust
+AuthorizationManager::request_matcher()
+    .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
+    // Everything else: any authenticated user (Spring: anyRequest().authenticated())
+    .any_request(Access::new().authenticated())
+```
+
+Use `Access::new().deny_all()` as the catch-all to deny everything that is not
+explicitly allowed.
 
 ## Complete Example
 

@@ -3,7 +3,7 @@ name = "actix-security-core"
 version = "0.2.3"
 authors = ["tahar.bounsiar <tbounsiar@gmail.com>"]
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Spring Security-like authentication and authorization for Actix Web - Core library"
 license = "MIT OR Apache-2.0"
 keywords = ["actix", "security", "authentication", "authorization", "web"]
@@ -41,14 +41,14 @@ http-basic = ["dep:base64"]       # HTTP Basic Authentication (RFC 7617)
 jwt = ["dep:jsonwebtoken", "dep:serde", "dep:serde_json"]  # JWT Authentication
 session = ["dep:actix-session", "dep:serde", "dep:serde_json"]  # Session-based Authentication
 form-login = ["session", "csrf"]  # Form-based login (requires session + CSRF)
-remember-me = ["session", "dep:base64"]  # Remember-me authentication
+remember-me = ["session", "dep:base64", "dep:hmac", "dep:sha2"]  # Remember-me authentication
 oauth2 = ["dep:oauth2", "dep:openidconnect", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:url"]  # OAuth2/OIDC
 api-key = ["dep:urlencoding"]  # API Key authentication
 websocket = []  # WebSocket security (origin validation, auth during handshake)
 
 # Security Features
-csrf = ["session"]  # CSRF protection
-rate-limit = []     # Rate limiting (brute-force protection)
+csrf = ["session", "dep:urlencoding"]  # CSRF protection
+rate-limit = ["dep:sha2"]     # Rate limiting (brute-force protection)
 audit = ["dep:tracing"]  # Security audit logging with tracing
 account-lock = []   # Account locking on failed attempts
 
@@ -58,7 +58,7 @@ user-details-cache = ["user-details"]  # Caching wrapper for UserDetailsService
 
 # Enterprise Authentication
 ldap = ["dep:async-trait"]  # LDAP/Active Directory Authentication
-saml = ["dep:base64", "dep:urlencoding"]  # SAML 2.0 Single Sign-On
+saml = ["dep:base64", "dep:urlencoding", "dep:roxmltree", "dep:rsa", "dep:sha2", "dep:sha1", "dep:x509-cert", "dep:flate2"]  # SAML 2.0 Single Sign-On
 
 # Full feature set (includes all available features)
 full = ["argon2", "bcrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "api-key", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "websocket"]
@@ -68,9 +68,7 @@ full = ["argon2", "bcrypt", "http-basic", "jwt", "session", "form-login", "csrf"
 actix-web = "4"
 actix-service = "2"
 
-# Pin time crate to support MSRV 1.85
-# time >= 0.3.46 requires rustc 1.88.0
-time = ">=0.3, <0.3.46"
+time = { version = "0.3.47", features = ["parsing", "formatting"] }
 
 # Async
 futures-util = "0.3"
@@ -97,8 +95,8 @@ serde_json = { version = "1", optional = true }
 actix-session = { version = "0.10", optional = true }
 
 # OAuth2/OIDC Authentication (optional)
-oauth2 = { version = "4.4", optional = true }
-openidconnect = { version = "3.5", optional = true }
+oauth2 = { version = "5", optional = true }
+openidconnect = { version = "4", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 url = { version = "2", optional = true }
 
@@ -110,6 +108,15 @@ urlencoding = { version = "2", optional = true }
 
 # Audit/Tracing (optional)
 tracing = { version = "0.1", optional = true }
+subtle = "2"
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+roxmltree = { version = "0.20", optional = true }
+rsa = { version = "0.9", features = ["sha2"], optional = true }
+x509-cert = { version = "0.2", optional = true }
+sha1 = { version = "0.10", optional = true }
+flate2 = { version = "1", optional = true }
 
 [dev-dependencies]
+actix-session = { version = "0.10", features = ["cookie-session"] }
 tokio = { version = "1", features = ["macros", "rt"] }

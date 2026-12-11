@@ -121,30 +121,25 @@ actix-security/          # Unified crate (recommended)
 
 core/                    # actix-security-core
 ├── http/
-│   ├── error.rs         # AuthError type
+│   ├── auth/access.rs   # Access type of the deprecated #[has_access] macro
+│   ├── error/auth_error.rs # AuthError type
 │   └── security/
-│       ├── mod.rs       # Public exports
+│       ├── mod.rs       # Public exports, feature gates
 │       ├── config.rs    # Traits (Authenticator, Authorizer)
-│       ├── user.rs      # User model
-│       ├── extractor.rs # AuthenticatedUser extractor
-│       ├── context.rs   # SecurityContext
 │       ├── middleware.rs# SecurityTransform, SecurityService
-│       ├── authenticator/
-│       │   └── memory.rs
-│       ├── authorizer/
-│       │   ├── access.rs
-│       │   └── request_matcher.rs
-│       ├── crypto/
-│       │   ├── argon2.rs
-│       │   ├── noop.rs
-│       │   └── delegating.rs
-│       ├── expression/
-│       │   ├── ast.rs
-│       │   ├── parser.rs
-│       │   ├── evaluator.rs
-│       │   └── root.rs
-│       ├── headers.rs   # SecurityHeaders middleware
-│       └── manager.rs   # Factory methods
+│       ├── firewall.rs  # Rejects non-canonical paths
+│       ├── manager.rs   # Factory methods
+│       ├── user.rs      # User model
+│       ├── extractor.rs # AuthenticatedUser, OptionalUser
+│       ├── context.rs   # SecurityContext
+│       ├── authenticator.rs # MemoryAuthenticator
+│       ├── authorizer.rs    # RequestMatcherAuthorizer, Access
+│       ├── crypto.rs        # Password encoders
+│       ├── constant_time.rs # Constant-time comparison
+│       ├── expression/      # Runtime expression language
+│       ├── headers.rs       # SecurityHeaders middleware
+│       ├── channel.rs       # HTTPS enforcement
+│       └── ...              # One module per feature (jwt.rs, saml/, ...)
 
 codegen/                 # actix-security-codegen
 ├── lib.rs              # Macro exports

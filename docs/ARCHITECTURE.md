@@ -1,390 +1,103 @@
 # Actix Security - Architecture
 
-This document describes the architecture of actix-security and how it maps to Spring Security concepts.
+How the library is put together and where each piece lives. The user guide covers usage; this page is for contributors.
 
-## Overview
+## Crates
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         Actix Web Application                        │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  ┌──────────────────┐    ┌──────────────────┐    ┌──────────────┐  │
-│  │  SecurityTransform│───▶│  SecurityService │───▶│   Handler    │  │
-│  │   (Middleware)    │    │                  │    │              │  │
-│  └──────────────────┘    └────────┬─────────┘    └──────────────┘  │
-│                                   │                                  │
-│                    ┌──────────────┴──────────────┐                  │
-│                    │                             │                  │
-│              ┌─────▼─────┐              ┌────────▼────────┐        │
-│              │Authenticator│              │   Authorizer   │        │
-│              │  (trait)   │              │    (trait)     │        │
-│              └─────┬─────┘              └────────┬────────┘        │
-│                    │                             │                  │
-│         ┌─────────┴─────────┐         ┌─────────┴─────────┐       │
-│         │                   │         │                   │       │
-│  ┌──────▼──────┐  ┌────────▼───┐  ┌──▼─────────────┐ ┌───▼───┐  │
-│  │   Memory    │  │   JDBC     │  │RequestMatcher  │ │ ACL   │  │
-│  │Authenticator│  │Authenticator│  │  Authorizer    │ │       │  │
-│  └─────────────┘  └────────────┘  └────────────────┘ └───────┘  │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
-```
+| Crate | Directory | Role |
+|-------|-----------|------|
+| `actix-security-core` | `core/` | The library. Everything is under `core/src/http/security/`. |
+| `actix-security-codegen` | `codegen/` | Proc macros: `#[secured]`, `#[pre_authorize]`, `#[permit_all]`, `#[deny_all]`, `#[roles_allowed]`. |
+| `actix-security` | `actix-security/` | Re-exports core and codegen. Its Cargo features mirror core's one to one. |
+| `actix-security-examples` | `examples/` | One binary per directory in `examples/src/`, integration tests in `examples/tests/`. Not published. |
+| `actix-security-test` | `test/` | Test application and integration tests for the core and the macros. Not published. |
 
-## Spring Security Mapping
+The macros emit paths through `proc-macro-crate`, so generated code works whether the application depends on `actix-security` or on `actix-security-core` directly.
 
-### Core Components
+## Request flow
 
-| Actix Security | Spring Security | Purpose |
-|----------------|-----------------|---------|
-| `SecurityTransform` | `SecurityFilterChain` | Middleware factory |
-| `SecurityService` | `FilterChainProxy` | Request processing |
-| `Authenticator` trait | `AuthenticationProvider` | User extraction |
-| `Authorizer` trait | `AccessDecisionManager` | Access decisions |
-| `User` | `UserDetails` | User representation |
-| `PasswordEncoder` trait | `PasswordEncoder` | Password hashing |
-| `Argon2PasswordEncoder` | `Argon2PasswordEncoder` | Argon2 hashing |
-| `HttpBasicConfig` | `HttpBasicConfigurer` | HTTP Basic auth |
-| `AuthError` | `AuthenticationException` | Security errors |
-| `#[secured]` | `@Secured` | Role-based macro |
-| `#[pre_authorize]` | `@PreAuthorize` | Expression-based macro |
+`SecurityTransform` is the middleware factory. It wraps the inner service in a `SecurityService`, whose `call` does, in order:
 
-### Authentication Flow
+1. `firewall::check_path` rejects non-canonical paths (`//`, `/./`, `/../`, `%2F`, `%2E`, `%25`, `%00`, `%5C`, backslashes) with `400 Bad Request`, so the router and the authorization rules always see the same path.
+2. `Authenticator::get_user` builds a `User` from the request, or returns `None` for an anonymous request.
+3. The user, if any, goes into the request extensions, where the `AuthenticatedUser` and `OptionalUser` extractors find it.
+4. `Authorizer::process` decides: forward to the handler, answer `401` (with `WWW-Authenticate` for HTTP Basic, or a redirect to the login page), or answer `403`.
+5. In the handler, the macros apply method-level checks on `AuthenticatedUser`.
 
-```
-Request
-   │
-   ▼
-┌─────────────────────────────────────────┐
-│  SecurityService::call()                │
-│  ┌───────────────────────────────────┐  │
-│  │ Check Authorization Header        │  │  ◀── "Basic base64(user:pass)"
-│  └─────────────────┬─────────────────┘  │
-│                    │                    │
-│                    ▼                    │
-│  ┌───────────────────────────────────┐  │
-│  │ Decode Base64, extract user:pass │  │  ◀── HTTP Basic Auth (RFC 7617)
-│  └─────────────────┬─────────────────┘  │
-│                    │                    │
-│                    ▼                    │
-│  ┌───────────────────────────────────┐  │
-│  │ authenticator.get_user()          │  │  ◀── Lookup user in store
-│  └─────────────────┬─────────────────┘  │
-│                    │                    │
-│                    ▼                    │
-│  ┌───────────────────────────────────┐  │
-│  │ PasswordEncoder.matches()         │  │  ◀── Verify with Argon2
-│  └─────────────────┬─────────────────┘  │
-│                    │                    │
-│        ┌───────────┴───────────┐        │
-│        │                       │        │
-│        ▼                       ▼        │
-│   Some(User)                 None       │
-│        │                       │        │
-│        ▼                       ▼        │
-│   Continue to              401 with     │
-│   Authorizer          WWW-Authenticate  │
-│                                         │
-└─────────────────────────────────────────┘
-```
+Other protections are separate middleware that the application adds itself: security headers (`headers.rs`), channel security (`channel.rs`, which also calls `check_path`), CSRF (`csrf.rs`), rate limiting (`rate_limit.rs`).
 
-### Authorization Flow
+## Core traits
 
-```
-User + Request
-       │
-       ▼
-┌──────────────────────────────────────┐
-│  Authorizer::process()               │
-│  ┌────────────────────────────────┐  │
-│  │ Match request path to rules    │  │
-│  └───────────────┬────────────────┘  │
-│                  │                   │
-│          ┌───────┴───────┐           │
-│          │               │           │
-│          ▼               ▼           │
-│     Match found     No match         │
-│          │               │           │
-│          ▼               ▼           │
-│  ┌───────────────┐  ┌────────────┐   │
-│  │Check roles/   │  │ Forward to │   │
-│  │authorities    │  │ Handler    │   │
-│  └───────┬───────┘  │ (may use   │   │
-│          │          │ macros)    │   │
-│    ┌─────┴─────┐    └────────────┘   │
-│    │           │                     │
-│    ▼           ▼                     │
-│  Allowed    Denied                   │
-│    │           │                     │
-│    ▼           ▼                     │
-│  Call       403                      │
-│  Handler    Forbidden                │
-│                                      │
-└──────────────────────────────────────┘
-```
-
-## Module Structure
-
-```
-actix-security/
-├── core/                          # actix-security-core
-│   └── src/
-│       ├── lib.rs                 # Crate root
-│       └── http/
-│           ├── mod.rs
-│           ├── auth/              # Access models
-│           │   ├── mod.rs
-│           │   └── access.rs      # Access struct (roles/authorities)
-│           ├── error/             # Error types
-│           │   ├── mod.rs
-│           │   └── auth_error.rs  # AuthError enum
-│           └── security/          # Core security
-│               ├── mod.rs
-│               ├── config.rs      # Traits: Authenticator, Authorizer
-│               ├── crypto.rs      # PasswordEncoder, Argon2PasswordEncoder
-│               ├── user.rs        # User model
-│               ├── manager.rs     # Factory methods
-│               ├── middleware.rs  # SecurityTransform, SecurityService
-│               ├── extractors.rs  # AuthenticatedUser, OptionalUser
-│               └── web.rs         # MemoryAuthenticator, RequestMatcherAuthorizer
-│
-├── codegen/                       # actix-security-codegen
-│   └── src/
-│       └── lib.rs                 # #[secured], #[pre_authorize] macros
-│
-└── test/                          # actix-security-test
-    ├── src/
-    │   └── main.rs                # Example application
-    └── tests/
-        └── integration_tests.rs   # 25+ integration tests
-```
-
-## Trait Definitions
-
-### Authenticator
+Both are in `config.rs`.
 
 ```rust
-/// Extracts user identity from an HTTP request.
-///
-/// # Spring Equivalent
-/// `AuthenticationProvider` / `UserDetailsService`
-///
-/// # Implementations
-/// - `MemoryAuthenticator`: In-memory user store with HTTP Basic Auth
-/// - Future: `JdbcAuthenticator`, `LdapAuthenticator`, `JwtAuthenticator`
 pub trait Authenticator {
     fn get_user(&self, req: &ServiceRequest) -> Option<User>;
 }
-```
 
-### Authorizer
-
-```rust
-/// Decides whether an authenticated user can access a resource.
-///
-/// # Spring Equivalent
-/// `AccessDecisionManager` / `AuthorizationManager`
-///
-/// # Implementations
-/// - `RequestMatcherAuthorizer`: URL pattern-based authorization
-/// - Future: `MethodSecurityAuthorizer`, `AclAuthorizer`
 pub trait Authorizer<B> {
     fn process(
         &self,
         req: ServiceRequest,
         user: Option<&User>,
         next: impl FnOnce(ServiceRequest) -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>>
+            + 'static,
     ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>>;
 }
 ```
 
-### PasswordEncoder
+`Authenticator` implementations: `MemoryAuthenticator` (HTTP Basic against an in-memory store), `JwtAuthenticator`, `SessionAuthenticator`, `ApiKeyAuthenticator`. `get_user` is synchronous, so methods that need I/O to authenticate (LDAP, `UserDetailsService`, SAML, the OAuth2 callback) run in handlers and store the resulting `User` in the session. Making authentication async is planned (see `ROADMAP.md`).
 
-```rust
-/// Encodes and verifies passwords.
-///
-/// # Spring Equivalent
-/// `org.springframework.security.crypto.password.PasswordEncoder`
-///
-/// # Implementations
-/// - `Argon2PasswordEncoder`: Recommended for production
-/// - `DelegatingPasswordEncoder`: Multi-format support
-/// - `NoOpPasswordEncoder`: Plain text (dev only!)
-pub trait PasswordEncoder: Send + Sync {
-    /// Encodes a raw password.
-    fn encode(&self, raw_password: &str) -> String;
+`Authorizer` implementation: `RequestMatcherAuthorizer`. Rules are anchored regex patterns, evaluated in insertion order, first match wins; `any_request` adds a catch-all.
 
-    /// Verifies a raw password against an encoded one.
-    fn matches(&self, raw_password: &str, encoded_password: &str) -> bool;
+`PasswordEncoder` (`crypto.rs`) has `Argon2PasswordEncoder`, `BCryptPasswordEncoder`, `DelegatingPasswordEncoder` (`{argon2}`, `{bcrypt}` with the `bcrypt` feature, `{noop}`, and bare `$argon2...` / `$2...` hashes for migration; `{null}` and anything else never match) and `NoOpPasswordEncoder`. Every comparison of a secret goes through `constant_time.rs`.
 
-    /// Whether the encoded password should be upgraded.
-    fn upgrade_encoding(&self, _encoded_password: &str) -> bool { false }
-}
-```
+## Method security
 
-## Configuration Pattern
+The macros work at compile time. `#[pre_authorize]` parses its expression into an AST and generates plain Rust checks on the `AuthenticatedUser` argument: `hasRole('ADMIN') or hasAuthority('write')` becomes `user.has_role("ADMIN") || user.has_authority("write")`. A custom function becomes a call to an async function with the same name, taking `&User`. An expression that doesn't parse is a compile error. On failure the handler returns `AuthError::Forbidden` (403).
 
-### Current (Builder Pattern)
+The runtime expression language in `expression/` (`parser.rs`, `ast.rs`, `evaluator.rs`, `root.rs`) evaluates the same syntax for code that needs it at runtime, with custom functions provided by implementing the `ExpressionRoot` trait.
 
-```rust
-use actix_security::http::security::{
-    AuthenticationManager, AuthorizationManager,
-    Argon2PasswordEncoder, PasswordEncoder, User,
-};
-use actix_security::http::security::web::Access;
-use actix_security::http::security::middleware::SecurityTransform;
+`codegen/src/legacy.rs` keeps the deprecated `#[has_role]`, `#[has_access]` and `#[authenticated]` macros.
 
-// Create password encoder
-let encoder = Argon2PasswordEncoder::new();
+## Modules
 
-// Configure authentication
-let authenticator = AuthenticationManager::in_memory_authentication()
-    .password_encoder(encoder.clone())
-    .with_user(
-        User::with_encoded_password("admin", encoder.encode("secret"))
-            .roles(&["ADMIN".into(), "USER".into()])
-            .authorities(&["users:read".into(), "users:write".into()])
-    );
+Each optional capability is a Cargo feature, gated with `#[cfg(feature = "...")]` in `core/src/http/security/mod.rs`. `http_basic.rs` is the exception: the module always compiles and only its re-exports are gated.
 
-// Configure authorization
-let authorizer = AuthorizationManager::request_matcher()
-    .login_url("/login")
-    .http_basic()
-    .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
-    .add_matcher("/api/.*", Access::new().authorities(vec!["users:read"]));
+| Module | Feature | Spring equivalent |
+|--------|---------|-------------------|
+| `middleware.rs`, `manager.rs`, `config.rs`, `firewall.rs` | always | `SecurityFilterChain`, `StrictHttpFirewall` |
+| `user.rs`, `extractor.rs`, `context.rs` | always | `UserDetails`, `SecurityContextHolder` |
+| `authenticator.rs`, `authorizer.rs`, `web.rs`, `ant_matcher.rs` | always | `InMemoryUserDetailsManager`, `authorizeHttpRequests()` |
+| `expression/` | always | SpEL |
+| `crypto.rs`, `constant_time.rs` | `argon2`, `bcrypt` for the encoders | `PasswordEncoder` |
+| `headers.rs`, `channel.rs` | always | `headers()`, `requiresChannel()` |
+| `http_basic.rs` | `http-basic` | `httpBasic()` |
+| `jwt.rs` | `jwt` | resource server JWT |
+| `session.rs` | `session` | `sessionManagement()` |
+| `form_login.rs` | `form-login` | `formLogin()` |
+| `remember_me.rs` | `remember-me` | `rememberMe()` |
+| `csrf.rs` | `csrf` | `csrf()` |
+| `oauth2.rs` | `oauth2` | `oauth2Login()` |
+| `api_key/` | `api-key` | custom filter |
+| `user_details.rs` | `user-details` | `UserDetailsService` |
+| `ldap.rs` | `ldap` | `ldapAuthentication()` |
+| `saml/` | `saml` | `saml2Login()` |
+| `websocket/` | `websocket` | WebSocket security |
+| `rate_limit.rs` | `rate-limit` | none |
+| `account.rs` | `account-lock` | account status checks |
+| `audit.rs` | `audit` | `AuthenticationEventPublisher` |
 
-// Apply to app
-App::new().service(
-    web::scope("")
-        .wrap(
-            SecurityTransform::new()
-                .config_authenticator(|| authenticator)
-                .config_authorizer(|| authorizer)
-        )
-        .service(my_handler)
-)
-```
+The default features are `argon2` and `http-basic`; `full` enables every feature except `user-details-cache`, which gates nothing today (`CachingUserDetailsService` only needs `user-details`).
 
-### Target (Spring-like DSL)
+## Errors
 
-```rust
-HttpSecurity::new()
-    .authorize_requests(|auth| {
-        auth.ant_matchers("/admin/**").has_role("ADMIN")
-            .ant_matchers("/user/**").has_any_role(&["ADMIN", "USER"])
-            .any_request().authenticated()
-    })
-    .http_basic(|basic| {
-        basic.realm("MyApplication")
-    })
-    .form_login(|form| {
-        form.login_page("/login")
-            .login_processing_url("/login")
-            .default_success_url("/")
-            .failure_url("/login?error")
-    })
-    .logout(|logout| {
-        logout.logout_url("/logout")
-              .logout_success_url("/login?logout")
-    })
-    .build()
-```
+`AuthError` (`core/src/http/error/auth_error.rs`) has three variants: `Unauthorized` and `TokenError` map to 401, `Forbidden` to 403. Feature modules have their own error enum (`JwtError`, `ApiKeyError`, `SamlError`...) built with `derive_more`, with `impl ResponseError` when the error maps to an HTTP response. Error messages never say which check failed or whether a username exists.
 
-## Macro System
+## Tests
 
-### `#[secured("ROLE1", "ROLE2")]`
+Unit tests sit in each module. `test/tests/` covers the middleware, the macros, the expression language, password encoders, security headers and authorization bypass attempts. `examples/tests/` covers each example end to end. Run everything with:
 
-Spring equivalent: `@Secured({"ROLE_ADMIN", "ROLE_USER"})`
-
-```rust
-// Input
-#[secured("ADMIN")]
-#[get("/admin")]
-async fn admin_only(user: AuthenticatedUser) -> impl Responder { }
-
-// Expands to (conceptually)
-#[get("/admin")]
-async fn admin_only(user: AuthenticatedUser) -> Result<impl Responder, AuthError> {
-    if !user.has_any_role(&["ADMIN"]) {
-        return Err(AuthError::Forbidden);
-    }
-    // original function body
-}
-```
-
-### `#[pre_authorize(...)]`
-
-Spring equivalent: `@PreAuthorize("...")`
-
-| Actix Security | Spring Security |
-|----------------|-----------------|
-| `#[pre_authorize(authenticated)]` | `@PreAuthorize("isAuthenticated()")` |
-| `#[pre_authorize(role = "ADMIN")]` | `@PreAuthorize("hasRole('ADMIN')")` |
-| `#[pre_authorize(roles = ["A", "B"])]` | `@PreAuthorize("hasAnyRole('A', 'B')")` |
-| `#[pre_authorize(authority = "read")]` | `@PreAuthorize("hasAuthority('read')")` |
-| `#[pre_authorize(authorities = ["r", "w"])]` | `@PreAuthorize("hasAnyAuthority('r', 'w')")` |
-
-```rust
-// Input
-#[pre_authorize(authority = "users:write")]
-#[post("/users")]
-async fn create_user(user: AuthenticatedUser) -> impl Responder { }
-
-// Expands to (conceptually)
-#[post("/users")]
-async fn create_user(user: AuthenticatedUser) -> Result<impl Responder, AuthError> {
-    if !user.has_authority("users:write") {
-        return Err(AuthError::Forbidden);
-    }
-    // original function body
-}
-```
-
-## Error Handling
-
-```rust
-pub enum AuthError {
-    /// 401 Unauthorized - Authentication required
-    Unauthorized,
-
-    /// 403 Forbidden - Authenticated but not authorized
-    Forbidden,
-
-    /// 401 with specific message - Invalid credentials
-    BadCredentials(String),
-
-    /// 401 - Token expired or invalid
-    TokenError,
-
-    /// 423 Locked - Account locked
-    AccountLocked,
-
-    /// 401 - Account disabled
-    AccountDisabled,
-}
-```
-
-## Thread Safety
-
-The middleware uses `Rc<S>` for the inner service, which is appropriate for Actix Web's single-threaded-per-core model. For shared state across requests (like user stores), use:
-
-- `web::Data<T>` for read-heavy shared state
-- `web::Data<Mutex<T>>` for mutable shared state
-- External storage (Redis, database) for distributed state
-
-## Testing
-
-The library includes comprehensive integration tests in `test/tests/integration_tests.rs`:
-
-| Test Category | Count | Description |
-|---------------|-------|-------------|
-| HTTP Basic Auth | 5 | Success, wrong password, unknown user, no auth, login page |
-| Middleware Authorization | 6 | Admin routes, user routes, API authorities |
-| `#[secured]` Macro | 4 | Role checks, multiple roles |
-| `#[pre_authorize]` Macro | 8 | Authority, authorities array, role, authenticated |
-| Password Encoder | 2 | Encode/verify, salt uniqueness |
-
-Run tests with:
 ```bash
-cargo test
+cargo test --workspace --all-features
 ```

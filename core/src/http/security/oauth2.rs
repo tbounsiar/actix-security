@@ -1234,19 +1234,21 @@ mod tests {
         assert!(!client.has_oidc());
     }
 
-    #[tokio::test]
-    async fn userinfo_redirect_is_not_followed() {
+    /// Serves one request on a listener that answers like a real endpoint, and
+    /// records whether anything reached it.
+    fn spawn_redirect_target() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
 
-        // The redirect target answers like a real userinfo endpoint, so a client
-        // that follows redirects gets a user back instead of hanging.
-        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         target.set_nonblocking(true).unwrap();
-        let target_addr = target.local_addr().unwrap();
+        let addr = target.local_addr().unwrap();
         let target_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hit = target_hit.clone();
-        let target_server = std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while std::time::Instant::now() < deadline {
                 if let Ok((mut stream, _)) = target.accept() {
@@ -1254,14 +1256,9 @@ mod tests {
                     stream.set_nonblocking(false).unwrap();
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf);
-                    let body = r#"{"id":"victim"}"#;
+                    let body = r#"{"id":"victim","access_token":"t","token_type":"bearer"}"#;
                     let response = format!(
-                        "HTTP/1.1 200 OK
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-{body}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(response.as_bytes());
@@ -1270,18 +1267,34 @@ Connection: close
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         });
+        (addr, target_hit, handle)
+    }
 
-        let userinfo = TcpListener::bind("127.0.0.1:0").unwrap();
-        let userinfo_addr = userinfo.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = userinfo.accept().unwrap();
+    /// Answers one request with a redirect to `target`.
+    fn spawn_redirector(
+        status: &'static str,
+        target: std::net::SocketAddr,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf);
             let response = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {status}\r\nLocation: http://{target}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(response.as_bytes()).unwrap();
         });
+        (addr, handle)
+    }
+
+    #[actix_web::test]
+    async fn userinfo_redirect_is_not_followed() {
+        let (target_addr, target_hit, target_server) = spawn_redirect_target();
+        let (userinfo_addr, server) = spawn_redirector("302 Found", target_addr);
 
         let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
             .provider(OAuth2Provider::GitHub)
@@ -1290,13 +1303,35 @@ Connection: close
 
         let result = client.fetch_user_info("access-token").await;
         server.join().unwrap();
-
         target_server.join().unwrap();
 
         assert!(matches!(result, Err(OAuth2Error::UserInfo(_))));
         assert!(
             !target_hit.load(std::sync::atomic::Ordering::SeqCst),
             "the access token must not be sent to the redirect target"
+        );
+    }
+
+    #[actix_web::test]
+    async fn token_endpoint_redirect_is_not_followed() {
+        // 307 makes a redirect-following client resend the form body, client
+        // secret and authorization code included.
+        let (target_addr, target_hit, target_server) = spawn_redirect_target();
+        let (token_addr, server) = spawn_redirector("307 Temporary Redirect", target_addr);
+
+        let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::GitHub)
+            .token_uri(format!("http://{token_addr}/token"));
+        let client = OAuth2Client::new_basic(config).unwrap();
+
+        let result = client.exchange_code("auth-code", None, None).await;
+        server.join().unwrap();
+        target_server.join().unwrap();
+
+        assert!(matches!(result, Err(OAuth2Error::TokenExchange(_))));
+        assert!(
+            !target_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "the client secret must not be sent to the redirect target"
         );
     }
 }

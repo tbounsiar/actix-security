@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use roxmltree::{Document, Node};
+use roxmltree::{Document, Node, ParsingOptions};
 
 use super::{
     NameIdFormat, SamlAssertion, SamlError, SamlResponse, SamlStatusCode, SubjectConfirmationData,
@@ -31,10 +31,125 @@ pub(super) const NS_ASSERTION: &str = "urn:oasis:names:tc:SAML:2.0:assertion";
 /// `http://www.w3.org/2000/09/xmldsig#`
 pub(super) const NS_DSIG: &str = "http://www.w3.org/2000/09/xmldsig#";
 
-/// Parses `xml` with DTDs and entity expansion disabled.
+/// Maximum element nesting depth accepted in a response. Real responses
+/// stay below 15.
+pub(super) const MAX_ELEMENT_DEPTH: usize = 64;
+
+/// Maximum number of DOM nodes (elements, text, comments and PIs) in a
+/// response.
+const MAX_NODES: u32 = 100_000;
+
+/// Parses `xml` with DTDs and entity expansion disabled, at most
+/// [`MAX_ELEMENT_DEPTH`] levels of elements and at most `MAX_NODES` nodes.
 pub(super) fn parse_document(xml: &str) -> Result<Document<'_>, SamlError> {
-    Document::parse(xml)
-        .map_err(|_| SamlError::XmlParsingError("response is not well-formed XML".into()))
+    // roxmltree's tokenizer recurses once per element level and c14n
+    // recurses over the tree, so the depth must be bounded before parsing:
+    // a deeply nested unauthenticated body would otherwise overflow the
+    // stack and abort the process.
+    if prescan_depth_exceeds(xml.as_bytes(), MAX_ELEMENT_DEPTH) {
+        return Err(depth_error());
+    }
+    let options = ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: MAX_NODES,
+    };
+    let doc = Document::parse_with_options(xml, options)
+        .map_err(|_| SamlError::XmlParsingError("response is not well-formed XML".into()))?;
+    if max_element_depth(&doc) > MAX_ELEMENT_DEPTH {
+        return Err(depth_error());
+    }
+    Ok(doc)
+}
+
+fn depth_error() -> SamlError {
+    SamlError::XmlParsingError("response nests elements too deeply".into())
+}
+
+/// Whether the element nesting of `xml` goes past `limit`, judged by a
+/// tag scanner that never recurses.
+///
+/// It follows the same constructs as the tokenizer (comments, CDATA, PIs,
+/// quoted attribute values, empty-element tags) so it cannot be fooled
+/// into under-counting by `>` or `/>` inside those. Anything it cannot
+/// classify (`<!DOCTYPE`, unterminated constructs) is left to the parser,
+/// which rejects it without descending further than the depth counted so
+/// far.
+fn prescan_depth_exceeds(xml: &[u8], limit: usize) -> bool {
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let find = |from: usize, needle: &[u8]| -> Option<usize> {
+        xml.get(from..)?
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|p| from + p)
+    };
+    while let Some(offset) = xml
+        .get(i..)
+        .and_then(|rest| rest.iter().position(|&b| b == b'<'))
+    {
+        let start = i + offset;
+        let rest = &xml[start..];
+        if rest.starts_with(b"<!--") {
+            match find(start + 4, b"-->") {
+                Some(end) => i = end + 3,
+                None => return false,
+            }
+        } else if rest.starts_with(b"<![CDATA[") {
+            match find(start + 9, b"]]>") {
+                Some(end) => i = end + 3,
+                None => return false,
+            }
+        } else if rest.starts_with(b"<?") {
+            match find(start + 2, b"?>") {
+                Some(end) => i = end + 2,
+                None => return false,
+            }
+        } else if rest.starts_with(b"<!") {
+            // DOCTYPE and other declarations: the parser rejects them.
+            return false;
+        } else if rest.starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            match find(start + 2, b">") {
+                Some(end) => i = end + 1,
+                None => return false,
+            }
+        } else {
+            let mut j = start + 1;
+            let mut quote: Option<u8> = None;
+            let empty = loop {
+                let Some(&b) = xml.get(j) else {
+                    // Unterminated start tag: still count it, then stop.
+                    return depth + 1 > limit;
+                };
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => {}
+                    None if b == b'"' || b == b'\'' => quote = Some(b),
+                    None if b == b'>' => break j > start + 1 && xml[j - 1] == b'/',
+                    None => {}
+                }
+                j += 1;
+            };
+            if !empty {
+                depth += 1;
+                if depth > limit {
+                    return true;
+                }
+            }
+            i = j + 1;
+        }
+    }
+    false
+}
+
+/// Deepest element nesting in `doc` (the root element is depth 1),
+/// computed without recursion.
+fn max_element_depth(doc: &Document<'_>) -> usize {
+    doc.descendants()
+        .filter(|n| n.is_element())
+        .map(|n| n.ancestors().filter(|a| a.is_element()).count())
+        .max()
+        .unwrap_or(0)
 }
 
 /// The response document with the nodes signature verification binds to.
@@ -298,4 +413,58 @@ pub(super) fn text_content(node: Node<'_, '_>) -> String {
         .filter(|n| n.is_text())
         .filter_map(|n| n.text())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nested(depth: usize, open: &str) -> String {
+        format!(
+            r#"<r xmlns="urn:x">{}{}</r>"#,
+            open.repeat(depth - 1),
+            "</a>".repeat(depth - 1)
+        )
+    }
+
+    #[test]
+    fn test_depth_limit_boundary() {
+        assert!(parse_document(&nested(MAX_ELEMENT_DEPTH, "<a>")).is_ok());
+        assert!(matches!(
+            parse_document(&nested(MAX_ELEMENT_DEPTH + 1, "<a>")),
+            Err(SamlError::XmlParsingError(_))
+        ));
+    }
+
+    #[test]
+    fn test_prescan_follows_quotes_comments_cdata_and_empty_tags() {
+        // Empty-element tags and closed siblings do not add depth.
+        let wide = format!(r#"<r>{}</r>"#, "<a/><b></b>".repeat(10_000));
+        assert!(!prescan_depth_exceeds(wide.as_bytes(), 2));
+
+        for open in [r#"<a x="/>">"#, "<a x='/>'>", "<a><!-- /> --></a><a>"] {
+            let xml = nested(MAX_ELEMENT_DEPTH + 1, open);
+            assert!(
+                prescan_depth_exceeds(xml.as_bytes(), MAX_ELEMENT_DEPTH),
+                "{open}"
+            );
+        }
+
+        // Markup inside comments, CDATA and PIs is not counted.
+        let hidden = format!(
+            "<r><!--{0}--><![CDATA[{0}]]><?pi {0}?></r>",
+            "<a>".repeat(1_000)
+        );
+        assert!(!prescan_depth_exceeds(hidden.as_bytes(), 2));
+        assert!(parse_document(&hidden).is_ok());
+    }
+
+    #[test]
+    fn test_node_limit() {
+        let wide = format!("<r>{}</r>", "<a/>".repeat(MAX_NODES as usize));
+        assert!(matches!(
+            parse_document(&wide),
+            Err(SamlError::XmlParsingError(_))
+        ));
+    }
 }

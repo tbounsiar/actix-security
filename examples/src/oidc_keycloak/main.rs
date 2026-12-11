@@ -220,7 +220,14 @@ async fn callback(
     }
 
     // Exchange code for tokens
-    let client = reqwest::Client::new();
+    // A 307/308 would resend the form, client secret included, to the new location.
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return HttpResponse::InternalServerError().body("HTTP client error"),
+    };
     let token_response = client
         .post(data.config.token_endpoint())
         .form(&[

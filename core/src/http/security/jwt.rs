@@ -28,7 +28,8 @@
 //! - Tokens carry a `token_type` claim. The middleware and `validate_token`
 //!   accept only `"access"` tokens; `JwtTokenService::refresh_tokens` accepts
 //!   only `"refresh"` tokens, so a long-lived refresh token can never be used
-//!   as a bearer credential.
+//!   as a bearer credential. The claim is required: a token without it
+//!   (such as one minted by 0.2) fails validation.
 //! - `exp` is required and `nbf` is enforced when present.
 
 use crate::http::security::config::Authenticator;
@@ -49,10 +50,6 @@ pub const TOKEN_TYPE_ACCESS: &str = "access";
 
 /// `token_type` claim value of a refresh token.
 pub const TOKEN_TYPE_REFRESH: &str = "refresh";
-
-fn default_token_type() -> String {
-    TOKEN_TYPE_ACCESS.to_string()
-}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -106,8 +103,9 @@ pub struct Claims {
 
     /// Token type: [`TOKEN_TYPE_ACCESS`] or [`TOKEN_TYPE_REFRESH`].
     ///
-    /// Tokens issued before this claim existed parse as access tokens.
-    #[serde(default = "default_token_type")]
+    /// Required: a token without this claim fails to decode
+    /// ([`JwtError::Decoding`]) and is accepted neither as an access token
+    /// nor as a refresh token.
     pub token_type: String,
 
     /// Additional custom claims
@@ -130,7 +128,7 @@ impl Claims {
             jti: None,
             roles: Vec::new(),
             authorities: Vec::new(),
-            token_type: default_token_type(),
+            token_type: TOKEN_TYPE_ACCESS.to_string(),
             custom: None,
         }
     }
@@ -1013,27 +1011,45 @@ mod tests {
         assert!(user.has_role("ADMIN"));
     }
 
-    #[test]
-    fn token_without_token_type_claim_is_an_access_token() {
-        let config = JwtConfig::new("super-secret-key-that-is-long-enough");
-        let authenticator = JwtAuthenticator::new(config);
-
+    fn legacy_token_without_token_type() -> String {
         let legacy = serde_json::json!({
             "sub": "legacy",
             "exp": now_secs() + 60,
             "iat": now_secs(),
             "roles": ["USER"]
         });
-        let token = encode(
+        encode(
             &Header::new(Algorithm::HS256),
             &legacy,
             &EncodingKey::from_secret(b"super-secret-key-that-is-long-enough"),
         )
-        .unwrap();
+        .unwrap()
+    }
 
-        let claims = authenticator.validate_token(&token).unwrap().claims;
-        assert!(claims.is_access_token());
-        assert_eq!(claims.sub, "legacy");
+    #[test]
+    fn token_without_token_type_claim_is_rejected_as_access_token() {
+        let config = JwtConfig::new("super-secret-key-that-is-long-enough");
+        let authenticator = JwtAuthenticator::new(config);
+        let token = legacy_token_without_token_type();
+
+        assert!(matches!(
+            authenticator.validate_token(&token),
+            Err(JwtError::Decoding(_))
+        ));
+
+        let req = TestRequest::default()
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .to_srv_request();
+        assert!(authenticator.get_user(&req).is_none());
+    }
+
+    #[test]
+    fn token_without_token_type_claim_is_rejected_as_refresh_token() {
+        let service = JwtTokenService::new(JwtConfig::new("super-secret-key-that-is-long-enough"));
+        let token = legacy_token_without_token_type();
+
+        assert!(service.validate_refresh_token(&token).is_err());
+        assert!(service.refresh_tokens(&token).is_err());
     }
 
     #[test]

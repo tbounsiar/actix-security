@@ -40,6 +40,7 @@
 //! working. Multipart bodies are not inspected: send the token in the header.
 
 use crate::http::security::constant_time::constant_time_eq_str;
+use crate::http::security::firewall::check_path;
 use actix_session::SessionExt;
 use actix_web::dev::{forward_ready, Payload, Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::http::header::CONTENT_LENGTH;
@@ -311,9 +312,12 @@ impl CsrfConfig {
 
     /// Add a path pattern to ignore.
     ///
-    /// The pattern is a regex matched against the whole request path
-    /// (anchored as `^(?:pattern)$`): `/webhook` exempts exactly `/webhook`,
-    /// not `/webhook/x` nor `/admin/webhook`. Use `/api/.*` for a prefix.
+    /// The pattern is a regex matched against the whole percent-decoded
+    /// request path (anchored as `^(?:pattern)$`), the string the router
+    /// dispatches on: `/webhook` exempts exactly `/webhook`, not `/webhook/x`
+    /// nor `/admin/webhook`. Use `/api/.*` for a prefix. A request whose raw
+    /// path fails [`check_path`] (`/api/../admin`, `%2F`, encoded control
+    /// characters...) is never exempt and stays protected.
     ///
     /// # Panics
     /// Panics if the pattern is not a valid regex. A silently dropped pattern
@@ -367,9 +371,23 @@ impl CsrfConfig {
         self
     }
 
-    /// Check if a path should be ignored.
+    /// Check if a decoded path matches an ignore pattern.
     fn is_path_ignored(&self, path: &str) -> bool {
         self.ignored_paths.iter().any(|regex| regex.is_match(path))
+    }
+
+    /// Check if a request is exempt from CSRF protection.
+    fn is_request_ignored(&self, req: &ServiceRequest) -> bool {
+        if self.ignored_paths.is_empty() {
+            return false;
+        }
+        // Fail closed: an unnormalized path such as `/api/../admin/x` matches
+        // `/api/.*` but may be routed elsewhere (e.g. behind `NormalizePath`),
+        // so it never gets the exemption.
+        if check_path(req.path()).is_err() {
+            return false;
+        }
+        self.is_path_ignored(req.match_info().get_ref().path())
     }
 
     /// Check if a method requires CSRF protection.
@@ -484,11 +502,9 @@ where
 
         Box::pin(async move {
             let mut req = req;
-            let path = req.path().to_string();
             let method = req.method().clone();
 
-            // Check if path is ignored
-            if config.is_path_ignored(&path) {
+            if config.is_request_ignored(&req) {
                 let res = service.call(req).await?;
                 return Ok(res.map_into_left_body());
             }
@@ -972,6 +988,7 @@ mod tests {
                         .route("/submit", web::post().to(submit))
                         .route("/login", web::post().to(login))
                         .route("/webhook", web::post().to(submit))
+                        .route("/webhook/{id}", web::post().to(submit))
                         .route("/admin/webhook-delete", web::post().to(submit)),
                 )
                 .await
@@ -1117,6 +1134,43 @@ mod tests {
             let req = form_post("/admin/webhook-delete", &cookie, "name=x").to_request();
             let resp = call_service(&app, req).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        #[actix_web::test]
+        async fn ignored_path_is_matched_on_the_decoded_path() {
+            let app = app!(CsrfConfig::new().ignore_path("/webhook"));
+            let (cookie, _) = fetch_token!(app);
+
+            let req = form_post("/%77ebhook", &cookie, "name=hook").to_request();
+            let resp = call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        #[actix_web::test]
+        async fn unnormalized_variant_of_ignored_path_is_still_protected() {
+            let app = app!(CsrfConfig::new().ignore_path("/webhook/.*"));
+            let (cookie, _) = fetch_token!(app);
+
+            let resp = call_service(
+                &app,
+                form_post("/webhook/1", &cookie, "name=hook").to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            for uri in [
+                "/webhook/../admin/webhook-delete",
+                "/webhook/./x",
+                "/webhook//x",
+                "/webhook/x%2F..%2F..%2Fadmin%2Fwebhook-delete",
+                "/webhook/x%0A",
+                "/webhook/x%0d",
+                "/webhook/x%09",
+                "/webhook/%2e%2e/admin/webhook-delete",
+            ] {
+                let resp = call_service(&app, form_post(uri, &cookie, "name=x").to_request()).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+            }
         }
 
         #[actix_web::test]

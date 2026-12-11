@@ -196,16 +196,16 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 `process_response` runs these checks and fails closed on each of them:
 
 - **Signature**: with `want_assertions_signed(true)` (the default) the assertion must carry a valid enveloped XML signature; with `want_response_signed(true)` the response must. Every signature present is verified with the key from `idp_certificate` (`ds:KeyInfo` is ignored). An IdP that signs only the response needs `want_assertions_signed(false).want_response_signed(true)`. See [Signature verification](#signature-verification).
-- **InResponseTo**: must name a request stored by `initiate_login` or `store_pending_request` less than 10 minutes ago. The stored request is removed before the other checks run, so a rejected response cannot be retried. A response without `InResponseTo` is rejected unless `allow_unsolicited_responses(true)` is set.
+- **InResponseTo**: must name a request stored by `initiate_login` or `store_pending_request` less than 10 minutes ago. The stored request is removed once the signatures verify, whatever happens next, so a rejected signed response cannot be retried; an unsigned or wrongly signed response leaves it in place. A response without `InResponseTo` is rejected unless `allow_unsolicited_responses(true)` is set.
 - **Status**: must be `urn:oasis:names:tc:SAML:2.0:status:Success`.
 - **Destination**: required, must equal `acs_url`.
 - **Issuer**: the response and assertion issuer must equal `idp_entity_id` when it is configured.
 - **Timing**: `Conditions/NotOnOrAfter` is required. It, `NotBefore` and `SessionNotOnOrAfter` must be valid `xs:dateTime` values (`SamlError::InvalidTimestamp` otherwise) and hold at the current time, within `max_clock_skew`.
 - **Audience**: the assertion must list `entity_id` in an `AudienceRestriction`; an assertion without one is rejected.
-- **Subject confirmation**: every `SubjectConfirmationData` present must name `acs_url` as `Recipient` (when it has one), be within its own `NotBefore`/`NotOnOrAfter`, and its `InResponseTo` must equal the response's.
-- **Replay**: the response ID and the assertion ID are remembered (last 10,000 per authenticator) and a second response reusing either is rejected.
+- **Subject confirmation**: at least one `SubjectConfirmation` must use the `bearer` method, with `SubjectConfirmationData` whose `Recipient` equals `acs_url` and whose `NotOnOrAfter` (required) and `NotBefore` hold at the current time. Other confirmations are ignored. Any `InResponseTo` on a confirmation must equal the response's.
+- **Replay**: the response ID and the assertion ID are remembered until the assertion's `NotOnOrAfter` plus `max_clock_skew`, and a second response reusing either is rejected. Unexpired IDs are never evicted: when the cache (100,000 entries) is full, responses are rejected. The cache lives in the `SamlAuthenticator`, so it is per process; several instances behind a load balancer need sticky sessions or a shared replay store.
 
-The parser is namespace-aware (`roxmltree`, DTDs and entity expansion disabled) and matches elements by namespace URI, so the `samlp:`/`saml:` prefixes of ADFS and Keycloak, the `saml2p:`/`saml2:` prefixes of Okta and Azure AD, and default namespaces all work. Element text is the full text content, comments ignored: `alice<!-- -->@example.com` is `alice@example.com`, not `alice`. A `NameID` with child elements is rejected.
+The parser is namespace-aware (`roxmltree`, DTDs and entity expansion disabled, at most 64 levels of element nesting and 100,000 nodes) and matches elements by namespace URI, so the `samlp:`/`saml:` prefixes of ADFS and Keycloak, the `saml2p:`/`saml2:` prefixes of Okta and Azure AD, and default namespaces all work. Element text is the full text content, comments ignored: `alice<!-- -->@example.com` is `alice@example.com`, not `alice`. A `NameID` with child elements is rejected.
 
 ## Signature verification
 
@@ -215,7 +215,7 @@ Accepted algorithms: `SignatureMethod` `rsa-sha256` with `DigestMethod` `sha256`
 
 Signature wrapping is defeated structurally. The document must be a `samlp:Response` with at most one `saml:Assertion`, which must be a direct child of the response; an assertion anywhere else, a second assertion or an `EncryptedAssertion` is rejected before any signature is looked at. A `ds:Signature` only counts for the element that directly contains it, and its single `Reference` must point at that element's own `ID`. There is no lookup by ID over the document, so a valid signature cannot be moved onto another element.
 
-Not supported: `EncryptedAssertion` (rejected with `SamlError::DecryptionFailed`), non-RSA keys, RSA-PSS, signatures with `Object` or XPath transforms, and signatures over elements other than the response and its assertion.
+Not supported: `EncryptedAssertion` (rejected with `SamlError::DecryptionFailed`; `want_assertions_encrypted(true)` is a configuration error), non-RSA keys, RSA-PSS, signatures with `Object` or XPath transforms, and signatures over elements other than the response and its assertion.
 
 ## Error Handling
 

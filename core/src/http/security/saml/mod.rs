@@ -73,7 +73,7 @@ mod c14n;
 mod signature;
 mod xml;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, RwLock};
@@ -89,8 +89,13 @@ use signature::IdpVerifyingKey;
 /// How long a stored AuthnRequest may wait for its response.
 const PENDING_REQUEST_TTL: Duration = Duration::from_secs(600);
 
-/// Number of consumed response and assertion IDs kept for replay detection.
-const CONSUMED_ID_CAPACITY: usize = 10_000;
+/// Maximum number of unexpired response and assertion IDs kept for replay
+/// detection; when it is reached, responses are rejected until entries
+/// expire.
+const CONSUMED_ID_CAPACITY: usize = 100_000;
+
+/// `SubjectConfirmation/@Method` of the Web Browser SSO profile.
+const BEARER_METHOD: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 
 /// SAML 2.0 name ID formats
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -303,7 +308,8 @@ pub struct SamlConfig {
     /// Whether `rsa-sha1` signatures and `sha1` digests are accepted
     /// (default `false`). See [`SamlConfig::allow_sha1`].
     pub allow_sha1: bool,
-    /// Whether to require encrypted assertions
+    /// Whether to require encrypted assertions. Encrypted assertions are not
+    /// supported: `true` makes [`SamlConfig::validate`] fail.
     pub want_assertions_encrypted: bool,
     /// Maximum allowed clock skew
     pub max_clock_skew: Duration,
@@ -494,7 +500,13 @@ impl SamlConfig {
         self
     }
 
-    /// Set whether assertions must be encrypted
+    /// Set whether assertions must be encrypted.
+    ///
+    /// Encrypted assertions (`EncryptedAssertion`) are not supported and are
+    /// always rejected, so `true` is a configuration error:
+    /// [`SamlConfig::validate`] and [`SamlAuthenticator::new`] fail with
+    /// [`SamlError::Configuration`] rather than silently accepting plain
+    /// assertions. Keep the default `false`.
     pub fn want_assertions_encrypted(mut self, encrypted: bool) -> Self {
         self.want_assertions_encrypted = encrypted;
         self
@@ -624,6 +636,12 @@ impl SamlConfig {
         if self.sign_authn_request && self.sp_private_key.is_none() {
             return Err(SamlError::Configuration(
                 "sp_private_key is required when sign_authn_request is true".into(),
+            ));
+        }
+        if self.want_assertions_encrypted {
+            return Err(SamlError::Configuration(
+                "encrypted assertions are not supported; want_assertions_encrypted must be false"
+                    .into(),
             ));
         }
         match self.idp_certificate.as_deref() {
@@ -908,11 +926,22 @@ impl SamlAssertion {
     /// Fails closed: `NotOnOrAfter` is required, every timestamp present
     /// must parse as an RFC 3339 / `xs:dateTime` value, the assertion must
     /// name `config.entity_id` as an audience when one is configured, and
-    /// every `SubjectConfirmationData` present must name `config.acs_url`
-    /// as `Recipient` (when it has one) and be within its own time window.
-    /// Its `InResponseTo` is checked by [`SamlAuthenticator::process_response`].
+    /// at least one `SubjectConfirmation` must use the bearer method
+    /// (`urn:oasis:names:tc:SAML:2.0:cm:bearer`) with a
+    /// `SubjectConfirmationData` whose `Recipient` is `config.acs_url` and
+    /// whose `NotOnOrAfter` (required) and `NotBefore` (optional) hold.
+    /// Other confirmations are ignored. When no bearer confirmation is
+    /// valid, the error of the first one that failed is returned. Its
+    /// `InResponseTo` is checked by [`SamlAuthenticator::process_response`].
     pub fn validate(&self, config: &SamlConfig) -> Result<(), SamlError> {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
+        self.validate_at(config, OffsetDateTime::now_utc().unix_timestamp())
+            .map(|_| ())
+    }
+
+    /// [`SamlAssertion::validate`] at `now` (Unix seconds). Returns the Unix
+    /// time after which the assertion can no longer pass this check, clock
+    /// skew included: the replay cache must remember its ID until then.
+    fn validate_at(&self, config: &SamlConfig, now: i64) -> Result<i64, SamlError> {
         let skew = i64::try_from(config.max_clock_skew.as_secs()).unwrap_or(i64::MAX);
 
         if let Some(ref not_before) = self.not_before {
@@ -968,35 +997,76 @@ impl SamlAssertion {
             ));
         }
 
-        for confirmation in &self.subject_confirmations {
-            if let Some(ref recipient) = confirmation.recipient {
-                if recipient != &config.acs_url {
-                    return Err(SamlError::AssertionValidationFailed(
-                        "SubjectConfirmationData/Recipient does not match acs_url".into(),
-                    ));
+        let mut first_error = None;
+        let mut confirmed = false;
+        for confirmation in self
+            .subject_confirmations
+            .iter()
+            .filter(|c| c.method.as_deref() == Some(BEARER_METHOD))
+        {
+            match confirmation.validate_bearer(config, now, skew) {
+                Ok(()) => {
+                    confirmed = true;
+                    break;
                 }
-            }
-            if let Some(ref not_before) = confirmation.not_before {
-                let nb_time = parse_saml_instant(not_before, "SubjectConfirmationData/NotBefore")?
-                    .unix_timestamp();
-                if now.saturating_add(skew) < nb_time {
-                    return Err(SamlError::TimeConditionNotMet(
-                        "subject confirmation is not yet valid".into(),
-                    ));
-                }
-            }
-            if let Some(ref not_on_or_after) = confirmation.not_on_or_after {
-                let noa_time =
-                    parse_saml_instant(not_on_or_after, "SubjectConfirmationData/NotOnOrAfter")?
-                        .unix_timestamp();
-                if now.saturating_sub(skew) >= noa_time {
-                    return Err(SamlError::TimeConditionNotMet(
-                        "subject confirmation has expired".into(),
-                    ));
+                Err(e) => {
+                    first_error.get_or_insert(e);
                 }
             }
         }
+        if !confirmed {
+            return Err(first_error.unwrap_or_else(|| {
+                SamlError::AssertionValidationFailed(
+                    "no bearer SubjectConfirmation in the assertion".into(),
+                )
+            }));
+        }
 
+        // Conditions/NotOnOrAfter bounds every acceptance of this assertion,
+        // whichever bearer confirmation is used, so it bounds replays too.
+        Ok(noa_time.saturating_add(skew))
+    }
+}
+
+impl SubjectConfirmationData {
+    /// Checks a bearer confirmation as SAML 2.0 Profiles 4.1.4.2 requires:
+    /// `Recipient` equal to the ACS URL, `NotOnOrAfter` present and not
+    /// passed, `NotBefore` (if any) reached.
+    fn validate_bearer(&self, config: &SamlConfig, now: i64, skew: i64) -> Result<(), SamlError> {
+        match self.recipient.as_deref() {
+            Some(recipient) if recipient == config.acs_url => {}
+            Some(_) => {
+                return Err(SamlError::AssertionValidationFailed(
+                    "SubjectConfirmationData/Recipient does not match acs_url".into(),
+                ));
+            }
+            None => {
+                return Err(SamlError::AssertionValidationFailed(
+                    "SubjectConfirmationData/Recipient is missing".into(),
+                ));
+            }
+        }
+        if let Some(ref not_before) = self.not_before {
+            let nb_time = parse_saml_instant(not_before, "SubjectConfirmationData/NotBefore")?
+                .unix_timestamp();
+            if now.saturating_add(skew) < nb_time {
+                return Err(SamlError::TimeConditionNotMet(
+                    "subject confirmation is not yet valid".into(),
+                ));
+            }
+        }
+        let not_on_or_after = self.not_on_or_after.as_deref().ok_or_else(|| {
+            SamlError::AssertionValidationFailed(
+                "SubjectConfirmationData/NotOnOrAfter is missing".into(),
+            )
+        })?;
+        let noa_time = parse_saml_instant(not_on_or_after, "SubjectConfirmationData/NotOnOrAfter")?
+            .unix_timestamp();
+        if now.saturating_sub(skew) >= noa_time {
+            return Err(SamlError::TimeConditionNotMet(
+                "subject confirmation has expired".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1071,31 +1141,62 @@ struct PendingRequest {
     relay_state: Option<String>,
 }
 
-/// Bounded, insertion-ordered set of consumed response and assertion IDs.
-#[derive(Debug, Default)]
+/// Consumed response and assertion IDs, each kept until the Unix time after
+/// which its assertion fails validation anyway.
+#[derive(Debug)]
 struct ConsumedIds {
-    order: VecDeque<String>,
-    set: HashSet<String>,
+    capacity: usize,
+    expiry_by_id: HashMap<String, i64>,
+    by_expiry: BTreeSet<(i64, String)>,
+}
+
+impl Default for ConsumedIds {
+    fn default() -> Self {
+        Self::with_capacity(CONSUMED_ID_CAPACITY)
+    }
 }
 
 impl ConsumedIds {
-    /// Records `ids`; returns `false` without recording anything when one of
-    /// them was already consumed.
-    fn consume(&mut self, ids: &[&str]) -> bool {
-        if ids.iter().any(|id| self.set.contains(*id)) {
-            return false;
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            expiry_by_id: HashMap::new(),
+            by_expiry: BTreeSet::new(),
         }
-        for id in ids {
-            if self.set.insert((*id).to_string()) {
-                if self.order.len() >= CONSUMED_ID_CAPACITY {
-                    if let Some(oldest) = self.order.pop_front() {
-                        self.set.remove(&oldest);
-                    }
-                }
-                self.order.push_back((*id).to_string());
+    }
+
+    /// Records `ids` until `expires_at`, after dropping the entries expired
+    /// at `now`. Records nothing and fails when one of them is already
+    /// recorded, or when there is no room left.
+    fn consume(&mut self, ids: &[&str], expires_at: i64, now: i64) -> Result<(), SamlError> {
+        self.purge(now);
+        if ids.iter().any(|id| self.expiry_by_id.contains_key(*id)) {
+            return Err(SamlError::InvalidResponse(
+                "response or assertion ID was already consumed".into(),
+            ));
+        }
+        let new_ids: HashSet<&str> = ids.iter().copied().collect();
+        // Evicting an unexpired ID would make its assertion replayable, so a
+        // full cache rejects instead.
+        if self.expiry_by_id.len().saturating_add(new_ids.len()) > self.capacity {
+            return Err(SamlError::InvalidResponse("replay cache is full".into()));
+        }
+        for id in new_ids {
+            self.expiry_by_id.insert(id.to_string(), expires_at);
+            self.by_expiry.insert((expires_at, id.to_string()));
+        }
+        Ok(())
+    }
+
+    fn purge(&mut self, now: i64) {
+        while let Some((expires_at, _)) = self.by_expiry.first() {
+            if *expires_at > now {
+                break;
+            }
+            if let Some((_, id)) = self.by_expiry.pop_first() {
+                self.expiry_by_id.remove(&id);
             }
         }
-        true
     }
 }
 
@@ -1166,13 +1267,25 @@ impl SamlAuthenticator {
     /// Process a SAML Response posted to the ACS URL and extract the user.
     ///
     /// Checks, in order: base64 and XML parsing (structure rules included),
-    /// `InResponseTo` against the pending requests (the matching request is
-    /// removed whatever the outcome), status, `Destination`, issuer, the
-    /// signatures required by [`SamlConfig::want_assertions_signed`] and
+    /// `InResponseTo` against the pending requests (looked up, not yet
+    /// removed), status, presence of an assertion, the signatures required
+    /// by [`SamlConfig::want_assertions_signed`] and
     /// [`SamlConfig::want_response_signed`] (every signature present is
-    /// verified), the assertion's conditions and subject confirmations, and
-    /// finally that neither the response ID nor the assertion ID was
-    /// consumed before.
+    /// verified). Once the signatures verify, the pending request is removed
+    /// whatever the outcome of the remaining checks: `Destination`, issuer,
+    /// the assertion's conditions and bearer subject confirmation, and that
+    /// neither the response ID nor the assertion ID was consumed before. A
+    /// forged or unsigned response therefore cannot use up a user's pending
+    /// request, and a signed response that fails cannot be retried.
+    ///
+    /// Replay protection is per process: consumed IDs live in memory in
+    /// this authenticator (shared by its clones) until the assertion's
+    /// `Conditions/NotOnOrAfter` plus the clock skew. Several instances
+    /// behind a load balancer each keep their own cache, so a response
+    /// could be replayed against another instance; such deployments need
+    /// sticky sessions on the ACS URL or a shared store. When the cache
+    /// holds 100 000 unexpired IDs, responses are rejected
+    /// until entries expire.
     ///
     /// The returned [`SamlAuthResult::relay_state`] is the value stored by
     /// [`store_pending_request`], not the `RelayState` form field posted by
@@ -1185,9 +1298,14 @@ impl SamlAuthenticator {
         let parsed = xml::ParsedResponse::from_document(&doc)?;
         let response = &parsed.data;
 
-        let pending = self.take_pending_request(response)?;
+        self.check_pending_request(response)?;
 
-        self.validate_response(response)?;
+        if !response.is_success() {
+            return Err(SamlError::IdpError(
+                response.status_code.clone(),
+                response.status_message.clone(),
+            ));
+        }
 
         let assertion = response
             .assertion()
@@ -1195,7 +1313,12 @@ impl SamlAuthenticator {
 
         self.verify_signatures(&doc, &parsed)?;
 
-        assertion.validate(&self.config)?;
+        let pending = self.take_pending_request(response)?;
+
+        self.validate_response(response)?;
+
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let replay_expiry = assertion.validate_at(&self.config, now)?;
 
         for confirmation in &assertion.subject_confirmations {
             if confirmation.in_response_to.is_some()
@@ -1207,16 +1330,14 @@ impl SamlAuthenticator {
             }
         }
 
-        let consumed = self
-            .consumed_ids
+        self.consumed_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .consume(&[response.id.as_str(), assertion.id.as_str()]);
-        if !consumed {
-            return Err(SamlError::InvalidResponse(
-                "response or assertion ID was already consumed".into(),
-            ));
-        }
+            .consume(
+                &[response.id.as_str(), assertion.id.as_str()],
+                replay_expiry,
+                now,
+            )?;
 
         let user = self.map_assertion_to_user(assertion)?;
 
@@ -1272,10 +1393,52 @@ impl SamlAuthenticator {
         Ok(())
     }
 
+    /// Checks, without removing it, that `InResponseTo` names a live pending
+    /// request (or that the response is an allowed unsolicited one).
+    ///
+    /// This runs before signature verification, so it must not consume the
+    /// request: an unauthenticated response would otherwise cancel a user's
+    /// login. Only an expired entry is removed.
+    fn check_pending_request(&self, response: &SamlResponse) -> Result<(), SamlError> {
+        let Some(in_response_to) = response.in_response_to.as_deref() else {
+            if self.config.allow_unsolicited_responses {
+                return Ok(());
+            }
+            return Err(SamlError::InvalidResponse(
+                "Unsolicited responses are not allowed".into(),
+            ));
+        };
+
+        let created_at = self
+            .pending_requests
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(in_response_to)
+            .map(|request| request.created_at);
+
+        match created_at {
+            Some(created_at) if created_at.elapsed() <= PENDING_REQUEST_TTL => Ok(()),
+            Some(_) => {
+                self.pending_requests
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(in_response_to);
+                Err(SamlError::InvalidResponse(
+                    "InResponseTo refers to an expired request".into(),
+                ))
+            }
+            None => Err(SamlError::InvalidResponse(
+                "InResponseTo does not match any pending request".into(),
+            )),
+        }
+    }
+
     /// Removes and returns the pending request named by `InResponseTo`.
     ///
-    /// The request is removed before any other check so that a rejected
-    /// response cannot be retried against the same request ID.
+    /// Called once the signatures have verified, before the remaining
+    /// checks, so that a rejected response cannot be retried against the
+    /// same request ID. A request removed in the meantime (two responses
+    /// racing for it) is an error.
     fn take_pending_request(
         &self,
         response: &SamlResponse,
@@ -1735,7 +1898,7 @@ mod tests {
                 status: "urn:oasis:names:tc:SAML:2.0:status:Success".into(),
                 namespaces: Namespaces::Adfs,
                 name_id: "user@example.com".into(),
-                subject_confirmation: None,
+                subject_confirmation: Some(bearer_confirmation(in_response_to)),
                 extra_response_content: String::new(),
                 extra_assertion_content: String::new(),
                 sign_assertion: false,
@@ -1795,7 +1958,8 @@ mod tests {
                 .as_ref()
                 .map(|c| {
                     format!(
-                        r#"<{s}SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><{s}SubjectConfirmationData{}{}{}{}/></{s}SubjectConfirmation>"#,
+                        r#"<{s}SubjectConfirmation{}><{s}SubjectConfirmationData{}{}{}{}/></{s}SubjectConfirmation>"#,
+                        attr("Method", &c.method),
                         attr("Recipient", &c.recipient),
                         attr("NotBefore", &c.not_before),
                         attr("NotOnOrAfter", &c.not_on_or_after),
@@ -1867,6 +2031,17 @@ mod tests {
 
         fn encoded(&self) -> String {
             STANDARD.encode(self.signed_xml())
+        }
+    }
+
+    /// A bearer confirmation that passes every check.
+    fn bearer_confirmation(in_response_to: Option<&str>) -> SubjectConfirmationData {
+        SubjectConfirmationData {
+            method: Some(BEARER_METHOD.into()),
+            recipient: Some(ACS.into()),
+            not_before: None,
+            not_on_or_after: Some(instant(300)),
+            in_response_to: in_response_to.map(String::from),
         }
     }
 
@@ -2118,7 +2293,7 @@ mod tests {
             issuer: IDP.to_string(),
             name_id: "user@example.com".to_string(),
             name_id_format: NameIdFormat::EmailAddress,
-            subject_confirmations: Vec::new(),
+            subject_confirmations: vec![bearer_confirmation(None)],
             session_index: Some("_session123".to_string()),
             session_not_on_or_after: None,
             not_before,
@@ -2611,13 +2786,7 @@ mod tests {
             builder
         };
 
-        let valid = |id: &str| SubjectConfirmationData {
-            method: None,
-            recipient: Some(ACS.into()),
-            not_before: None,
-            not_on_or_after: Some(instant(300)),
-            in_response_to: Some(id.into()),
-        };
+        let valid = |id: &str| bearer_confirmation(Some(id));
         let result = process(signed_config(), |id| with(id, valid(id))).unwrap();
         assert_eq!(result.name_id, "user@example.com");
 
@@ -2674,6 +2843,215 @@ mod tests {
         });
         assert!(
             matches!(result, Err(SamlError::AssertionValidationFailed(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_bearer_subject_confirmation_required() {
+        let with = |id: &str, confirmation: Option<SubjectConfirmationData>| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.subject_confirmation = confirmation;
+            builder
+        };
+        let expect_assertion_failure = |result: Result<SamlAuthResult, SamlError>| {
+            assert!(
+                matches!(result, Err(SamlError::AssertionValidationFailed(_))),
+                "{result:?}"
+            );
+        };
+
+        expect_assertion_failure(process(signed_config(), |id| with(id, None)));
+
+        expect_assertion_failure(process(signed_config(), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    method: Some("urn:oasis:names:tc:SAML:2.0:cm:holder-of-key".into()),
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        }));
+
+        expect_assertion_failure(process(signed_config(), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    method: None,
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        }));
+
+        expect_assertion_failure(process(signed_config(), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    recipient: None,
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        }));
+
+        expect_assertion_failure(process(signed_config(), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    not_on_or_after: None,
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        }));
+
+        let result = process(signed_config().max_clock_skew(Duration::ZERO), |id| {
+            with(
+                id,
+                Some(SubjectConfirmationData {
+                    not_before: Some(instant(600)),
+                    ..bearer_confirmation(Some(id))
+                }),
+            )
+        });
+        assert!(
+            matches!(result, Err(SamlError::TimeConditionNotMet(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_any_valid_bearer_confirmation_is_enough() {
+        let config = unsigned_config();
+        let wrong_recipient = SubjectConfirmationData {
+            recipient: Some("https://evil.example.com/acs".into()),
+            ..bearer_confirmation(None)
+        };
+        let holder_of_key = SubjectConfirmationData {
+            method: Some("urn:oasis:names:tc:SAML:2.0:cm:holder-of-key".into()),
+            ..bearer_confirmation(None)
+        };
+
+        let mut assertion = assertion(None, Some(instant(300)));
+        assertion.subject_confirmations = vec![
+            holder_of_key.clone(),
+            wrong_recipient.clone(),
+            bearer_confirmation(None),
+        ];
+        assert!(assertion.validate(&config).is_ok());
+
+        assertion.subject_confirmations = vec![holder_of_key, wrong_recipient];
+        assert!(matches!(
+            assertion.validate(&config),
+            Err(SamlError::AssertionValidationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_want_assertions_encrypted_is_a_configuration_error() {
+        let config = signed_config().want_assertions_encrypted(true);
+        assert!(matches!(
+            config.validate(),
+            Err(SamlError::Configuration(_))
+        ));
+        assert!(matches!(
+            SamlAuthenticator::new(config),
+            Err(SamlError::Configuration(_))
+        ));
+    }
+
+    #[test]
+    fn test_deeply_nested_response_rejected_without_crashing() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let signed = ResponseBuilder::signed(&request_id).signed_xml();
+        let depth = 10_000;
+        let nested = format!("{}{}", "<x>".repeat(depth), "</x>".repeat(depth));
+        let xml = signed.replace("</saml:Assertion>", &format!("{nested}</saml:Assertion>"));
+        let result = authenticator.process_response(&STANDARD.encode(&xml));
+        assert!(
+            matches!(result, Err(SamlError::XmlParsingError(_))),
+            "{result:?}"
+        );
+
+        // Attribute values that look like empty-element tags do not hide
+        // the nesting from the pre-scan.
+        let nested = format!(
+            "{}{}",
+            r#"<x a="/>" b='/>'>"#.repeat(depth),
+            "</x>".repeat(depth)
+        );
+        let xml = signed.replace("</saml:Assertion>", &format!("{nested}</saml:Assertion>"));
+        let result = authenticator.process_response(&STANDARD.encode(&xml));
+        assert!(
+            matches!(result, Err(SamlError::XmlParsingError(_))),
+            "{result:?}"
+        );
+
+        // The pending request survived both attempts.
+        assert!(authenticator
+            .process_response(&ResponseBuilder::signed(&request_id).encoded())
+            .is_ok());
+    }
+
+    #[test]
+    fn test_unsigned_response_does_not_consume_pending_request() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+
+        let unsigned = ResponseBuilder::new(Some(&request_id));
+        assert_signature_failure(authenticator.process_response(&unsigned.encoded()));
+
+        let mut forged = ResponseBuilder::signed(&request_id);
+        forged.signing_key = attacker_key();
+        assert_signature_failure(authenticator.process_response(&forged.encoded()));
+
+        let result = authenticator
+            .process_response(&ResponseBuilder::signed(&request_id).encoded())
+            .unwrap();
+        assert_eq!(result.relay_state.as_deref(), Some("/dashboard"));
+    }
+
+    #[test]
+    fn test_signed_response_failing_later_consumes_pending_request() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+
+        let mut bad = ResponseBuilder::signed(&request_id);
+        bad.destination = Some("https://evil.example.com/acs".into());
+        assert!(matches!(
+            authenticator.process_response(&bad.encoded()),
+            Err(SamlError::InvalidResponse(_))
+        ));
+
+        let mut good = ResponseBuilder::signed(&request_id);
+        good.response_id = "_resp2".into();
+        good.assertion_id = "_assert2".into();
+        let result = authenticator.process_response(&good.encoded());
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_tampered_name_id_in_signed_response_rejected() {
+        let config = signed_config()
+            .want_assertions_signed(false)
+            .want_response_signed(true);
+        let (authenticator, request_id) = authenticator_with_request(config);
+        let mut builder = ResponseBuilder::new(Some(&request_id));
+        builder.sign_response = true;
+        let xml = builder
+            .signed_xml()
+            .replace(">user@example.com<", ">admin@example.com<");
+        assert_signature_failure(authenticator.process_response(&STANDARD.encode(xml)));
+    }
+
+    #[test]
+    fn test_signed_but_expired_assertion_rejected() {
+        let result = process(signed_config().max_clock_skew(Duration::ZERO), |id| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.not_on_or_after = Some(instant(-10));
+            builder
+        });
+        assert!(
+            matches!(result, Err(SamlError::TimeConditionNotMet(_))),
             "{result:?}"
         );
     }
@@ -2754,15 +3132,59 @@ mod tests {
     }
 
     #[test]
-    fn test_consumed_ids_are_bounded() {
-        let mut consumed = ConsumedIds::default();
-        for i in 0..(CONSUMED_ID_CAPACITY + 5) {
-            assert!(consumed.consume(&[&format!("_{i}")]));
-        }
-        assert_eq!(consumed.order.len(), CONSUMED_ID_CAPACITY);
-        assert_eq!(consumed.set.len(), CONSUMED_ID_CAPACITY);
-        assert!(!consumed.consume(&[&format!("_{}", CONSUMED_ID_CAPACITY + 4)]));
-        assert!(consumed.consume(&["_0"]));
+    fn test_consumed_ids_expire_and_never_evict_unexpired() {
+        let mut consumed = ConsumedIds::with_capacity(4);
+        assert!(consumed.consume(&["_r1", "_a1"], 100, 0).is_ok());
+        assert!(matches!(
+            consumed.consume(&["_r2", "_a1"], 100, 50),
+            Err(SamlError::InvalidResponse(_))
+        ));
+        assert!(consumed.consume(&["_r3", "_a3"], 200, 50).is_ok());
+
+        // Full of unexpired entries: rejected, nothing evicted or recorded.
+        assert!(matches!(
+            consumed.consume(&["_r4", "_a4"], 300, 99),
+            Err(SamlError::InvalidResponse(_))
+        ));
+        assert_eq!(consumed.expiry_by_id.len(), 4);
+        assert!(consumed.consume(&["_a1"], 300, 99).is_err());
+
+        // At its expiry an entry is dropped and room is made.
+        assert!(consumed.consume(&["_r4", "_a4"], 300, 100).is_ok());
+        assert!(!consumed.expiry_by_id.contains_key("_a1"));
+        assert_eq!(consumed.expiry_by_id.len(), 4);
+        assert_eq!(consumed.by_expiry.len(), 4);
+    }
+
+    #[test]
+    fn test_full_replay_cache_rejects_response() {
+        let (mut authenticator, request_id) = authenticator_with_request(signed_config());
+        let mut full = ConsumedIds::with_capacity(2);
+        let far = OffsetDateTime::now_utc().unix_timestamp() + 3600;
+        full.consume(&["_x", "_y"], far, 0).unwrap();
+        authenticator.consumed_ids = Arc::new(Mutex::new(full));
+
+        let result =
+            authenticator.process_response(&ResponseBuilder::signed(&request_id).encoded());
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_replay_entry_lasts_until_assertion_expiry() {
+        let (authenticator, request_id) =
+            authenticator_with_request(signed_config().max_clock_skew(Duration::from_secs(60)));
+        let mut builder = ResponseBuilder::signed(&request_id);
+        builder.not_on_or_after = Some(instant(120));
+        authenticator.process_response(&builder.encoded()).unwrap();
+
+        let consumed = authenticator.consumed_ids.lock().unwrap();
+        let expiry = consumed.expiry_by_id["_assert1"];
+        let expected = OffsetDateTime::now_utc().unix_timestamp() + 180;
+        assert!((expected - 5..=expected + 5).contains(&expiry), "{expiry}");
+        assert_eq!(consumed.expiry_by_id["_resp1"], expiry);
     }
 
     #[test]

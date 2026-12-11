@@ -1,8 +1,10 @@
 //! Deny-path tests for the request matcher authorizer and the path firewall:
-//! encoded paths, non-canonical paths and overlapping rules.
+//! encoded paths, non-canonical paths, encoded control characters, trailing
+//! slashes and overlapping rules.
 
 mod common;
 
+use actix_web::middleware::NormalizePath;
 use actix_web::{get, http::header, test, web, App, HttpResponse, Responder};
 
 use actix_security::http::security::manager::AuthorizationManager;
@@ -13,6 +15,16 @@ use common::{basic_auth, test_authenticator};
 #[get("/admin/secret")]
 async fn admin_secret() -> impl Responder {
     HttpResponse::Ok().body("secret")
+}
+
+#[get("/admin/{id}")]
+async fn admin_item() -> impl Responder {
+    HttpResponse::Ok().body("admin item")
+}
+
+#[get("/api/admin")]
+async fn api_admin_exact() -> impl Responder {
+    HttpResponse::Ok().body("api admin exact")
 }
 
 #[get("/api/admin/x")]
@@ -53,6 +65,7 @@ macro_rules! app {
                             .config_authorizer($authorizer),
                     )
                     .service(admin_secret)
+                    .service(admin_item)
                     .service(api_admin)
                     .service(api_data)
                     .service(open),
@@ -150,4 +163,50 @@ async fn unauthenticated_requests_are_challenged() {
 #[should_panic(expected = "invalid authorization pattern")]
 async fn invalid_pattern_panics_at_configuration() {
     let _ = RequestMatcherAuthorizer::new().add_matcher("/admin/(", Access::new());
+}
+
+#[actix_web::test]
+async fn encoded_control_characters_are_rejected_with_400() {
+    let app = app!(authorizer);
+
+    for uri in [
+        "/admin/x%0A",
+        "/admin/x%0a",
+        "/admin/x%0d",
+        "/admin/x%0D%0A",
+        "/admin/x%09",
+        "/admin/%7Fx",
+    ] {
+        assert_eq!(status_as(&app, "user", uri).await, 400, "{uri}");
+        assert_eq!(status_as(&app, "admin", uri).await, 400, "{uri}");
+    }
+    // the handler behind `/admin/{id}` stays reachable for admins only
+    assert_eq!(status_as(&app, "user", "/admin/x").await, 403);
+    assert_eq!(status_as(&app, "admin", "/admin/x").await, 200);
+}
+
+#[actix_web::test]
+async fn trailing_slash_does_not_escape_an_exact_rule() {
+    let app = test::init_service(
+        App::new().service(
+            web::scope("")
+                .wrap(NormalizePath::trim())
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(test_authenticator)
+                        .config_authorizer(|| {
+                            AuthorizationManager::request_matcher()
+                                .http_basic()
+                                .add_matcher("/api/admin", Access::new().roles(vec!["ADMIN"]))
+                        }),
+                )
+                .service(api_admin_exact),
+        ),
+    )
+    .await;
+
+    for uri in ["/api/admin", "/api/admin/"] {
+        assert_eq!(status_as(&app, "user", uri).await, 403, "{uri}");
+        assert_eq!(status_as(&app, "admin", uri).await, 200, "{uri}");
+    }
 }

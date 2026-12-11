@@ -25,7 +25,7 @@ Users created by the SAML, LDAP and OAuth2 integrations carry the `{null}` passw
 
 ### URL rules
 
-Patterns passed to `add_matcher` are anchored (`^(?:pattern)$`) and compiled when the rule is added. A pattern that relied on matching a substring, such as `"/admin"` to cover `/admin/users`, must now say so: `"/admin/.*"`. An invalid pattern panics at startup instead of being ignored.
+Patterns passed to `add_matcher` are anchored (`^(?:pattern)$`) and compiled when the rule is added. A pattern that relied on matching a substring, such as `"/admin"` to cover `/admin/users`, must now say so: `"/admin/.*"`. A request must also satisfy the rule for its path with the trailing slash toggled (`/api/admin/` and `/api/admin`); when the two rules differ, the stricter wins. `.` matches any character, newline included. An invalid pattern panics at startup instead of being ignored.
 
 Rules are evaluated in the order they are added and the first match wins. Put specific rules before general ones. `any_request(Access)` adds a catch-all at the end.
 
@@ -47,25 +47,25 @@ let user = services.auto_login(&cookie_value, |username| store.find(username));
 
 ### JWT
 
-`validate_token` uses the configured algorithm, so RS256 setups work without `validate_token_rsa`, which is deprecated. Refresh tokens are rejected where an access token is expected (`JwtError::WrongTokenType`); use `validate_refresh_token` on your refresh endpoint. `disable_exp_validation` is deprecated in favour of `dangerous_disable_exp_validation`.
+`validate_token` uses the configured algorithm, so RS256 setups work without `validate_token_rsa`, which is deprecated. Refresh tokens are rejected where an access token is expected (`JwtError::WrongTokenType`); use `validate_refresh_token` on your refresh endpoint. The `token_type` claim is required, so every token issued by 0.2 is rejected: users have to log in again. `disable_exp_validation` is deprecated in favour of `dangerous_disable_exp_validation`.
 
 ### OAuth2 and SAML
 
 `OAuth2Client::new` returns an error when OIDC discovery fails, and `exchange_code` requires the nonce on the OIDC path.
 
-SAML responses must be signed with the configured `idp_certificate`. `NotOnOrAfter`, `Destination` and `Recipient` are required, and `InResponseTo` must match a stored AuthnRequest. `SamlAuthResult` has a new `relay_state` field and `SamlError` a new `InvalidTimestamp` variant, so exhaustive matches need updating.
+SAML responses must be signed with the configured `idp_certificate`. `NotOnOrAfter`, `Destination` and `Recipient` are required, and `InResponseTo` must match a stored AuthnRequest. Assertions need a `bearer` subject confirmation, and `want_assertions_encrypted(true)` now fails at configuration time. `SamlAuthResult` has a new `relay_state` field and `SamlError` a new `InvalidTimestamp` variant, so exhaustive matches need updating.
 
 ### Channel security, rate limiting, WebSocket
 
 `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For` are ignored unless you opt in with `trust_proxy_headers(true)` on `ChannelSecurityConfig` or `RateLimitConfig`. Enable it only behind a proxy that overwrites these headers.
 
-`KeyExtractor::extract` takes the `trust_proxy_headers` flag and returns a `String`. `RateLimitBuilder` is removed.
+`KeyExtractor::extract` takes the `trust_proxy_headers` flag and returns a `String`. `RateLimitBuilder` is removed. `KeyExtractor::User` and `KeyExtractor::Header` key unauthenticated requests on the client IP, not on a hash of the header.
 
 `WebSocketSecurityConfig::new()` and `Default` deny all origins. List the allowed origins, or call `OriginValidator::allow_any()` explicitly.
 
 ### Other changes
 
-- `init_global_logger` returns `Result<(), AuditError>`; the `InMemoryEventStore` accessors are no longer `async`. `SecurityEvent::session_id` is removed.
+- `init_global_logger` returns `Result<(), AuditError>`; the `InMemoryEventStore` accessors are no longer `async`. `SecurityEvent::session_id` is removed. The middleware logs the socket peer address as `ip`, never `X-Forwarded-For`.
 - `LdapAuthenticator::with_config` is removed.
 - `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` are deprecated: they were never enforced. Set the session timeout on actix-session's `SessionMiddleware`.
 
@@ -86,8 +86,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = { version = "0.2", features = ["argon2", "http-basic"] }
-actix-security = "0.2"
+actix-security = "0.3"
 ```
 
 ### Step 2: Update Annotations

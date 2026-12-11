@@ -80,7 +80,7 @@ Failed attempts recorded while an account is locked are ignored: they do not ext
 
 **Permanent locking is a denial-of-service lever.** Anyone who knows a username can trigger temporary locks with wrong passwords, and with a threshold set, enough of them in a row lock the account for good. Leave `permanent_lock_threshold` at `None` unless an administrator can call `unlock()`. `LockConfig::strict()` sets it to `Some(5)`.
 
-When `max_records` is reached, the least recently updated records are evicted first, never a permanently locked one. Each record keeps the ten most recent IP addresses.
+When `max_records` is reached, the least recently updated records are evicted first. Locked records and records with recent failures or lock history are never evicted, so flooding the table with random usernames cannot unlock an account. When nothing can be evicted, a failure for a new identifier is reported as a temporary lock for that response, but it is not tracked: `check_login` and `is_locked` still see the identifier as unlocked. Size `max_records` for your traffic and put a rate limiter in front of the login endpoint. Each record keeps the ten most recent IP addresses.
 
 ## Preset Configurations
 

@@ -3,11 +3,16 @@
 use actix_security::http::security::rate_limit::{
     KeyExtractor, RateLimitAlgorithm, RateLimitConfig, RateLimiter, RateLimiterState,
 };
-use actix_web::dev::{Service, ServiceResponse};
+use actix_security::http::security::web::RequestMatcherAuthorizer;
+use actix_security::http::security::{
+    middleware::SecurityTransform, Authenticator, AuthorizationManager, User,
+};
+use actix_web::dev::{Service, ServiceRequest, ServiceResponse};
 use actix_web::http::StatusCode;
 use actix_web::test::{init_service, try_call_service, TestRequest};
 use actix_web::{web, App, Error};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn peer(ip: &str) -> SocketAddr {
@@ -271,4 +276,60 @@ async fn test_max_entries_bounds_memory() {
         assert!(state.check(&format!("key-{}", i)).await.is_ok());
     }
     assert!(state.entry_count().await <= 5);
+}
+
+static AUTHENTICATOR_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts how often authentication runs; never authenticates anyone.
+struct CountingAuthenticator;
+
+impl Authenticator for CountingAuthenticator {
+    fn get_user(&self, _req: &ServiceRequest) -> Option<User> {
+        AUTHENTICATOR_CALLS.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+}
+
+fn counting_authenticator() -> CountingAuthenticator {
+    CountingAuthenticator
+}
+
+fn permit_all_authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher().http_basic()
+}
+
+#[actix_web::test]
+async fn test_throttled_request_never_reaches_authenticator() {
+    let app = init_service(
+        App::new()
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(counting_authenticator)
+                    .config_authorizer(permit_all_authorizer),
+            )
+            .wrap(RateLimiter::new(
+                RateLimitConfig::new()
+                    .max_requests(1)
+                    .key_extractor(KeyExtractor::User),
+            ))
+            .route("/login", web::post().to(ok_handler)),
+    )
+    .await;
+
+    let before = AUTHENTICATOR_CALLS.load(Ordering::SeqCst);
+    let mut statuses = Vec::new();
+    for i in 0..4 {
+        let req = TestRequest::post()
+            .uri("/login")
+            .peer_addr(peer("10.2.0.1"))
+            .insert_header(("Authorization", format!("Basic guess-{}", i)))
+            .to_request();
+        statuses.push(status_of(&app, req).await);
+    }
+
+    assert_ne!(statuses[0], StatusCode::TOO_MANY_REQUESTS);
+    assert!(statuses[1..]
+        .iter()
+        .all(|s| *s == StatusCode::TOO_MANY_REQUESTS));
+    assert_eq!(AUTHENTICATOR_CALLS.load(Ordering::SeqCst) - before, 1);
 }

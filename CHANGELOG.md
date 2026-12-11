@@ -16,8 +16,14 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
   decoded path, so `/%61dmin/x` reached the `/admin/x` handler without the
   `ADMIN` rule applying. Rules now match the decoded path, and a request
   firewall rejects non-canonical paths (`%2F`, `%2E`, `%25`, `%00`, `%5C`,
-  `\`, `//`, `/./`, `/../`) with `400 Bad Request` before authentication
-  (`firewall::check_path`, applied by `SecurityTransform` and `ChannelSecurity`).
+  `\`, `//`, `/./`, `/../`) and encoded control characters (`%0A`, `%0D`,
+  `%09`, any `%00`-`%1F` and `%7F`, which `.` in a rule would not match) with
+  `400 Bad Request` before authentication (`firewall::check_path`, applied by
+  `SecurityTransform`, `ChannelSecurity`, CSRF ignored paths and rate limit
+  exclusions). Rule patterns are anchored, `.` matches a newline, and a
+  request must satisfy the rules for its path both with and without a
+  trailing slash, so `/api/admin/` cannot slip past an exact `/api/admin`
+  rule when `NormalizePath` runs inside `SecurityTransform`.
 - **Non-deterministic rule precedence**: matchers were stored in a `HashMap`,
   so overlapping patterns resolved differently from one process to another.
   Rules are now evaluated in insertion order, first match wins.
@@ -56,17 +62,46 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
   `EncryptedAssertion` is rejected. Time, audience, destination and
   `SubjectConfirmationData` checks fail closed (`NotOnOrAfter`, `Destination`
   and `Recipient` required, unparseable timestamps rejected with
-  `SamlError::InvalidTimestamp`), the pending request matched by
-  `InResponseTo` is consumed before validation with its 10 minute TTL
-  enforced, consumed response and assertion IDs are remembered (bounded to
-  10,000) to reject replays, request IDs come from a CSPRNG, and error
-  `Display` output no longer echoes text from the response.
+  `SamlError::InvalidTimestamp`), at least one `bearer` subject
+  confirmation with a matching `Recipient` and a valid `NotOnOrAfter` is
+  required, the pending request matched by `InResponseTo` (10 minute TTL) is
+  consumed once the signatures verify, so unsigned responses cannot burn it,
+  consumed response and assertion IDs are remembered until the assertion
+  expires (a full cache rejects instead of evicting), XML nesting is capped at
+  64 levels so a deeply nested response cannot overflow the stack, request
+  IDs come from a CSPRNG, and error `Display` output no longer echoes text
+  from the response. `want_assertions_encrypted(true)` is a configuration
+  error, since encrypted assertions are not supported.
 - **WebSocket origin matching**: `*.myapp.com` no longer matches
   `evilmyapp.com` or `myapp.com.evil.com`; exact origins require the same
   scheme and port; scheme-less wildcards accept only `https`/`wss`; `null` or
   malformed origins are rejected. `WebSocketSecurityConfig::new()` and
   `Default` now deny all origins, `OriginValidator::allow_any()` is an explicit
   opt-in.
+- **Account lockout reset by flooding**: once `max_records` was reached, the
+  least recently seen records were evicted, temporarily locked ones included,
+  so failures on many random usernames unlocked a victim and reset its
+  progressive lockout. Locked records and records with recent failures or
+  lock history are no longer evicted; when nothing can be evicted the failure
+  is reported as a temporary lock for that response only, without tracking
+  the new identifier.
+- **Rate limiter ran the request before the limit**: a throttled request still
+  went through authentication (a full password hash for HTTP Basic) and
+  produced audit events. The limit is now checked before the inner service is
+  called; place an `IpAddress` limiter outside `SecurityTransform` to protect
+  authentication. `IpAndEndpoint` keys on the decoded path, so re-encoding
+  the path no longer gives a fresh bucket.
+- **Rate limit keys chosen by the client**: `KeyExtractor::User` and
+  `KeyExtractor::Header` keyed unauthenticated requests on a hash of the
+  `Authorization` or configured header, so a new value per request got a new
+  bucket. Unauthenticated requests are now keyed on the client IP. Rate limit
+  exclusions and CSRF ignored paths go through the request firewall and match
+  the decoded path.
+- **JWT tokens without `token_type` were accepted as access tokens**, which
+  let long-lived refresh tokens issued by 0.2 act as bearer tokens. The claim
+  is now required: every token issued before 0.3 is rejected.
+- **Spoofable audit IP**: the audit middleware read `X-Forwarded-For` and
+  `Forwarded` from any client. It now logs the socket peer address.
 
 ### Added
 - `firewall` module (`check_path`, `FirewallError`) and `constant_time` module.
@@ -145,21 +180,15 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
 - `InMemoryUserDetailsService` takes a `PasswordEncoder` (`with_encoder`;
   `new()`/`Default` use Argon2 and require the `argon2` feature).
 - `OAuth2User` has a new public `use_email_as_username` field.
+- `Claims` no longer deserializes without `token_type`; tokens issued by 0.2
+  must be reissued.
+- `KeyExtractor::User` puts all unauthenticated clients of one IP in a single
+  bucket. Use the user and header extractors with the limiter inside
+  `SecurityTransform`.
 - `OriginValidator::new` and the builder panic on an entry that is not an
   origin or a `*.domain` pattern instead of silently dropping it.
 - LDAP group DN to role mapping honours `group_role_attribute` and escaped
   commas instead of a hard-coded `cn`.
-
-### Fixed
-- `OAuth2Client::exchange_code` returns `OAuth2Error::Configuration` instead
-  of failing at request time when the discovered provider metadata has no
-  token endpoint.
-- SAML response parser accepts namespace-prefixed elements (`<samlp:Response>`,
-  `<saml:Assertion>`), reads the assertion `ID`, and escapes values in
-  generated AuthnRequest, LogoutRequest and metadata XML. The `saml_auth`
-  example requires `SAML_IDP_CERTIFICATE`, has no unsigned demo mode, and
-  stores the AuthnRequest so `InResponseTo` can be checked.
-
 - Upgrade `oauth2` to 5 and `openidconnect` to 4 (`oauth2` feature). The HTTP
   stack is now a single `reqwest 0.12` / `rustls 0.23` / `hyper 1`; the
   duplicate `reqwest 0.11` / `rustls 0.21` / `hyper 0.14` dependencies are
@@ -176,7 +205,22 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
 - `Cargo.lock` is committed so the audit checks the resolved versions. The
   lockfile pulls patched `actix-http` 3.22, `actix-web` 4.22, `serde_json`,
   `url`, `cookie` 0.18 and `curve25519-dalek` (RUSTSEC-2026-0446, -0447,
-  -0448, -0455, -0552, -0553, -0554, -0592, -0594, -0620, -0649, -0650, -0659).
+  -0448, -0455, -0552, -0553, -0554, -0592, -0620, -0649, -0650, -0659).
+  `cookie` 0.16, still pulled by actix-web, stays on the ignore list
+  (RUSTSEC-2026-0594).
+
+### Fixed
+- With `SessionFixationStrategy::NewSession`, form login redirected to the
+  default URL instead of the saved request, because the session was cleared
+  before the saved request was read.
+- `OAuth2Client::exchange_code` returns `OAuth2Error::Configuration` instead
+  of failing at request time when the discovered provider metadata has no
+  token endpoint.
+- SAML response parser accepts namespace-prefixed elements (`<samlp:Response>`,
+  `<saml:Assertion>`), reads the assertion `ID`, and escapes values in
+  generated AuthnRequest, LogoutRequest and metadata XML. The `saml_auth`
+  example requires `SAML_IDP_CERTIFICATE`, has no unsigned demo mode, and
+  stores the AuthnRequest so `InResponseTo` can be checked.
 
 ### Deprecated
 - `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` and

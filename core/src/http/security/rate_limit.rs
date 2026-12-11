@@ -35,9 +35,22 @@
 //!
 //! A request that carries no usable key (missing header, anonymous user) is
 //! never exempt from limiting: it falls back to the client IP. Header values
-//! (API keys, `Authorization`) are hashed before being stored as keys.
+//! (API keys) are hashed before being stored as keys.
+//!
+//! [`KeyExtractor::User`] and [`KeyExtractor::Header`] only key on the user
+//! or header once the request is authenticated, so the limiter must be
+//! wrapped inside `SecurityTransform` for them to have any effect; before
+//! authentication they behave like [`KeyExtractor::IpAddress`].
+//!
+//! The limit is checked before the inner service runs. Placed outside
+//! `SecurityTransform`, a throttled request never reaches authentication or
+//! password hashing; placed inside, authentication has already run and
+//! requests the authorizer rejects (401/403) never reach the limiter. For
+//! brute-force protection, put a [`KeyExtractor::IpAddress`] limiter outside
+//! `SecurityTransform`, and optionally a per-user limiter inside it.
 
 use crate::http::security::ant_matcher::AntMatcher;
+use crate::http::security::firewall::check_path;
 use crate::http::security::user::User;
 use actix_web::dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::http::header::{HeaderName, HeaderValue};
@@ -47,6 +60,7 @@ use futures_util::future::{ok, LocalBoxFuture, Ready};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -91,15 +105,22 @@ pub enum KeyExtractor {
     /// Rate limit by authenticated user.
     ///
     /// Uses the username of the [`User`] placed in the request extensions by
-    /// the security middleware. Without an authenticated user, a SHA-256 hash
-    /// of the `Authorization` header is used; without that header, the
-    /// client IP.
+    /// the security middleware. Without an authenticated user, the client IP
+    /// is used: credentials sent by an unauthenticated client are never used
+    /// as a key, since the client could change them on every request.
+    ///
+    /// Only meaningful when the limiter is wrapped inside `SecurityTransform`
+    /// so that the [`User`] is already set when the limit is checked.
     User,
     /// Rate limit by custom header.
     ///
-    /// The header value is hashed with SHA-256 before being used as a key so
-    /// that secrets (API keys) are not kept in memory in clear text. Falls
-    /// back to the client IP when the header is absent.
+    /// The header value is only used as a key when the request is
+    /// authenticated (a [`User`] is present in the request extensions);
+    /// unauthenticated requests and requests without the header are keyed on
+    /// the client IP. The value is hashed with SHA-256 so that secrets (API
+    /// keys) are not kept in memory in clear text.
+    ///
+    /// Only meaningful when the limiter is wrapped inside `SecurityTransform`.
     Header(String),
     /// Rate limit by IP + endpoint combination
     IpAndEndpoint,
@@ -166,27 +187,31 @@ impl KeyExtractor {
 
         match self {
             KeyExtractor::IpAddress => ip_key(),
-            KeyExtractor::User => {
-                if let Some(user) = req.extensions().get::<User>() {
-                    return format!("user:{}", user.get_username());
+            KeyExtractor::User => match req.extensions().get::<User>() {
+                Some(user) => format!("user:{}", user.get_username()),
+                // Keying on unverified credentials would give a client a
+                // fresh bucket per guessed password.
+                None => ip_key(),
+            },
+            KeyExtractor::Header(name) => {
+                if req.extensions().get::<User>().is_none() {
+                    return ip_key();
                 }
                 req.headers()
-                    .get("Authorization")
-                    .map(|h| format!("auth:{}", sha256_hex(h.as_bytes())))
+                    .get(name.as_str())
+                    .map(|h| {
+                        format!(
+                            "hdr:{}:{}",
+                            name.to_ascii_lowercase(),
+                            sha256_hex(h.as_bytes())
+                        )
+                    })
                     .unwrap_or_else(ip_key)
             }
-            KeyExtractor::Header(name) => req
-                .headers()
-                .get(name.as_str())
-                .map(|h| {
-                    format!(
-                        "hdr:{}:{}",
-                        name.to_ascii_lowercase(),
-                        sha256_hex(h.as_bytes())
-                    )
-                })
-                .unwrap_or_else(ip_key),
-            KeyExtractor::IpAndEndpoint => format!("{}:{}", ip_key(), req.path()),
+            // The decoded path, so `/%6cogin` and `/login` share a bucket.
+            KeyExtractor::IpAndEndpoint => {
+                format!("{}:{}", ip_key(), req.match_info().get_ref().path())
+            }
             KeyExtractor::Custom(f) => f(req).unwrap_or_else(ip_key),
         }
     }
@@ -473,8 +498,23 @@ impl RateLimiterState {
     }
 
     /// Whether `path` is excluded from rate limiting.
+    ///
+    /// `path` is matched as given; the middleware passes the decoded path
+    /// only after [`check_path`] accepted the raw one.
     pub fn is_excluded(&self, path: &str) -> bool {
         self.excluded.iter().any(|m| m.matches(path))
+    }
+
+    fn is_request_excluded(&self, req: &ServiceRequest) -> bool {
+        if self.excluded.is_empty() {
+            return false;
+        }
+        // An unnormalized or suspiciously encoded path is limited rather
+        // than excluded: fail closed instead of trusting a pattern match.
+        if check_path(req.path()).is_err() {
+            return false;
+        }
+        self.is_excluded(req.match_info().get_ref().path())
     }
 
     /// Number of keys currently tracked.
@@ -698,7 +738,7 @@ where
 
     fn new_transform(&self, service: S) -> Self::Future {
         ok(RateLimiterMiddleware {
-            service,
+            service: Rc::new(service),
             state: self.state.clone(),
         })
     }
@@ -706,7 +746,7 @@ where
 
 /// Rate limiter middleware service.
 pub struct RateLimiterMiddleware<S> {
-    service: S,
+    service: Rc<S>,
     state: RateLimiterState,
 }
 
@@ -725,7 +765,7 @@ where
         let state = self.state.clone();
         let config = state.config.clone();
 
-        if state.is_excluded(req.path()) {
+        if state.is_request_excluded(&req) {
             let fut = self.service.call(req);
             return Box::pin(fut);
         }
@@ -734,14 +774,16 @@ where
             .key_extractor
             .extract(&req, config.trust_proxy_headers);
 
-        let fut = self.service.call(req);
+        let service = Rc::clone(&self.service);
         let add_headers = config.add_headers;
         let error_handler = config.error_response.clone();
 
         Box::pin(async move {
+            // The inner service (authentication, password hashing, audit,
+            // handler) only runs once the request is within the limit.
             match state.check(&key).await {
                 Ok(info) => {
-                    let mut resp = fut.await?;
+                    let mut resp = service.call(req).await?;
 
                     if add_headers {
                         let headers = resp.headers_mut();
@@ -963,6 +1005,8 @@ mod tests {
             .peer_addr(peer("10.0.0.2"))
             .insert_header(("X-API-Key", "super-secret-key"))
             .to_srv_request();
+        with.extensions_mut()
+            .insert(User::new("alice".into(), "pw".into()));
         let key = extractor.extract(&with, false);
         assert!(key.starts_with("hdr:x-api-key:"));
         assert!(!key.contains("super-secret-key"));
@@ -982,15 +1026,39 @@ mod tests {
     }
 
     #[test]
-    fn user_extractor_hashes_authorization_header() {
+    fn user_extractor_ignores_unauthenticated_authorization_header() {
         let req = TestRequest::default()
             .peer_addr(peer("10.0.0.3"))
             .insert_header(("Authorization", "Bearer token-value"))
             .to_srv_request();
 
-        let key = KeyExtractor::User.extract(&req, false);
-        assert!(key.starts_with("auth:"));
-        assert!(!key.contains("token-value"));
+        assert_eq!(KeyExtractor::User.extract(&req, false), "ip:10.0.0.3");
+    }
+
+    #[test]
+    fn header_extractor_ignores_header_when_unauthenticated() {
+        let req = TestRequest::default()
+            .peer_addr(peer("10.0.0.3"))
+            .insert_header(("X-API-Key", "random-guess"))
+            .to_srv_request();
+
+        assert_eq!(
+            KeyExtractor::Header("X-API-Key".into()).extract(&req, false),
+            "ip:10.0.0.3"
+        );
+    }
+
+    #[test]
+    fn endpoint_key_uses_the_decoded_path() {
+        let key = |uri: &str| {
+            let req = TestRequest::with_uri(uri)
+                .peer_addr(peer("10.0.0.3"))
+                .to_srv_request();
+            KeyExtractor::IpAndEndpoint.extract(&req, false)
+        };
+        assert_eq!(key("/%6cogin"), key("/login"));
+        assert_eq!(key("/l%6Fgin"), key("/login"));
+        assert_ne!(key("/logout"), key("/login"));
     }
 
     #[test]
@@ -1192,6 +1260,124 @@ mod tests {
         let second = TestRequest::get()
             .uri("/healthz")
             .peer_addr(peer("10.0.0.6"))
+            .to_request();
+        assert_eq!(status_of(&app, second).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+    #[actix_web::test]
+    async fn throttled_request_never_reaches_inner_service() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let limiter = RateLimiter::new(RateLimitConfig::new().max_requests(1));
+        let app = init_service(App::new().wrap(limiter).route(
+            "/",
+            web::get().to(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    "ok"
+                }
+            }),
+        ))
+        .await;
+
+        let first = TestRequest::get()
+            .uri("/")
+            .peer_addr(peer("10.0.1.1"))
+            .to_request();
+        assert_eq!(status_of(&app, first).await, StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        for _ in 0..3 {
+            let req = TestRequest::get()
+                .uri("/")
+                .peer_addr(peer("10.0.1.1"))
+                .to_request();
+            assert_eq!(status_of(&app, req).await, StatusCode::TOO_MANY_REQUESTS);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    async fn assert_rotating_header_is_limited(extractor: KeyExtractor, header: &str) {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::new()
+                .max_requests(2)
+                .key_extractor(extractor),
+        );
+        let app = init_service(
+            App::new()
+                .wrap(limiter)
+                .route("/", web::get().to(ok_handler)),
+        )
+        .await;
+
+        let mut statuses = Vec::new();
+        for i in 0..4 {
+            let req = TestRequest::get()
+                .uri("/")
+                .peer_addr(peer("10.0.1.2"))
+                .insert_header((header, format!("Basic guess-{}", i)))
+                .to_request();
+            statuses.push(status_of(&app, req).await);
+        }
+        assert_eq!(
+            statuses,
+            vec![
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::TOO_MANY_REQUESTS
+            ]
+        );
+    }
+
+    #[actix_web::test]
+    async fn rotating_authorization_header_is_limited_by_user_extractor() {
+        assert_rotating_header_is_limited(KeyExtractor::User, "Authorization").await;
+    }
+
+    #[actix_web::test]
+    async fn rotating_header_is_limited_by_header_extractor() {
+        assert_rotating_header_is_limited(KeyExtractor::Header("X-API-Key".into()), "X-API-Key")
+            .await;
+    }
+
+    #[test]
+    fn unnormalized_excluded_path_is_not_excluded() {
+        let state = RateLimiterState::new(RateLimitConfig::new().exclude_paths(vec!["/health"]));
+
+        let encoded = TestRequest::get().uri("/%68ealth").to_srv_request();
+        assert!(state.is_request_excluded(&encoded));
+
+        for uri in ["/x/../health", "/x/%2e%2e/health", "//health", "/health%2F"] {
+            let req = TestRequest::get().uri(uri).to_srv_request();
+            assert!(!state.is_request_excluded(&req), "{} must be limited", uri);
+        }
+    }
+
+    #[actix_web::test]
+    async fn excluded_path_in_unnormalized_form_is_still_limited() {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::new()
+                .max_requests(1)
+                .exclude_paths(vec!["/health/**"]),
+        );
+        let app = init_service(
+            App::new()
+                .wrap(limiter)
+                .default_service(web::to(ok_handler)),
+        )
+        .await;
+
+        let first = TestRequest::get()
+            .uri("/health/../admin")
+            .peer_addr(peer("10.0.1.3"))
+            .to_request();
+        assert_eq!(status_of(&app, first).await, StatusCode::OK);
+        let second = TestRequest::get()
+            .uri("/health/%2e%2e/admin")
+            .peer_addr(peer("10.0.1.3"))
             .to_request();
         assert_eq!(status_of(&app, second).await, StatusCode::TOO_MANY_REQUESTS);
     }

@@ -228,6 +228,8 @@ When the `audit` feature is enabled, the security middleware automatically emits
 - `ACCESS_DENIED` - User lacks required permissions (warning level)
 - `AUTHENTICATION_REQUIRED` - Redirecting to login or returning 401
 
+The `ip` field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address.
+
 Example output with `tracing-subscriber`:
 
 ```

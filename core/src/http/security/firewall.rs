@@ -4,7 +4,8 @@
 //! client controls how that path is encoded. This module rejects the encodings
 //! that would let a path mean one thing to the router and another to the
 //! authorization rules (encoded slashes, encoded dots, double slashes,
-//! backslashes, null bytes, encoded percent signs and path traversal).
+//! backslashes, null bytes, encoded percent signs, raw or percent-encoded
+//! control characters and path traversal).
 //!
 //! The security middleware applies [`check_path`] before authentication, so
 //! every request reaching an authorizer or a handler has a canonical path.
@@ -34,7 +35,7 @@ pub enum FirewallError {
     /// The path contains `//`, `/./`, `/../`, a backslash or a trailing `/.`.
     #[display("request path is not normalized")]
     NotNormalized,
-    /// The path contains a control character.
+    /// The path contains a control character, raw or percent-encoded (`%0A`, `%7F`...).
     #[display("request path contains a control character")]
     ControlCharacter,
 }
@@ -83,6 +84,13 @@ pub fn check_path(raw_path: &str) -> Result<(), FirewallError> {
         let lower = hex.to_ascii_lowercase();
         if FORBIDDEN_ENCODED.contains(&lower.as_str()) {
             return Err(FirewallError::ForbiddenEncodedSequence);
+        }
+        // The router decodes these, so they would reach the rule regexes and
+        // the audit log as raw control characters.
+        let decoded =
+            u8::from_str_radix(hex, 16).map_err(|_| FirewallError::ForbiddenEncodedSequence)?;
+        if decoded < 0x20 || decoded == 0x7f {
+            return Err(FirewallError::ControlCharacter);
         }
     }
 
@@ -149,6 +157,28 @@ mod tests {
             "../admin",
         ] {
             assert_eq!(check_path(p), Err(FirewallError::NotNormalized), "{p}");
+        }
+    }
+
+    #[test]
+    fn rejects_percent_encoded_control_characters() {
+        for p in [
+            "/admin/x%0a",
+            "/admin/x%0A",
+            "/admin/x%0d",
+            "/admin/x%0D",
+            "/admin/x%09",
+            "/admin/%01x",
+            "/admin/x%1f",
+            "/admin/x%1F",
+            "/admin/x%7f",
+            "/admin/x%7F",
+        ] {
+            assert_eq!(check_path(p), Err(FirewallError::ControlCharacter), "{p}");
+        }
+        // bytes around the control ranges stay allowed
+        for p in ["/x%20", "/x%7e", "/x%7E", "/x%80"] {
+            assert_eq!(check_path(p), Ok(()), "{p}");
         }
     }
 

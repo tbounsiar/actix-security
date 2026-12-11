@@ -427,7 +427,9 @@ impl FormLoginHandler {
     /// 3. Redirects to the saved request URL or the default success URL
     ///
     /// The redirect target is taken from `saved_url`, then from the session
-    /// (`SessionAuthenticator::save_request`). Either is used only if
+    /// (`SessionAuthenticator::save_request`). The saved request is read and
+    /// removed before the session is renewed, so it survives
+    /// `SessionFixationStrategy::NewSession`. Either is used only if
     /// [`is_safe_redirect`] accepts it; otherwise the default success URL is
     /// used, so a login link such as `?redirect=//evil.example` cannot send
     /// the user off-site.
@@ -444,7 +446,14 @@ impl FormLoginHandler {
     ) -> HttpResponse {
         let session = req.get_session();
 
+        let saved_request_key = self.session_config.get_saved_request_key();
+        let session_saved_url = session.get::<String>(saved_request_key).ok().flatten();
+        session.remove(saved_request_key);
+
         if SessionAuthenticator::login(&session, user, &self.session_config).is_err() {
+            if let Some(url) = &session_saved_url {
+                let _ = session.insert(saved_request_key, url);
+            }
             return self.on_authentication_failure();
         }
 
@@ -458,17 +467,9 @@ impl FormLoginHandler {
         let redirect_url = if self.config.always_use_default_success_url {
             self.config.default_success_url.clone()
         } else {
-            let candidate = saved_url.unwrap_or_else(|| {
-                SessionAuthenticator::get_saved_request(
-                    &session,
-                    &self.session_config,
-                    &self.config.default_success_url,
-                )
-            });
-            if is_safe_redirect(&candidate) {
-                candidate
-            } else {
-                self.config.default_success_url.clone()
+            match saved_url.or(session_saved_url) {
+                Some(candidate) if is_safe_redirect(&candidate) => candidate,
+                _ => self.config.default_success_url.clone(),
             }
         };
 
@@ -824,6 +825,7 @@ mod tests {
     mod integration {
         use super::super::*;
         use crate::http::security::csrf::{CsrfConfig, CsrfProtection, CsrfToken};
+        use crate::http::security::session::SessionFixationStrategy;
         use actix_session::storage::CookieSessionStore;
         use actix_session::{Session, SessionMiddleware};
         use actix_web::cookie::{Cookie, Key};
@@ -839,6 +841,10 @@ mod tests {
         }
 
         fn handler() -> FormLoginHandler {
+            handler_with(SessionConfig::new())
+        }
+
+        fn handler_with(session_config: SessionConfig) -> FormLoginHandler {
             FormLoginHandler::new(
                 FormLoginConfig::new()
                     .default_success_url("/home")
@@ -846,7 +852,7 @@ mod tests {
                     .logout_success_url("/login?logout")
                     .remember_me_cookie_name("remember-me")
                     .remember_me_cookie_secure(false),
-                SessionConfig::new(),
+                session_config,
             )
         }
 
@@ -896,6 +902,9 @@ mod tests {
 
         macro_rules! app {
             () => {
+                app!(handler())
+            };
+            ($handler:expr) => {
                 init_service(
                     App::new()
                         .wrap(CsrfProtection::new(CsrfConfig::new()))
@@ -907,7 +916,7 @@ mod tests {
                             .cookie_secure(false)
                             .build(),
                         )
-                        .app_data(web::Data::new(handler()))
+                        .app_data(web::Data::new($handler))
                         .route("/login", web::get().to(login_page))
                         .route("/login", web::post().to(login))
                         .route("/remember", web::get().to(remember))
@@ -1008,32 +1017,45 @@ mod tests {
 
         #[actix_web::test]
         async fn saved_request_in_session_is_validated() {
-            let app = app!();
-            for (saved, expected) in [("/reports", "/reports"), ("//evil.example", "/home")] {
-                let (cookie, _) = fetch_token!(app);
-                let uri = format!("/remember?next={}", urlencoding::encode(saved));
-                let resp = call_service(
-                    &app,
-                    TestRequest::get()
-                        .uri(&uri)
-                        .cookie(cookie.clone())
-                        .to_request(),
-                )
-                .await;
-                assert_eq!(resp.status(), StatusCode::OK);
-                let cookie = session_cookie(&resp).unwrap_or(cookie);
+            for strategy in [
+                SessionFixationStrategy::MigrateSession,
+                SessionFixationStrategy::NewSession,
+            ] {
+                let app = app!(handler_with(
+                    SessionConfig::new().fixation_strategy(strategy)
+                ));
+                for (saved, expected) in [("/reports", "/reports"), ("//evil.example", "/home")] {
+                    let (cookie, _) = fetch_token!(app);
+                    let uri = format!("/remember?next={}", urlencoding::encode(saved));
+                    let resp = call_service(
+                        &app,
+                        TestRequest::get()
+                            .uri(&uri)
+                            .cookie(cookie.clone())
+                            .to_request(),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let cookie = session_cookie(&resp).unwrap_or(cookie);
 
-                let resp = call_service(
-                    &app,
-                    TestRequest::get()
-                        .uri("/login")
-                        .cookie(cookie.clone())
-                        .to_request(),
-                )
-                .await;
-                let token = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
-                let resp = do_login!(app, cookie, token, None);
-                assert_eq!(location(&resp), expected, "saved {:?}", saved);
+                    let resp = call_service(
+                        &app,
+                        TestRequest::get()
+                            .uri("/login")
+                            .cookie(cookie.clone())
+                            .to_request(),
+                    )
+                    .await;
+                    let token = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
+                    let resp = do_login!(app, cookie, token, None);
+                    assert_eq!(
+                        location(&resp),
+                        expected,
+                        "saved {:?} with {:?}",
+                        saved,
+                        strategy
+                    );
+                }
             }
         }
 

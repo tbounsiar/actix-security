@@ -37,7 +37,7 @@ Configure a SAML Identity Provider (IdP) such as:
 
 ```bash
 # Set environment variables; SAML_IDP_CERTIFICATE is required
-export SAML_ENTITY_ID=https://myapp.example.com/saml/metadata
+export SAML_ENTITY_ID=http://localhost:8080/saml/metadata
 export SAML_IDP_SSO_URL=https://idp.example.com/saml/sso
 export SAML_IDP_ENTITY_ID=https://idp.example.com
 export SAML_ACS_URL=http://localhost:8080/saml/acs
@@ -118,15 +118,25 @@ let saml_config = SamlConfig::new()
 
 ## Testing with Keycloak
 
-1. Create a SAML client in Keycloak:
-   - Client ID: `https://myapp.example.com/saml/metadata`
-   - Valid Redirect URIs: `http://localhost:8080/*`
-   - ACS URL: `http://localhost:8080/saml/acs`
+`examples/keycloak/` starts a Keycloak whose imported `actix-demo` realm already has a SAML client for this example: client ID `http://localhost:8080/saml/metadata` (the default `SAML_ENTITY_ID`), ACS `http://localhost:8080/saml/acs`, email NameID, signed assertions with RSA-SHA256, and `email` and `Role` attributes. The users are `alice` / `password` and `bob` / `password`.
 
-2. Configure attributes:
-   - Map user attributes to SAML assertion
+```bash
+docker compose -f examples/keycloak/compose.yaml up -d --wait
+```
 
-3. Export the IdP certificate: the `X509Certificate` value of the IdP metadata, saved to a file, is accepted as is by `SAML_IDP_CERTIFICATE`
+Keycloak generates the realm signing key on first start, so fetch its certificate from the IdP metadata once the container is up:
+
+```bash
+curl -s http://localhost:8180/realms/actix-demo/protocol/saml/descriptor \
+  | sed -n 's:.*<ds\:X509Certificate>\([^<]*\)</ds\:X509Certificate>.*:\1:p' > idp-cert.txt
+
+export SAML_IDP_SSO_URL=http://localhost:8180/realms/actix-demo/protocol/saml
+export SAML_IDP_ENTITY_ID=http://localhost:8180/realms/actix-demo
+export SAML_IDP_CERTIFICATE=idp-cert.txt
+cargo run -p actix-security-examples --bin saml_auth
+```
+
+Open `http://localhost:8080/saml/login` and sign in. The certificate changes when the container is recreated: fetch it again after `docker compose down`.
 
 ## Code Overview
 

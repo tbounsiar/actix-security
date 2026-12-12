@@ -22,7 +22,7 @@
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
-      "redirectUris": ["http://localhost:8081/*"],
+      "redirectUris": ["http://localhost:8081/auth/callback"],
       "webOrigins": ["http://localhost:8081"],
       "attributes": {
         "post.logout.redirect.uris": "http://localhost:8081/*"
@@ -36,7 +36,7 @@
       "enabled": true,
       "protocol": "saml",
       "frontchannelLogout": true,
-      "redirectUris": ["http://localhost:8080/*"],
+      "redirectUris": ["http://localhost:8080/saml/acs"],
       "attributes": {
         "saml_assertion_consumer_url_post": "http://localhost:8080/saml/acs",
         "saml_name_id_format": "email",

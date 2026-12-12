@@ -124,19 +124,19 @@ let saml_config = SamlConfig::new()
 docker compose -f examples/keycloak/compose.yaml up -d --wait
 ```
 
-Keycloak generates the realm signing key on first start, so fetch its certificate from the IdP metadata once the container is up:
+Keycloak generates the realm signing key on first start, so fetch its certificate from the IdP metadata once the container is up. The descriptor of a fresh realm lists a single signing certificate, which is what the command extracts; written under `target/`, it stays out of git:
 
 ```bash
 curl -s http://localhost:8180/realms/actix-demo/protocol/saml/descriptor \
-  | sed -n 's:.*<ds\:X509Certificate>\([^<]*\)</ds\:X509Certificate>.*:\1:p' > idp-cert.txt
+  | sed -n 's:.*<ds\:X509Certificate>\([^<]*\)</ds\:X509Certificate>.*:\1:p' > target/idp-cert.txt
 
 export SAML_IDP_SSO_URL=http://localhost:8180/realms/actix-demo/protocol/saml
 export SAML_IDP_ENTITY_ID=http://localhost:8180/realms/actix-demo
-export SAML_IDP_CERTIFICATE=idp-cert.txt
+export SAML_IDP_CERTIFICATE=target/idp-cert.txt
 cargo run -p actix-security-examples --bin saml_auth
 ```
 
-Open `http://localhost:8080/saml/login` and sign in. The certificate changes when the container is recreated: fetch it again after `docker compose down`.
+Open `http://localhost:8080/saml/login` and sign in. The `Role` attribute is mapped to roles with `role_attribute("Role")`, upper-cased: `alice` gets `ADMIN` and `USER`. The certificate changes when the container is recreated: fetch it again after `docker compose down`.
 
 ## Code Overview
 

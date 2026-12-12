@@ -60,6 +60,8 @@ struct AppState {
 struct SamlUser {
     name_id: String,
     session_index: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
     attributes: std::collections::HashMap<String, Vec<String>>,
 }
 
@@ -96,6 +98,7 @@ async fn index(session: Session) -> impl Responder {
         <h2>Authenticated via SAML</h2>
         <p><strong>NameID:</strong> {}</p>
         <p><strong>Session Index:</strong> {}</p>
+        <p><strong>Roles:</strong> {}</p>
         <div class="attributes">
             <h3>Attributes:</h3>
             <ul>{}</ul>
@@ -108,6 +111,7 @@ async fn index(session: Session) -> impl Responder {
 </html>"#,
                 user.name_id,
                 user.session_index.as_deref().unwrap_or("N/A"),
+                user.roles.join(", "),
                 attrs_html
             );
             HttpResponse::Ok().content_type("text/html").body(html)
@@ -267,6 +271,7 @@ async fn acs(
             let saml_user = SamlUser {
                 name_id: auth_result.name_id.clone(),
                 session_index: auth_result.session_index.clone(),
+                roles: auth_result.user.get_roles().to_vec(),
                 attributes: auth_result.attributes.clone(),
             };
 
@@ -301,6 +306,7 @@ async fn demo_response(session: Session) -> impl Responder {
     let saml_user = SamlUser {
         name_id: "demo.user@example.com".to_string(),
         session_index: Some("_session_12345".to_string()),
+        roles: vec!["USER".to_string()],
         attributes: vec![
             ("firstName".to_string(), vec!["Demo".to_string()]),
             ("lastName".to_string(), vec!["User".to_string()]),
@@ -388,6 +394,8 @@ fn create_saml_config() -> Result<SamlConfig, String> {
         .assertion_consumer_service_url(&acs_url)
         .idp_certificate(certificate)
         .want_assertions_signed(true)
+        // Matches the role list mapper of the Keycloak realm in examples/keycloak/.
+        .role_attribute("Role")
         .name_id_format(NameIdFormat::EmailAddress)
         .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
         .sso_binding(SamlBinding::HttpRedirect)

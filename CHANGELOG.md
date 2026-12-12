@@ -130,6 +130,10 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
   `InMemoryUserDetailsService::encoder`; `csrf::DEFAULT_MAX_FORM_BODY_SIZE`.
 - `ldap::escape_filter` and `ldap::escape_dn`; `OriginValidator::deny_all()`;
   `http://localhost:*` port-wildcard origins (used by `allow_localhost_in_dev`).
+- `OAuth2Config::public_issuer_uri(..)`: the issuer expected in ID tokens when
+  the application reaches the provider through another URL (`issuer_uri`),
+  e.g. Keycloak behind Docker Compose. Discovery accepts a document advertising
+  either URL and rejects any other.
 
 ### Changed
 - `add_matcher` patterns are anchored (`^(?:pattern)$`) and compiled when the

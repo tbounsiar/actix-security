@@ -4,32 +4,24 @@
 //!
 //! # Prerequisites
 //!
-//! 1. Run Keycloak with Docker:
-//!    ```bash
-//!    docker run -p 8180:8080 -e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=admin \
-//!      quay.io/keycloak/keycloak:latest start-dev
-//!    ```
-//!
-//! 2. Configure Keycloak:
-//!    - Create a realm: `actix-demo`
-//!    - Create a client: `actix-app` (confidential, with client secret)
-//!    - Set Valid Redirect URIs: `http://localhost:8080/*`
-//!    - Create a user with password
+//! Start Keycloak from `examples/keycloak/`. The `actix-demo` realm, the
+//! `actix-app` client and the test users are imported on startup:
+//! ```bash
+//! docker compose -f examples/keycloak/compose.yaml up -d --wait
+//! ```
 //!
 //! # Run
 //! ```bash
-//! # Set environment variables
-//! export KEYCLOAK_URL=http://localhost:8180
-//! export KEYCLOAK_REALM=actix-demo
-//! export KEYCLOAK_CLIENT_ID=actix-app
-//! export KEYCLOAK_CLIENT_SECRET=your-client-secret
-//!
-//! cargo run --bin oidc_keycloak
+//! cargo run -p actix-security-examples --bin oidc_keycloak
 //! ```
 //!
+//! The defaults match the imported realm. Override them with `KEYCLOAK_URL`,
+//! `KEYCLOAK_REALM`, `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET` and
+//! `REDIRECT_URI` to use another Keycloak.
+//!
 //! # Test
-//! Open http://localhost:8080 in a browser.
-//! Click "Login with Keycloak" to start the OIDC flow.
+//! Open http://localhost:8081 in a browser, click "Login with Keycloak" and
+//! sign in as `alice` / `password` (roles `user`, `admin`) or `bob` / `password`.
 
 use actix_security::http::security::oauth2::{generate_state, validate_state};
 use actix_security::http::security::OAuth2Config;
@@ -56,8 +48,9 @@ impl AppConfig {
                 .unwrap_or_else(|_| "http://localhost:8180".to_string()),
             realm: env::var("KEYCLOAK_REALM").unwrap_or_else(|_| "actix-demo".to_string()),
             client_id: env::var("KEYCLOAK_CLIENT_ID").unwrap_or_else(|_| "actix-app".to_string()),
+            // Demo secret of the client in examples/keycloak/realm-actix-demo.json.
             client_secret: env::var("KEYCLOAK_CLIENT_SECRET")
-                .unwrap_or_else(|_| "change-me".to_string()),
+                .unwrap_or_else(|_| "actix-app-local".to_string()),
             redirect_uri: env::var("REDIRECT_URI")
                 .unwrap_or_else(|_| "http://localhost:8081/auth/callback".to_string()),
         }
@@ -175,7 +168,7 @@ async fn index(session: Session) -> impl Responder {
     <a href="/auth/login" class="login-btn">Login with Keycloak</a>
     <div class="info">
         <p>Make sure Keycloak is running at the configured URL.</p>
-        <p>See the example source code for setup instructions.</p>
+        <p>Test users: <code>alice</code> / <code>password</code>, <code>bob</code> / <code>password</code>.</p>
     </div>
 </body>
 </html>"#;
@@ -292,10 +285,12 @@ async fn callback(
 async fn logout(session: Session, data: web::Data<Arc<AppState>>) -> impl Responder {
     session.purge();
 
-    // Redirect to Keycloak logout
+    // Keycloak 18+ rejects `redirect_uri`; without an id_token_hint it shows
+    // a logout confirmation page, then redirects.
     let logout_url = format!(
-        "{}?redirect_uri={}",
+        "{}?client_id={}&post_logout_redirect_uri={}",
         data.config.logout_endpoint(),
+        urlencoding::encode(&data.config.client_id),
         urlencoding::encode("http://localhost:8081/")
     );
 
@@ -423,11 +418,8 @@ async fn main() -> std::io::Result<()> {
     println!("  Client ID: {}", config.client_id);
     println!("  Issuer: {}", config.issuer_url());
     println!();
-    println!("Make sure Keycloak is running and configured:");
-    println!(
-        "  docker run -p 8180:8080 -e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=admin \\"
-    );
-    println!("    quay.io/keycloak/keycloak:latest start-dev");
+    println!("Make sure Keycloak is running:");
+    println!("  docker compose -f examples/keycloak/compose.yaml up -d --wait");
     println!();
     println!("Open http://localhost:8081 in your browser.");
     println!();

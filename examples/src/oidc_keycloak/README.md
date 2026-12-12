@@ -26,107 +26,49 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ## Prerequisites
 
-### Keycloak Setup
+`examples/keycloak/` holds a Docker Compose file and the `actix-demo` realm export. Keycloak imports the realm on first start: the `actix-app` confidential client, the `user` and `admin` realm roles and two users.
 
-1. **Run Keycloak** (Docker):
-   ```bash
-   docker run -p 8180:8080 \
-     -e KEYCLOAK_ADMIN=admin \
-     -e KEYCLOAK_ADMIN_PASSWORD=admin \
-     quay.io/keycloak/keycloak:latest start-dev
-   ```
+```bash
+docker compose -f examples/keycloak/compose.yaml up -d --wait
+```
 
-2. **Access Admin Console**: `http://localhost:8180/admin`
-   - Username: `admin`
-   - Password: `admin`
+| User | Password | Realm roles |
+|------|----------|-------------|
+| `alice` | `password` | `user`, `admin` |
+| `bob` | `password` | `user` |
 
-3. **Create a Realm**:
-   - Click "Create Realm"
-   - Name: `actix-security`
-   - Click "Create"
-
-4. **Create a Client**:
-   - Go to Clients → Create Client
-   - Client ID: `actix-example`
-   - Client Protocol: `openid-connect`
-   - Click "Next"
-   - Enable "Client authentication"
-   - Enable "Standard flow" and "Direct access grants"
-   - Click "Save"
-
-5. **Configure Client**:
-   - Valid Redirect URIs: `http://localhost:8080/auth/callback`
-   - Web Origins: `http://localhost:8080`
-
-6. **Get Client Secret**:
-   - Go to Credentials tab
-   - Copy "Client secret"
-
-7. **Create Test Users**:
-   - Go to Users → Add user
-   - Username: `testuser`
-   - Enable "Email verified"
-   - Go to Credentials → Set password: `test123`
-   - Disable "Temporary"
-
-8. **Create Roles** (optional):
-   - Go to Realm roles → Create role
-   - Create `admin` and `user` roles
-   - Assign roles to users in Users → Role mappings
+Keycloak listens on `http://localhost:8180`, admin console at `http://localhost:8180/admin` (`admin` / `admin`). The import skips a realm that already exists: after editing `realm-actix-demo.json`, recreate the container with `docker compose -f examples/keycloak/compose.yaml down` then `up` again. To keep a change made in the console, use Realm settings > Action > Partial export and copy the parts you need into the file: the partial export leaves out users and masks client secrets.
 
 ## Running the Example
 
 ```bash
-# Set environment variables
-export KEYCLOAK_URL=http://localhost:8180
-export KEYCLOAK_REALM=actix-security
-export KEYCLOAK_CLIENT_ID=actix-example
-export KEYCLOAK_CLIENT_SECRET=your-client-secret
-
-# Run the example
-cargo run --bin oidc_keycloak
+cargo run -p actix-security-examples --bin oidc_keycloak
 ```
 
-The server will start at `http://localhost:8080`.
+The server starts at `http://localhost:8081`. The defaults match the imported realm; to use another Keycloak, set these variables:
+
+| Variable | Default |
+|----------|---------|
+| `KEYCLOAK_URL` | `http://localhost:8180` |
+| `KEYCLOAK_REALM` | `actix-demo` |
+| `KEYCLOAK_CLIENT_ID` | `actix-app` |
+| `KEYCLOAK_CLIENT_SECRET` | `actix-app-local`, the demo secret from the realm file |
+| `REDIRECT_URI` | `http://localhost:8081/auth/callback` |
 
 ## Endpoints
 
 | Endpoint | Description |
 |----------|-------------|
-| `/` | Home page with login link |
-| `/login` | Initiate OIDC login |
-| `/auth/callback` | OIDC callback handler |
-| `/logout` | Logout and redirect to Keycloak |
-| `/protected` | Protected resource |
-| `/userinfo` | Display user information |
+| `/` | Home page: login link, or the user's name, email and roles |
+| `/auth/login` | Redirects to the Keycloak authorization endpoint |
+| `/auth/callback` | Checks the state, exchanges the code, stores the user in the session |
+| `/logout` | Clears the session and redirects to the Keycloak logout endpoint |
 
 ## Testing
 
-### Browser Flow
-
-1. Navigate to `http://localhost:8080`
-2. Click "Login with Keycloak"
-3. Authenticate on Keycloak login page
-4. You'll be redirected back with an authenticated session
-5. Access `/userinfo` to see user details
-6. Click "Logout" to end session
-
-### Programmatic Access (Direct Grants)
-
-```bash
-# Get token from Keycloak
-TOKEN=$(curl -X POST "http://localhost:8180/realms/actix-security/protocol/openid-connect/token" \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "grant_type=password" \
-  -d "client_id=actix-example" \
-  -d "client_secret=your-secret" \
-  -d "username=testuser" \
-  -d "password=test123" | jq -r '.access_token')
-
-# Access protected resource
-curl http://localhost:8080/protected \
-  -H "Authorization: Bearer $TOKEN"
-```
+1. Open `http://localhost:8081` and click "Login with Keycloak".
+2. Sign in as `alice` / `password`. The home page lists her realm roles, `admin` and `user` among them.
+3. Click "Logout", confirm on the Keycloak page, and you are back on the home page, signed out.
 
 ## Code Overview
 
@@ -134,11 +76,11 @@ curl http://localhost:8080/protected \
 // OAuth2/OIDC configuration
 let oauth2_config = OAuth2Config::keycloak(
     "http://localhost:8180",
-    "actix-security",
-    "actix-example",
-    "your-client-secret",
+    "actix-demo",
+    "actix-app",
+    "actix-app-local",
 )
-.redirect_uri("http://localhost:8080/auth/callback")
+.redirect_uri("http://localhost:8081/auth/callback")
 .scopes(vec!["openid", "profile", "email"]);
 
 // Create OAuth2 client
@@ -197,12 +139,12 @@ spring:
       client:
         registration:
           keycloak:
-            client-id: actix-example
-            client-secret: your-secret
+            client-id: actix-app
+            client-secret: actix-app-local
             scope: openid,profile,email
         provider:
           keycloak:
-            issuer-uri: http://localhost:8180/realms/actix-security
+            issuer-uri: http://localhost:8180/realms/actix-demo
 ```
 
 ## Configuration Options

@@ -6,6 +6,7 @@ This directory contains runnable examples and integration tests demonstrating va
 
 ```
 examples/
+├── keycloak/                   # Keycloak compose + realm imported on startup
 ├── src/
 │   ├── lib.rs                  # Shared test utilities
 │   ├── basic_auth/             # HTTP Basic authentication
@@ -88,7 +89,7 @@ cargo test -p actix-security-examples -- --nocapture
 | [`session_auth`](src/session_auth/) | Session-based authentication | `session` | 8080 |
 | [`form_login`](src/form_login/) | Form-based login with redirect | `form-login`, `csrf` | 8080 |
 | [`security_headers`](src/security_headers/) | Security HTTP headers | (core) | 8080 |
-| [`oidc_keycloak`](src/oidc_keycloak/) | OIDC with Keycloak | `oauth2` | 8080 |
+| [`oidc_keycloak`](src/oidc_keycloak/) | OIDC with Keycloak | `oauth2` | 8081 |
 | [`security_complete`](src/security_complete/) | All features combined | `full` | 8082 |
 
 ## Example Details
@@ -175,20 +176,13 @@ See [security_headers/README.md](src/security_headers/README.md) for full detail
 OIDC authentication with Keycloak identity provider.
 
 ```bash
-# Prerequisites: Run Keycloak
-docker run -p 8180:8080 -e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=admin \
-  quay.io/keycloak/keycloak:latest start-dev
-
-# Set environment variables (see README for Keycloak setup)
-export KEYCLOAK_URL=http://localhost:8180
-export KEYCLOAK_REALM=actix-demo
-export KEYCLOAK_CLIENT_ID=actix-app
-export KEYCLOAK_CLIENT_SECRET=your-client-secret
+# Keycloak with the actix-demo realm imported on startup
+docker compose -f examples/keycloak/compose.yaml up -d --wait
 
 cargo run --bin oidc_keycloak
 
-# Open in browser
-open http://localhost:8080
+# Open in browser, sign in as alice / password
+open http://localhost:8081
 ```
 
 See [oidc_keycloak/README.md](src/oidc_keycloak/README.md) for full details.

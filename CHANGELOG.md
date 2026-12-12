@@ -104,6 +104,9 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
   `Forwarded` from any client. It now logs the socket peer address.
 
 ### Added
+- `examples/keycloak/`: Docker Compose file and `actix-demo` realm export,
+  imported on startup, with the clients, roles and users used by the
+  `oidc_keycloak` and `saml_auth` examples. No manual Keycloak setup.
 - `firewall` module (`check_path`, `FirewallError`) and `constant_time` module.
 - `RequestMatcherAuthorizer::any_request(Access)` catch-all rule;
   `Access::authenticated()` and `Access::deny_all()`.
@@ -214,6 +217,8 @@ behaviour or public APIs; they are listed under **Changed** and **Removed**.
   (RUSTSEC-2026-0594).
 
 ### Fixed
+- `oidc_keycloak` example logout used `redirect_uri`, which Keycloak 18+
+  rejects; it now sends `client_id` and `post_logout_redirect_uri`.
 - With `SessionFixationStrategy::NewSession`, form login redirected to the
   default URL instead of the saved request, because the session was cleared
   before the saved request was read.

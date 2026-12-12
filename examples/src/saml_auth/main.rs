@@ -20,7 +20,8 @@
 //! ## Testing with a SAML IdP
 //!
 //! For testing, you can use:
-//! - Keycloak (supports SAML 2.0)
+//! - Keycloak (supports SAML 2.0): `examples/keycloak/` starts one with a
+//!   ready SAML client, see the README
 //! - SimpleSAMLphp
 //! - Okta Developer
 //! - Auth0

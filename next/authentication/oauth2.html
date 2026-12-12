@@ -276,6 +276,9 @@ assert_eq!(config.registration_id, "my-google-oauth");</code></pre>
     // OIDC issuer for auto-discovery
     .issuer_uri("https://auth.example.com")
 
+    // Issuer in ID tokens, when it differs from issuer_uri (see below)
+    .public_issuer_uri("https://sso.example.com")
+
     // Scopes
     .scopes(vec!["openid", "email", "profile"])
     .add_scope("custom_scope")
@@ -299,6 +302,23 @@ discovery fails, <code>new</code> returns <code>OAuth2Error::Discovery</code>; a
 without any issuer returns <code>OAuth2Error::Configuration</code>. Use
 <code>OAuth2Client::new_basic</code> when you deliberately want an OAuth2-only client
 without ID token validation.</p>
+<h3 id="internal-and-public-issuer"><a class="header" href="#internal-and-public-issuer">Internal and public issuer</a></h3>
+<p>When the application reaches the provider through a different address than
+browsers do, for example Keycloak in Docker Compose, set <code>issuer_uri</code> to the
+address the application can reach and <code>public_issuer_uri</code> to the one in the
+<code>iss</code> claim of ID tokens:</p>
+<pre><code class="language-rust">let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
+    .provider(OAuth2Provider::Keycloak)
+    .issuer_uri("http://keycloak:8080/realms/demo")
+    .public_issuer_uri("https://sso.example.com/realms/demo");</code></pre>
+<p>Discovery fetches <code>http://keycloak:8080/realms/demo/.well-known/openid-configuration</code>
+and accepts a document whose <code>issuer</code> is either of the two URLs; any other
+issuer fails with <code>OAuth2Error::Discovery</code>. ID tokens must then carry
+<code>https://sso.example.com/realms/demo</code>. The endpoints come from the discovery
+document as is, so the provider must advertise an authorization endpoint
+browsers can reach and token and JWKS endpoints the application can reach
+(Keycloak 25 and later do this with <code>KC_HOSTNAME</code> set to the public URL and
+<code>KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true</code>).</p>
 <h2 id="authorization-code-flow"><a class="header" href="#authorization-code-flow">Authorization Code Flow</a></h2>
 <h3 id="step-1-generate-authorization-url"><a class="header" href="#step-1-generate-authorization-url">Step 1: Generate Authorization URL</a></h3>
 <pre><code class="language-rust">use actix_web::{get, web, HttpResponse};

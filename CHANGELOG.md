@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
 This release fixes the findings of a security audit. Several fixes change
 behaviour or public APIs; they are listed under **Changed** and **Removed**.
 
@@ -453,7 +455,8 @@ async fn get_settings(tenant_id: Path<i64>, user: AuthenticatedUser) -> impl Res
 - Security headers middleware
 - Security context for accessing current user
 
-[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/tbounsiar/actix-security/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/tbounsiar/actix-security/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/tbounsiar/actix-security/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/tbounsiar/actix-security/compare/v0.2.0...v0.2.1

@@ -1,6 +1,6 @@
 [package]
 name = "actix-security"
-version = "0.2.3"
+version = "0.3.0"
 authors = ["tahar.bounsiar <tbounsiar@gmail.com>"]
 edition = "2021"
 rust-version = "1.89"
@@ -65,7 +65,7 @@ full = ["argon2", "bcrypt", "http-basic", "jwt", "session", "form-login", "csrf"
 
 [dependencies]
 # Core library (always included)
-actix-security-core = { path = "../core", version = "0.2" }
+actix-security-core = { path = "../core", version = "0.3" }
 
 # Procedural macros (optional, enabled by default via "macros" feature)
-actix-security-codegen = { path = "../codegen", version = "0.2", optional = true }
+actix-security-codegen = { path = "../codegen", version = "0.3", optional = true }

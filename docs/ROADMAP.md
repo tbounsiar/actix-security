@@ -1,6 +1,6 @@
 # Actix Security - Roadmap
 
-Where the project stands against Spring Security, and what comes next. The last release is 0.2.3. `[Unreleased]` in `CHANGELOG.md` holds the security audit fixes, several of which break the public API, so the next release is 0.3.0.
+Where the project stands against Spring Security, and what comes next. The last release is 0.3.0, which ships the security audit fixes; several of them break the public API (see the 0.2 to 0.3 migration guide).
 
 ## Implemented
 
@@ -40,10 +40,6 @@ Where the project stands against Spring Security, and what comes next. The last 
 - No concurrent session limit (`maximumSessions`).
 
 ## Next
-
-### 0.3.0: release the audit fixes
-
-Done in `[Unreleased]`: the audit fixes, the removal of the `OAuth2Authenticator` stub, `{null}` passwords for LDAP and OAuth2 users, the no-redirect client for user info, the 0.2 to 0.3 migration guide and an up-to-date `ARCHITECTURE.md`. What remains is the release itself.
 
 ### 0.4.0: async authentication
 

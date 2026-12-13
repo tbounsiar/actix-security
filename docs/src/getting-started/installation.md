@@ -6,7 +6,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = "0.2"
+actix-security = "0.3"
 ```
 
 ## Feature Flags
@@ -27,7 +27,7 @@ For a minimal installation without optional features:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.2", default-features = false }
+actix-security = { version = "0.3", default-features = false }
 ```
 
 ### Full Installation
@@ -36,13 +36,14 @@ For all features:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.2", features = ["full"] }
+actix-security = { version = "0.3", features = ["full"] }
 ```
 
 ## Compatibility
 
 | Actix Security | Actix Web | Rust |
 |----------------|-----------|------|
+| 0.3.x | 4.x | 1.89+ |
 | 0.2.x | 4.x | 1.78+ |
 | 0.1.x | 4.x | 1.70+ |
 

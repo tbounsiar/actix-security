@@ -23,7 +23,7 @@ Client                    Server
 
 ```toml
 [dependencies]
-actix-security = { version = "0.2", features = ["websocket", "jwt"] }
+actix-security = { version = "0.3", features = ["websocket", "jwt"] }
 actix-ws = "0.3"
 ```
 

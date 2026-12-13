@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.2", features = ["ldap"] }
+actix-security = { version = "0.3", features = ["ldap"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

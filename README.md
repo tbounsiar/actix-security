@@ -52,7 +52,7 @@ Add dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.2", features = ["argon2", "http-basic"] }
+actix-security = { version = "0.3", features = ["argon2", "http-basic"] }
 ```
 
 Create a secured application:
@@ -295,6 +295,7 @@ cargo run -p actix-security-examples --bin <example_name>
 
 | Actix Security | Actix Web | Rust |
 |----------------|-----------|------|
+| 0.3.x | 4.x | 1.89+ |
 | 0.2.x | 4.x | 1.78+ |
 
 ## Spring Security Comparison

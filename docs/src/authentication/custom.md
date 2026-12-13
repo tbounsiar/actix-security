@@ -310,6 +310,36 @@ SecurityTransform::new()
 
 `config_authenticator` takes a plain `fn`, called once per worker when the middleware is built, so `pool()` has to return a shared pool (for example from a `std::sync::OnceLock`). `UserDetailsAuthenticator::new` hashes one random password to build the dummy hash used for unknown users; that cost is paid once per worker, not per request.
 
+### Combining Authenticators
+
+`SecurityTransform` takes one authenticator. To accept several kinds of credentials, for example a session for the browser and HTTP Basic checked against the database for scripts, wrap them in a `DelegatingAuthenticator`. It accepts sync `Authenticator`s and async ones alike. The example below needs the `session`, `user-details` and `http-basic` features.
+
+```rust
+use actix_security::http::security::{
+    Argon2PasswordEncoder, DelegatingAuthenticator, SessionAuthenticator, SessionConfig,
+    UserDetailsAuthenticator,
+};
+
+fn authenticator() -> DelegatingAuthenticator {
+    DelegatingAuthenticator::new()
+        .add_authenticator(SessionAuthenticator::new(SessionConfig::new()))
+        .add_authenticator(UserDetailsAuthenticator::new(
+            PgUserDetailsService { pool: pool() },
+            Argon2PasswordEncoder::new(),
+        ))
+}
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(authorizer)
+```
+
+The delegates run in the order they were added. A delegate is called only once every earlier one has resolved to `None`, and the first user returned wins, so a request with a valid session never reaches the database. When every delegate resolves to `None` the request is anonymous. Rejected credentials do not stop the chain: a forged session cookie still lets the next delegate check the `Authorization` header. Put the cheapest check first, and give each delegate a different credential to look for.
+
+Each delegate gets a `ServiceRequest` without a payload, built from the same `HttpRequest`: headers, cookies, extensions and peer address are all there. Do not keep a clone of the request (`req.request().clone()`) after your future resolves, for example in a spawned task. Actix's router panics if the request is still shared when it routes it.
+
+This is Spring Security's `ProviderManager` (`DelegatingReactiveAuthenticationManager` on the reactive stack). There is no parent manager: add a `DelegatingAuthenticator` as a delegate of another one to get the same effect.
+
 ## Best Practices
 
 ### 1. Handle Errors Gracefully

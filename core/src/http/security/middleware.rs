@@ -143,7 +143,9 @@ where
                 None => None,
             };
 
-            // Audit log authentication result
+            // Audit log authentication result. The username and path come
+            // from the request: `?` (Debug) escapes line breaks and quotes so
+            // they cannot forge log lines.
             #[cfg(feature = "audit")]
             {
                 let path = req.path().to_string();
@@ -154,9 +156,9 @@ where
                     tracing::info!(
                         target: "actix_security::audit",
                         event_type = "AUTHENTICATION_SUCCESS",
-                        user = %u.get_username(),
+                        user = ?u.get_username(),
                         ip = %ip,
-                        path = %path,
+                        path = ?path,
                         method = %method,
                         "User authenticated successfully"
                     );
@@ -165,7 +167,7 @@ where
                         target: "actix_security::audit",
                         event_type = "AUTHENTICATION_ANONYMOUS",
                         ip = %ip,
-                        path = %path,
+                        path = ?path,
                         method = %method,
                         "Anonymous request (no valid credentials)"
                     );

@@ -220,7 +220,7 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                         tracing::debug!(
                             target: "actix_security::audit",
                             event_type = "ACCESS_GRANTED",
-                            user = %u.get_username(),
+                            user = ?u.get_username(),
                             path = ?path,
                             "Access granted"
                         );
@@ -234,7 +234,7 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                         tracing::warn!(
                             target: "actix_security::audit",
                             event_type = "ACCESS_DENIED",
-                            user = %u.get_username(),
+                            user = ?u.get_username(),
                             path = ?path,
                             required_roles = ?access.roles,
                             required_authorities = ?access.authorities,

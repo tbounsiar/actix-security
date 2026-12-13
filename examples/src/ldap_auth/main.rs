@@ -19,6 +19,9 @@
 //!
 //! # Invalid credentials
 //! curl -u invalid:wrong http://127.0.0.1:8080/
+//!
+//! # Public health check
+//! curl http://127.0.0.1:8080/health
 //! ```
 
 use actix_security::http::security::middleware::SecurityTransform;
@@ -26,7 +29,7 @@ use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
 use actix_security::http::security::{
     AuthorizationManager, LdapAuthenticator, LdapConfig, MockLdapClient,
 };
-use actix_web::{get, App, HttpResponse, HttpServer, Responder};
+use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
 use std::collections::HashMap;
 
 /// Home page - requires authentication
@@ -60,7 +63,7 @@ async fn profile(user: actix_security::http::security::AuthenticatedUser) -> imp
     }))
 }
 
-/// Health check endpoint - public
+/// Health check endpoint - public: registered outside the secured scope
 #[get("/health")]
 async fn health() -> impl Responder {
     HttpResponse::Ok().json(serde_json::json!({
@@ -170,16 +173,19 @@ async fn main() -> std::io::Result<()> {
     println!();
 
     HttpServer::new(move || {
-        App::new()
-            .wrap(
-                SecurityTransform::new()
-                    .config_authenticator(authenticator)
-                    .config_authorizer(authorizer),
-            )
-            .service(index)
-            .service(admin)
-            .service(profile)
-            .service(health)
+        // The authorizer answers 401 to every anonymous request, so a public
+        // route has to be registered before the secured scope.
+        App::new().service(health).service(
+            web::scope("")
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(authenticator)
+                        .config_authorizer(authorizer),
+                )
+                .service(index)
+                .service(admin)
+                .service(profile),
+        )
     })
     .bind("127.0.0.1:8080")?
     .run()

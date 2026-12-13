@@ -10,7 +10,7 @@ use actix_security::http::security::{
 };
 use actix_security_examples::credentials::basic_auth;
 use actix_security_examples::server::{assert_forbidden, assert_ok, assert_unauthorized};
-use actix_web::{get, test, App, HttpResponse, Responder};
+use actix_web::{get, test, web, App, HttpResponse, Responder};
 use std::collections::HashMap;
 
 #[get("/profile")]
@@ -21,6 +21,11 @@ async fn profile(user: AuthenticatedUser) -> impl Responder {
 #[get("/admin")]
 async fn admin(user: AuthenticatedUser) -> impl Responder {
     HttpResponse::Ok().body(format!("Admin: {}", user.get_username()))
+}
+
+#[get("/health")]
+async fn health() -> impl Responder {
+    HttpResponse::Ok().body("healthy")
 }
 
 fn authenticator() -> LdapAuthenticator {
@@ -57,14 +62,16 @@ fn authorizer() -> RequestMatcherAuthorizer {
 macro_rules! app {
     () => {
         test::init_service(
-            App::new()
-                .wrap(
-                    SecurityTransform::new()
-                        .config_authenticator(authenticator)
-                        .config_authorizer(authorizer),
-                )
-                .service(profile)
-                .service(admin),
+            App::new().service(health).service(
+                web::scope("")
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(authenticator)
+                            .config_authorizer(authorizer),
+                    )
+                    .service(profile)
+                    .service(admin),
+            ),
         )
         .await
     };
@@ -124,4 +131,22 @@ async fn bad_or_missing_credentials_are_unauthorized() {
 
         assert_unauthorized(&res);
     }
+}
+
+#[actix_web::test]
+async fn health_is_public_outside_the_secured_scope() {
+    let app = app!();
+    let req = test::TestRequest::get().uri("/health").to_request();
+    let res = test::call_service(&app, req).await;
+
+    assert_ok(&res);
+}
+
+#[actix_web::test]
+async fn secured_routes_still_reject_anonymous_requests() {
+    let app = app!();
+    let req = test::TestRequest::get().uri("/admin").to_request();
+    let res = test::call_service(&app, req).await;
+
+    assert_unauthorized(&res);
 }

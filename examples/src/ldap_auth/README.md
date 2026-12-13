@@ -41,7 +41,7 @@ The server will start at `http://localhost:8080`.
 | `/` | Authenticated | Home page |
 | `/admin` | Role: ADMINS | Admin dashboard |
 | `/profile` | Authenticated | User profile |
-| `/public` | None | Public endpoint |
+| `/health` | None | Health check |
 
 ## Test Users (Mock LDAP)
 
@@ -54,8 +54,8 @@ The server will start at `http://localhost:8080`.
 ## Testing
 
 ```bash
-# Public endpoint
-curl http://127.0.0.1:8080/public
+# Public health check (200 OK)
+curl http://127.0.0.1:8080/health
 
 # Authenticated user
 curl -u john.doe:password http://127.0.0.1:8080/

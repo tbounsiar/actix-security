@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests whose credentials were rejected.
 - The `ldap_auth` example passes `LdapAuthenticator` to `SecurityTransform`
   instead of blocking on a nested runtime.
+- The `ldap_auth` example serves `/health` outside the secured scope, so it
+  is public as documented; it used to answer 401 without credentials.
+
+### Security
+- The middleware and `RequestMatcherAuthorizer` audit events log the username
+  and path with `Debug` formatting, which escapes line breaks and quotes. A
+  username containing a line break could forge a log line with `Display`.
 
 ## [0.3.0] - 2026-12-13
 

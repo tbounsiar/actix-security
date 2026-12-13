@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an `Authorization: Basic` header.
 
 ### Changed
+- `UserDetailsAuthenticator::authenticate` runs the password check on
+  Actix's blocking thread pool instead of the worker thread, and now requires
+  a `'static` encoder. It must be awaited inside an Actix or Tokio runtime.
 - The `ldap_auth` example passes `LdapAuthenticator` to `SecurityTransform`
   instead of blocking on a nested runtime.
 

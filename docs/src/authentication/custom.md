@@ -208,7 +208,7 @@ App::new()
 
 ## Async Authenticators
 
-`Authenticator::get_user` is synchronous. When authentication needs I/O (a database, an LDAP server, a remote identity provider), implement `AsyncAuthenticator` instead. `SecurityTransform` awaits it before calling the authorizer, so the worker thread is never blocked.
+`Authenticator::get_user` is synchronous. When authentication needs I/O (a database, an LDAP server, a remote identity provider), implement `AsyncAuthenticator` instead. `SecurityTransform` awaits it before calling the authorizer, so waiting on I/O does not block the worker thread.
 
 ```rust
 pub trait AsyncAuthenticator {
@@ -252,6 +252,7 @@ Rules:
 
 - The future is `'static`. Copy headers, cookies or query values out of the request first, and keep shared state (pools, clients) behind an `Arc`.
 - The future does not have to be `Send`. Actix Web runs it on the worker thread that received the request.
+- Await only I/O inside the future. CPU-heavy work such as a password hash check still runs on the worker thread and stalls its other connections: move it to the blocking pool with `actix_web::web::block`.
 - Resolve to `None` for a missing credential and for any failure: wrong credentials, a storage error, an unreachable backend. The request then continues as anonymous and the authorizer denies it wherever a user is required.
 - For HTTP Basic, `actix_security::http::security::http_basic::basic_credentials(req)` returns the owned `(username, password)` pair (feature `http-basic`).
 
@@ -277,7 +278,7 @@ The library ships three async authenticators:
 
 ### Database Users with UserDetailsService
 
-Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous.
+Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads.
 
 ```rust
 use actix_security::http::security::{

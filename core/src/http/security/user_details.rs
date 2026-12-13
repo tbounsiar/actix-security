@@ -539,18 +539,37 @@ where
     ///
     /// Returns [`UserDetailsError::InvalidCredentials`] for both an unknown
     /// username and a wrong password. Storage errors are passed through.
+    ///
+    /// The password check runs on the runtime's blocking thread pool, so it
+    /// must be awaited inside a Tokio (Actix) runtime.
     pub async fn authenticate(
         &self,
         username: &str,
         password: &str,
-    ) -> Result<User, UserDetailsError> {
-        match self.service.load_user_by_username(username).await? {
-            Some(user) if self.encoder.matches(password, user.get_password()) => Ok(user),
-            Some(_) => Err(UserDetailsError::InvalidCredentials),
-            None => {
-                std::hint::black_box(self.encoder.matches(password, &self.dummy_hash));
-                Err(UserDetailsError::InvalidCredentials)
-            }
+    ) -> Result<User, UserDetailsError>
+    where
+        E: 'static,
+    {
+        let user = self.service.load_user_by_username(username).await?;
+        let hash = match &user {
+            Some(user) => user.get_password().to_string(),
+            None => self.dummy_hash.as_ref().clone(),
+        };
+
+        // A hash check costs tens of milliseconds of CPU (Argon2, bcrypt).
+        // Run inline, it would stall every connection on the worker, and any
+        // client can trigger it with made-up Basic credentials.
+        let encoder = Arc::clone(&self.encoder);
+        let password = password.to_string();
+        let matches = actix_web::web::block(move || encoder.matches(&password, &hash))
+            .await
+            .map_err(|e| UserDetailsError::Other(format!("password check failed: {e}")))?;
+
+        match user {
+            Some(user) if matches => Ok(user),
+            // The unknown-user path verified the dummy hash above, so it costs
+            // the same as a wrong password and does not reveal the account.
+            _ => Err(UserDetailsError::InvalidCredentials),
         }
     }
 

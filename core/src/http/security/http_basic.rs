@@ -27,6 +27,18 @@ pub fn extract_basic_auth<F>(req: &ServiceRequest, verify: F) -> Option<User>
 where
     F: FnOnce(&str, &str) -> Option<User>,
 {
+    let (username, password) = basic_credentials(req)?;
+    verify(&username, &password)
+}
+
+/// Returns the username and password of an `Authorization: Basic` header.
+///
+/// Returns `None` when the header is missing, uses another scheme, or is not
+/// valid base64 of UTF-8 `username:password`. Use it in an
+/// [`AsyncAuthenticator`](crate::http::security::AsyncAuthenticator), which
+/// must own the credentials before it awaits.
+#[cfg(feature = "http-basic")]
+pub fn basic_credentials(req: &ServiceRequest) -> Option<(String, String)> {
     let auth_header = req.headers().get(http::header::AUTHORIZATION)?;
     let auth_str = auth_header.to_str().ok()?;
 
@@ -40,7 +52,7 @@ where
     // Split username:password
     let (username, password) = decoded_str.split_once(':')?;
 
-    verify(username, password)
+    Some((username.to_string(), password.to_string()))
 }
 
 /// HTTP Basic Authentication configuration.

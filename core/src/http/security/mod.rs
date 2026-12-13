@@ -52,7 +52,7 @@ pub use ant_matcher::{AntMatcher, AntMatcherBuilder, AntMatchers, IntoAntMatcher
 #[cfg(feature = "api-key")]
 pub use api_key::{
     ApiKey, ApiKeyAuthenticator, ApiKeyBuilder, ApiKeyConfig, ApiKeyError, ApiKeyLocation,
-    ApiKeyRepository, InMemoryApiKeyRepository,
+    ApiKeyRepository, AsyncApiKeyAuthenticator, AsyncApiKeyRepository, InMemoryApiKeyRepository,
 };
 #[cfg(feature = "audit")]
 pub use audit::{
@@ -63,7 +63,7 @@ pub use audit::{
 pub use authenticator::MemoryAuthenticator;
 pub use authorizer::{Access, RequestMatcherAuthorizer};
 pub use channel::{ChannelRequirement, ChannelSecurity, ChannelSecurityConfig, PortMapper};
-pub use config::{Authenticator, Authorizer};
+pub use config::{AsyncAuthenticator, Authenticator, Authorizer};
 pub use constant_time::{constant_time_eq, constant_time_eq_str};
 pub use context::SecurityContext;
 #[cfg(feature = "bcrypt")]

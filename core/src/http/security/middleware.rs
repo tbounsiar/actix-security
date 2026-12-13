@@ -11,7 +11,7 @@ use actix_web::dev::{ServiceRequest, ServiceResponse};
 use actix_web::{Error, HttpMessage, ResponseError};
 use futures_util::future::{ok, LocalBoxFuture, Ready};
 
-use crate::http::security::config::{Authenticator, Authorizer};
+use crate::http::security::config::{AsyncAuthenticator, Authorizer};
 use crate::http::security::firewall::check_path;
 
 /// IP address recorded in audit events: the socket peer, or `-` if unknown.
@@ -73,7 +73,7 @@ where
     S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
     S::Future: 'static,
     B: 'static,
-    Auth: Authenticator + 'static,
+    Auth: AsyncAuthenticator + 'static,
     Autho: Authorizer<B> + 'static,
 {
     type Response = ServiceResponse<EitherBody<B>>;
@@ -87,8 +87,8 @@ where
         let authorizer = self.authorizer.map(|f| f());
 
         ok(SecurityService {
-            authenticator,
-            authorizer,
+            authenticator: authenticator.map(Rc::new),
+            authorizer: authorizer.map(Rc::new),
             service: Rc::new(service),
         })
     }
@@ -99,8 +99,8 @@ where
 /// # Spring Equivalent
 /// `FilterChainProxy`
 pub struct SecurityService<Auth, Autho, S> {
-    authenticator: Option<Auth>,
-    authorizer: Option<Autho>,
+    authenticator: Option<Rc<Auth>>,
+    authorizer: Option<Rc<Autho>>,
     service: Rc<S>,
 }
 
@@ -109,8 +109,8 @@ where
     S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
     S::Future: 'static,
     B: 'static,
-    Auth: Authenticator,
-    Autho: Authorizer<B>,
+    Auth: AsyncAuthenticator,
+    Autho: Authorizer<B> + 'static,
 {
     type Response = ServiceResponse<EitherBody<B>>;
     type Error = Error;
@@ -129,63 +129,70 @@ where
         }
 
         // Step 1: Authenticate - extract user from request
-        let user = self
+        #[cfg(feature = "audit")]
+        let has_authenticator = self.authenticator.is_some();
+        let authentication = self
             .authenticator
             .as_ref()
-            .and_then(|auth| auth.get_user(&req));
+            .map(|auth| auth.authenticate_request(&req));
+        let authorizer = self.authorizer.clone();
 
-        // Audit log authentication result
-        #[cfg(feature = "audit")]
-        {
-            let path = req.path().to_string();
-            let method = req.method().to_string();
-            let ip = get_client_ip(&req);
-
-            if let Some(ref u) = user {
-                tracing::info!(
-                    target: "actix_security::audit",
-                    event_type = "AUTHENTICATION_SUCCESS",
-                    user = %u.get_username(),
-                    ip = %ip,
-                    path = %path,
-                    method = %method,
-                    "User authenticated successfully"
-                );
-            } else if self.authenticator.is_some() {
-                tracing::debug!(
-                    target: "actix_security::audit",
-                    event_type = "AUTHENTICATION_ANONYMOUS",
-                    ip = %ip,
-                    path = %path,
-                    method = %method,
-                    "Anonymous request (no credentials provided)"
-                );
-            }
-        }
-
-        // Step 2: Store user in request extensions (if authenticated)
-        // This makes the user available to handlers via AuthenticatedUser extractor
-        if let Some(ref u) = user {
-            req.extensions_mut().insert(u.clone());
-        }
-
-        // Step 3: Process authorization
-        if let Some(authorizer) = &self.authorizer {
-            // Create a closure to call the next service
-            let next = move |req: ServiceRequest| -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>> {
-                let fut = service.call(req);
-                Box::pin(fut)
+        Box::pin(async move {
+            let user = match authentication {
+                Some(fut) => fut.await,
+                None => None,
             };
 
-            authorizer.process(req, user.as_ref(), next)
-        } else {
-            // No authorizer configured, pass through with EitherBody::left
-            let fut = service.call(req);
-            Box::pin(async move {
-                let res = fut.await?;
+            // Audit log authentication result
+            #[cfg(feature = "audit")]
+            {
+                let path = req.path().to_string();
+                let method = req.method().to_string();
+                let ip = get_client_ip(&req);
+
+                if let Some(ref u) = user {
+                    tracing::info!(
+                        target: "actix_security::audit",
+                        event_type = "AUTHENTICATION_SUCCESS",
+                        user = %u.get_username(),
+                        ip = %ip,
+                        path = %path,
+                        method = %method,
+                        "User authenticated successfully"
+                    );
+                } else if has_authenticator {
+                    tracing::debug!(
+                        target: "actix_security::audit",
+                        event_type = "AUTHENTICATION_ANONYMOUS",
+                        ip = %ip,
+                        path = %path,
+                        method = %method,
+                        "Anonymous request (no credentials provided)"
+                    );
+                }
+            }
+
+            // Step 2: Store user in request extensions (if authenticated)
+            // This makes the user available to handlers via AuthenticatedUser extractor
+            if let Some(ref u) = user {
+                req.extensions_mut().insert(u.clone());
+            }
+
+            // Step 3: Process authorization
+            if let Some(authorizer) = authorizer {
+                // Create a closure to call the next service
+                let next = move |req: ServiceRequest| -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>> {
+                    let fut = service.call(req);
+                    Box::pin(fut)
+                };
+
+                authorizer.process(req, user.as_ref(), next).await
+            } else {
+                // No authorizer configured, pass through with EitherBody::left
+                let res = service.call(req).await?;
                 Ok(res.map_into_left_body())
-            })
-        }
+            }
+        })
     }
 }
 
@@ -213,5 +220,119 @@ mod tests {
             .to_srv_request();
 
         assert_eq!(get_client_ip(&req), "-");
+    }
+}
+
+#[cfg(test)]
+mod async_authenticator_tests {
+    use super::*;
+    use crate::http::security::authorizer::{Access, RequestMatcherAuthorizer};
+    use crate::http::security::{AuthenticatedUser, User};
+    use actix_web::http::StatusCode;
+    use actix_web::test::{call_service, init_service, read_body, TestRequest};
+    use actix_web::{web, App, HttpResponse};
+
+    /// Resolves only after yielding to the runtime, like a database lookup.
+    struct TokenAuthenticator;
+
+    impl AsyncAuthenticator for TokenAuthenticator {
+        fn authenticate_request(
+            &self,
+            req: &ServiceRequest,
+        ) -> LocalBoxFuture<'static, Option<User>> {
+            let token = req
+                .headers()
+                .get("X-Token")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                match token.as_deref() {
+                    Some("admin-token") => {
+                        Some(User::new("alice".into(), String::new()).roles(&["ADMIN".into()]))
+                    }
+                    Some("user-token") => {
+                        Some(User::new("bob".into(), String::new()).roles(&["USER".into()]))
+                    }
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    fn authorizer() -> RequestMatcherAuthorizer {
+        RequestMatcherAuthorizer::new()
+            .login_url("/login")
+            .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
+    }
+
+    async fn whoami(user: AuthenticatedUser) -> HttpResponse {
+        HttpResponse::Ok().body(user.get_username().to_string())
+    }
+
+    macro_rules! app {
+        () => {
+            init_service(
+                App::new()
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(|| TokenAuthenticator)
+                            .config_authorizer(authorizer),
+                    )
+                    .route("/admin/whoami", web::get().to(whoami)),
+            )
+            .await
+        };
+    }
+
+    #[actix_web::test]
+    async fn awaited_user_reaches_authorizer_and_handler() {
+        let app = app!();
+        let req = TestRequest::get()
+            .uri("/admin/whoami")
+            .insert_header(("X-Token", "admin-token"))
+            .to_request();
+        let res = call_service(&app, req).await;
+
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(read_body(res).await, "alice");
+    }
+
+    #[actix_web::test]
+    async fn unresolved_user_is_anonymous() {
+        let app = app!();
+        for token in [None, Some("forged")] {
+            let mut req = TestRequest::get().uri("/admin/whoami");
+            if let Some(token) = token {
+                req = req.insert_header(("X-Token", token));
+            }
+            let res = call_service(&app, req.to_request()).await;
+
+            assert_eq!(res.status(), StatusCode::FOUND, "token {token:?}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn awaited_user_without_role_is_forbidden() {
+        let app = app!();
+        let req = TestRequest::get()
+            .uri("/admin/whoami")
+            .insert_header(("X-Token", "user-token"))
+            .to_request();
+        let res = call_service(&app, req).await;
+
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[actix_web::test]
+    async fn firewall_rejects_before_authenticating() {
+        let app = app!();
+        let req = TestRequest::get()
+            .uri("/admin/%2e%2e/whoami")
+            .insert_header(("X-Token", "admin-token"))
+            .to_request();
+        let res = call_service(&app, req).await;
+
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 }

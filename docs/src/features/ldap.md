@@ -13,33 +13,52 @@ actix-security = { version = "0.3", features = ["ldap"] }
 
 ## Basic Usage
 
+With the `http-basic` feature (on by default), `LdapAuthenticator` implements `AsyncAuthenticator`: it reads the `Authorization: Basic` header and binds the credentials against the directory. Give it to `SecurityTransform` directly. The middleware awaits the bind, so it never blocks a worker thread.
+
 ```rust
-use actix_security::http::security::{LdapAuthenticator, LdapConfig, MockLdapClient};
+use actix_security::http::security::middleware::SecurityTransform;
+use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
+use actix_security::http::security::{
+    AuthorizationManager, LdapAuthenticator, LdapConfig, MockLdapClient,
+};
 use actix_web::{App, HttpServer};
 
-#[actix_web::main]
-async fn main() -> std::io::Result<()> {
-    let ldap_config = LdapConfig::new("ldap://ldap.example.com:389")
+fn authenticator() -> LdapAuthenticator {
+    let config = LdapConfig::new("ldap://ldap.example.com:389")
         .base_dn("dc=example,dc=com")
         .user_search_filter("(uid={0})")
         .bind_dn("cn=admin,dc=example,dc=com")
-        .bind_password("admin_password");
+        .bind_password(std::env::var("LDAP_BIND_PASSWORD").expect("LDAP_BIND_PASSWORD"));
 
-    // Create authenticator with a client that implements LdapOperations
+    // Any client that implements LdapOperations.
     // For testing, use MockLdapClient; for production, use a real LDAP client
-    let client = MockLdapClient::new();
-    let authenticator = LdapAuthenticator::new(ldap_config, client);
+    LdapAuthenticator::new(config, MockLdapClient::new())
+}
 
-    HttpServer::new(move || {
-        App::new()
-            // Configure with SecurityTransform
-            // ...
+fn authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        .http_basic()
+        .add_matcher("/admin.*", Access::new().roles(vec!["ROLE_ADMINS"]))
+}
+
+#[actix_web::main]
+async fn main() -> std::io::Result<()> {
+    HttpServer::new(|| {
+        App::new().wrap(
+            SecurityTransform::new()
+                .config_authenticator(authenticator)
+                .config_authorizer(authorizer),
+        )
     })
     .bind("127.0.0.1:8080")?
     .run()
     .await
 }
 ```
+
+Wrong credentials, an unknown user and an unreachable server all leave the request anonymous, so the authorizer answers 401 where a user is required. Group memberships become roles as configured below. The `ldap_auth` example (`cargo run -p actix-security-examples --bin ldap_auth`) runs this setup against `MockLdapClient`.
+
+`LdapAuthenticator::authenticate(username, password)` stays available for a login form or any other flow that has the credentials itself.
 
 ## Injection Protection
 
@@ -172,6 +191,7 @@ match result {
 | Spring Security | Actix Security |
 |-----------------|----------------|
 | `LdapAuthenticationProvider` | `LdapAuthenticator` |
+| `BasicAuthenticationFilter` + LDAP provider | `LdapAuthenticator` in `SecurityTransform` |
 | `LdapContextSource` | `LdapConfig` |
 | `LdapUserSearch` | `.user_search_filter()` |
 | `DefaultLdapAuthoritiesPopulator` | `.group_role_mapping()` |

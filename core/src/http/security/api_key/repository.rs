@@ -4,6 +4,7 @@ use super::key::ApiKey;
 use crate::http::security::constant_time::constant_time_eq_str;
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::RwLock;
 
 /// Trait for loading API keys.
@@ -52,6 +53,43 @@ pub trait ApiKeyRepository: Send + Sync {
     ///
     /// Returns `Some(ApiKey)` if found, `None` otherwise.
     fn find_by_key(&self, key: &str) -> Option<ApiKey>;
+}
+
+/// Trait for loading API keys from an asynchronous store (a database pool,
+/// Redis, a remote service).
+///
+/// Used by [`AsyncApiKeyAuthenticator`](super::AsyncApiKeyAuthenticator).
+/// The [security guidance](ApiKeyRepository#security) of
+/// [`ApiKeyRepository`] applies unchanged: look keys up by digest, never
+/// store them in clear text.
+///
+/// The future does not have to be `Send`. Return `None` both for an unknown
+/// key and for a storage error, so the request is treated as unauthenticated.
+///
+/// # Example
+///
+/// ```ignore
+/// use actix_security::http::security::api_key::{ApiKey, AsyncApiKeyRepository};
+/// use sha2::{Digest, Sha256};
+///
+/// struct PgApiKeyRepository {
+///     pool: sqlx::PgPool,
+/// }
+///
+/// impl AsyncApiKeyRepository for PgApiKeyRepository {
+///     async fn find_by_key(&self, key: &str) -> Option<ApiKey> {
+///         let digest = hex::encode(Sha256::digest(key.as_bytes()));
+///         let row = sqlx::query!("SELECT id, name, roles FROM api_keys WHERE key_sha256 = $1", digest)
+///             .fetch_optional(&self.pool)
+///             .await
+///             .ok()??;
+///         Some(ApiKey::new(key).id(row.id).name(row.name).roles(row.roles))
+///     }
+/// }
+/// ```
+pub trait AsyncApiKeyRepository {
+    /// Finds an API key by its value.
+    fn find_by_key(&self, key: &str) -> impl Future<Output = Option<ApiKey>>;
 }
 
 /// In-memory implementation of `ApiKeyRepository`.

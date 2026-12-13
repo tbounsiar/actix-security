@@ -143,7 +143,8 @@ SecurityHeaders::new()
 | Spring Security | Actix Security |
 |-----------------|----------------|
 | `AuthenticationManager` | `Authenticator` trait |
-| `UserDetailsService` | `Authenticator.authenticate()` |
+| `ReactiveAuthenticationManager` | `AsyncAuthenticator` trait |
+| `UserDetailsService` | `UserDetailsService` trait (with `UserDetailsAuthenticator`) |
 | `UserDetails` | `User` |
 | `Authentication` | `AuthenticatedUser` |
 | `AuthorizationManager` | `Authorizer` trait |

@@ -76,29 +76,28 @@ curl -u invalid:wrong http://127.0.0.1:8080/
 ## Code Overview
 
 ```rust
-// LDAP configuration
-let ldap_config = LdapConfig::new()
-    .url("ldap://localhost:389")
-    .base_dn("dc=example,dc=com")
-    .user_dn_pattern("uid={0},ou=users")
-    .user_search_filter("(uid={0})")
-    .group_search_base("ou=groups")
-    .group_search_filter("(member={0})")
-    .group_role_attribute("cn");
-
-// Create authenticator with mock client
-let ldap_client = MockLdapClient::new()
-    .with_user("john.doe", "password", vec!["Users"])
-    .with_user("admin", "admin123", vec!["Users", "Admins"]);
-
-struct LdapAuthenticator { client: MockLdapClient, config: LdapConfig }
-
-impl Authenticator for LdapAuthenticator {
-    fn get_user(&self, req: &ServiceRequest) -> Option<User> {
-        let (username, password) = extract_basic_auth(req)?;
-        self.client.authenticate(&username, &password, &self.config)
-    }
+fn ldap_config() -> LdapConfig {
+    LdapConfig::new("ldap://localhost:389")
+        .base_dn("dc=example,dc=com")
+        .user_search_base("ou=users")
+        .user_search_filter("(uid={0})")
+        .group_search_base("ou=groups")
+        .group_search_filter("(member={0})")
+        .role_prefix("ROLE_")
+        .convert_to_uppercase(true)
 }
+
+// LdapAuthenticator reads the Basic credentials and binds them against the
+// directory. The middleware awaits the bind.
+fn authenticator() -> LdapAuthenticator {
+    LdapAuthenticator::new(ldap_config(), mock_client())
+}
+
+App::new().wrap(
+    SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .config_authorizer(authorizer),
+)
 ```
 
 ## LDAP Configuration Options

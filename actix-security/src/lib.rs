@@ -78,8 +78,8 @@ pub use actix_security_codegen::*;
 /// Prelude module for convenient imports
 pub mod prelude {
     pub use actix_security_core::http::security::{
-        AuthenticatedUser, Authenticator, Authorizer, PasswordEncoder, SecurityContext,
-        SecurityHeaders, User,
+        AsyncAuthenticator, AuthenticatedUser, Authenticator, Authorizer, PasswordEncoder,
+        SecurityContext, SecurityHeaders, User,
     };
 
     #[cfg(feature = "argon2")]

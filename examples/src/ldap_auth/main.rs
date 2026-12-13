@@ -21,16 +21,13 @@
 //! curl -u invalid:wrong http://127.0.0.1:8080/
 //! ```
 
-use actix_security::http::security::ldap::{DefaultLdapContextMapper, LdapContextMapper};
 use actix_security::http::security::middleware::SecurityTransform;
 use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
 use actix_security::http::security::{
-    Authenticator, AuthorizationManager, LdapConfig, MockLdapClient, User,
+    AuthorizationManager, LdapAuthenticator, LdapConfig, MockLdapClient,
 };
-use actix_web::dev::ServiceRequest;
 use actix_web::{get, App, HttpResponse, HttpServer, Responder};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
 
 /// Home page - requires authentication
 #[get("/")]
@@ -72,153 +69,74 @@ async fn health() -> impl Responder {
 }
 
 // =============================================================================
-// Static state using OnceLock pattern
-// =============================================================================
-
-static MOCK_CLIENT: OnceLock<Arc<MockLdapClient>> = OnceLock::new();
-static LDAP_CONFIG: OnceLock<Arc<LdapConfig>> = OnceLock::new();
-
-fn get_mock_client() -> Arc<MockLdapClient> {
-    MOCK_CLIENT
-        .get_or_init(|| {
-            let mock = MockLdapClient::new();
-
-            // Add user: john.doe (regular user)
-            let mut john_attrs = HashMap::new();
-            john_attrs.insert("cn".to_string(), vec!["John Doe".to_string()]);
-            john_attrs.insert("mail".to_string(), vec!["john.doe@example.com".to_string()]);
-            mock.add_user(
-                "john.doe",
-                "password",
-                john_attrs,
-                vec!["cn=users,ou=groups,dc=example,dc=com".to_string()],
-            );
-
-            // Add user: jane.smith (manager)
-            let mut jane_attrs = HashMap::new();
-            jane_attrs.insert("cn".to_string(), vec!["Jane Smith".to_string()]);
-            jane_attrs.insert(
-                "mail".to_string(),
-                vec!["jane.smith@example.com".to_string()],
-            );
-            mock.add_user(
-                "jane.smith",
-                "secret",
-                jane_attrs,
-                vec![
-                    "cn=users,ou=groups,dc=example,dc=com".to_string(),
-                    "cn=managers,ou=groups,dc=example,dc=com".to_string(),
-                ],
-            );
-
-            // Add user: admin (administrator)
-            let mut admin_attrs = HashMap::new();
-            admin_attrs.insert("cn".to_string(), vec!["Administrator".to_string()]);
-            admin_attrs.insert("mail".to_string(), vec!["admin@example.com".to_string()]);
-            mock.add_user(
-                "admin",
-                "admin123",
-                admin_attrs,
-                vec![
-                    "cn=users,ou=groups,dc=example,dc=com".to_string(),
-                    "cn=admins,ou=groups,dc=example,dc=com".to_string(),
-                ],
-            );
-
-            Arc::new(mock)
-        })
-        .clone()
-}
-
-fn get_ldap_config() -> Arc<LdapConfig> {
-    LDAP_CONFIG
-        .get_or_init(|| {
-            Arc::new(
-                LdapConfig::new("ldap://localhost:389")
-                    .base_dn("dc=example,dc=com")
-                    .user_search_base("ou=users")
-                    .user_search_filter("(uid={0})")
-                    .group_search_base("ou=groups")
-                    .group_search_filter("(member={0})")
-                    .role_prefix("ROLE_")
-                    .convert_to_uppercase(true),
-            )
-        })
-        .clone()
-}
-
-// =============================================================================
 // Authenticator
 // =============================================================================
 
-/// Simple LDAP-based authenticator using mock client
-#[derive(Clone)]
-struct MockLdapAuthenticator;
+/// Mock directory with the test users. Replace it with a client for a real
+/// server implementing `LdapOperations`.
+fn mock_client() -> MockLdapClient {
+    let mock = MockLdapClient::new();
 
-impl Authenticator for MockLdapAuthenticator {
-    fn get_user(&self, req: &ServiceRequest) -> Option<User> {
-        // Extract HTTP Basic credentials
-        let auth_header = req.headers().get("Authorization")?;
-        let auth_str = auth_header.to_str().ok()?;
+    // Add user: john.doe (regular user)
+    let mut john_attrs = HashMap::new();
+    john_attrs.insert("cn".to_string(), vec!["John Doe".to_string()]);
+    john_attrs.insert("mail".to_string(), vec!["john.doe@example.com".to_string()]);
+    mock.add_user(
+        "john.doe",
+        "password",
+        john_attrs,
+        vec!["cn=users,ou=groups,dc=example,dc=com".to_string()],
+    );
 
-        if !auth_str.starts_with("Basic ") {
-            return None;
-        }
+    // Add user: jane.smith (manager)
+    let mut jane_attrs = HashMap::new();
+    jane_attrs.insert("cn".to_string(), vec!["Jane Smith".to_string()]);
+    jane_attrs.insert(
+        "mail".to_string(),
+        vec!["jane.smith@example.com".to_string()],
+    );
+    mock.add_user(
+        "jane.smith",
+        "secret",
+        jane_attrs,
+        vec![
+            "cn=users,ou=groups,dc=example,dc=com".to_string(),
+            "cn=managers,ou=groups,dc=example,dc=com".to_string(),
+        ],
+    );
 
-        let credentials = &auth_str[6..];
-        let decoded = base64_decode(credentials)?;
-        let decoded_str = String::from_utf8(decoded).ok()?;
-        let parts: Vec<&str> = decoded_str.splitn(2, ':').collect();
+    // Add user: admin (administrator)
+    let mut admin_attrs = HashMap::new();
+    admin_attrs.insert("cn".to_string(), vec!["Administrator".to_string()]);
+    admin_attrs.insert("mail".to_string(), vec!["admin@example.com".to_string()]);
+    mock.add_user(
+        "admin",
+        "admin123",
+        admin_attrs,
+        vec![
+            "cn=users,ou=groups,dc=example,dc=com".to_string(),
+            "cn=admins,ou=groups,dc=example,dc=com".to_string(),
+        ],
+    );
 
-        if parts.len() != 2 {
-            return None;
-        }
-
-        let username = parts[0];
-        let password = parts[1];
-
-        // An empty password would be an anonymous bind on a real server;
-        // the mock refuses it too, but never let it reach the client.
-        if username.is_empty() || password.is_empty() {
-            return None;
-        }
-
-        // Get shared state
-        let mock = get_mock_client();
-        let config = get_ldap_config();
-
-        // For this example, we use a simple blocking approach
-        // In production, you'd want to use an async-aware authenticator
-        use actix_security::http::security::ldap::LdapOperations;
-
-        let username_str = username.to_string();
-        let password_str = password.to_string();
-
-        let result = std::thread::scope(|s| {
-            s.spawn(|| {
-                let rt = actix_rt::Runtime::new().unwrap();
-                rt.block_on(async { mock.authenticate(&username_str, &password_str).await })
-            })
-            .join()
-            .unwrap()
-        });
-
-        match result {
-            Ok(auth_result) if auth_result.success => {
-                Some(DefaultLdapContextMapper.map_user(&username_str, &auth_result, &config))
-            }
-            _ => None,
-        }
-    }
+    mock
 }
 
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    use base64::prelude::*;
-    BASE64_STANDARD.decode(input).ok()
+fn ldap_config() -> LdapConfig {
+    LdapConfig::new("ldap://localhost:389")
+        .base_dn("dc=example,dc=com")
+        .user_search_base("ou=users")
+        .user_search_filter("(uid={0})")
+        .group_search_base("ou=groups")
+        .group_search_filter("(member={0})")
+        .role_prefix("ROLE_")
+        .convert_to_uppercase(true)
 }
 
-fn authenticator() -> MockLdapAuthenticator {
-    MockLdapAuthenticator
+/// Binds `Authorization: Basic` credentials against the directory. The
+/// middleware awaits the bind, so no blocking call is needed.
+fn authenticator() -> LdapAuthenticator {
+    LdapAuthenticator::new(ldap_config(), mock_client())
 }
 
 fn authorizer() -> RequestMatcherAuthorizer {
@@ -231,10 +149,6 @@ fn authorizer() -> RequestMatcherAuthorizer {
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
-
-    // Initialize the static state
-    let _ = get_mock_client();
-    let _ = get_ldap_config();
 
     println!("=== LDAP Authentication Example ===");
     println!("Server running at http://127.0.0.1:8080");

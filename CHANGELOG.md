@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `AsyncAuthenticator`: authentication that awaits I/O (a database, an LDAP
+  server, a remote provider) inside the middleware. `SecurityTransform` now
+  awaits it. Every `Authenticator` implements it through a blanket
+  implementation, so existing synchronous authenticators work unchanged.
+  Any failure resolves to an anonymous request.
+- `UserDetailsAuthenticator` and `LdapAuthenticator` implement
+  `AsyncAuthenticator` for HTTP Basic credentials (with the `http-basic`
+  feature), so a database-backed `UserDetailsService` or an LDAP directory
+  can be given directly to `SecurityTransform`. A storage or connection
+  error leaves the request anonymous.
+- `AsyncApiKeyRepository` and `AsyncApiKeyAuthenticator` for API keys stored
+  in an asynchronous backend, with the same extraction and checks as
+  `ApiKeyAuthenticator`.
+- `http_basic::basic_credentials` returns the owned username and password of
+  an `Authorization: Basic` header.
+
+### Changed
+- The `ldap_auth` example passes `LdapAuthenticator` to `SecurityTransform`
+  instead of blocking on a nested runtime.
+
 ## [0.3.0] - 2026-12-13
 
 This release fixes the findings of a security audit. Several fixes change

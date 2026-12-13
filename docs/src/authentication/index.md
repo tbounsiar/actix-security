@@ -17,6 +17,14 @@ pub trait Authenticator: Clone + Send + Sync + 'static {
 
 Implement this trait to create custom authentication mechanisms.
 
+`get_user` is synchronous. When authentication needs I/O (a database, an LDAP server), implement `AsyncAuthenticator` instead; the middleware awaits it. Every `Authenticator` implements `AsyncAuthenticator`, so both kinds plug into `SecurityTransform` the same way. See [Async Authenticators](./custom.md#async-authenticators).
+
+```rust
+pub trait AsyncAuthenticator {
+    fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>>;
+}
+```
+
 ### The User Model
 
 A `User` represents an authenticated identity:
@@ -116,7 +124,7 @@ let (auth_url, state, pkce_verifier, nonce) = client.authorization_url();
 ## Authentication Flow
 
 ```
-Request → SecurityTransform → Authenticator.authenticate()
+Request → SecurityTransform → AsyncAuthenticator.authenticate_request().await
                                     ↓
                             ┌───────────────┐
                             │ User found?   │
@@ -135,7 +143,8 @@ Request → SecurityTransform → Authenticator.authenticate()
 | Spring Security | Actix Security |
 |-----------------|----------------|
 | `AuthenticationManager` | `Authenticator` trait |
-| `UserDetailsService` | `Authenticator::get_user()` |
+| `ReactiveAuthenticationManager` | `AsyncAuthenticator` trait |
+| `UserDetailsService` | `UserDetailsService` + `UserDetailsAuthenticator` |
 | `UserDetails` | `User` |
 | `Authentication` | `AuthenticatedUser` |
 | `InMemoryUserDetailsManager` | `MemoryAuthenticator` |

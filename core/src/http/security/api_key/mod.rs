@@ -103,8 +103,8 @@ mod error;
 mod key;
 mod repository;
 
-pub use authenticator::ApiKeyAuthenticator;
+pub use authenticator::{ApiKeyAuthenticator, AsyncApiKeyAuthenticator};
 pub use config::{ApiKeyConfig, ApiKeyLocation};
 pub use error::ApiKeyError;
 pub use key::{ApiKey, ApiKeyBuilder};
-pub use repository::{ApiKeyRepository, InMemoryApiKeyRepository};
+pub use repository::{ApiKeyRepository, AsyncApiKeyRepository, InMemoryApiKeyRepository};

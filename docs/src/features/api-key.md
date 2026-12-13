@@ -214,6 +214,58 @@ The bundled `InMemoryApiKeyRepository` keeps keys in clear text in memory and
 compares the presented key against every stored key in constant time; it is
 meant for development and tests.
 
+### Async Repository
+
+`ApiKeyRepository::find_by_key` is synchronous. For an async driver (sqlx,
+Redis, a remote service), implement `AsyncApiKeyRepository` instead and use
+`AsyncApiKeyAuthenticator`. It reads the key from the same locations, applies
+the same `ApiKeyConfig` checks (expiration, enabled flag) and is awaited by the
+middleware. The digest guidance above applies unchanged.
+
+The trait can be implemented with `async fn`. The future does not have to be
+`Send`. Return `None` both for an unknown key and for a storage error, so the
+request is treated as unauthenticated.
+
+```rust
+use actix_security::http::security::api_key::{
+    ApiKey, ApiKeyConfig, AsyncApiKeyAuthenticator, AsyncApiKeyRepository,
+};
+use actix_security::http::security::middleware::SecurityTransform;
+use sha2::{Digest, Sha256};
+
+struct PgApiKeyRepository {
+    pool: sqlx::PgPool,
+}
+
+impl AsyncApiKeyRepository for PgApiKeyRepository {
+    async fn find_by_key(&self, key: &str) -> Option<ApiKey> {
+        let digest = hex::encode(Sha256::digest(key.as_bytes()));
+        let row = sqlx::query!(
+            "SELECT id, name, roles FROM api_keys WHERE key_sha256 = $1",
+            digest
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .ok()??;
+
+        Some(ApiKey::new(key).id(row.id).name(row.name).roles(row.roles))
+    }
+}
+
+fn authenticator() -> AsyncApiKeyAuthenticator<PgApiKeyRepository> {
+    AsyncApiKeyAuthenticator::new(PgApiKeyRepository { pool: pool() })
+        .config(ApiKeyConfig::header("X-API-Key"))
+}
+
+App::new()
+    .wrap(SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .config_authorizer(authorizer))
+```
+
+Use `with_shared_repository(Arc<R>)` to share one repository between several
+authenticators.
+
 ## Validation Options
 
 Control what validations are performed:
@@ -302,6 +354,7 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 |-----------------|----------------|
 | Custom `AuthenticationFilter` | `ApiKeyAuthenticator` |
 | `AuthenticationProvider` | `ApiKeyRepository` |
+| `ReactiveAuthenticationManager` | `AsyncApiKeyAuthenticator` + `AsyncApiKeyRepository` |
 | `AbstractPreAuthenticatedProcessingFilter` | `ApiKeyConfig` locations |
 | `UserDetails` | `ApiKey` model |
 

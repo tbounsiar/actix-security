@@ -222,6 +222,7 @@ When the `audit` feature is enabled, the security middleware automatically emits
 ### Authentication Events
 - `AUTHENTICATION_SUCCESS` - User authenticated successfully
 - `AUTHENTICATION_ANONYMOUS` - Anonymous request (debug level)
+- `AUTHENTICATION_BACKEND_ERROR` - `UserDetailsAuthenticator` or `LdapAuthenticator` could not check credentials (storage or directory error); the request continues as anonymous (warn level)
 
 ### Authorization Events
 - `ACCESS_GRANTED` - User has required permissions (debug level)

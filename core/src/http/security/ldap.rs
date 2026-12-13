@@ -686,7 +686,8 @@ impl LdapAuthenticator {
 /// so `LdapAuthenticator` can be given directly to `SecurityTransform`.
 ///
 /// Any failure, including an unreachable server, leaves the request
-/// anonymous.
+/// anonymous. With the `audit` feature, failures other than wrong
+/// credentials are logged as `AUTHENTICATION_BACKEND_ERROR` warnings.
 #[cfg(feature = "http-basic")]
 impl crate::http::security::AsyncAuthenticator for LdapAuthenticator {
     fn authenticate_request(
@@ -697,7 +698,25 @@ impl crate::http::security::AsyncAuthenticator for LdapAuthenticator {
         let authenticator = self.clone();
         Box::pin(async move {
             let (username, password) = credentials?;
-            authenticator.authenticate(&username, &password).await.ok()
+            match authenticator.authenticate(&username, &password).await {
+                Ok(user) => Some(user),
+                Err(LdapError::AuthenticationFailed(_)) => None,
+                Err(err) => {
+                    // Without this, an unreachable directory only shows up as
+                    // anonymous requests at debug level.
+                    #[cfg(feature = "audit")]
+                    tracing::warn!(
+                        target: "actix_security::audit",
+                        event_type = "AUTHENTICATION_BACKEND_ERROR",
+                        user = ?username,
+                        error = ?err,
+                        "LDAP authentication failed on a backend error"
+                    );
+                    #[cfg(not(feature = "audit"))]
+                    let _ = err;
+                    None
+                }
+            }
         })
     }
 }
@@ -1246,5 +1265,48 @@ mod async_authenticator_tests {
             .is_none());
         assert!(authenticate(&auth, Some(basic("", ""))).await.is_none());
         assert!(authenticate(&auth, None).await.is_none());
+    }
+
+    /// Directory that cannot be reached.
+    struct UnreachableLdapClient;
+
+    #[async_trait::async_trait]
+    impl LdapOperations for UnreachableLdapClient {
+        async fn connect(&self) -> Result<(), LdapError> {
+            Err(LdapError::ConnectionFailed("connection refused".into()))
+        }
+
+        async fn bind(&self, _dn: &str, _password: &str) -> Result<(), LdapError> {
+            Err(LdapError::ConnectionFailed("connection refused".into()))
+        }
+
+        async fn search(
+            &self,
+            _base: &str,
+            _filter: &str,
+            _attrs: &[&str],
+        ) -> Result<Vec<LdapAuthResult>, LdapError> {
+            Err(LdapError::ConnectionFailed("connection refused".into()))
+        }
+
+        async fn authenticate(
+            &self,
+            _username: &str,
+            _password: &str,
+        ) -> Result<LdapAuthResult, LdapError> {
+            Err(LdapError::ConnectionFailed("connection refused".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_directory_is_anonymous() {
+        let auth = LdapAuthenticator::new(
+            LdapConfig::new("ldap://localhost:389").base_dn("dc=example,dc=com"),
+            UnreachableLdapClient,
+        );
+
+        assert!(authenticate(&auth, Some(basic("alice", "secret")))
+            .await
+            .is_none());
     }
 }

@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AsyncAuthenticator` for HTTP Basic credentials (with the `http-basic`
   feature), so a database-backed `UserDetailsService` or an LDAP directory
   can be given directly to `SecurityTransform`. A storage or connection
-  error leaves the request anonymous.
+  error leaves the request anonymous; with the `audit` feature it is logged
+  as an `AUTHENTICATION_BACKEND_ERROR` warning.
 - `AsyncApiKeyRepository` and `AsyncApiKeyAuthenticator` for API keys stored
   in an asynchronous backend, with the same extraction and checks as
   `ApiKeyAuthenticator`.
@@ -28,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `UserDetailsAuthenticator::authenticate` runs the password check on
   Actix's blocking thread pool instead of the worker thread, and now requires
   a `'static` encoder. It must be awaited inside an Actix or Tokio runtime.
+- The `AUTHENTICATION_ANONYMOUS` audit message reads "no valid
+  credentials" instead of "no credentials provided": it is also logged for
+  requests whose credentials were rejected.
 - The `ldap_auth` example passes `LdapAuthenticator` to `SecurityTransform`
   instead of blocking on a nested runtime.
 

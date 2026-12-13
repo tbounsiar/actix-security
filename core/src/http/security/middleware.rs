@@ -167,7 +167,7 @@ where
                         ip = %ip,
                         path = %path,
                         method = %method,
-                        "Anonymous request (no credentials provided)"
+                        "Anonymous request (no valid credentials)"
                     );
                 }
             }

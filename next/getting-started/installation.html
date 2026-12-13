@@ -184,7 +184,7 @@
 <h2 id="cargo-dependencies"><a class="header" href="#cargo-dependencies">Cargo Dependencies</a></h2>
 <p>Add the following to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = "0.2"
+actix-security = "0.3"
 </code></pre>
 <h2 id="feature-flags"><a class="header" href="#feature-flags">Feature Flags</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Feature</th><th>Default</th><th>Description</th></tr></thead><tbody>
@@ -200,15 +200,16 @@ actix-security = "0.2"
 <h3 id="minimal-installation"><a class="header" href="#minimal-installation">Minimal Installation</a></h3>
 <p>For a minimal installation without optional features:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.2", default-features = false }
+actix-security = { version = "0.3", default-features = false }
 </code></pre>
 <h3 id="full-installation"><a class="header" href="#full-installation">Full Installation</a></h3>
 <p>For all features:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.2", features = ["full"] }
+actix-security = { version = "0.3", features = ["full"] }
 </code></pre>
 <h2 id="compatibility"><a class="header" href="#compatibility">Compatibility</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Actix Security</th><th>Actix Web</th><th>Rust</th></tr></thead><tbody>
+<tr><td>0.3.x</td><td>4.x</td><td>1.89+</td></tr>
 <tr><td>0.2.x</td><td>4.x</td><td>1.78+</td></tr>
 <tr><td>0.1.x</td><td>4.x</td><td>1.70+</td></tr>
 </tbody></table>

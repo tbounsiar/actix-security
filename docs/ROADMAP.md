@@ -43,7 +43,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 
 ### 0.4.0: async authentication
 
-- Done in `[Unreleased]`: `AsyncAuthenticator`, awaited by the middleware, with a blanket implementation for existing sync authenticators; `UserDetailsAuthenticator`, `LdapAuthenticator` and `AsyncApiKeyAuthenticator` plug into the middleware directly.
+- Done in `[Unreleased]`: `AsyncAuthenticator`, awaited by the middleware, with a blanket implementation for existing sync authenticators; `UserDetailsAuthenticator`, `LdapAuthenticator` and `AsyncApiKeyAuthenticator` plug into the middleware directly; `DelegatingAuthenticator` combines several of them, sync or async, behind one `SecurityTransform`.
 - OAuth2 resource server: JWT validation against a JWKS endpoint with key rotation, opaque token introspection (RFC 7662).
 
 ### 0.5.0: authorization

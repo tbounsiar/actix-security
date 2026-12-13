@@ -338,3 +338,161 @@ mod async_authenticator_tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 }
+
+#[cfg(test)]
+mod delegating_authenticator_tests {
+    use super::*;
+    use crate::http::security::authorizer::{Access, RequestMatcherAuthorizer};
+    use crate::http::security::{AuthenticatedUser, Authenticator, DelegatingAuthenticator, User};
+    use actix_web::http::StatusCode;
+    use actix_web::test::{call_service, init_service, read_body, TestRequest};
+    use actix_web::{web, App, HttpResponse};
+
+    /// Synchronous, like `SessionAuthenticator`: covered by the blanket impl.
+    struct SessionHeaderAuthenticator;
+
+    impl Authenticator for SessionHeaderAuthenticator {
+        fn get_user(&self, req: &ServiceRequest) -> Option<User> {
+            match req.headers().get("X-Session")?.to_str().ok()? {
+                "admin-session" => {
+                    Some(User::new("alice".into(), String::new()).roles(&["ADMIN".into()]))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// Async-only, like `AsyncApiKeyAuthenticator`.
+    struct AsyncTokenAuthenticator;
+
+    impl AsyncAuthenticator for AsyncTokenAuthenticator {
+        fn authenticate_request(
+            &self,
+            req: &ServiceRequest,
+        ) -> LocalBoxFuture<'static, Option<User>> {
+            let token = req
+                .headers()
+                .get("X-Token")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                match token.as_deref() {
+                    Some("admin-token") => {
+                        Some(User::new("dave".into(), String::new()).roles(&["ADMIN".into()]))
+                    }
+                    Some("user-token") => {
+                        Some(User::new("bob".into(), String::new()).roles(&["USER".into()]))
+                    }
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    fn authenticator() -> DelegatingAuthenticator {
+        DelegatingAuthenticator::new()
+            .add_authenticator(SessionHeaderAuthenticator)
+            .add_authenticator(AsyncTokenAuthenticator)
+    }
+
+    fn authorizer() -> RequestMatcherAuthorizer {
+        RequestMatcherAuthorizer::new()
+            .login_url("/login")
+            .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
+    }
+
+    async fn whoami(user: AuthenticatedUser, path: web::Path<String>) -> HttpResponse {
+        HttpResponse::Ok().body(format!("{}:{}", user.get_username(), path.into_inner()))
+    }
+
+    // Routing a request to the handler goes through `match_info_mut`, which
+    // panics if a clone of the HttpRequest made by the delegating
+    // authenticator is still alive at that point.
+    macro_rules! app {
+        () => {
+            init_service(
+                App::new()
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(authenticator)
+                            .config_authorizer(authorizer),
+                    )
+                    .route("/admin/{name}", web::get().to(whoami)),
+            )
+            .await
+        };
+    }
+
+    async fn get(headers: &[(&'static str, &'static str)]) -> (StatusCode, String) {
+        let app = app!();
+        let mut req = TestRequest::get().uri("/admin/whoami");
+        for header in headers {
+            req = req.insert_header(*header);
+        }
+        let res = call_service(&app, req.to_request()).await;
+        let status = res.status();
+        let body = String::from_utf8(read_body(res).await.to_vec()).unwrap();
+        (status, body)
+    }
+
+    #[actix_web::test]
+    async fn sync_delegate_authenticates() {
+        assert_eq!(
+            get(&[("X-Session", "admin-session")]).await,
+            (StatusCode::OK, "alice:whoami".into())
+        );
+    }
+
+    #[actix_web::test]
+    async fn falls_through_to_async_delegate() {
+        assert_eq!(
+            get(&[("X-Token", "admin-token")]).await,
+            (StatusCode::OK, "dave:whoami".into())
+        );
+        // A rejected session does not stop the next delegate.
+        assert_eq!(
+            get(&[("X-Session", "forged"), ("X-Token", "admin-token")]).await,
+            (StatusCode::OK, "dave:whoami".into())
+        );
+    }
+
+    #[actix_web::test]
+    async fn first_delegate_wins_when_both_match() {
+        assert_eq!(
+            get(&[("X-Session", "admin-session"), ("X-Token", "user-token")]).await,
+            (StatusCode::OK, "alice:whoami".into())
+        );
+    }
+
+    #[actix_web::test]
+    async fn no_delegate_matches_is_anonymous() {
+        for headers in [
+            &[][..],
+            &[("X-Session", "forged")][..],
+            &[("X-Token", "forged")][..],
+            &[("X-Session", "forged"), ("X-Token", "forged")][..],
+        ] {
+            let (status, _) = get(headers).await;
+            assert_eq!(status, StatusCode::FOUND, "headers {headers:?}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn async_delegate_user_without_role_is_forbidden() {
+        let (status, _) = get(&[("X-Token", "user-token")]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[actix_web::test]
+    async fn firewall_rejects_before_authenticating() {
+        let app = app!();
+        let req = TestRequest::get()
+            .uri("/admin/%2e%2e/whoami")
+            .insert_header(("X-Session", "admin-session"))
+            .to_request();
+        let res = call_service(&app, req).await;
+
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+}

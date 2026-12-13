@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ApiKeyAuthenticator`.
 - `http_basic::basic_credentials` returns the owned username and password of
   an `Authorization: Basic` header.
+- `DelegatingAuthenticator` chains several authenticators, sync or async,
+  behind one `SecurityTransform`, so a session can be combined with
+  `UserDetailsAuthenticator`, `LdapAuthenticator` or
+  `AsyncApiKeyAuthenticator`. Delegates are tried in order and the first
+  user returned wins. If every delegate resolves to `None`, the request is
+  anonymous. It is also exported from the prelude.
 
 ### Changed
 - `UserDetailsAuthenticator::authenticate` runs the password check on

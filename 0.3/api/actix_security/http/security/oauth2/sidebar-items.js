@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["OAuth2Error","OAuth2Provider"],"fn":["generate_state","validate_state"],"struct":["AuthorizationRequestState","IdTokenClaims","OAuth2Client","OAuth2ClientRepository","OAuth2Config","OAuth2User","OidcUser"]};

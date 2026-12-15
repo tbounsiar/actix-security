@@ -23,6 +23,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 | Remember-me (HMAC-SHA256 signed) | `rememberMe()` | `remember-me` |
 | CSRF tokens | `csrf()` | `csrf` |
 | OAuth2 / OIDC login (authorization code, PKCE, discovery) | `oauth2Login()` | `oauth2` |
+| OAuth2 resource server: bearer JWT against a JWK Set URI, key rotation | `oauth2ResourceServer().jwt()` | `resource-server` |
 | API keys | custom filter | `api-key` |
 | Async user details service, caching wrapper | `UserDetailsService` | `user-details` |
 | LDAP / Active Directory bind and search | `ldapAuthentication()` | `ldap` |
@@ -35,7 +36,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 ## Known limitations
 
 - SAML and OAuth2 logins are redirect flows and still run in handlers; the middleware authenticates the session they create.
-- There is no bearer token validation against an external provider. JWT validation works only with keys configured locally, not with a JWKS endpoint.
+- Opaque bearer tokens cannot be validated: there is no token introspection (RFC 7662). The resource server does not read the issuer's discovery document either; the JWK Set URI is configured directly.
 - SAML: no single logout handling beyond building a `LogoutRequest`, and `EncryptedAssertion` is rejected.
 - No concurrent session limit (`maximumSessions`).
 
@@ -44,7 +45,8 @@ Where the project stands against Spring Security, and what comes next. The last 
 ### 0.4.0: async authentication
 
 - Done in `[Unreleased]`: `AsyncAuthenticator`, awaited by the middleware, with a blanket implementation for existing sync authenticators; `UserDetailsAuthenticator`, `LdapAuthenticator` and `AsyncApiKeyAuthenticator` plug into the middleware directly; `DelegatingAuthenticator` combines several of them, sync or async, behind one `SecurityTransform`.
-- OAuth2 resource server: JWT validation against a JWKS endpoint with key rotation, opaque token introspection (RFC 7662).
+- Done in `[Unreleased]`: OAuth2 resource server, JWT validation against a JWK Set URI with key rotation (`resource-server` feature).
+- Opaque token introspection (RFC 7662).
 
 ### 0.5.0: authorization
 

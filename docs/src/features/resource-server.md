@@ -1,0 +1,144 @@
+# OAuth2 Resource Server
+
+An API protected by an OAuth2 or OpenID Connect provider (Keycloak, Auth0, Entra ID, Okta...) receives access tokens in `Authorization: Bearer` headers. The `resource-server` feature checks those tokens with the public keys the provider publishes at its JWK Set URI, and turns their claims into a `User`.
+
+Use it when tokens are issued by someone else. When your application signs its own tokens with a key it holds, use [JWT Authentication](../authentication/jwt.md) instead.
+
+## Feature Flag
+
+```toml
+[dependencies]
+actix-security = { version = "0.3", features = ["resource-server"] }
+```
+
+The feature enables `jwt`.
+
+## Setup
+
+`SecurityTransform` takes a plain function, so the decoder lives in a static. Build it once in `main`, before `HttpServer::new`: every worker then shares the same key cache.
+
+```rust
+use std::sync::OnceLock;
+
+use actix_security::http::security::middleware::SecurityTransform;
+use actix_security::http::security::resource_server::{
+    BearerTokenAuthenticator, JwkSetConfig, JwkSetDecoder,
+};
+use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
+use actix_security::http::security::AuthorizationManager;
+use actix_web::{App, HttpServer};
+
+static DECODER: OnceLock<JwkSetDecoder> = OnceLock::new();
+
+fn authenticator() -> BearerTokenAuthenticator {
+    BearerTokenAuthenticator::new(DECODER.get().expect("decoder set in main").clone())
+        .roles_claim("realm_access.roles")
+}
+
+fn authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        .bearer_challenge()
+        .add_matcher("/api/admin.*", Access::new().roles(vec!["admin"]))
+        .add_matcher("/api/.*", Access::new().authenticated())
+}
+
+#[actix_web::main]
+async fn main() -> std::io::Result<()> {
+    let decoder = JwkSetDecoder::new(
+        JwkSetConfig::new("https://idp.example.com/realms/demo/protocol/openid-connect/certs")
+            .issuer("https://idp.example.com/realms/demo")
+            .audience("orders-api"),
+    )
+    .expect("valid resource server configuration");
+    DECODER.set(decoder).unwrap();
+
+    HttpServer::new(|| {
+        App::new().wrap(
+            SecurityTransform::new()
+                .config_authenticator(authenticator)
+                .config_authorizer(authorizer),
+        )
+    })
+    .bind("127.0.0.1:8080")?
+    .run()
+    .await
+}
+```
+
+`bearer_challenge()` makes the authorizer answer requests without a valid token with `401 Unauthorized` and `WWW-Authenticate: Bearer`. Without it, they are redirected to the login page.
+
+A missing, malformed, expired or forged token leaves the request anonymous, so the client gets the same 401 whatever the reason. To combine bearer tokens with another method (a session, HTTP Basic), put `BearerTokenAuthenticator` in a `DelegatingAuthenticator`.
+
+## Token Validation
+
+`JwkSetDecoder::decode` accepts a token only if:
+
+- its header names an algorithm from `JwkSetConfig::algorithms` (default `RS256`);
+- a key of the JWK Set matches its `kid` (a token without `kid` is accepted only when exactly one key fits) and verifies its signature;
+- `exp` is present and in the future, and `nbf`, when present, is in the past, give or take the leeway;
+- `iss` equals the configured issuer and `aud` contains a configured audience, when they are set.
+
+HMAC algorithms cannot be configured, and symmetric (`oct`) keys in the JWK Set are ignored: a JWK Set is public, so such a key would let anyone sign tokens. Keys marked for encryption (`"use": "enc"`) are ignored too.
+
+Set the audience. Without it, a token the provider issued for any other client of the same realm is accepted.
+
+## Key Rotation
+
+Keys are fetched on the first request, or earlier with `decoder.refresh().await`, and cached for `cache_ttl`. A token whose `kid` is not in the cache triggers a new fetch, so a key the provider just introduced is accepted at once. A key the provider removed stops working at the next fetch.
+
+Fetches are spaced by at least `refresh_cooldown`, so clients sending made-up key ids cannot make the server flood the provider. Concurrent requests that need a fetch share it. If a fetch fails, the cached keys stay in use until they are `max_stale` old (one hour by default); after that every token is rejected until a fetch succeeds, so a key the provider withdrew cannot stay accepted just because fetches keep failing. with the `audit` feature, a `JWKS_REFRESH_FAILED` warning is logged, and a request rejected because no key could be loaded logs `AUTHENTICATION_BACKEND_ERROR`.
+
+## Configuration Options
+
+| Method | Default | Description |
+|--------|---------|-------------|
+| `JwkSetConfig::new(uri)` | | JWK Set URI; must be HTTPS |
+| `issuer(iss)` | none | Required `iss` value |
+| `audience(aud)` | none | Accepted `aud` value; call again to accept several |
+| `algorithms(vec)` | `[RS256]` | Accepted signature algorithms (RSA, RSA-PSS, ECDSA, EdDSA) |
+| `leeway_secs(n)` | 60 | Clock skew tolerated on `exp` and `nbf` |
+| `cache_ttl(d)` | 5 minutes | How long fetched keys are used before fetching again |
+| `max_stale(d)` | 1 hour | How long cached keys stay usable while fetches fail |
+| `refresh_cooldown(d)` | 30 seconds | Minimum delay between two fetches |
+| `http_timeout(d)` | 10 seconds | Timeout of one fetch |
+| `max_response_bytes(n)` | 512 KiB | Largest accepted JWK Set document |
+| `dangerous_allow_http()` | off | Accept an `http://` URI, for a provider on localhost or in tests |
+
+Redirects are not followed when fetching the JWK Set.
+
+## Claim Mapping
+
+| Method | Default | Description |
+|--------|---------|-------------|
+| `principal_claim(name)` | `sub` | Claim used as the username; a token without it is rejected |
+| `scope_authority_prefix(p)` | `SCOPE_` | Each entry of `scope` / `scp` becomes the authority `<p><entry>` |
+| `without_scope_authorities()` | | Do not map `scope` / `scp` |
+| `roles_claim(path)` | none | Claim holding the roles, e.g. `realm_access.roles` (Keycloak) |
+| `authorities_claim(path)` | none | Claim whose entries are added as authorities, without prefix |
+
+A claim is looked up by its exact name first, so `https://example.com/roles` works, then as a dotted path into nested objects. It may hold an array of strings or a space-separated string. Roles are taken as they are: with `roles_claim("realm_access.roles")`, a Keycloak realm role `admin` matches `Access::new().roles(vec!["admin"])`.
+
+## Example
+
+The `resource_server` example runs against the demo Keycloak in `examples/keycloak/`:
+
+```bash
+docker compose -f examples/keycloak/compose.yaml up -d --wait
+cargo run -p actix-security-examples --bin resource_server
+```
+
+## Spring Security Comparison
+
+| Spring Security | Actix Security |
+|-----------------|----------------|
+| `oauth2ResourceServer().jwt()` | `BearerTokenAuthenticator` |
+| `NimbusJwtDecoder.withJwkSetUri(...)` | `JwkSetDecoder` |
+| `spring.security.oauth2.resourceserver.jwt.jwk-set-uri` | `JwkSetConfig::new` |
+| `...jwt.issuer-uri` (issuer check only) | `JwkSetConfig::issuer` |
+| `...jwt.audiences` | `JwkSetConfig::audience` |
+| `...jwt.jws-algorithms` | `JwkSetConfig::algorithms` |
+| `JwtGrantedAuthoritiesConverter` (`SCOPE_` prefix) | `scope_authority_prefix`, `authorities_claim` |
+| `JwtAuthenticationConverter.setPrincipalClaimName` | `principal_claim` |
+| `BearerTokenAuthenticationEntryPoint` | `RequestMatcherAuthorizer::bearer_challenge` |
+
+Spring can discover the JWK Set URI from `issuer-uri`; here you give the JWK Set URI directly. Opaque token introspection (`opaqueToken()`) is not supported yet.

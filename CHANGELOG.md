@@ -30,6 +30,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AsyncApiKeyAuthenticator`. Delegates are tried in order and the first
   user returned wins. If every delegate resolves to `None`, the request is
   anonymous. It is also exported from the prelude.
+- `resource-server` feature: OAuth2 resource server. `JwkSetDecoder`
+  validates bearer JWTs with the keys published at a JWK Set URI (allowed
+  algorithms, `exp`, `nbf`, `iss`, `aud`), caches them and fetches them
+  again when they expire or when a token names an unknown `kid`, with a
+  cooldown between fetches. Cached keys survive a failed fetch for at most
+  `max_stale` (one hour by default). `BearerTokenAuthenticator` maps the claims to a
+  `User`: `sub` as principal, `scope` / `scp` as `SCOPE_` authorities, roles
+  from a configurable claim such as `realm_access.roles`. New
+  `resource_server` example against the demo Keycloak realm, which gains an
+  `actix-cli` client to get tokens from the command line.
+- `RequestMatcherAuthorizer::bearer_challenge` answers unauthenticated
+  requests with `401` and `WWW-Authenticate: Bearer` instead of redirecting
+  to the login page.
 
 ### Changed
 - `UserDetailsAuthenticator::authenticate` runs the password check on

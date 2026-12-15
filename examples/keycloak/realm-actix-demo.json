@@ -31,6 +31,31 @@
       "optionalClientScopes": ["offline_access"]
     },
     {
+      "clientId": "actix-cli",
+      "name": "actix-security resource server example",
+      "description": "Public client to get an access token from the command line (password grant, demo only)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "actix-api audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "actix-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ],
+      "defaultClientScopes": ["basic", "profile", "email", "roles"]
+    },
+    {
       "clientId": "http://localhost:8080/saml/metadata",
       "name": "actix-security SAML example",
       "enabled": true,

@@ -1,4 +1,4 @@
-# Local Keycloak for the oidc_keycloak and saml_auth examples.
+# Local Keycloak for the oidc_keycloak, saml_auth and resource_server examples.
 # The actix-demo realm (clients, roles, users) is imported on first start.
 services:
   keycloak:

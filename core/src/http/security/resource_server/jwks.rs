@@ -1,0 +1,543 @@
+//! JWK Set fetching, caching and token decoding.
+
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use futures_util::future::BoxFuture;
+use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, KeyOperations, PublicKeyUse};
+use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Header, Validation};
+use serde_json::{Map, Value};
+
+use super::config::JwkSetConfig;
+use super::error::ResourceServerError;
+
+/// Claims of a validated token.
+pub type TokenClaims = Map<String, Value>;
+
+/// Source of the raw JWK Set document.
+pub(crate) trait JwkSetFetcher: Send + Sync {
+    fn fetch(&self) -> BoxFuture<'static, Result<Vec<u8>, ResourceServerError>>;
+}
+
+/// Fetches the JWK Set over HTTP(S).
+struct HttpFetcher {
+    client: reqwest::Client,
+    url: reqwest::Url,
+    max_response_bytes: usize,
+}
+
+impl JwkSetFetcher for HttpFetcher {
+    fn fetch(&self) -> BoxFuture<'static, Result<Vec<u8>, ResourceServerError>> {
+        let request = self
+            .client
+            .get(self.url.clone())
+            .header(
+                reqwest::header::ACCEPT,
+                "application/jwk-set+json, application/json",
+            )
+            .send();
+        let max = self.max_response_bytes;
+        Box::pin(async move {
+            let mut response = request
+                .await
+                .map_err(|_| ResourceServerError::JwksUnavailable)?;
+            if response.status() != reqwest::StatusCode::OK {
+                return Err(ResourceServerError::JwksUnavailable);
+            }
+            // Read in chunks so an oversized (or endless) response is cut off
+            // instead of being buffered whole.
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| ResourceServerError::JwksUnavailable)?
+            {
+                if body.len() + chunk.len() > max {
+                    return Err(ResourceServerError::JwksUnavailable);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
+        })
+    }
+}
+
+/// Key type, so that a token is only checked against keys of the family its
+/// algorithm needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyFamily {
+    Rsa,
+    Ec,
+    Ed,
+}
+
+impl KeyFamily {
+    fn of_algorithm(alg: Algorithm) -> Option<Self> {
+        match alg {
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512 => Some(Self::Rsa),
+            Algorithm::ES256 | Algorithm::ES384 => Some(Self::Ec),
+            Algorithm::EdDSA => Some(Self::Ed),
+            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => None,
+        }
+    }
+
+    fn of_jwk(params: &AlgorithmParameters) -> Option<Self> {
+        match params {
+            AlgorithmParameters::RSA(_) => Some(Self::Rsa),
+            AlgorithmParameters::EllipticCurve(_) => Some(Self::Ec),
+            AlgorithmParameters::OctetKeyPair(_) => Some(Self::Ed),
+            AlgorithmParameters::OctetKey(_) => None,
+        }
+    }
+}
+
+/// A verification key taken from the JWK Set.
+struct CachedKey {
+    kid: Option<String>,
+    alg: Option<Algorithm>,
+    family: KeyFamily,
+    key: DecodingKey,
+}
+
+#[derive(Default)]
+struct KeyCache {
+    keys: Vec<Arc<CachedKey>>,
+    fetched_at: Option<Instant>,
+    last_attempt: Option<Instant>,
+    last_fetch_failed: bool,
+    generation: u64,
+}
+
+impl KeyCache {
+    /// Picks the key for a token header, ignoring keys fetched longer than
+    /// `max_stale` ago. Without a `kid`, the token is only accepted when
+    /// exactly one key fits its algorithm.
+    fn find(
+        &self,
+        kid: Option<&str>,
+        alg: Algorithm,
+        max_stale: Duration,
+    ) -> Option<Arc<CachedKey>> {
+        let fresh_enough = self.fetched_at.is_some_and(|at| at.elapsed() < max_stale);
+        if !fresh_enough {
+            return None;
+        }
+        let family = KeyFamily::of_algorithm(alg)?;
+        let mut candidates = self
+            .keys
+            .iter()
+            .filter(|k| k.family == family && k.alg.is_none_or(|a| a == alg))
+            .filter(|k| match kid {
+                Some(kid) => k.kid.as_deref() == Some(kid),
+                None => true,
+            });
+        let first = candidates.next()?;
+        if kid.is_none() && candidates.next().is_some() {
+            return None;
+        }
+        Some(Arc::clone(first))
+    }
+
+    /// Error for a token whose key is not in the cache and cannot be fetched
+    /// now: an outage stays visible as such until a fetch succeeds.
+    fn missing_key_error(&self) -> ResourceServerError {
+        if self.last_fetch_failed {
+            ResourceServerError::JwksUnavailable
+        } else {
+            ResourceServerError::UnknownKey
+        }
+    }
+}
+
+/// Whether [`JwkSetDecoder::fetch_keys`] fetched the set or left it alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FetchOutcome {
+    Fetched,
+    Skipped,
+}
+
+/// Undoes the cooldown start of a fetch that never finished, for instance
+/// because the request awaiting it was dropped when its client went away.
+/// Otherwise a client could block key loading for a whole cooldown by
+/// opening and closing connections.
+struct AttemptGuard<'a> {
+    decoder: &'a JwkSetDecoder,
+    previous: Option<Instant>,
+    started: Instant,
+    armed: bool,
+}
+
+impl Drop for AttemptGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut cache = self.decoder.write_cache();
+            if cache.last_attempt == Some(self.started) {
+                cache.last_attempt = self.previous;
+            }
+        }
+    }
+}
+
+struct Inner {
+    config: JwkSetConfig,
+    fetcher: Box<dyn JwkSetFetcher>,
+    cache: RwLock<KeyCache>,
+    // Serialises fetches: concurrent requests that miss the cache wait for
+    // the fetch in flight instead of starting their own.
+    refresh: tokio::sync::Mutex<()>,
+}
+
+/// Validates bearer tokens with keys read from a JWK Set URI.
+///
+/// Cheap to clone; clones share the key cache. Build one outside the
+/// `HttpServer::new` closure so every worker uses the same cache.
+///
+/// # Spring Equivalent
+/// `NimbusJwtDecoder` built with `withJwkSetUri`.
+#[derive(Clone)]
+pub struct JwkSetDecoder {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for JwkSetDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JwkSetDecoder")
+            .field("config", &self.inner.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JwkSetDecoder {
+    /// Builds a decoder. Keys are fetched on the first request.
+    ///
+    /// # Errors
+    ///
+    /// [`ResourceServerError::Configuration`] if the URI is invalid or not
+    /// HTTPS (unless [`JwkSetConfig::dangerous_allow_http`]), or if the
+    /// algorithm list is empty or contains an HMAC algorithm.
+    pub fn new(config: JwkSetConfig) -> Result<Self, ResourceServerError> {
+        let url = reqwest::Url::parse(&config.jwk_set_uri)
+            .map_err(|_| ResourceServerError::Configuration("invalid JWK Set URI".into()))?;
+        match url.scheme() {
+            "https" => {}
+            "http" if config.allow_http => {}
+            _ => {
+                return Err(ResourceServerError::Configuration(
+                    "the JWK Set URI must use https".into(),
+                ))
+            }
+        }
+
+        // Redirects are not followed: a redirect could point the key
+        // download at a host the configuration never named.
+        let client = reqwest::ClientBuilder::new()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(config.http_timeout)
+            // Each Actix worker runs its own runtime; a pooled connection is
+            // bound to the runtime that opened it, so don't share any.
+            .pool_max_idle_per_host(0)
+            .build()
+            .map_err(|_| {
+                ResourceServerError::Configuration("failed to build HTTP client".into())
+            })?;
+        let fetcher = HttpFetcher {
+            client,
+            url,
+            max_response_bytes: config.max_response_bytes,
+        };
+        Self::with_fetcher(config, Box::new(fetcher))
+    }
+
+    pub(crate) fn with_fetcher(
+        config: JwkSetConfig,
+        fetcher: Box<dyn JwkSetFetcher>,
+    ) -> Result<Self, ResourceServerError> {
+        if config.algorithms.is_empty() {
+            return Err(ResourceServerError::Configuration(
+                "at least one algorithm is required".into(),
+            ));
+        }
+        if config.algorithms.iter().any(|a| is_hmac(*a)) {
+            return Err(ResourceServerError::Configuration(
+                "HMAC algorithms cannot be used with a JWK Set".into(),
+            ));
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                config,
+                fetcher,
+                cache: RwLock::new(KeyCache::default()),
+                refresh: tokio::sync::Mutex::new(()),
+            }),
+        })
+    }
+
+    /// Returns the configuration.
+    pub fn config(&self) -> &JwkSetConfig {
+        &self.inner.config
+    }
+
+    /// Fetches the JWK Set now, for instance at startup so the first
+    /// requests do not wait for it.
+    pub async fn refresh(&self) -> Result<(), ResourceServerError> {
+        let generation = self.read_cache().generation;
+        self.fetch_keys(generation, Fetch::Now).await.map(|_| ())
+    }
+
+    /// Verifies the token signature and its `exp`, `nbf`, `iss` and `aud`
+    /// claims, and returns the claims.
+    pub async fn decode(&self, token: &str) -> Result<TokenClaims, ResourceServerError> {
+        let header = decode_header(token).map_err(|_| ResourceServerError::InvalidToken)?;
+        // The header is attacker-controlled: only an algorithm the
+        // configuration allows may select the verification path.
+        if !self.inner.config.algorithms.contains(&header.alg) {
+            return Err(ResourceServerError::InvalidToken);
+        }
+        let key = self.key_for(&header).await?;
+        let validation = self.validation(header.alg);
+        decode::<TokenClaims>(token, &key.key, &validation)
+            .map(|data| data.claims)
+            .map_err(|_| ResourceServerError::InvalidToken)
+    }
+
+    fn validation(&self, alg: Algorithm) -> Validation {
+        let config = &self.inner.config;
+        let mut validation = Validation::new(alg);
+        validation.algorithms = vec![alg];
+        validation.leeway = config.leeway_secs;
+        validation.validate_nbf = true;
+        let mut required = vec!["exp"];
+        match &config.issuer {
+            Some(issuer) => {
+                validation.set_issuer(&[issuer]);
+                required.push("iss");
+            }
+            None => validation.iss = None,
+        }
+        if config.audiences.is_empty() {
+            validation.validate_aud = false;
+        } else {
+            validation.set_audience(&config.audiences);
+            required.push("aud");
+        }
+        validation.set_required_spec_claims(&required);
+        validation
+    }
+
+    async fn key_for(&self, header: &Header) -> Result<Arc<CachedKey>, ResourceServerError> {
+        let config = &self.inner.config;
+        let kid = header.kid.as_deref();
+        let (found, stale, generation, can_fetch) = {
+            let cache = self.read_cache();
+            let stale = cache
+                .fetched_at
+                .is_none_or(|at| at.elapsed() >= config.cache_ttl);
+            let can_fetch = cache
+                .last_attempt
+                .is_none_or(|at| at.elapsed() >= config.refresh_cooldown);
+            (
+                cache.find(kid, header.alg, config.max_stale),
+                stale,
+                cache.generation,
+                can_fetch,
+            )
+        };
+
+        let mode = match &found {
+            Some(key) if !stale || !can_fetch => return Ok(Arc::clone(key)),
+            // The cached key still works: refresh only if no other task is
+            // already doing it, rather than queue behind that fetch.
+            Some(_) => Fetch::IfIdle,
+            // Even within the cooldown, wait for a fetch that may be in
+            // flight: answering at once would reject every request that
+            // arrives while the first fetch is still running.
+            None => Fetch::Wait,
+        };
+
+        let fetched = self.fetch_keys(generation, mode).await;
+        // After a failed refresh the cached keys stay usable until they are
+        // `max_stale` old, so a provider outage does not lock users out.
+        let cache = self.read_cache();
+        if let Some(key) = cache.find(kid, header.alg, config.max_stale) {
+            return Ok(key);
+        }
+        match fetched {
+            Err(err) => Err(err),
+            // The fetch succeeded without this key: the provider removed it
+            // (or never had it), so tokens it signed are not accepted.
+            Ok(FetchOutcome::Fetched) => Err(ResourceServerError::UnknownKey),
+            Ok(FetchOutcome::Skipped) => Err(cache.missing_key_error()),
+        }
+    }
+
+    /// Fetches and installs the JWK Set unless another task already did so
+    /// since `seen_generation` was read, or the cooldown forbids it.
+    async fn fetch_keys(
+        &self,
+        seen_generation: u64,
+        mode: Fetch,
+    ) -> Result<FetchOutcome, ResourceServerError> {
+        let _lock = match mode {
+            Fetch::IfIdle => match self.inner.refresh.try_lock() {
+                Ok(lock) => lock,
+                Err(_) => return Ok(FetchOutcome::Skipped),
+            },
+            Fetch::Wait | Fetch::Now => self.inner.refresh.lock().await,
+        };
+        let mut attempt = {
+            let mut cache = self.write_cache();
+            if cache.generation != seen_generation {
+                return Ok(FetchOutcome::Skipped);
+            }
+            let now = Instant::now();
+            if mode != Fetch::Now
+                && cache
+                    .last_attempt
+                    .is_some_and(|at| now.duration_since(at) < self.inner.config.refresh_cooldown)
+            {
+                return Ok(FetchOutcome::Skipped);
+            }
+            let previous = cache.last_attempt.replace(now);
+            AttemptGuard {
+                decoder: self,
+                previous,
+                started: now,
+                armed: true,
+            }
+        };
+
+        let result = self
+            .inner
+            .fetcher
+            .fetch()
+            .await
+            .and_then(|body| parse_jwk_set(&body, &self.inner.config.algorithms));
+        attempt.armed = false;
+        let mut cache = self.write_cache();
+        match result {
+            Ok(keys) => {
+                cache.keys = keys.into_iter().map(Arc::new).collect();
+                cache.fetched_at = Some(Instant::now());
+                cache.last_fetch_failed = false;
+                cache.generation += 1;
+                Ok(FetchOutcome::Fetched)
+            }
+            Err(err) => {
+                cache.last_fetch_failed = true;
+                #[cfg(feature = "audit")]
+                tracing::warn!(
+                    target: "actix_security::audit",
+                    event_type = "JWKS_REFRESH_FAILED",
+                    jwk_set_uri = ?self.inner.config.jwk_set_uri,
+                    "JWK Set could not be fetched; cached keys stay in use until max_stale"
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn read_cache(&self) -> std::sync::RwLockReadGuard<'_, KeyCache> {
+        // A poisoned lock only means a panic while holding it; the cache
+        // content is still a consistent snapshot.
+        self.inner
+            .cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_cache(&self) -> std::sync::RwLockWriteGuard<'_, KeyCache> {
+        self.inner
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// How [`JwkSetDecoder::fetch_keys`] treats a fetch already in flight and the
+/// refresh cooldown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fetch {
+    /// Wait for a fetch in flight, honour the cooldown.
+    Wait,
+    /// Skip if a fetch is in flight, honour the cooldown.
+    IfIdle,
+    /// Wait for a fetch in flight, ignore the cooldown.
+    Now,
+}
+
+fn is_hmac(alg: Algorithm) -> bool {
+    matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512)
+}
+
+/// Parses a JWK Set document, keeping the signature verification keys usable
+/// with `allowed` algorithms. Each key is parsed on its own so one key of an
+/// unsupported type does not discard the whole set.
+fn parse_jwk_set(
+    body: &[u8],
+    allowed: &[Algorithm],
+) -> Result<Vec<CachedKey>, ResourceServerError> {
+    #[derive(serde::Deserialize)]
+    struct RawJwkSet {
+        keys: Vec<Value>,
+    }
+
+    let raw: RawJwkSet =
+        serde_json::from_slice(body).map_err(|_| ResourceServerError::JwksUnavailable)?;
+    let keys: Vec<CachedKey> = raw
+        .keys
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<Jwk>(value).ok())
+        .filter_map(|jwk| to_cached_key(&jwk, allowed))
+        .collect();
+    if keys.is_empty() {
+        return Err(ResourceServerError::JwksUnavailable);
+    }
+    Ok(keys)
+}
+
+fn to_cached_key(jwk: &Jwk, allowed: &[Algorithm]) -> Option<CachedKey> {
+    // A symmetric key in a public document is a secret anyone can read:
+    // never verify with it.
+    if matches!(jwk.algorithm, AlgorithmParameters::OctetKey(_)) {
+        return None;
+    }
+    if matches!(
+        jwk.common.public_key_use,
+        Some(PublicKeyUse::Encryption | PublicKeyUse::Other(_))
+    ) {
+        return None;
+    }
+    if let Some(ops) = &jwk.common.key_operations {
+        if !ops.contains(&KeyOperations::Verify) {
+            return None;
+        }
+    }
+    let alg = match jwk.common.key_algorithm {
+        // Encryption algorithms (RSA-OAEP...) do not map to an `Algorithm`.
+        Some(key_alg) => {
+            let alg = Algorithm::from_str(&key_alg.to_string()).ok()?;
+            if !allowed.contains(&alg) {
+                return None;
+            }
+            Some(alg)
+        }
+        None => None,
+    };
+    let family = KeyFamily::of_jwk(&jwk.algorithm)?;
+    if alg.is_some_and(|alg| KeyFamily::of_algorithm(alg) != Some(family)) {
+        return None;
+    }
+    let key = DecodingKey::from_jwk(jwk).ok()?;
+    Some(CachedKey {
+        kid: jwk.common.key_id.clone(),
+        alg,
+        family,
+        key,
+    })
+}

@@ -39,17 +39,17 @@ The server will start at `http://localhost:8080`.
 | Endpoint | Authorization | Description |
 |----------|---------------|-------------|
 | `/` | Authenticated | Home page |
-| `/admin` | Role: ADMINS | Admin dashboard |
-| `/profile` | Authenticated | User profile |
+| `/admin` | Role: ROLE_ADMINS | Admin dashboard |
+| `/profile` | Role: ROLE_USERS | User profile |
 | `/health` | None | Health check |
 
 ## Test Users (Mock LDAP)
 
 | Username | Password | Groups | Roles |
 |----------|----------|--------|-------|
-| john.doe | password | Users | USER |
-| jane.smith | secret | Users, Developers | USER, DEVELOPER |
-| admin | admin123 | Users, Admins | USER, ADMINS |
+| john.doe | password | users | ROLE_USERS |
+| jane.smith | secret | users, managers | ROLE_USERS, ROLE_MANAGERS |
+| admin | admin123 | users, admins | ROLE_USERS, ROLE_ADMINS |
 
 ## Testing
 

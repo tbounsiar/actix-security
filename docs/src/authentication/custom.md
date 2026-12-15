@@ -21,7 +21,7 @@ impl Authenticator for DatabaseAuthenticator {
         let (username, password) = parse_basic_auth(auth_header)?;
 
         // 2. Look up user in database
-        // Note: This is sync, consider using block_on or async authenticator
+        // Blocking lookup: for an async driver, see "Async Authenticators" below
         let user_record = self.find_user(&username)?;
 
         // 3. Verify password
@@ -205,6 +205,140 @@ App::new()
             })
     )
 ```
+
+## Async Authenticators
+
+`Authenticator::get_user` is synchronous. When authentication needs I/O (a database, an LDAP server, a remote identity provider), implement `AsyncAuthenticator` instead. `SecurityTransform` awaits it before calling the authorizer, so waiting on I/O does not block the worker thread.
+
+```rust
+pub trait AsyncAuthenticator {
+    fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>>;
+}
+```
+
+Every `Authenticator` implements `AsyncAuthenticator` through a blanket implementation, so existing synchronous authenticators keep working unchanged.
+
+```rust
+use actix_security::http::security::{AsyncAuthenticator, User};
+use actix_web::dev::ServiceRequest;
+use futures_util::future::LocalBoxFuture;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct TokenAuthenticator {
+    store: Arc<TokenStore>, // your async client
+}
+
+impl AsyncAuthenticator for TokenAuthenticator {
+    fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>> {
+        // Copy what the future needs before it is built: it cannot borrow `req`.
+        let token = req
+            .headers()
+            .get("X-Token")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let store = Arc::clone(&self.store);
+
+        Box::pin(async move {
+            let token = token?;
+            // A lookup error is treated like a wrong token.
+            store.find_user_by_token(&token).await.ok().flatten()
+        })
+    }
+}
+```
+
+Rules:
+
+- The future is `'static`. Copy headers, cookies or query values out of the request first, and keep shared state (pools, clients) behind an `Arc`.
+- The future does not have to be `Send`. Actix Web runs it on the worker thread that received the request.
+- Await only I/O inside the future. CPU-heavy work such as a password hash check still runs on the worker thread and stalls its other connections: move it to the blocking pool with `actix_web::web::block`.
+- Resolve to `None` for a missing credential and for any failure: wrong credentials, a storage error, an unreachable backend. The request then continues as anonymous and the authorizer denies it wherever a user is required.
+- For HTTP Basic, `actix_security::http::security::http_basic::basic_credentials(req)` returns the owned `(username, password)` pair (feature `http-basic`).
+
+Plug it in like any other authenticator:
+
+```rust
+fn authenticator() -> TokenAuthenticator {
+    TokenAuthenticator { store: token_store() }
+}
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(authorizer)
+```
+
+The library ships three async authenticators:
+
+| Type | Credentials | Features |
+|------|-------------|----------|
+| `UserDetailsAuthenticator` | HTTP Basic, checked through a `UserDetailsService` | `user-details`, `http-basic` |
+| `LdapAuthenticator` | HTTP Basic, bound against the directory | `ldap`, `http-basic` |
+| `AsyncApiKeyAuthenticator` | API key, loaded from an `AsyncApiKeyRepository` | `api-key` |
+
+### Database Users with UserDetailsService
+
+Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads.
+
+```rust
+use actix_security::http::security::{
+    Argon2PasswordEncoder, User, UserDetailsAuthenticator, UserDetailsError, UserDetailsService,
+};
+use async_trait::async_trait;
+
+#[derive(Clone)]
+struct PgUserDetailsService {
+    pool: sqlx::PgPool,
+}
+
+#[async_trait]
+impl UserDetailsService for PgUserDetailsService {
+    async fn load_user_by_username(&self, username: &str) -> Result<Option<User>, UserDetailsError> {
+        // Query the user row and build a `User` with its encoded password and roles.
+        // Map driver errors to UserDetailsError::StorageError.
+    }
+}
+
+fn authenticator() -> UserDetailsAuthenticator<PgUserDetailsService, Argon2PasswordEncoder> {
+    UserDetailsAuthenticator::new(PgUserDetailsService { pool: pool() }, Argon2PasswordEncoder::new())
+}
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(|| AuthorizationManager::request_matcher().http_basic())
+```
+
+`config_authenticator` takes a plain `fn`, called once per worker when the middleware is built, so `pool()` has to return a shared pool (for example from a `std::sync::OnceLock`). `UserDetailsAuthenticator::new` hashes one random password to build the dummy hash used for unknown users; that cost is paid once per worker, not per request.
+
+### Combining Authenticators
+
+`SecurityTransform` takes one authenticator. To accept several kinds of credentials, for example a session for the browser and HTTP Basic checked against the database for scripts, wrap them in a `DelegatingAuthenticator`. It accepts sync `Authenticator`s and async ones alike. The example below needs the `session`, `user-details` and `http-basic` features.
+
+```rust
+use actix_security::http::security::{
+    Argon2PasswordEncoder, DelegatingAuthenticator, SessionAuthenticator, SessionConfig,
+    UserDetailsAuthenticator,
+};
+
+fn authenticator() -> DelegatingAuthenticator {
+    DelegatingAuthenticator::new()
+        .add_authenticator(SessionAuthenticator::new(SessionConfig::new()))
+        .add_authenticator(UserDetailsAuthenticator::new(
+            PgUserDetailsService { pool: pool() },
+            Argon2PasswordEncoder::new(),
+        ))
+}
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(authorizer)
+```
+
+The delegates run in the order they were added. A delegate is called only once every earlier one has resolved to `None`, and the first user returned wins, so a request with a valid session never reaches the database. When every delegate resolves to `None` the request is anonymous. Rejected credentials do not stop the chain: a forged session cookie still lets the next delegate check the `Authorization` header. Put the cheapest check first, and give each delegate a different credential to look for.
+
+Each delegate gets a `ServiceRequest` without a payload, built from the same `HttpRequest`: headers, cookies, extensions and peer address are all there. Do not keep a clone of the request (`req.request().clone()`) after your future resolves, for example in a spawned task. Actix's router panics if the request is still shared when it routes it.
+
+This is Spring Security's `ProviderManager` (`DelegatingReactiveAuthenticationManager` on the reactive stack). There is no parent manager: add a `DelegatingAuthenticator` as a delegate of another one to get the same effect.
 
 ## Best Practices
 

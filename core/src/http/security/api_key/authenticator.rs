@@ -2,9 +2,11 @@
 
 use super::config::{ApiKeyConfig, ApiKeyLocation};
 use super::error::ApiKeyError;
-use super::repository::ApiKeyRepository;
-use crate::http::security::{Authenticator, User};
+use super::key::ApiKey;
+use super::repository::{ApiKeyRepository, AsyncApiKeyRepository};
+use crate::http::security::{AsyncAuthenticator, Authenticator, User};
 use actix_web::dev::ServiceRequest;
+use futures_util::future::LocalBoxFuture;
 use std::sync::Arc;
 
 /// Authenticator that validates API keys from requests.
@@ -55,91 +57,16 @@ impl<R: ApiKeyRepository> ApiKeyAuthenticator<R> {
         self
     }
 
-    /// Extracts the API key from the request based on configured locations.
-    fn extract_key(&self, req: &ServiceRequest) -> Option<String> {
-        for location in self.config.get_locations() {
-            if let Some(key) = self.extract_from_location(req, location) {
-                return Some(key);
-            }
-        }
-        None
-    }
-
-    /// Extracts the API key from a specific location.
-    fn extract_from_location(
-        &self,
-        req: &ServiceRequest,
-        location: &ApiKeyLocation,
-    ) -> Option<String> {
-        match location {
-            ApiKeyLocation::Header(name) => req
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(String::from),
-            ApiKeyLocation::Query(name) => req.query_string().split('&').find_map(|pair| {
-                let (key, value) = pair.split_once('=')?;
-                if key == name {
-                    Some(urlencoding::decode(value).ok()?.into_owned())
-                } else {
-                    None
-                }
-            }),
-            ApiKeyLocation::AuthorizationHeader(scheme) => req
-                .headers()
-                .get("Authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|auth| {
-                    let (auth_scheme, token) = auth.split_once(' ')?;
-                    if auth_scheme.eq_ignore_ascii_case(scheme) {
-                        Some(token.to_string())
-                    } else {
-                        None
-                    }
-                }),
-        }
-    }
-
     /// Validates an API key and returns a User if valid.
     fn validate_key(&self, key_value: &str) -> Result<User, ApiKeyError> {
-        let api_key = self
-            .repository
-            .find_by_key(key_value)
-            .ok_or(ApiKeyError::Invalid)?;
-
-        // Check if key is enabled
-        if self.config.should_validate_enabled() && !api_key.is_enabled() {
-            return Err(ApiKeyError::Disabled);
-        }
-
-        // Check if key has expired
-        if self.config.should_validate_expiration() && api_key.is_expired() {
-            return Err(ApiKeyError::Expired);
-        }
-
-        // The principal is name, owner or opaque id, never the key itself.
-        let mut user = User::new(
-            api_key.principal_name().to_string(),
-            String::new(), // No password for API keys
-        );
-
-        // Add roles
-        for role in api_key.get_roles() {
-            user = user.roles(std::slice::from_ref(role));
-        }
-
-        // Add authorities
-        for authority in api_key.get_authorities() {
-            user = user.authorities(std::slice::from_ref(authority));
-        }
-
-        Ok(user)
+        let api_key = self.repository.find_by_key(key_value);
+        check_key(&self.config, api_key)
     }
 }
 
 impl<R: ApiKeyRepository + 'static> Authenticator for ApiKeyAuthenticator<R> {
     fn get_user(&self, req: &ServiceRequest) -> Option<User> {
-        let key_value = self.extract_key(req)?;
+        let key_value = extract_key(&self.config, req)?;
         self.validate_key(&key_value).ok()
     }
 }
@@ -151,6 +78,140 @@ impl<R: ApiKeyRepository> Clone for ApiKeyAuthenticator<R> {
             config: self.config.clone(),
         }
     }
+}
+
+/// Authenticator that validates API keys against an [`AsyncApiKeyRepository`].
+///
+/// Same extraction and checks as [`ApiKeyAuthenticator`], for repositories
+/// that need to await their storage. Give it to `SecurityTransform` directly.
+///
+/// # Example
+///
+/// ```ignore
+/// use actix_security::http::security::api_key::{ApiKeyConfig, AsyncApiKeyAuthenticator};
+///
+/// let authenticator = AsyncApiKeyAuthenticator::new(PgApiKeyRepository { pool })
+///     .config(ApiKeyConfig::header("X-API-Key"));
+/// ```
+pub struct AsyncApiKeyAuthenticator<R: AsyncApiKeyRepository> {
+    repository: Arc<R>,
+    config: Arc<ApiKeyConfig>,
+}
+
+impl<R: AsyncApiKeyRepository> AsyncApiKeyAuthenticator<R> {
+    /// Creates a new API key authenticator with the given repository.
+    pub fn new(repository: R) -> Self {
+        Self::with_shared_repository(Arc::new(repository))
+    }
+
+    /// Creates a new API key authenticator with a shared repository.
+    pub fn with_shared_repository(repository: Arc<R>) -> Self {
+        Self {
+            repository,
+            config: Arc::new(ApiKeyConfig::default()),
+        }
+    }
+
+    /// Sets the configuration for this authenticator.
+    pub fn config(mut self, config: ApiKeyConfig) -> Self {
+        self.config = Arc::new(config);
+        self
+    }
+
+    /// Validates an API key and returns a User if valid.
+    async fn validate_key(&self, key_value: &str) -> Result<User, ApiKeyError> {
+        let api_key = self.repository.find_by_key(key_value).await;
+        check_key(&self.config, api_key)
+    }
+}
+
+impl<R: AsyncApiKeyRepository + 'static> AsyncAuthenticator for AsyncApiKeyAuthenticator<R> {
+    fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>> {
+        let key_value = extract_key(&self.config, req);
+        let authenticator = self.clone();
+        Box::pin(async move { authenticator.validate_key(&key_value?).await.ok() })
+    }
+}
+
+impl<R: AsyncApiKeyRepository> Clone for AsyncApiKeyAuthenticator<R> {
+    fn clone(&self) -> Self {
+        Self {
+            repository: Arc::clone(&self.repository),
+            config: Arc::clone(&self.config),
+        }
+    }
+}
+
+/// Extracts the API key from the request based on configured locations.
+fn extract_key(config: &ApiKeyConfig, req: &ServiceRequest) -> Option<String> {
+    config
+        .get_locations()
+        .iter()
+        .find_map(|location| extract_from_location(req, location))
+}
+
+/// Extracts the API key from a specific location.
+fn extract_from_location(req: &ServiceRequest, location: &ApiKeyLocation) -> Option<String> {
+    match location {
+        ApiKeyLocation::Header(name) => req
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from),
+        ApiKeyLocation::Query(name) => req.query_string().split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            if key == name {
+                Some(urlencoding::decode(value).ok()?.into_owned())
+            } else {
+                None
+            }
+        }),
+        ApiKeyLocation::AuthorizationHeader(scheme) => req
+            .headers()
+            .get("Authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|auth| {
+                let (auth_scheme, token) = auth.split_once(' ')?;
+                if auth_scheme.eq_ignore_ascii_case(scheme) {
+                    Some(token.to_string())
+                } else {
+                    None
+                }
+            }),
+    }
+}
+
+/// Checks a key returned by the repository and builds the user for it.
+fn check_key(config: &ApiKeyConfig, api_key: Option<ApiKey>) -> Result<User, ApiKeyError> {
+    let api_key = api_key.ok_or(ApiKeyError::Invalid)?;
+
+    // Check if key is enabled
+    if config.should_validate_enabled() && !api_key.is_enabled() {
+        return Err(ApiKeyError::Disabled);
+    }
+
+    // Check if key has expired
+    if config.should_validate_expiration() && api_key.is_expired() {
+        return Err(ApiKeyError::Expired);
+    }
+
+    // The principal is name, owner or opaque id, never the key itself.
+    let mut user = User::new(
+        api_key.principal_name().to_string(),
+        String::new(), // No password for API keys
+    );
+
+    // Add roles
+    for role in api_key.get_roles() {
+        user = user.roles(std::slice::from_ref(role));
+    }
+
+    // Add authorities
+    for authority in api_key.get_authorities() {
+        user = user.authorities(std::slice::from_ref(authority));
+    }
+
+    Ok(user)
 }
 
 #[cfg(test)]
@@ -371,5 +432,88 @@ mod tests {
 
         let user = auth.get_user(&req);
         assert!(user.is_some());
+    }
+}
+
+#[cfg(test)]
+mod async_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    /// Yields before answering, like a database round trip.
+    struct SlowRepository(HashMap<String, ApiKey>);
+
+    impl AsyncApiKeyRepository for SlowRepository {
+        async fn find_by_key(&self, key: &str) -> Option<ApiKey> {
+            tokio::task::yield_now().await;
+            self.0.get(key).cloned()
+        }
+    }
+
+    fn authenticator() -> AsyncApiKeyAuthenticator<SlowRepository> {
+        let keys = [
+            ApiKey::new("valid_key")
+                .name("Test Key")
+                .roles(vec!["API_USER".into()]),
+            ApiKey::new("disabled_key").enabled(false),
+            ApiKey::new("expired_key").expires_at(SystemTime::UNIX_EPOCH),
+        ];
+        let repository = SlowRepository(
+            keys.into_iter()
+                .map(|k| (k.get_key().to_string(), k))
+                .collect(),
+        );
+        AsyncApiKeyAuthenticator::new(repository).config(ApiKeyConfig::header("X-API-Key"))
+    }
+
+    async fn authenticate(key: Option<&str>) -> Option<User> {
+        let mut req = actix_web::test::TestRequest::default();
+        if let Some(key) = key {
+            req = req.insert_header(("X-API-Key", key));
+        }
+        authenticator()
+            .authenticate_request(&req.to_srv_request())
+            .await
+    }
+
+    #[tokio::test]
+    async fn valid_key_resolves_to_its_principal() {
+        let user = authenticate(Some("valid_key"))
+            .await
+            .expect("authenticated");
+
+        assert_eq!(user.get_username(), "Test Key");
+        assert!(user.has_role("API_USER"));
+    }
+
+    #[tokio::test]
+    async fn unknown_disabled_expired_or_missing_key_is_anonymous() {
+        for key in [
+            Some("unknown"),
+            Some("disabled_key"),
+            Some("expired_key"),
+            None,
+        ] {
+            assert!(authenticate(key).await.is_none(), "key {key:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_key_reports_why_a_key_was_refused() {
+        let auth = authenticator();
+
+        assert!(matches!(
+            auth.validate_key("unknown").await,
+            Err(ApiKeyError::Invalid)
+        ));
+        assert!(matches!(
+            auth.validate_key("disabled_key").await,
+            Err(ApiKeyError::Disabled)
+        ));
+        assert!(matches!(
+            auth.validate_key("expired_key").await,
+            Err(ApiKeyError::Expired)
+        ));
     }
 }

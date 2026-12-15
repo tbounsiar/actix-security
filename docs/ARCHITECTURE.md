@@ -19,7 +19,7 @@ The macros emit paths through `proc-macro-crate`, so generated code works whethe
 `SecurityTransform` is the middleware factory. It wraps the inner service in a `SecurityService`, whose `call` does, in order:
 
 1. `firewall::check_path` rejects non-canonical paths (`//`, `/./`, `/../`, `%2F`, `%2E`, `%25`, `%00`, `%5C`, backslashes) with `400 Bad Request`, so the router and the authorization rules always see the same path.
-2. `Authenticator::get_user` builds a `User` from the request, or returns `None` for an anonymous request.
+2. `AsyncAuthenticator::authenticate_request` is awaited and resolves to a `User`, or to `None` for an anonymous request. Any failure, including an unreachable backend, resolves to `None`.
 3. The user, if any, goes into the request extensions, where the `AuthenticatedUser` and `OptionalUser` extractors find it.
 4. `Authorizer::process` decides: forward to the handler, answer `401` (with `WWW-Authenticate` for HTTP Basic, or a redirect to the login page), or answer `403`.
 5. In the handler, the macros apply method-level checks on `AuthenticatedUser`.
@@ -28,11 +28,15 @@ Other protections are separate middleware that the application adds itself: secu
 
 ## Core traits
 
-Both are in `config.rs`.
+All three are in `config.rs`.
 
 ```rust
 pub trait Authenticator {
     fn get_user(&self, req: &ServiceRequest) -> Option<User>;
+}
+
+pub trait AsyncAuthenticator {
+    fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>>;
 }
 
 pub trait Authorizer<B> {
@@ -46,7 +50,9 @@ pub trait Authorizer<B> {
 }
 ```
 
-`Authenticator` implementations: `MemoryAuthenticator` (HTTP Basic against an in-memory store), `JwtAuthenticator`, `SessionAuthenticator`, `ApiKeyAuthenticator`. `get_user` is synchronous, so methods that need I/O to authenticate (LDAP, `UserDetailsService`, SAML, the OAuth2 callback) run in handlers and store the resulting `User` in the session. Making authentication async is planned (see `ROADMAP.md`).
+`SecurityTransform` requires `AsyncAuthenticator` (Spring's `ReactiveAuthenticationManager`). A blanket implementation covers every `Authenticator`, wrapping `get_user` in a ready future, so synchronous authenticators need no change. The future is `'static`, so implementations copy what they need from the request before building it and keep shared state behind an `Arc`; it is not `Send`, since Actix Web runs it on the worker thread that received the request.
+
+`Authenticator` implementations: `MemoryAuthenticator` (HTTP Basic against an in-memory store), `JwtAuthenticator`, `SessionAuthenticator`, `ApiKeyAuthenticator`. `AsyncAuthenticator` implementations that need I/O: `UserDetailsAuthenticator` (HTTP Basic through a `UserDetailsService`, features `user-details` and `http-basic`), `LdapAuthenticator` (HTTP Basic bind, features `ldap` and `http-basic`), `AsyncApiKeyAuthenticator` (`AsyncApiKeyRepository`). The two HTTP Basic ones use `http_basic::basic_credentials` to own the credentials before awaiting. `DelegatingAuthenticator` (Spring's `ProviderManager`) chains any of them behind one `SecurityTransform`: delegates run in order and the first user returned wins. Flows built on redirects (SAML, the OAuth2 callback) still run in handlers and store the resulting `User` in the session.
 
 `Authorizer` implementation: `RequestMatcherAuthorizer`. Rules are anchored regex patterns, evaluated in insertion order, first match wins; `any_request` adds a catch-all.
 

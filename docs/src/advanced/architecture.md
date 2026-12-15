@@ -9,7 +9,7 @@ Actix Security follows a **middleware-based architecture** inspired by Spring Se
 ```
 Request → SecurityTransform → SecurityService → Your Handler → Response
               ↓                    ↓
-         Authenticator         Authorizer
+      AsyncAuthenticator       Authorizer
 ```
 
 ## Core Components
@@ -19,13 +19,9 @@ Request → SecurityTransform → SecurityService → Your Handler → Response
 The entry point for security. Implements Actix Web's `Transform` trait.
 
 ```rust
-pub struct SecurityTransform<A, Z>
-where
-    A: Authenticator,
-    Z: Authorizer,
-{
-    authenticator_factory: Box<dyn Fn() -> A>,
-    authorizer_factory: Box<dyn Fn() -> Z>,
+pub struct SecurityTransform<A, Z> {
+    authenticator: Option<fn() -> A>,  // A: AsyncAuthenticator
+    authorizer: Option<fn() -> Z>,     // Z: Authorizer
 }
 ```
 
@@ -68,6 +64,24 @@ pub trait Authenticator: Clone + Send + Sync + 'static {
 **Implementations:**
 - `MemoryAuthenticator` - In-memory user store
 
+### AsyncAuthenticator Trait
+
+What the middleware actually awaits. Use it when authentication needs I/O.
+
+```rust
+pub trait AsyncAuthenticator {
+    fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>>;
+}
+```
+
+Every `Authenticator` implements it through a blanket implementation that returns a ready future. The future is `'static` and need not be `Send`. Any failure resolves to `None`, and the request continues as anonymous.
+
+**Implementations:**
+- Every `Authenticator`
+- `UserDetailsAuthenticator` - HTTP Basic through a `UserDetailsService`
+- `LdapAuthenticator` - HTTP Basic bound against an LDAP directory
+- `AsyncApiKeyAuthenticator` - API keys from an `AsyncApiKeyRepository`
+
 ### Authorizer Trait
 
 Defines how to check access permissions.
@@ -94,7 +108,7 @@ pub enum AuthorizationResult {
    ↓
 2. SecurityService.call() invoked
    ↓
-3. Authenticator.authenticate()
+3. AsyncAuthenticator.authenticate_request(req).await
    ├─ Success: User extracted
    └─ Failure: user = None
    ↓
@@ -125,7 +139,7 @@ core/                    # actix-security-core
 │   ├── error/auth_error.rs # AuthError type
 │   └── security/
 │       ├── mod.rs       # Public exports, feature gates
-│       ├── config.rs    # Traits (Authenticator, Authorizer)
+│       ├── config.rs    # Traits (Authenticator, AsyncAuthenticator, Authorizer)
 │       ├── middleware.rs# SecurityTransform, SecurityService
 │       ├── firewall.rs  # Rejects non-canonical paths
 │       ├── manager.rs   # Factory methods
@@ -207,6 +221,7 @@ tokio::task_local! {
 |-----------------|----------------|
 | `SecurityFilterChain` | `SecurityTransform` |
 | `AuthenticationManager` | `Authenticator` trait |
+| `ReactiveAuthenticationManager` | `AsyncAuthenticator` trait |
 | `AuthorizationManager` | `Authorizer` trait |
 | `UserDetails` | `User` |
 | `Authentication` | `AuthenticatedUser` |
@@ -215,7 +230,7 @@ tokio::task_local! {
 
 ## Extensibility Points
 
-1. **Custom Authenticator** - Implement `Authenticator` trait
+1. **Custom Authenticator** - Implement `Authenticator`, or `AsyncAuthenticator` when authentication needs I/O
 2. **Custom Authorizer** - Implement `Authorizer` trait
 3. **Custom Password Encoder** - Implement `PasswordEncoder` trait
 4. **Custom Expressions** - Implement `ExpressionRoot` trait

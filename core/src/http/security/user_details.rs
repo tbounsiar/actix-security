@@ -481,6 +481,11 @@ where
 /// construction, so response time does not reveal whether the account
 /// exists.
 ///
+/// With the `http-basic` feature it implements
+/// [`AsyncAuthenticator`](crate::http::security::AsyncAuthenticator) and can
+/// be given to `SecurityTransform` directly. Without it, call
+/// [`authenticate`](Self::authenticate) from your own login flow.
+///
 /// # Spring Equivalent
 /// Similar to `DaoAuthenticationProvider` in Spring Security.
 ///
@@ -534,18 +539,37 @@ where
     ///
     /// Returns [`UserDetailsError::InvalidCredentials`] for both an unknown
     /// username and a wrong password. Storage errors are passed through.
+    ///
+    /// The password check runs on the runtime's blocking thread pool, so it
+    /// must be awaited inside a Tokio (Actix) runtime.
     pub async fn authenticate(
         &self,
         username: &str,
         password: &str,
-    ) -> Result<User, UserDetailsError> {
-        match self.service.load_user_by_username(username).await? {
-            Some(user) if self.encoder.matches(password, user.get_password()) => Ok(user),
-            Some(_) => Err(UserDetailsError::InvalidCredentials),
-            None => {
-                std::hint::black_box(self.encoder.matches(password, &self.dummy_hash));
-                Err(UserDetailsError::InvalidCredentials)
-            }
+    ) -> Result<User, UserDetailsError>
+    where
+        E: 'static,
+    {
+        let user = self.service.load_user_by_username(username).await?;
+        let hash = match &user {
+            Some(user) => user.get_password().to_string(),
+            None => self.dummy_hash.as_ref().clone(),
+        };
+
+        // A hash check costs tens of milliseconds of CPU (Argon2, bcrypt).
+        // Run inline, it would stall every connection on the worker, and any
+        // client can trigger it with made-up Basic credentials.
+        let encoder = Arc::clone(&self.encoder);
+        let password = password.to_string();
+        let matches = actix_web::web::block(move || encoder.matches(&password, &hash))
+            .await
+            .map_err(|e| UserDetailsError::Other(format!("password check failed: {e}")))?;
+
+        match user {
+            Some(user) if matches => Ok(user),
+            // The unknown-user path verified the dummy hash above, so it costs
+            // the same as a wrong password and does not reveal the account.
+            _ => Err(UserDetailsError::InvalidCredentials),
         }
     }
 
@@ -557,6 +581,53 @@ where
     /// Get the password encoder.
     pub fn encoder(&self) -> &E {
         &self.encoder
+    }
+}
+
+/// Authenticates `Authorization: Basic` credentials through the
+/// [`UserDetailsService`], so a database-backed user store can be given
+/// directly to `SecurityTransform`.
+///
+/// A storage error leaves the request anonymous, like wrong credentials.
+/// With the `audit` feature, errors other than wrong credentials are logged
+/// as `AUTHENTICATION_BACKEND_ERROR` warnings.
+///
+/// # Spring Equivalent
+/// `DaoAuthenticationProvider` behind `BasicAuthenticationFilter`
+#[cfg(feature = "http-basic")]
+impl<S, E> crate::http::security::AsyncAuthenticator for UserDetailsAuthenticator<S, E>
+where
+    S: UserDetailsService + Clone + 'static,
+    E: PasswordEncoder + Clone + 'static,
+{
+    fn authenticate_request(
+        &self,
+        req: &actix_web::dev::ServiceRequest,
+    ) -> futures_util::future::LocalBoxFuture<'static, Option<User>> {
+        let credentials = crate::http::security::http_basic::basic_credentials(req);
+        let authenticator = self.clone();
+        Box::pin(async move {
+            let (username, password) = credentials?;
+            match authenticator.authenticate(&username, &password).await {
+                Ok(user) => Some(user),
+                Err(UserDetailsError::InvalidCredentials) => None,
+                Err(err) => {
+                    // Without this, a storage outage only shows up as
+                    // anonymous requests at debug level.
+                    #[cfg(feature = "audit")]
+                    tracing::warn!(
+                        target: "actix_security::audit",
+                        event_type = "AUTHENTICATION_BACKEND_ERROR",
+                        user = ?username,
+                        error = ?err,
+                        "User details authentication failed on a backend error"
+                    );
+                    #[cfg(not(feature = "audit"))]
+                    let _ = err;
+                    None
+                }
+            }
+        })
     }
 }
 
@@ -820,5 +891,213 @@ mod tests {
             authenticator.authenticate("ghost", "password").await,
             Err(UserDetailsError::InvalidCredentials)
         ));
+    }
+}
+
+#[cfg(all(test, feature = "http-basic"))]
+mod async_authenticator_tests {
+    use super::*;
+    use crate::http::security::crypto::NoOpPasswordEncoder;
+    use crate::http::security::AsyncAuthenticator;
+    use actix_web::test::TestRequest;
+    use base64::prelude::*;
+
+    fn basic(username: &str, password: &str) -> String {
+        format!(
+            "Basic {}",
+            BASE64_STANDARD.encode(format!("{username}:{password}"))
+        )
+    }
+
+    async fn authenticator(
+    ) -> UserDetailsAuthenticator<InMemoryUserDetailsService, NoOpPasswordEncoder> {
+        let service = InMemoryUserDetailsService::with_encoder(NoOpPasswordEncoder);
+        service
+            .add_user(User::with_encoded_password("alice", "secret".into()).roles(&["USER".into()]))
+            .await;
+        UserDetailsAuthenticator::new(service, NoOpPasswordEncoder)
+    }
+
+    async fn authenticate<A: AsyncAuthenticator>(auth: &A, header: Option<String>) -> Option<User> {
+        let mut req = TestRequest::default();
+        if let Some(header) = header {
+            req = req.insert_header(("Authorization", header));
+        }
+        auth.authenticate_request(&req.to_srv_request()).await
+    }
+
+    #[derive(Clone)]
+    struct FailingService;
+
+    #[async_trait]
+    impl UserDetailsService for FailingService {
+        async fn load_user_by_username(
+            &self,
+            _username: &str,
+        ) -> Result<Option<User>, UserDetailsError> {
+            Err(UserDetailsError::StorageError("unreachable".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_basic_credentials_load_the_user() {
+        let auth = authenticator().await;
+        let user = authenticate(&auth, Some(basic("alice", "secret")))
+            .await
+            .expect("authenticated");
+
+        assert_eq!(user.get_username(), "alice");
+        assert!(user.has_role("USER"));
+    }
+
+    #[tokio::test]
+    async fn bad_or_missing_credentials_are_anonymous() {
+        let auth = authenticator().await;
+
+        assert!(authenticate(&auth, Some(basic("alice", "wrong")))
+            .await
+            .is_none());
+        assert!(authenticate(&auth, Some(basic("mallory", "secret")))
+            .await
+            .is_none());
+        assert!(authenticate(&auth, Some(basic("alice", "")))
+            .await
+            .is_none());
+        assert!(authenticate(&auth, Some("Bearer secret".into()))
+            .await
+            .is_none());
+        assert!(authenticate(&auth, Some("Basic !!!".into()))
+            .await
+            .is_none());
+        assert!(authenticate(&auth, None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn storage_error_is_anonymous() {
+        let auth = UserDetailsAuthenticator::new(FailingService, NoOpPasswordEncoder);
+
+        assert!(authenticate(&auth, Some(basic("alice", "secret")))
+            .await
+            .is_none());
+    }
+
+    /// Store holding one user, built without awaiting so a plain `fn` can
+    /// create it for `SecurityTransform`.
+    #[derive(Clone)]
+    struct SingleUserService;
+
+    #[async_trait]
+    impl UserDetailsService for SingleUserService {
+        async fn load_user_by_username(
+            &self,
+            username: &str,
+        ) -> Result<Option<User>, UserDetailsError> {
+            Ok((username == "alice").then(|| {
+                User::with_encoded_password("alice", "secret".into()).roles(&["USER".into()])
+            }))
+        }
+    }
+
+    mod through_middleware {
+        use super::*;
+        use crate::http::security::authorizer::{Access, RequestMatcherAuthorizer};
+        use crate::http::security::middleware::SecurityTransform;
+        use crate::http::security::AuthenticatedUser;
+        use actix_web::http::StatusCode;
+        use actix_web::test::{call_service, init_service, read_body};
+        use actix_web::{web, App, HttpResponse};
+
+        fn authorizer() -> RequestMatcherAuthorizer {
+            RequestMatcherAuthorizer::new()
+                .http_basic()
+                .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
+        }
+
+        async fn whoami(user: AuthenticatedUser) -> HttpResponse {
+            HttpResponse::Ok().body(user.get_username().to_string())
+        }
+
+        macro_rules! app {
+            ($authenticator:expr) => {
+                init_service(
+                    App::new()
+                        .wrap(
+                            SecurityTransform::new()
+                                .config_authenticator($authenticator)
+                                .config_authorizer(authorizer),
+                        )
+                        .route("/whoami", web::get().to(whoami))
+                        .route("/admin/whoami", web::get().to(whoami)),
+                )
+                .await
+            };
+        }
+
+        fn single_user() -> UserDetailsAuthenticator<SingleUserService, NoOpPasswordEncoder> {
+            UserDetailsAuthenticator::new(SingleUserService, NoOpPasswordEncoder)
+        }
+
+        fn failing() -> UserDetailsAuthenticator<FailingService, NoOpPasswordEncoder> {
+            UserDetailsAuthenticator::new(FailingService, NoOpPasswordEncoder)
+        }
+
+        fn get(uri: &str, header: Option<String>) -> TestRequest {
+            let mut req = TestRequest::get().uri(uri);
+            if let Some(header) = header {
+                req = req.insert_header(("Authorization", header));
+            }
+            req
+        }
+
+        #[actix_web::test]
+        async fn valid_credentials_reach_the_handler() {
+            let app = app!(single_user);
+            let res = call_service(
+                &app,
+                get("/whoami", Some(basic("alice", "secret"))).to_request(),
+            )
+            .await;
+
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(read_body(res).await, "alice");
+        }
+
+        #[actix_web::test]
+        async fn missing_role_is_forbidden() {
+            let app = app!(single_user);
+            let res = call_service(
+                &app,
+                get("/admin/whoami", Some(basic("alice", "secret"))).to_request(),
+            )
+            .await;
+
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+
+        #[actix_web::test]
+        async fn bad_or_missing_credentials_are_unauthorized() {
+            let app = app!(single_user);
+            for header in [
+                Some(basic("alice", "wrong")),
+                Some(basic("mallory", "secret")),
+                None,
+            ] {
+                let res = call_service(&app, get("/whoami", header).to_request()).await;
+
+                assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            }
+        }
+
+        #[actix_web::test]
+        async fn storage_error_is_unauthorized() {
+            let app = app!(failing);
+            let res = call_service(
+                &app,
+                get("/whoami", Some(basic("alice", "secret"))).to_request(),
+            )
+            .await;
+
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
     }
 }

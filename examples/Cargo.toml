@@ -146,3 +146,7 @@ path = "tests/websocket_tests.rs"
 [[test]]
 name = "oauth2_tests"
 path = "tests/oauth2_tests.rs"
+
+[[test]]
+name = "ldap_tests"
+path = "tests/ldap_tests.rs"

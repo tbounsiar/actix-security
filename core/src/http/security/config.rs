@@ -23,6 +23,60 @@ pub trait Authenticator {
     fn get_user(&self, req: &ServiceRequest) -> Option<User>;
 }
 
+/// Trait for authenticating a request when that needs I/O (a database, an
+/// LDAP server, a remote identity provider).
+///
+/// This is what [`SecurityTransform`](crate::http::security::middleware::SecurityTransform)
+/// awaits. Every [`Authenticator`] implements it through a blanket
+/// implementation, so synchronous authenticators keep working unchanged.
+///
+/// The returned future is `'static`: copy what it needs from the request
+/// (headers, query string) before building it, and keep shared state behind
+/// an `Arc`. It does not have to be `Send`; Actix Web runs it on the worker
+/// thread that received the request.
+///
+/// Resolve to `None` both for a request without credentials and for any
+/// failure (bad credentials, unreachable backend): the request then
+/// continues as anonymous and the authorizer denies it where a user is
+/// required.
+///
+/// The middleware applies no timeout: bound the I/O yourself (connection
+/// pool or client timeouts), or a slow backend holds every request that
+/// carries credentials. A backend failure is logged by the audit feature as
+/// an anonymous request, not as an authentication failure; log it in the
+/// implementation if operators need to see outages.
+///
+/// # Spring Equivalent
+/// `ReactiveAuthenticationManager`
+///
+/// # Example
+/// ```ignore
+/// use actix_security::http::security::{AsyncAuthenticator, User};
+/// use actix_web::dev::ServiceRequest;
+/// use futures_util::future::LocalBoxFuture;
+///
+/// struct DbAuthenticator { pool: Arc<DbPool> }
+///
+/// impl AsyncAuthenticator for DbAuthenticator {
+///     fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>> {
+///         let token = req.headers().get("X-Token").and_then(|v| v.to_str().ok()).map(String::from);
+///         let pool = Arc::clone(&self.pool);
+///         Box::pin(async move { pool.find_user_by_token(&token?).await.ok().flatten() })
+///     }
+/// }
+/// ```
+pub trait AsyncAuthenticator {
+    /// Authenticates the request, resolving to the user if successful.
+    fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>>;
+}
+
+impl<T: Authenticator> AsyncAuthenticator for T {
+    fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>> {
+        let user = self.get_user(req);
+        Box::pin(std::future::ready(user))
+    }
+}
+
 /// Trait for deciding whether an authenticated user can access a resource.
 ///
 /// # Spring Equivalent

@@ -9,6 +9,7 @@
 //! - `authorizer` - Request authorization implementations (RequestMatcherAuthorizer)
 //! - `config` - Core traits (Authenticator, Authorizer)
 //! - `crypto` - Password encoding (Argon2, BCrypt, NoOp, Delegating)
+//! - `delegating_authenticator` - Chains several authenticators (DelegatingAuthenticator)
 //! - `extractor` - Actix Web extractors (AuthenticatedUser, OptionalUser)
 //! - `http_basic` - HTTP Basic Authentication support
 //! - `jwt` - JWT (JSON Web Token) Authentication
@@ -52,7 +53,7 @@ pub use ant_matcher::{AntMatcher, AntMatcherBuilder, AntMatchers, IntoAntMatcher
 #[cfg(feature = "api-key")]
 pub use api_key::{
     ApiKey, ApiKeyAuthenticator, ApiKeyBuilder, ApiKeyConfig, ApiKeyError, ApiKeyLocation,
-    ApiKeyRepository, InMemoryApiKeyRepository,
+    ApiKeyRepository, AsyncApiKeyAuthenticator, AsyncApiKeyRepository, InMemoryApiKeyRepository,
 };
 #[cfg(feature = "audit")]
 pub use audit::{
@@ -63,7 +64,7 @@ pub use audit::{
 pub use authenticator::MemoryAuthenticator;
 pub use authorizer::{Access, RequestMatcherAuthorizer};
 pub use channel::{ChannelRequirement, ChannelSecurity, ChannelSecurityConfig, PortMapper};
-pub use config::{Authenticator, Authorizer};
+pub use config::{AsyncAuthenticator, Authenticator, Authorizer};
 pub use constant_time::{constant_time_eq, constant_time_eq_str};
 pub use context::SecurityContext;
 #[cfg(feature = "bcrypt")]
@@ -76,6 +77,7 @@ pub use csrf::{
     regenerate_token, CsrfConfig, CsrfError, CsrfProtection, CsrfToken, CsrfTokenRepository,
     SessionCsrfTokenRepository,
 };
+pub use delegating_authenticator::DelegatingAuthenticator;
 pub use extractor::{AuthenticatedUser, OptionalUser, SecurityExt};
 pub use firewall::{check_path, FirewallError};
 #[cfg(feature = "form-login")]
@@ -145,6 +147,7 @@ pub mod context;
 pub mod crypto;
 #[cfg(feature = "csrf")]
 pub mod csrf;
+pub mod delegating_authenticator;
 pub mod expression;
 pub mod firewall;
 #[cfg(feature = "form-login")]

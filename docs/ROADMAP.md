@@ -34,8 +34,8 @@ Where the project stands against Spring Security, and what comes next. The last 
 
 ## Known limitations
 
-- `Authenticator::get_user` is synchronous. Anything that needs I/O to authenticate (LDAP, `UserDetailsService`, SAML, OAuth2 callbacks) runs in handlers, not in the middleware.
-- Because of that, there is no bearer token validation against an external provider. JWT validation works only with keys configured locally, not with a JWKS endpoint.
+- SAML and OAuth2 logins are redirect flows and still run in handlers; the middleware authenticates the session they create.
+- There is no bearer token validation against an external provider. JWT validation works only with keys configured locally, not with a JWKS endpoint.
 - SAML: no single logout handling beyond building a `LogoutRequest`, and `EncryptedAssertion` is rejected.
 - No concurrent session limit (`maximumSessions`).
 
@@ -43,8 +43,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 
 ### 0.4.0: async authentication
 
-- Async `Authenticator`, or an async variant the middleware can await, keeping existing sync implementations working.
-- Plug `UserDetailsService`, LDAP and database-backed API key repositories directly into the middleware.
+- Done in `[Unreleased]`: `AsyncAuthenticator`, awaited by the middleware, with a blanket implementation for existing sync authenticators; `UserDetailsAuthenticator`, `LdapAuthenticator` and `AsyncApiKeyAuthenticator` plug into the middleware directly; `DelegatingAuthenticator` combines several of them, sync or async, behind one `SecurityTransform`.
 - OAuth2 resource server: JWT validation against a JWKS endpoint with key rotation, opaque token introspection (RFC 7662).
 
 ### 0.5.0: authorization

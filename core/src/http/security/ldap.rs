@@ -596,6 +596,11 @@ pub trait LdapOperations: Send + Sync {
 
 /// LDAP Authenticator for actix-security.
 ///
+/// With the `http-basic` feature it implements
+/// [`AsyncAuthenticator`](crate::http::security::AsyncAuthenticator) and can
+/// be given to `SecurityTransform` directly. Without it, call
+/// [`authenticate`](Self::authenticate) from your own login flow.
+///
 /// # Spring Security Equivalent
 /// `LdapAuthenticationProvider`
 #[derive(Clone)]
@@ -674,6 +679,45 @@ impl LdapAuthenticator {
         }
 
         user
+    }
+}
+
+/// Authenticates `Authorization: Basic` credentials against the directory,
+/// so `LdapAuthenticator` can be given directly to `SecurityTransform`.
+///
+/// Any failure, including an unreachable server, leaves the request
+/// anonymous. With the `audit` feature, failures other than wrong
+/// credentials are logged as `AUTHENTICATION_BACKEND_ERROR` warnings.
+#[cfg(feature = "http-basic")]
+impl crate::http::security::AsyncAuthenticator for LdapAuthenticator {
+    fn authenticate_request(
+        &self,
+        req: &actix_web::dev::ServiceRequest,
+    ) -> futures_util::future::LocalBoxFuture<'static, Option<User>> {
+        let credentials = crate::http::security::http_basic::basic_credentials(req);
+        let authenticator = self.clone();
+        Box::pin(async move {
+            let (username, password) = credentials?;
+            match authenticator.authenticate(&username, &password).await {
+                Ok(user) => Some(user),
+                Err(LdapError::AuthenticationFailed(_)) => None,
+                Err(err) => {
+                    // Without this, an unreachable directory only shows up as
+                    // anonymous requests at debug level.
+                    #[cfg(feature = "audit")]
+                    tracing::warn!(
+                        target: "actix_security::audit",
+                        event_type = "AUTHENTICATION_BACKEND_ERROR",
+                        user = ?username,
+                        error = ?err,
+                        "LDAP authentication failed on a backend error"
+                    );
+                    #[cfg(not(feature = "audit"))]
+                    let _ = err;
+                    None
+                }
+            }
+        })
     }
 }
 
@@ -1157,5 +1201,112 @@ mod tests {
 
         let err = LdapError::UserNotFound("john".to_string());
         assert!(err.to_string().contains("john"));
+    }
+}
+
+#[cfg(all(test, feature = "http-basic"))]
+mod async_authenticator_tests {
+    use super::*;
+    use crate::http::security::AsyncAuthenticator;
+    use actix_web::test::TestRequest;
+    use base64::prelude::*;
+
+    fn authenticator() -> LdapAuthenticator {
+        let client = MockLdapClient::new();
+        client.add_user(
+            "alice",
+            "secret",
+            HashMap::new(),
+            vec!["cn=admins,ou=groups,dc=example,dc=com".to_string()],
+        );
+        LdapAuthenticator::new(
+            LdapConfig::new("ldap://localhost:389").base_dn("dc=example,dc=com"),
+            client,
+        )
+    }
+
+    async fn authenticate(auth: &LdapAuthenticator, header: Option<String>) -> Option<User> {
+        let mut req = TestRequest::default();
+        if let Some(header) = header {
+            req = req.insert_header(("Authorization", header));
+        }
+        auth.authenticate_request(&req.to_srv_request()).await
+    }
+
+    fn basic(username: &str, password: &str) -> String {
+        format!(
+            "Basic {}",
+            BASE64_STANDARD.encode(format!("{username}:{password}"))
+        )
+    }
+
+    #[tokio::test]
+    async fn valid_basic_credentials_bind_and_map_groups() {
+        let user = authenticate(&authenticator(), Some(basic("alice", "secret")))
+            .await
+            .expect("authenticated");
+
+        assert_eq!(user.get_username(), "alice");
+        assert_eq!(user.get_roles(), ["ROLE_ADMINS".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn bad_or_missing_credentials_are_anonymous() {
+        let auth = authenticator();
+
+        assert!(authenticate(&auth, Some(basic("alice", "wrong")))
+            .await
+            .is_none());
+        assert!(authenticate(&auth, Some(basic("mallory", "secret")))
+            .await
+            .is_none());
+        assert!(authenticate(&auth, Some(basic("alice", "")))
+            .await
+            .is_none());
+        assert!(authenticate(&auth, Some(basic("", ""))).await.is_none());
+        assert!(authenticate(&auth, None).await.is_none());
+    }
+
+    /// Directory that cannot be reached.
+    struct UnreachableLdapClient;
+
+    #[async_trait::async_trait]
+    impl LdapOperations for UnreachableLdapClient {
+        async fn connect(&self) -> Result<(), LdapError> {
+            Err(LdapError::ConnectionFailed("connection refused".into()))
+        }
+
+        async fn bind(&self, _dn: &str, _password: &str) -> Result<(), LdapError> {
+            Err(LdapError::ConnectionFailed("connection refused".into()))
+        }
+
+        async fn search(
+            &self,
+            _base: &str,
+            _filter: &str,
+            _attrs: &[&str],
+        ) -> Result<Vec<LdapAuthResult>, LdapError> {
+            Err(LdapError::ConnectionFailed("connection refused".into()))
+        }
+
+        async fn authenticate(
+            &self,
+            _username: &str,
+            _password: &str,
+        ) -> Result<LdapAuthResult, LdapError> {
+            Err(LdapError::ConnectionFailed("connection refused".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_directory_is_anonymous() {
+        let auth = LdapAuthenticator::new(
+            LdapConfig::new("ldap://localhost:389").base_dn("dc=example,dc=com"),
+            UnreachableLdapClient,
+        );
+
+        assert!(authenticate(&auth, Some(basic("alice", "secret")))
+            .await
+            .is_none());
     }
 }

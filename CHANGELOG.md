@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `AsyncAuthenticator`: authentication that awaits I/O (a database, an LDAP
+  server, a remote provider) inside the middleware. `SecurityTransform` now
+  awaits it. Every `Authenticator` implements it through a blanket
+  implementation, so existing synchronous authenticators work unchanged.
+  Any failure resolves to an anonymous request.
+- `UserDetailsAuthenticator` and `LdapAuthenticator` implement
+  `AsyncAuthenticator` for HTTP Basic credentials (with the `http-basic`
+  feature), so a database-backed `UserDetailsService` or an LDAP directory
+  can be given directly to `SecurityTransform`. A storage or connection
+  error leaves the request anonymous; with the `audit` feature it is logged
+  as an `AUTHENTICATION_BACKEND_ERROR` warning.
+- `AsyncApiKeyRepository` and `AsyncApiKeyAuthenticator` for API keys stored
+  in an asynchronous backend, with the same extraction and checks as
+  `ApiKeyAuthenticator`.
+- `http_basic::basic_credentials` returns the owned username and password of
+  an `Authorization: Basic` header.
+- `DelegatingAuthenticator` chains several authenticators, sync or async,
+  behind one `SecurityTransform`, so a session can be combined with
+  `UserDetailsAuthenticator`, `LdapAuthenticator` or
+  `AsyncApiKeyAuthenticator`. Delegates are tried in order and the first
+  user returned wins. If every delegate resolves to `None`, the request is
+  anonymous. It is also exported from the prelude.
+
+### Changed
+- `UserDetailsAuthenticator::authenticate` runs the password check on
+  Actix's blocking thread pool instead of the worker thread, and now requires
+  a `'static` encoder. It must be awaited inside an Actix or Tokio runtime.
+- The `AUTHENTICATION_ANONYMOUS` audit message reads "no valid
+  credentials" instead of "no credentials provided": it is also logged for
+  requests whose credentials were rejected.
+- The `ldap_auth` example passes `LdapAuthenticator` to `SecurityTransform`
+  instead of blocking on a nested runtime.
+- The `ldap_auth` example serves `/health` outside the secured scope, so it
+  is public as documented; it used to answer 401 without credentials.
+
+### Security
+- The middleware and `RequestMatcherAuthorizer` audit events log the username
+  and path with `Debug` formatting, which escapes line breaks and quotes. A
+  username containing a line break could forge a log line with `Display`.
+
 ## [0.3.0] - 2026-12-13
 
 This release fixes the findings of a security audit. Several fixes change

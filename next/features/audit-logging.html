@@ -344,6 +344,7 @@ global_logger().log_login_success("admin", "127.0.0.1");</code></pre>
 <ul>
 <li><code>AUTHENTICATION_SUCCESS</code> - User authenticated successfully</li>
 <li><code>AUTHENTICATION_ANONYMOUS</code> - Anonymous request (debug level)</li>
+<li><code>AUTHENTICATION_BACKEND_ERROR</code> - <code>UserDetailsAuthenticator</code> or <code>LdapAuthenticator</code> could not check credentials (storage or directory error); the request continues as anonymous (warn level)</li>
 </ul>
 <h3 id="authorization-events"><a class="header" href="#authorization-events">Authorization Events</a></h3>
 <ul>

@@ -220,7 +220,7 @@
 <a href=#220 id=220 data-nosnippet>220</a>                        </span><span class="macro">tracing::debug!</span>(
 <a href=#221 id=221 data-nosnippet>221</a>                            target: <span class="string">"actix_security::audit"</span>,
 <a href=#222 id=222 data-nosnippet>222</a>                            event_type = <span class="string">"ACCESS_GRANTED"</span>,
-<a href=#223 id=223 data-nosnippet>223</a>                            user = %u.get_username(),
+<a href=#223 id=223 data-nosnippet>223</a>                            user = <span class="question-mark">?</span>u.get_username(),
 <a href=#224 id=224 data-nosnippet>224</a>                            path = <span class="question-mark">?</span>path,
 <a href=#225 id=225 data-nosnippet>225</a>                            <span class="string">"Access granted"
 <a href=#226 id=226 data-nosnippet>226</a>                        </span>);
@@ -234,7 +234,7 @@
 <a href=#234 id=234 data-nosnippet>234</a>                        </span><span class="macro">tracing::warn!</span>(
 <a href=#235 id=235 data-nosnippet>235</a>                            target: <span class="string">"actix_security::audit"</span>,
 <a href=#236 id=236 data-nosnippet>236</a>                            event_type = <span class="string">"ACCESS_DENIED"</span>,
-<a href=#237 id=237 data-nosnippet>237</a>                            user = %u.get_username(),
+<a href=#237 id=237 data-nosnippet>237</a>                            user = <span class="question-mark">?</span>u.get_username(),
 <a href=#238 id=238 data-nosnippet>238</a>                            path = <span class="question-mark">?</span>path,
 <a href=#239 id=239 data-nosnippet>239</a>                            required_roles = <span class="question-mark">?</span>access.roles,
 <a href=#240 id=240 data-nosnippet>240</a>                            required_authorities = <span class="question-mark">?</span>access.authorities,

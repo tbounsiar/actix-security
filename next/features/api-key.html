@@ -338,6 +338,51 @@ impl ApiKeyRepository for DatabaseApiKeyRepository {
 <p>The bundled <code>InMemoryApiKeyRepository</code> keeps keys in clear text in memory and
 compares the presented key against every stored key in constant time; it is
 meant for development and tests.</p>
+<h3 id="async-repository"><a class="header" href="#async-repository">Async Repository</a></h3>
+<p><code>ApiKeyRepository::find_by_key</code> is synchronous. For an async driver (sqlx,
+Redis, a remote service), implement <code>AsyncApiKeyRepository</code> instead and use
+<code>AsyncApiKeyAuthenticator</code>. It reads the key from the same locations, applies
+the same <code>ApiKeyConfig</code> checks (expiration, enabled flag) and is awaited by the
+middleware. The digest guidance above applies unchanged.</p>
+<p>The trait can be implemented with <code>async fn</code>. The future does not have to be
+<code>Send</code>. Return <code>None</code> both for an unknown key and for a storage error, so the
+request is treated as unauthenticated.</p>
+<pre><code class="language-rust">use actix_security::http::security::api_key::{
+    ApiKey, ApiKeyConfig, AsyncApiKeyAuthenticator, AsyncApiKeyRepository,
+};
+use actix_security::http::security::middleware::SecurityTransform;
+use sha2::{Digest, Sha256};
+
+struct PgApiKeyRepository {
+    pool: sqlx::PgPool,
+}
+
+impl AsyncApiKeyRepository for PgApiKeyRepository {
+    async fn find_by_key(&amp;self, key: &amp;str) -&gt; Option&lt;ApiKey&gt; {
+        let digest = hex::encode(Sha256::digest(key.as_bytes()));
+        let row = sqlx::query!(
+            "SELECT id, name, roles FROM api_keys WHERE key_sha256 = $1",
+            digest
+        )
+        .fetch_optional(&amp;self.pool)
+        .await
+        .ok()??;
+
+        Some(ApiKey::new(key).id(row.id).name(row.name).roles(row.roles))
+    }
+}
+
+fn authenticator() -&gt; AsyncApiKeyAuthenticator&lt;PgApiKeyRepository&gt; {
+    AsyncApiKeyAuthenticator::new(PgApiKeyRepository { pool: pool() })
+        .config(ApiKeyConfig::header("X-API-Key"))
+}
+
+App::new()
+    .wrap(SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .config_authorizer(authorizer))</code></pre>
+<p>Use <code>with_shared_repository(Arc&lt;R&gt;)</code> to share one repository between several
+authenticators.</p>
 <h2 id="validation-options"><a class="header" href="#validation-options">Validation Options</a></h2>
 <p>Control what validations are performed:</p>
 <pre><code class="language-rust">let config = ApiKeyConfig::default()
@@ -409,6 +454,7 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td>Custom <code>AuthenticationFilter</code></td><td><code>ApiKeyAuthenticator</code></td></tr>
 <tr><td><code>AuthenticationProvider</code></td><td><code>ApiKeyRepository</code></td></tr>
+<tr><td><code>ReactiveAuthenticationManager</code></td><td><code>AsyncApiKeyAuthenticator</code> + <code>AsyncApiKeyRepository</code></td></tr>
 <tr><td><code>AbstractPreAuthenticatedProcessingFilter</code></td><td><code>ApiKeyConfig</code> locations</td></tr>
 <tr><td><code>UserDetails</code></td><td><code>ApiKey</code> model</td></tr>
 </tbody></table>

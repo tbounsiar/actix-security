@@ -184,7 +184,7 @@
 <p>Actix Security is designed to be extensible. This guide covers the main extension points.</p>
 <h2 id="extension-points-overview"><a class="header" href="#extension-points-overview">Extension Points Overview</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Extension Point</th><th>Purpose</th><th>Trait/Type</th></tr></thead><tbody>
-<tr><td>Authentication</td><td>Custom user extraction</td><td><code>Authenticator</code></td></tr>
+<tr><td>Authentication</td><td>Custom user extraction</td><td><code>Authenticator</code>, <code>AsyncAuthenticator</code></td></tr>
 <tr><td>Authorization</td><td>Custom access control</td><td><code>Authorizer</code></td></tr>
 <tr><td>Password Encoding</td><td>Custom hashing</td><td><code>PasswordEncoder</code></td></tr>
 <tr><td>Expressions</td><td>Custom functions</td><td><code>ExpressionRoot</code></td></tr>
@@ -193,43 +193,45 @@
 <h2 id="custom-authenticator"><a class="header" href="#custom-authenticator">Custom Authenticator</a></h2>
 <p>Extract users from custom sources (database, JWT, OAuth, etc.).</p>
 <h3 id="implement-the-trait"><a class="header" href="#implement-the-trait">Implement the Trait</a></h3>
-<pre><code class="language-rust">use actix_security::http::security::config::Authenticator;
-use actix_security::http::security::User;
+<p>Implement <code>Authenticator</code> when the user can be built from the request alone (a signed token, a session). When a lookup needs I/O, implement <code>AsyncAuthenticator</code>: <code>SecurityTransform</code> awaits it, so no blocking call is needed. Every <code>Authenticator</code> is also an <code>AsyncAuthenticator</code>.</p>
+<pre><code class="language-rust">use actix_security::http::security::http_basic::basic_credentials;
+use actix_security::http::security::{Argon2PasswordEncoder, AsyncAuthenticator, PasswordEncoder, User};
 use actix_web::dev::ServiceRequest;
+use futures_util::future::LocalBoxFuture;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct DatabaseAuthenticator {
     pool: PgPool,
-    encoder: Argon2PasswordEncoder,
+    encoder: Arc&lt;Argon2PasswordEncoder&gt;,
 }
 
-impl Authenticator for DatabaseAuthenticator {
-    fn authenticate(&amp;self, req: &amp;ServiceRequest) -&gt; Option&lt;User&gt; {
-        // 1. Extract credentials
-        let auth_header = req.headers().get("Authorization")?;
-        let (username, password) = self.parse_basic_auth(auth_header)?;
+impl AsyncAuthenticator for DatabaseAuthenticator {
+    fn authenticate_request(&amp;self, req: &amp;ServiceRequest) -&gt; LocalBoxFuture&lt;'static, Option&lt;User&gt;&gt; {
+        // 1. Extract credentials before building the future: it is 'static
+        let credentials = basic_credentials(req);
+        let this = self.clone();
 
-        // 2. Query database (use block_on for sync context)
-        let user_record = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(
-                self.pool.query_one("SELECT * FROM users WHERE username = $1", &amp;[&amp;username])
+        Box::pin(async move {
+            let (username, password) = credentials?;
+
+            // 2. Query database; an error is treated like an unknown user
+            let user_record = this.find_user(&amp;username).await.ok()??;
+
+            // 3. Verify password
+            if !this.encoder.matches(&amp;password, &amp;user_record.password_hash) {
+                return None;
+            }
+
+            // 4. Build and return User
+            Some(
+                User::with_encoded_password(&amp;user_record.username, user_record.password_hash)
+                    .roles(&amp;user_record.roles),
             )
-        }).ok()?;
-
-        // 3. Verify password
-        if !self.encoder.matches(&amp;password, &amp;user_record.password_hash) {
-            return None;
-        }
-
-        // 4. Build and return User
-        Some(User {
-            username: user_record.username,
-            password: user_record.password_hash,
-            roles: user_record.roles.into_iter().collect(),
-            authorities: user_record.authorities.into_iter().collect(),
         })
     }
 }</code></pre>
+<p>For HTTP Basic against a database, <code>UserDetailsAuthenticator</code> already does this, including a constant-cost check for unknown users. See <a href="../authentication/custom.html#async-authenticators">Async Authenticators</a>.</p>
 <h3 id="register-with-securitytransform"><a class="header" href="#register-with-securitytransform">Register with SecurityTransform</a></h3>
 <pre><code class="language-rust">let db_authenticator = DatabaseAuthenticator::new(pool, encoder);
 

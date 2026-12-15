@@ -288,7 +288,8 @@ let encoder = DelegatingPasswordEncoder::new()
 <h2 id="core-interfaces--traits"><a class="header" href="#core-interfaces--traits">Core Interfaces / Traits</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>AuthenticationManager</code></td><td><code>Authenticator</code> trait</td></tr>
-<tr><td><code>UserDetailsService</code></td><td><code>Authenticator.authenticate()</code></td></tr>
+<tr><td><code>ReactiveAuthenticationManager</code></td><td><code>AsyncAuthenticator</code> trait</td></tr>
+<tr><td><code>UserDetailsService</code></td><td><code>UserDetailsService</code> trait (with <code>UserDetailsAuthenticator</code>)</td></tr>
 <tr><td><code>UserDetails</code></td><td><code>User</code></td></tr>
 <tr><td><code>Authentication</code></td><td><code>AuthenticatedUser</code></td></tr>
 <tr><td><code>AuthorizationManager</code></td><td><code>Authorizer</code> trait</td></tr>

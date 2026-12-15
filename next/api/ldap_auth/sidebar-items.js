@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["authenticator","authorizer","base64_decode","get_ldap_config","get_mock_client","main"],"static":["LDAP_CONFIG","MOCK_CLIENT"],"struct":["MockLdapAuthenticator","admin","health","index","profile"]};
+window.SIDEBAR_ITEMS = {"fn":["authenticator","authorizer","ldap_config","main","mock_client"],"struct":["admin","health","index","profile"]};

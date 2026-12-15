@@ -190,6 +190,10 @@
     fn get_user(&amp;self, req: &amp;ServiceRequest) -&gt; Option&lt;User&gt;;
 }</code></pre>
 <p>Implement this trait to create custom authentication mechanisms.</p>
+<p><code>get_user</code> is synchronous. When authentication needs I/O (a database, an LDAP server), implement <code>AsyncAuthenticator</code> instead; the middleware awaits it. Every <code>Authenticator</code> implements <code>AsyncAuthenticator</code>, so both kinds plug into <code>SecurityTransform</code> the same way. See <a href="./custom.html#async-authenticators">Async Authenticators</a>.</p>
+<pre><code class="language-rust">pub trait AsyncAuthenticator {
+    fn authenticate_request(&amp;self, req: &amp;ServiceRequest) -&gt; LocalBoxFuture&lt;'static, Option&lt;User&gt;&gt;;
+}</code></pre>
 <h3 id="the-user-model"><a class="header" href="#the-user-model">The User Model</a></h3>
 <p>A <code>User</code> represents an authenticated identity:</p>
 <pre><code class="language-rust">pub struct User {
@@ -256,7 +260,7 @@ let client = OAuth2Client::new(config).await?;
 // Generate authorization URL
 let (auth_url, state, pkce_verifier, nonce) = client.authorization_url();</code></pre>
 <h2 id="authentication-flow"><a class="header" href="#authentication-flow">Authentication Flow</a></h2>
-<pre><code>Request → SecurityTransform → Authenticator.authenticate()
+<pre><code>Request → SecurityTransform → AsyncAuthenticator.authenticate_request().await
                                     ↓
                             ┌───────────────┐
                             │ User found?   │
@@ -272,7 +276,8 @@ let (auth_url, state, pkce_verifier, nonce) = client.authorization_url();</code>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>AuthenticationManager</code></td><td><code>Authenticator</code> trait</td></tr>
-<tr><td><code>UserDetailsService</code></td><td><code>Authenticator::get_user()</code></td></tr>
+<tr><td><code>ReactiveAuthenticationManager</code></td><td><code>AsyncAuthenticator</code> trait</td></tr>
+<tr><td><code>UserDetailsService</code></td><td><code>UserDetailsService</code> + <code>UserDetailsAuthenticator</code></td></tr>
 <tr><td><code>UserDetails</code></td><td><code>User</code></td></tr>
 <tr><td><code>Authentication</code></td><td><code>AuthenticatedUser</code></td></tr>
 <tr><td><code>InMemoryUserDetailsManager</code></td><td><code>MemoryAuthenticator</code></td></tr>

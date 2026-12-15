@@ -186,18 +186,14 @@
 <p>Actix Security follows a <strong>middleware-based architecture</strong> inspired by Spring Security's filter chain. The security flow is:</p>
 <pre><code>Request → SecurityTransform → SecurityService → Your Handler → Response
               ↓                    ↓
-         Authenticator         Authorizer
+      AsyncAuthenticator       Authorizer
 </code></pre>
 <h2 id="core-components"><a class="header" href="#core-components">Core Components</a></h2>
 <h3 id="securitytransform"><a class="header" href="#securitytransform">SecurityTransform</a></h3>
 <p>The entry point for security. Implements Actix Web's <code>Transform</code> trait.</p>
-<pre><code class="language-rust">pub struct SecurityTransform&lt;A, Z&gt;
-where
-    A: Authenticator,
-    Z: Authorizer,
-{
-    authenticator_factory: Box&lt;dyn Fn() -&gt; A&gt;,
-    authorizer_factory: Box&lt;dyn Fn() -&gt; Z&gt;,
+<pre><code class="language-rust">pub struct SecurityTransform&lt;A, Z&gt; {
+    authenticator: Option&lt;fn() -&gt; A&gt;,  // A: AsyncAuthenticator
+    authorizer: Option&lt;fn() -&gt; Z&gt;,     // Z: Authorizer
 }</code></pre>
 <p><strong>Responsibilities:</strong></p>
 <ul>
@@ -231,6 +227,19 @@ where
 <ul>
 <li><code>MemoryAuthenticator</code> - In-memory user store</li>
 </ul>
+<h3 id="asyncauthenticator-trait"><a class="header" href="#asyncauthenticator-trait">AsyncAuthenticator Trait</a></h3>
+<p>What the middleware actually awaits. Use it when authentication needs I/O.</p>
+<pre><code class="language-rust">pub trait AsyncAuthenticator {
+    fn authenticate_request(&amp;self, req: &amp;ServiceRequest) -&gt; LocalBoxFuture&lt;'static, Option&lt;User&gt;&gt;;
+}</code></pre>
+<p>Every <code>Authenticator</code> implements it through a blanket implementation that returns a ready future. The future is <code>'static</code> and need not be <code>Send</code>. Any failure resolves to <code>None</code>, and the request continues as anonymous.</p>
+<p><strong>Implementations:</strong></p>
+<ul>
+<li>Every <code>Authenticator</code></li>
+<li><code>UserDetailsAuthenticator</code> - HTTP Basic through a <code>UserDetailsService</code></li>
+<li><code>LdapAuthenticator</code> - HTTP Basic bound against an LDAP directory</li>
+<li><code>AsyncApiKeyAuthenticator</code> - API keys from an <code>AsyncApiKeyRepository</code></li>
+</ul>
 <h3 id="authorizer-trait"><a class="header" href="#authorizer-trait">Authorizer Trait</a></h3>
 <p>Defines how to check access permissions.</p>
 <pre><code class="language-rust">pub trait Authorizer: Clone + Send + Sync + 'static {
@@ -251,7 +260,7 @@ pub enum AuthorizationResult {
    ↓
 2. SecurityService.call() invoked
    ↓
-3. Authenticator.authenticate()
+3. AsyncAuthenticator.authenticate_request(req).await
    ├─ Success: User extracted
    └─ Failure: user = None
    ↓
@@ -279,7 +288,7 @@ core/                    # actix-security-core
 │   ├── error/auth_error.rs # AuthError type
 │   └── security/
 │       ├── mod.rs       # Public exports, feature gates
-│       ├── config.rs    # Traits (Authenticator, Authorizer)
+│       ├── config.rs    # Traits (Authenticator, AsyncAuthenticator, Authorizer)
 │       ├── middleware.rs# SecurityTransform, SecurityService
 │       ├── firewall.rs  # Rejects non-canonical paths
 │       ├── manager.rs   # Factory methods
@@ -341,6 +350,7 @@ pub trait Authorizer: Clone + Send + Sync + 'static { }</code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>SecurityFilterChain</code></td><td><code>SecurityTransform</code></td></tr>
 <tr><td><code>AuthenticationManager</code></td><td><code>Authenticator</code> trait</td></tr>
+<tr><td><code>ReactiveAuthenticationManager</code></td><td><code>AsyncAuthenticator</code> trait</td></tr>
 <tr><td><code>AuthorizationManager</code></td><td><code>Authorizer</code> trait</td></tr>
 <tr><td><code>UserDetails</code></td><td><code>User</code></td></tr>
 <tr><td><code>Authentication</code></td><td><code>AuthenticatedUser</code></td></tr>
@@ -350,7 +360,7 @@ pub trait Authorizer: Clone + Send + Sync + 'static { }</code></pre>
 </div>
 <h2 id="extensibility-points"><a class="header" href="#extensibility-points">Extensibility Points</a></h2>
 <ol>
-<li><strong>Custom Authenticator</strong> - Implement <code>Authenticator</code> trait</li>
+<li><strong>Custom Authenticator</strong> - Implement <code>Authenticator</code>, or <code>AsyncAuthenticator</code> when authentication needs I/O</li>
 <li><strong>Custom Authorizer</strong> - Implement <code>Authorizer</code> trait</li>
 <li><strong>Custom Password Encoder</strong> - Implement <code>PasswordEncoder</code> trait</li>
 <li><strong>Custom Expressions</strong> - Implement <code>ExpressionRoot</code> trait</li>

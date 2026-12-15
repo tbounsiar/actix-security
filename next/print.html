@@ -694,6 +694,10 @@ curl -u user:user123 http://127.0.0.1:8080/admin/dashboard
     fn get_user(&amp;self, req: &amp;ServiceRequest) -&gt; Option&lt;User&gt;;
 }</code></pre>
 <p>Implement this trait to create custom authentication mechanisms.</p>
+<p><code>get_user</code> is synchronous. When authentication needs I/O (a database, an LDAP server), implement <code>AsyncAuthenticator</code> instead; the middleware awaits it. Every <code>Authenticator</code> implements <code>AsyncAuthenticator</code>, so both kinds plug into <code>SecurityTransform</code> the same way. See <a href="authentication/./custom.html#async-authenticators">Async Authenticators</a>.</p>
+<pre><code class="language-rust">pub trait AsyncAuthenticator {
+    fn authenticate_request(&amp;self, req: &amp;ServiceRequest) -&gt; LocalBoxFuture&lt;'static, Option&lt;User&gt;&gt;;
+}</code></pre>
 <h3 id="the-user-model"><a class="header" href="#the-user-model">The User Model</a></h3>
 <p>A <code>User</code> represents an authenticated identity:</p>
 <pre><code class="language-rust">pub struct User {
@@ -760,7 +764,7 @@ let client = OAuth2Client::new(config).await?;
 // Generate authorization URL
 let (auth_url, state, pkce_verifier, nonce) = client.authorization_url();</code></pre>
 <h2 id="authentication-flow"><a class="header" href="#authentication-flow">Authentication Flow</a></h2>
-<pre><code>Request → SecurityTransform → Authenticator.authenticate()
+<pre><code>Request → SecurityTransform → AsyncAuthenticator.authenticate_request().await
                                     ↓
                             ┌───────────────┐
                             │ User found?   │
@@ -776,7 +780,8 @@ let (auth_url, state, pkce_verifier, nonce) = client.authorization_url();</code>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>AuthenticationManager</code></td><td><code>Authenticator</code> trait</td></tr>
-<tr><td><code>UserDetailsService</code></td><td><code>Authenticator::get_user()</code></td></tr>
+<tr><td><code>ReactiveAuthenticationManager</code></td><td><code>AsyncAuthenticator</code> trait</td></tr>
+<tr><td><code>UserDetailsService</code></td><td><code>UserDetailsService</code> + <code>UserDetailsAuthenticator</code></td></tr>
 <tr><td><code>UserDetails</code></td><td><code>User</code></td></tr>
 <tr><td><code>Authentication</code></td><td><code>AuthenticatedUser</code></td></tr>
 <tr><td><code>InMemoryUserDetailsManager</code></td><td><code>MemoryAuthenticator</code></td></tr>
@@ -2135,7 +2140,7 @@ impl Authenticator for DatabaseAuthenticator {
         let (username, password) = parse_basic_auth(auth_header)?;
 
         // 2. Look up user in database
-        // Note: This is sync, consider using block_on or async authenticator
+        // Blocking lookup: for an async driver, see "Async Authenticators" below
         let user_record = self.find_user(&amp;username)?;
 
         // 3. Verify password
@@ -2298,6 +2303,112 @@ App::new()
                     // No http_basic() needed for JWT
             })
     )</code></pre>
+<h2 id="async-authenticators"><a class="header" href="#async-authenticators">Async Authenticators</a></h2>
+<p><code>Authenticator::get_user</code> is synchronous. When authentication needs I/O (a database, an LDAP server, a remote identity provider), implement <code>AsyncAuthenticator</code> instead. <code>SecurityTransform</code> awaits it before calling the authorizer, so waiting on I/O does not block the worker thread.</p>
+<pre><code class="language-rust">pub trait AsyncAuthenticator {
+    fn authenticate_request(&amp;self, req: &amp;ServiceRequest) -&gt; LocalBoxFuture&lt;'static, Option&lt;User&gt;&gt;;
+}</code></pre>
+<p>Every <code>Authenticator</code> implements <code>AsyncAuthenticator</code> through a blanket implementation, so existing synchronous authenticators keep working unchanged.</p>
+<pre><code class="language-rust">use actix_security::http::security::{AsyncAuthenticator, User};
+use actix_web::dev::ServiceRequest;
+use futures_util::future::LocalBoxFuture;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct TokenAuthenticator {
+    store: Arc&lt;TokenStore&gt;, // your async client
+}
+
+impl AsyncAuthenticator for TokenAuthenticator {
+    fn authenticate_request(&amp;self, req: &amp;ServiceRequest) -&gt; LocalBoxFuture&lt;'static, Option&lt;User&gt;&gt; {
+        // Copy what the future needs before it is built: it cannot borrow `req`.
+        let token = req
+            .headers()
+            .get("X-Token")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let store = Arc::clone(&amp;self.store);
+
+        Box::pin(async move {
+            let token = token?;
+            // A lookup error is treated like a wrong token.
+            store.find_user_by_token(&amp;token).await.ok().flatten()
+        })
+    }
+}</code></pre>
+<p>Rules:</p>
+<ul>
+<li>The future is <code>'static</code>. Copy headers, cookies or query values out of the request first, and keep shared state (pools, clients) behind an <code>Arc</code>.</li>
+<li>The future does not have to be <code>Send</code>. Actix Web runs it on the worker thread that received the request.</li>
+<li>Await only I/O inside the future. CPU-heavy work such as a password hash check still runs on the worker thread and stalls its other connections: move it to the blocking pool with <code>actix_web::web::block</code>.</li>
+<li>Resolve to <code>None</code> for a missing credential and for any failure: wrong credentials, a storage error, an unreachable backend. The request then continues as anonymous and the authorizer denies it wherever a user is required.</li>
+<li>For HTTP Basic, <code>actix_security::http::security::http_basic::basic_credentials(req)</code> returns the owned <code>(username, password)</code> pair (feature <code>http-basic</code>).</li>
+</ul>
+<p>Plug it in like any other authenticator:</p>
+<pre><code class="language-rust">fn authenticator() -&gt; TokenAuthenticator {
+    TokenAuthenticator { store: token_store() }
+}
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(authorizer)</code></pre>
+<p>The library ships three async authenticators:</p>
+<div class="table-wrapper"><table><thead><tr><th>Type</th><th>Credentials</th><th>Features</th></tr></thead><tbody>
+<tr><td><code>UserDetailsAuthenticator</code></td><td>HTTP Basic, checked through a <code>UserDetailsService</code></td><td><code>user-details</code>, <code>http-basic</code></td></tr>
+<tr><td><code>LdapAuthenticator</code></td><td>HTTP Basic, bound against the directory</td><td><code>ldap</code>, <code>http-basic</code></td></tr>
+<tr><td><code>AsyncApiKeyAuthenticator</code></td><td>API key, loaded from an <code>AsyncApiKeyRepository</code></td><td><code>api-key</code></td></tr>
+</tbody></table>
+</div>
+<h3 id="database-users-with-userdetailsservice"><a class="header" href="#database-users-with-userdetailsservice">Database Users with UserDetailsService</a></h3>
+<p>Implement <code>UserDetailsService</code> for your store and give a <code>UserDetailsAuthenticator</code> to <code>SecurityTransform</code>. It reads the <code>Authorization: Basic</code> header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads.</p>
+<pre><code class="language-rust">use actix_security::http::security::{
+    Argon2PasswordEncoder, User, UserDetailsAuthenticator, UserDetailsError, UserDetailsService,
+};
+use async_trait::async_trait;
+
+#[derive(Clone)]
+struct PgUserDetailsService {
+    pool: sqlx::PgPool,
+}
+
+#[async_trait]
+impl UserDetailsService for PgUserDetailsService {
+    async fn load_user_by_username(&amp;self, username: &amp;str) -&gt; Result&lt;Option&lt;User&gt;, UserDetailsError&gt; {
+        // Query the user row and build a `User` with its encoded password and roles.
+        // Map driver errors to UserDetailsError::StorageError.
+    }
+}
+
+fn authenticator() -&gt; UserDetailsAuthenticator&lt;PgUserDetailsService, Argon2PasswordEncoder&gt; {
+    UserDetailsAuthenticator::new(PgUserDetailsService { pool: pool() }, Argon2PasswordEncoder::new())
+}
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(|| AuthorizationManager::request_matcher().http_basic())</code></pre>
+<p><code>config_authenticator</code> takes a plain <code>fn</code>, called once per worker when the middleware is built, so <code>pool()</code> has to return a shared pool (for example from a <code>std::sync::OnceLock</code>). <code>UserDetailsAuthenticator::new</code> hashes one random password to build the dummy hash used for unknown users; that cost is paid once per worker, not per request.</p>
+<h3 id="combining-authenticators"><a class="header" href="#combining-authenticators">Combining Authenticators</a></h3>
+<p><code>SecurityTransform</code> takes one authenticator. To accept several kinds of credentials, for example a session for the browser and HTTP Basic checked against the database for scripts, wrap them in a <code>DelegatingAuthenticator</code>. It accepts sync <code>Authenticator</code>s and async ones alike. The example below needs the <code>session</code>, <code>user-details</code> and <code>http-basic</code> features.</p>
+<pre><code class="language-rust">use actix_security::http::security::{
+    Argon2PasswordEncoder, DelegatingAuthenticator, SessionAuthenticator, SessionConfig,
+    UserDetailsAuthenticator,
+};
+
+fn authenticator() -&gt; DelegatingAuthenticator {
+    DelegatingAuthenticator::new()
+        .add_authenticator(SessionAuthenticator::new(SessionConfig::new()))
+        .add_authenticator(UserDetailsAuthenticator::new(
+            PgUserDetailsService { pool: pool() },
+            Argon2PasswordEncoder::new(),
+        ))
+}
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(authorizer)</code></pre>
+<p>The delegates run in the order they were added. A delegate is called only once every earlier one has resolved to <code>None</code>, and the first user returned wins, so a request with a valid session never reaches the database. When every delegate resolves to <code>None</code> the request is anonymous. Rejected credentials do not stop the chain: a forged session cookie still lets the next delegate check the <code>Authorization</code> header. Put the cheapest check first, and give each delegate a different credential to look for.</p>
+<p>Each delegate gets a <code>ServiceRequest</code> without a payload, built from the same <code>HttpRequest</code>: headers, cookies, extensions and peer address are all there. Do not keep a clone of the request (<code>req.request().clone()</code>) after your future resolves, for example in a spawned task. Actix's router panics if the request is still shared when it routes it.</p>
+<p>This is Spring Security's <code>ProviderManager</code> (<code>DelegatingReactiveAuthenticationManager</code> on the reactive stack). There is no parent manager: add a <code>DelegatingAuthenticator</code> as a delegate of another one to get the same effect.</p>
 <h2 id="best-practices-1"><a class="header" href="#best-practices-1">Best Practices</a></h2>
 <h3 id="1-handle-errors-gracefully"><a class="header" href="#1-handle-errors-gracefully">1. Handle Errors Gracefully</a></h3>
 <pre><code class="language-rust">fn authenticate(&amp;self, req: &amp;ServiceRequest) -&gt; Option&lt;User&gt; {
@@ -5940,6 +6051,7 @@ global_logger().log_login_success("admin", "127.0.0.1");</code></pre>
 <ul>
 <li><code>AUTHENTICATION_SUCCESS</code> - User authenticated successfully</li>
 <li><code>AUTHENTICATION_ANONYMOUS</code> - Anonymous request (debug level)</li>
+<li><code>AUTHENTICATION_BACKEND_ERROR</code> - <code>UserDetailsAuthenticator</code> or <code>LdapAuthenticator</code> could not check credentials (storage or directory error); the request continues as anonymous (warn level)</li>
 </ul>
 <h3 id="authorization-events"><a class="header" href="#authorization-events">Authorization Events</a></h3>
 <ul>
@@ -6801,6 +6913,51 @@ impl ApiKeyRepository for DatabaseApiKeyRepository {
 <p>The bundled <code>InMemoryApiKeyRepository</code> keeps keys in clear text in memory and
 compares the presented key against every stored key in constant time; it is
 meant for development and tests.</p>
+<h3 id="async-repository"><a class="header" href="#async-repository">Async Repository</a></h3>
+<p><code>ApiKeyRepository::find_by_key</code> is synchronous. For an async driver (sqlx,
+Redis, a remote service), implement <code>AsyncApiKeyRepository</code> instead and use
+<code>AsyncApiKeyAuthenticator</code>. It reads the key from the same locations, applies
+the same <code>ApiKeyConfig</code> checks (expiration, enabled flag) and is awaited by the
+middleware. The digest guidance above applies unchanged.</p>
+<p>The trait can be implemented with <code>async fn</code>. The future does not have to be
+<code>Send</code>. Return <code>None</code> both for an unknown key and for a storage error, so the
+request is treated as unauthenticated.</p>
+<pre><code class="language-rust">use actix_security::http::security::api_key::{
+    ApiKey, ApiKeyConfig, AsyncApiKeyAuthenticator, AsyncApiKeyRepository,
+};
+use actix_security::http::security::middleware::SecurityTransform;
+use sha2::{Digest, Sha256};
+
+struct PgApiKeyRepository {
+    pool: sqlx::PgPool,
+}
+
+impl AsyncApiKeyRepository for PgApiKeyRepository {
+    async fn find_by_key(&amp;self, key: &amp;str) -&gt; Option&lt;ApiKey&gt; {
+        let digest = hex::encode(Sha256::digest(key.as_bytes()));
+        let row = sqlx::query!(
+            "SELECT id, name, roles FROM api_keys WHERE key_sha256 = $1",
+            digest
+        )
+        .fetch_optional(&amp;self.pool)
+        .await
+        .ok()??;
+
+        Some(ApiKey::new(key).id(row.id).name(row.name).roles(row.roles))
+    }
+}
+
+fn authenticator() -&gt; AsyncApiKeyAuthenticator&lt;PgApiKeyRepository&gt; {
+    AsyncApiKeyAuthenticator::new(PgApiKeyRepository { pool: pool() })
+        .config(ApiKeyConfig::header("X-API-Key"))
+}
+
+App::new()
+    .wrap(SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .config_authorizer(authorizer))</code></pre>
+<p>Use <code>with_shared_repository(Arc&lt;R&gt;)</code> to share one repository between several
+authenticators.</p>
 <h2 id="validation-options"><a class="header" href="#validation-options">Validation Options</a></h2>
 <p>Control what validations are performed:</p>
 <pre><code class="language-rust">let config = ApiKeyConfig::default()
@@ -6872,6 +7029,7 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td>Custom <code>AuthenticationFilter</code></td><td><code>ApiKeyAuthenticator</code></td></tr>
 <tr><td><code>AuthenticationProvider</code></td><td><code>ApiKeyRepository</code></td></tr>
+<tr><td><code>ReactiveAuthenticationManager</code></td><td><code>AsyncApiKeyAuthenticator</code> + <code>AsyncApiKeyRepository</code></td></tr>
 <tr><td><code>AbstractPreAuthenticatedProcessingFilter</code></td><td><code>ApiKeyConfig</code> locations</td></tr>
 <tr><td><code>UserDetails</code></td><td><code>ApiKey</code> model</td></tr>
 </tbody></table>
@@ -6896,31 +7054,47 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 actix-security = { version = "0.3", features = ["ldap"] }
 </code></pre>
 <h2 id="basic-usage-10"><a class="header" href="#basic-usage-10">Basic Usage</a></h2>
-<pre><code class="language-rust">use actix_security::http::security::{LdapAuthenticator, LdapConfig, MockLdapClient};
+<p>With the <code>http-basic</code> feature (on by default), <code>LdapAuthenticator</code> implements <code>AsyncAuthenticator</code>: it reads the <code>Authorization: Basic</code> header and binds the credentials against the directory. Give it to <code>SecurityTransform</code> directly. The middleware awaits the bind, so it never blocks a worker thread.</p>
+<pre><code class="language-rust">use actix_security::http::security::middleware::SecurityTransform;
+use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
+use actix_security::http::security::{
+    AuthorizationManager, LdapAuthenticator, LdapConfig, MockLdapClient,
+};
 use actix_web::{App, HttpServer};
 
-#[actix_web::main]
-async fn main() -&gt; std::io::Result&lt;()&gt; {
-    let ldap_config = LdapConfig::new("ldap://ldap.example.com:389")
+fn authenticator() -&gt; LdapAuthenticator {
+    let config = LdapConfig::new("ldap://ldap.example.com:389")
         .base_dn("dc=example,dc=com")
         .user_search_filter("(uid={0})")
         .bind_dn("cn=admin,dc=example,dc=com")
-        .bind_password("admin_password");
+        .bind_password(std::env::var("LDAP_BIND_PASSWORD").expect("LDAP_BIND_PASSWORD"));
 
-    // Create authenticator with a client that implements LdapOperations
+    // Any client that implements LdapOperations.
     // For testing, use MockLdapClient; for production, use a real LDAP client
-    let client = MockLdapClient::new();
-    let authenticator = LdapAuthenticator::new(ldap_config, client);
+    LdapAuthenticator::new(config, MockLdapClient::new())
+}
 
-    HttpServer::new(move || {
-        App::new()
-            // Configure with SecurityTransform
-            // ...
+fn authorizer() -&gt; RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        .http_basic()
+        .add_matcher("/admin.*", Access::new().roles(vec!["ROLE_ADMINS"]))
+}
+
+#[actix_web::main]
+async fn main() -&gt; std::io::Result&lt;()&gt; {
+    HttpServer::new(|| {
+        App::new().wrap(
+            SecurityTransform::new()
+                .config_authenticator(authenticator)
+                .config_authorizer(authorizer),
+        )
     })
     .bind("127.0.0.1:8080")?
     .run()
     .await
 }</code></pre>
+<p>Wrong credentials, an unknown user and an unreachable server all leave the request anonymous, so the authorizer answers 401 where a user is required. Group memberships become roles as configured below. The <code>ldap_auth</code> example (<code>cargo run -p actix-security-examples --bin ldap_auth</code>) runs this setup against <code>MockLdapClient</code>.</p>
+<p><code>LdapAuthenticator::authenticate(username, password)</code> stays available for a login form or any other flow that has the credentials itself.</p>
 <h2 id="injection-protection"><a class="header" href="#injection-protection">Injection Protection</a></h2>
 <p>The <code>{0}</code> placeholder is escaped before it is substituted:</p>
 <ul>
@@ -7015,6 +7189,7 @@ match result {
 <h2 id="spring-security-comparison-28"><a class="header" href="#spring-security-comparison-28">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>LdapAuthenticationProvider</code></td><td><code>LdapAuthenticator</code></td></tr>
+<tr><td><code>BasicAuthenticationFilter</code> + LDAP provider</td><td><code>LdapAuthenticator</code> in <code>SecurityTransform</code></td></tr>
 <tr><td><code>LdapContextSource</code></td><td><code>LdapConfig</code></td></tr>
 <tr><td><code>LdapUserSearch</code></td><td><code>.user_search_filter()</code></td></tr>
 <tr><td><code>DefaultLdapAuthoritiesPopulator</code></td><td><code>.group_role_mapping()</code></td></tr>
@@ -7263,18 +7438,14 @@ async fn saml_logout(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpRespons
 <p>Actix Security follows a <strong>middleware-based architecture</strong> inspired by Spring Security's filter chain. The security flow is:</p>
 <pre><code>Request → SecurityTransform → SecurityService → Your Handler → Response
               ↓                    ↓
-         Authenticator         Authorizer
+      AsyncAuthenticator       Authorizer
 </code></pre>
 <h2 id="core-components"><a class="header" href="#core-components">Core Components</a></h2>
 <h3 id="securitytransform"><a class="header" href="#securitytransform">SecurityTransform</a></h3>
 <p>The entry point for security. Implements Actix Web's <code>Transform</code> trait.</p>
-<pre><code class="language-rust">pub struct SecurityTransform&lt;A, Z&gt;
-where
-    A: Authenticator,
-    Z: Authorizer,
-{
-    authenticator_factory: Box&lt;dyn Fn() -&gt; A&gt;,
-    authorizer_factory: Box&lt;dyn Fn() -&gt; Z&gt;,
+<pre><code class="language-rust">pub struct SecurityTransform&lt;A, Z&gt; {
+    authenticator: Option&lt;fn() -&gt; A&gt;,  // A: AsyncAuthenticator
+    authorizer: Option&lt;fn() -&gt; Z&gt;,     // Z: Authorizer
 }</code></pre>
 <p><strong>Responsibilities:</strong></p>
 <ul>
@@ -7308,6 +7479,19 @@ where
 <ul>
 <li><code>MemoryAuthenticator</code> - In-memory user store</li>
 </ul>
+<h3 id="asyncauthenticator-trait"><a class="header" href="#asyncauthenticator-trait">AsyncAuthenticator Trait</a></h3>
+<p>What the middleware actually awaits. Use it when authentication needs I/O.</p>
+<pre><code class="language-rust">pub trait AsyncAuthenticator {
+    fn authenticate_request(&amp;self, req: &amp;ServiceRequest) -&gt; LocalBoxFuture&lt;'static, Option&lt;User&gt;&gt;;
+}</code></pre>
+<p>Every <code>Authenticator</code> implements it through a blanket implementation that returns a ready future. The future is <code>'static</code> and need not be <code>Send</code>. Any failure resolves to <code>None</code>, and the request continues as anonymous.</p>
+<p><strong>Implementations:</strong></p>
+<ul>
+<li>Every <code>Authenticator</code></li>
+<li><code>UserDetailsAuthenticator</code> - HTTP Basic through a <code>UserDetailsService</code></li>
+<li><code>LdapAuthenticator</code> - HTTP Basic bound against an LDAP directory</li>
+<li><code>AsyncApiKeyAuthenticator</code> - API keys from an <code>AsyncApiKeyRepository</code></li>
+</ul>
 <h3 id="authorizer-trait"><a class="header" href="#authorizer-trait">Authorizer Trait</a></h3>
 <p>Defines how to check access permissions.</p>
 <pre><code class="language-rust">pub trait Authorizer: Clone + Send + Sync + 'static {
@@ -7328,7 +7512,7 @@ pub enum AuthorizationResult {
    ↓
 2. SecurityService.call() invoked
    ↓
-3. Authenticator.authenticate()
+3. AsyncAuthenticator.authenticate_request(req).await
    ├─ Success: User extracted
    └─ Failure: user = None
    ↓
@@ -7356,7 +7540,7 @@ core/                    # actix-security-core
 │   ├── error/auth_error.rs # AuthError type
 │   └── security/
 │       ├── mod.rs       # Public exports, feature gates
-│       ├── config.rs    # Traits (Authenticator, Authorizer)
+│       ├── config.rs    # Traits (Authenticator, AsyncAuthenticator, Authorizer)
 │       ├── middleware.rs# SecurityTransform, SecurityService
 │       ├── firewall.rs  # Rejects non-canonical paths
 │       ├── manager.rs   # Factory methods
@@ -7418,6 +7602,7 @@ pub trait Authorizer: Clone + Send + Sync + 'static { }</code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>SecurityFilterChain</code></td><td><code>SecurityTransform</code></td></tr>
 <tr><td><code>AuthenticationManager</code></td><td><code>Authenticator</code> trait</td></tr>
+<tr><td><code>ReactiveAuthenticationManager</code></td><td><code>AsyncAuthenticator</code> trait</td></tr>
 <tr><td><code>AuthorizationManager</code></td><td><code>Authorizer</code> trait</td></tr>
 <tr><td><code>UserDetails</code></td><td><code>User</code></td></tr>
 <tr><td><code>Authentication</code></td><td><code>AuthenticatedUser</code></td></tr>
@@ -7427,7 +7612,7 @@ pub trait Authorizer: Clone + Send + Sync + 'static { }</code></pre>
 </div>
 <h2 id="extensibility-points"><a class="header" href="#extensibility-points">Extensibility Points</a></h2>
 <ol>
-<li><strong>Custom Authenticator</strong> - Implement <code>Authenticator</code> trait</li>
+<li><strong>Custom Authenticator</strong> - Implement <code>Authenticator</code>, or <code>AsyncAuthenticator</code> when authentication needs I/O</li>
 <li><strong>Custom Authorizer</strong> - Implement <code>Authorizer</code> trait</li>
 <li><strong>Custom Password Encoder</strong> - Implement <code>PasswordEncoder</code> trait</li>
 <li><strong>Custom Expressions</strong> - Implement <code>ExpressionRoot</code> trait</li>
@@ -7443,7 +7628,7 @@ pub trait Authorizer: Clone + Send + Sync + 'static { }</code></pre>
 <p>Actix Security is designed to be extensible. This guide covers the main extension points.</p>
 <h2 id="extension-points-overview"><a class="header" href="#extension-points-overview">Extension Points Overview</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Extension Point</th><th>Purpose</th><th>Trait/Type</th></tr></thead><tbody>
-<tr><td>Authentication</td><td>Custom user extraction</td><td><code>Authenticator</code></td></tr>
+<tr><td>Authentication</td><td>Custom user extraction</td><td><code>Authenticator</code>, <code>AsyncAuthenticator</code></td></tr>
 <tr><td>Authorization</td><td>Custom access control</td><td><code>Authorizer</code></td></tr>
 <tr><td>Password Encoding</td><td>Custom hashing</td><td><code>PasswordEncoder</code></td></tr>
 <tr><td>Expressions</td><td>Custom functions</td><td><code>ExpressionRoot</code></td></tr>
@@ -7452,43 +7637,45 @@ pub trait Authorizer: Clone + Send + Sync + 'static { }</code></pre>
 <h2 id="custom-authenticator"><a class="header" href="#custom-authenticator">Custom Authenticator</a></h2>
 <p>Extract users from custom sources (database, JWT, OAuth, etc.).</p>
 <h3 id="implement-the-trait"><a class="header" href="#implement-the-trait">Implement the Trait</a></h3>
-<pre><code class="language-rust">use actix_security::http::security::config::Authenticator;
-use actix_security::http::security::User;
+<p>Implement <code>Authenticator</code> when the user can be built from the request alone (a signed token, a session). When a lookup needs I/O, implement <code>AsyncAuthenticator</code>: <code>SecurityTransform</code> awaits it, so no blocking call is needed. Every <code>Authenticator</code> is also an <code>AsyncAuthenticator</code>.</p>
+<pre><code class="language-rust">use actix_security::http::security::http_basic::basic_credentials;
+use actix_security::http::security::{Argon2PasswordEncoder, AsyncAuthenticator, PasswordEncoder, User};
 use actix_web::dev::ServiceRequest;
+use futures_util::future::LocalBoxFuture;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct DatabaseAuthenticator {
     pool: PgPool,
-    encoder: Argon2PasswordEncoder,
+    encoder: Arc&lt;Argon2PasswordEncoder&gt;,
 }
 
-impl Authenticator for DatabaseAuthenticator {
-    fn authenticate(&amp;self, req: &amp;ServiceRequest) -&gt; Option&lt;User&gt; {
-        // 1. Extract credentials
-        let auth_header = req.headers().get("Authorization")?;
-        let (username, password) = self.parse_basic_auth(auth_header)?;
+impl AsyncAuthenticator for DatabaseAuthenticator {
+    fn authenticate_request(&amp;self, req: &amp;ServiceRequest) -&gt; LocalBoxFuture&lt;'static, Option&lt;User&gt;&gt; {
+        // 1. Extract credentials before building the future: it is 'static
+        let credentials = basic_credentials(req);
+        let this = self.clone();
 
-        // 2. Query database (use block_on for sync context)
-        let user_record = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(
-                self.pool.query_one("SELECT * FROM users WHERE username = $1", &amp;[&amp;username])
+        Box::pin(async move {
+            let (username, password) = credentials?;
+
+            // 2. Query database; an error is treated like an unknown user
+            let user_record = this.find_user(&amp;username).await.ok()??;
+
+            // 3. Verify password
+            if !this.encoder.matches(&amp;password, &amp;user_record.password_hash) {
+                return None;
+            }
+
+            // 4. Build and return User
+            Some(
+                User::with_encoded_password(&amp;user_record.username, user_record.password_hash)
+                    .roles(&amp;user_record.roles),
             )
-        }).ok()?;
-
-        // 3. Verify password
-        if !self.encoder.matches(&amp;password, &amp;user_record.password_hash) {
-            return None;
-        }
-
-        // 4. Build and return User
-        Some(User {
-            username: user_record.username,
-            password: user_record.password_hash,
-            roles: user_record.roles.into_iter().collect(),
-            authorities: user_record.authorities.into_iter().collect(),
         })
     }
 }</code></pre>
+<p>For HTTP Basic against a database, <code>UserDetailsAuthenticator</code> already does this, including a constant-cost check for unknown users. See <a href="advanced/../authentication/custom.html#async-authenticators">Async Authenticators</a>.</p>
 <h3 id="register-with-securitytransform"><a class="header" href="#register-with-securitytransform">Register with SecurityTransform</a></h3>
 <pre><code class="language-rust">let db_authenticator = DatabaseAuthenticator::new(pool, encoder);
 
@@ -8301,7 +8488,8 @@ let encoder = DelegatingPasswordEncoder::new()
 <h2 id="core-interfaces--traits"><a class="header" href="#core-interfaces--traits">Core Interfaces / Traits</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>AuthenticationManager</code></td><td><code>Authenticator</code> trait</td></tr>
-<tr><td><code>UserDetailsService</code></td><td><code>Authenticator.authenticate()</code></td></tr>
+<tr><td><code>ReactiveAuthenticationManager</code></td><td><code>AsyncAuthenticator</code> trait</td></tr>
+<tr><td><code>UserDetailsService</code></td><td><code>UserDetailsService</code> trait (with <code>UserDetailsAuthenticator</code>)</td></tr>
 <tr><td><code>UserDetails</code></td><td><code>User</code></td></tr>
 <tr><td><code>Authentication</code></td><td><code>AuthenticatedUser</code></td></tr>
 <tr><td><code>AuthorizationManager</code></td><td><code>Authorizer</code> trait</td></tr>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_AUDIENCE","DEFAULT_ISSUER"],"fn":["authenticator","authorizer","decoder_from_env","main"],"static":["DECODER"],"struct":["admin","health","me"]};

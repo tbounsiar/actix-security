@@ -38,6 +38,7 @@ pub struct RequestMatcherAuthorizer {
     any_request: Option<Access>,
     #[cfg(feature = "http-basic")]
     http_basic: Option<HttpBasicConfig>,
+    bearer_challenge: bool,
 }
 
 impl RequestMatcherAuthorizer {
@@ -49,6 +50,7 @@ impl RequestMatcherAuthorizer {
             any_request: None,
             #[cfg(feature = "http-basic")]
             http_basic: None,
+            bearer_challenge: false,
         }
     }
 
@@ -130,6 +132,21 @@ impl RequestMatcherAuthorizer {
         self
     }
 
+    /// Answers unauthenticated requests with `401 Unauthorized` and
+    /// `WWW-Authenticate: Bearer` instead of redirecting to the login page,
+    /// as an API protected by bearer tokens should (RFC 6750).
+    ///
+    /// # Spring Security Equivalent
+    /// `BearerTokenAuthenticationEntryPoint`, set up by
+    /// `HttpSecurity.oauth2ResourceServer()`
+    ///
+    /// Combined with [`http_basic`](Self::http_basic), both challenges are
+    /// sent.
+    pub fn bearer_challenge(mut self) -> Self {
+        self.bearer_challenge = true;
+        self
+    }
+
     /// Returns the access rule for a decoded path: the first matching pattern
     /// in insertion order, else the `any_request` rule if configured.
     pub fn matches(&self, path: &str) -> Option<&Access> {
@@ -189,8 +206,14 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
         // see the same string or `/%61dmin` would escape a `/admin` rule.
         let path = req.match_info().get_ref().path().to_string();
         let login_url = self.login_url;
+        let mut challenges: Vec<String> = Vec::new();
         #[cfg(feature = "http-basic")]
-        let http_basic = self.http_basic.clone();
+        if let Some(basic_config) = &self.http_basic {
+            challenges.push(basic_config.www_authenticate_header());
+        }
+        if self.bearer_challenge {
+            challenges.push("Bearer".to_string());
+        }
 
         match user {
             Some(u) => {
@@ -264,29 +287,37 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                         Ok(res.map_into_left_body())
                     })
                 } else {
-                    #[cfg(feature = "http-basic")]
-                    if let Some(basic_config) = http_basic {
-                        // HTTP Basic Auth: Return 401 with WWW-Authenticate header
+                    if !challenges.is_empty() {
+                        #[cfg(feature = "audit")]
+                        let auth_method = challenges
+                            .iter()
+                            .map(|c| match c.split(' ').next() {
+                                Some("Basic") => "http_basic",
+                                _ => "bearer",
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        // HTTP Basic and/or bearer: 401 with one WWW-Authenticate
+                        // header per scheme
                         #[cfg(feature = "audit")]
                         tracing::debug!(
                             target: "actix_security::audit",
                             event_type = "AUTHENTICATION_REQUIRED",
                             path = ?path,
-                            auth_method = "http_basic",
-                            "Authentication required (HTTP Basic challenge)"
+                            auth_method = %auth_method,
+                            challenges = ?challenges,
+                            "Authentication required (WWW-Authenticate challenge)"
                         );
-                        let www_auth = basic_config.www_authenticate_header();
                         return Box::pin(async move {
-                            Ok(req.into_response(
-                                HttpResponse::Unauthorized()
-                                    .append_header((http::header::WWW_AUTHENTICATE, www_auth))
-                                    .finish()
-                                    .map_into_right_body(),
-                            ))
+                            let mut response = HttpResponse::Unauthorized();
+                            for challenge in challenges {
+                                response.append_header((http::header::WWW_AUTHENTICATE, challenge));
+                            }
+                            Ok(req.into_response(response.finish().map_into_right_body()))
                         });
                     }
 
-                    // Redirect to login page (fallback when http-basic not enabled or not configured)
+                    // Redirect to login page (fallback when no challenge is configured)
                     #[cfg(feature = "audit")]
                     tracing::debug!(
                         target: "actix_security::audit",
@@ -473,5 +504,77 @@ mod tests {
         assert!(authorizer.required_access("/").is_empty());
         let authorizer = RequestMatcherAuthorizer::new().add_matcher("/", Access::new());
         assert_eq!(authorizer.required_access("/").len(), 1);
+    }
+
+    mod challenge {
+        use super::*;
+        use crate::http::security::middleware::SecurityTransform;
+        use crate::http::security::{AuthenticationManager, MemoryAuthenticator};
+        use actix_web::http::header::{LOCATION, WWW_AUTHENTICATE};
+        use actix_web::http::StatusCode;
+        use actix_web::test::{call_service, init_service, TestRequest};
+        use actix_web::{web, App};
+
+        fn authenticator() -> MemoryAuthenticator {
+            AuthenticationManager::in_memory_authentication()
+        }
+
+        fn redirect() -> RequestMatcherAuthorizer {
+            RequestMatcherAuthorizer::new().add_matcher("/api.*", Access::new().authenticated())
+        }
+
+        fn bearer() -> RequestMatcherAuthorizer {
+            redirect().bearer_challenge()
+        }
+
+        #[cfg(feature = "http-basic")]
+        fn basic_and_bearer() -> RequestMatcherAuthorizer {
+            bearer().http_basic()
+        }
+
+        async fn anonymous_get(
+            authorizer: fn() -> RequestMatcherAuthorizer,
+        ) -> ServiceResponse<impl actix_web::body::MessageBody> {
+            let app = init_service(
+                App::new()
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(authenticator)
+                            .config_authorizer(authorizer),
+                    )
+                    .default_service(web::to(HttpResponse::Ok)),
+            )
+            .await;
+            call_service(&app, TestRequest::get().uri("/api").to_request()).await
+        }
+
+        fn challenges<B>(res: &ServiceResponse<B>) -> Vec<String> {
+            res.headers()
+                .get_all(WWW_AUTHENTICATE)
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        }
+
+        #[actix_web::test]
+        async fn without_challenge_anonymous_is_redirected_to_login() {
+            let res = anonymous_get(redirect).await;
+            assert_eq!(res.status(), StatusCode::FOUND);
+            assert_eq!(res.headers().get(LOCATION).unwrap(), "/login");
+        }
+
+        #[actix_web::test]
+        async fn bearer_challenge_answers_401() {
+            let res = anonymous_get(bearer).await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(challenges(&res), ["Bearer"]);
+        }
+
+        #[cfg(feature = "http-basic")]
+        #[actix_web::test]
+        async fn basic_and_bearer_send_both_challenges() {
+            let res = anonymous_get(basic_and_bearer).await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(challenges(&res), ["Basic realm=\"Restricted\"", "Bearer"]);
+        }
     }
 }

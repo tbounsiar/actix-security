@@ -222,7 +222,8 @@ When the `audit` feature is enabled, the security middleware automatically emits
 ### Authentication Events
 - `AUTHENTICATION_SUCCESS` - User authenticated successfully
 - `AUTHENTICATION_ANONYMOUS` - Anonymous request (debug level)
-- `AUTHENTICATION_BACKEND_ERROR` - `UserDetailsAuthenticator` or `LdapAuthenticator` could not check credentials (storage or directory error); the request continues as anonymous (warn level)
+- `AUTHENTICATION_BACKEND_ERROR` - `UserDetailsAuthenticator`, `LdapAuthenticator` or `BearerTokenAuthenticator` could not check credentials (storage or directory error, JWK Set unavailable); the request continues as anonymous (warn level)
+- `JWKS_REFRESH_FAILED` - `JwkSetDecoder` could not fetch or parse the JWK Set; cached keys stay in use (warn level)
 
 ### Authorization Events
 - `ACCESS_GRANTED` - User has required permissions (debug level)

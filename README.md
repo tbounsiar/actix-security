@@ -24,6 +24,7 @@ Actix Security brings the power and familiarity of Spring Security to Rust, prov
 - **Form Login** - Spring-like form-based authentication with redirect support
 - **Remember-Me** - Persistent login functionality
 - **OAuth2 / OIDC** - Social login (Google, GitHub, etc.) and enterprise SSO
+- **OAuth2 Resource Server** - Bearer JWT validation against the provider's JWK Set, with key rotation
 - **LDAP** - LDAP/Active Directory authentication
 - **SAML 2.0** - Enterprise Single Sign-On with support for Okta, Azure AD, ADFS
 
@@ -259,6 +260,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | [`form_login`](./examples/src/form_login/) | Form-based login with CSRF | `form-login`, `csrf` |
 | [`security_headers`](./examples/src/security_headers/) | Security HTTP headers | (core) |
 | [`oidc_keycloak`](./examples/src/oidc_keycloak/) | OAuth2/OIDC with Keycloak | `oauth2` |
+| [`resource_server`](./examples/src/resource_server/) | API accepting Keycloak access tokens (JWK Set) | `resource-server` |
 | [`security_complete`](./examples/src/security_complete/) | All features combined | `full` |
 
 ## Feature Flags
@@ -275,6 +277,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | `csrf` | No | CSRF protection middleware |
 | `remember-me` | No | Remember-me authentication |
 | `oauth2` | No | OAuth2/OIDC authentication |
+| `resource-server` | No | Bearer JWT validation against a JWK Set (OAuth2 resource server) |
 | `user-details` | No | Async UserDetailsService trait |
 | `rate-limit` | No | Rate limiting middleware |
 | `audit` | No | Security event logging |
@@ -316,6 +319,7 @@ Coming from Spring Security? See our [Migration Guide](./docs/src/reference/migr
 | CSRF Protection | `csrf` feature | Complete |
 | JWT (locally configured keys) | `jwt` feature | Complete |
 | OAuth2 Login | `oauth2` feature | Complete |
+| OAuth2 Resource Server (JWT, JWK Set URI) | `resource-server` feature | Complete (no opaque token introspection) |
 | LDAP Authentication | `ldap` feature | Complete |
 | SAML 2.0 | `saml` feature | Complete |
 | Password Encoding | `argon2`, `bcrypt` features | Complete |

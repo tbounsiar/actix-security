@@ -26,6 +26,7 @@
 //! - `account` - Account locking on failed attempts
 //! - `ldap` - LDAP/Active Directory Authentication
 //! - `saml` - SAML 2.0 Single Sign-On
+//! - `resource_server` - OAuth2 resource server (bearer JWT validated against a JWK Set)
 //! - `ant_matcher` - Ant-style URL pattern matching
 //! - `channel` - Channel security (HTTPS enforcement)
 //!
@@ -36,6 +37,7 @@
 //! - `jwt`: Enables JWT Authentication
 //! - `session`: Enables Session-based Authentication
 //! - `oauth2`: Enables OAuth2/OIDC Authentication
+//! - `resource-server`: Enables bearer JWT validation against a JWK Set (OAuth2 resource server)
 //! - `rate-limit`: Enables Rate Limiting middleware
 //! - `audit`: Enables Security Audit Logging
 //! - `account-lock`: Enables Account Locking
@@ -103,6 +105,10 @@ pub use rate_limit::{
 };
 #[cfg(feature = "remember-me")]
 pub use remember_me::{RememberMeConfig, RememberMeError, RememberMeServices, RememberMeToken};
+#[cfg(feature = "resource-server")]
+pub use resource_server::{
+    BearerTokenAuthenticator, JwkSetConfig, JwkSetDecoder, ResourceServerError,
+};
 #[cfg(feature = "saml")]
 pub use saml::{
     AuthnContextClass, AuthnRequest, NameIdFormat, SamlAssertion, SamlAuthResult,
@@ -166,6 +172,8 @@ pub mod oauth2;
 pub mod rate_limit;
 #[cfg(feature = "remember-me")]
 pub mod remember_me;
+#[cfg(feature = "resource-server")]
+pub mod resource_server;
 #[cfg(feature = "saml")]
 pub mod saml;
 #[cfg(feature = "session")]

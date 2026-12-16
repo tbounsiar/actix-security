@@ -119,6 +119,15 @@ AuthorizationManager::request_matcher()
 Use `Access::new().deny_all()` as the catch-all to deny everything that is not
 explicitly allowed.
 
+## Unauthenticated Requests
+
+By default an unauthenticated request is redirected to the login URL.
+`http_basic()` answers `401` with `WWW-Authenticate: Basic` instead, and
+`bearer_challenge()` answers `401` with `WWW-Authenticate: Bearer`, which is
+what an API protected by bearer tokens should return (see
+[OAuth2 Resource Server](../features/resource-server.md)). With both, the
+response carries both challenges.
+
 ## Complete Example
 
 ```rust

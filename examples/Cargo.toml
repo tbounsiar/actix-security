@@ -71,6 +71,10 @@ path = "src/saml_auth/main.rs"
 name = "oauth2_google"
 path = "src/oauth2_google/main.rs"
 
+[[bin]]
+name = "resource_server"
+path = "src/resource_server/main.rs"
+
 [dependencies]
 actix-security = { path = "../actix-security", features = ["full"] }
 actix-web = "4"
@@ -93,6 +97,8 @@ actix-http = "3"
 actix-web = { version = "4", features = ["macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies"] }
+jsonwebtoken = "9"
+rsa = "0.9"
 
 # Integration test files
 [[test]]
@@ -150,3 +156,7 @@ path = "tests/oauth2_tests.rs"
 [[test]]
 name = "ldap_tests"
 path = "tests/ldap_tests.rs"
+
+[[test]]
+name = "resource_server_tests"
+path = "tests/resource_server_tests.rs"

@@ -52,6 +52,7 @@
 - [Channel Security](./features/channel-security.md)
 - [WebSocket Security](./features/websocket.md)
 - [API Key Authentication](./features/api-key.md)
+- [OAuth2 Resource Server](./features/resource-server.md)
 - [LDAP Authentication](./features/ldap.md)
 - [SAML 2.0 Authentication](./features/saml.md)
 

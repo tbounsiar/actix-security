@@ -43,6 +43,7 @@ session = ["dep:actix-session", "dep:serde", "dep:serde_json"]  # Session-based 
 form-login = ["session", "csrf"]  # Form-based login (requires session + CSRF)
 remember-me = ["session", "dep:base64", "dep:hmac", "dep:sha2"]  # Remember-me authentication
 oauth2 = ["dep:oauth2", "dep:openidconnect", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:url"]  # OAuth2/OIDC
+resource-server = ["jwt", "dep:reqwest"]  # OAuth2 resource server: bearer JWT validation against a JWK Set
 api-key = ["dep:urlencoding"]  # API Key authentication
 websocket = []  # WebSocket security (origin validation, auth during handshake)
 
@@ -61,7 +62,7 @@ ldap = ["dep:async-trait"]  # LDAP/Active Directory Authentication
 saml = ["dep:base64", "dep:urlencoding", "dep:roxmltree", "dep:rsa", "dep:sha2", "dep:sha1", "dep:x509-cert", "dep:flate2"]  # SAML 2.0 Single Sign-On
 
 # Full feature set (includes all available features)
-full = ["argon2", "bcrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "api-key", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "websocket"]
+full = ["argon2", "bcrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "websocket"]
 
 [dependencies]
 # Actix Web 4.x
@@ -119,4 +120,6 @@ flate2 = { version = "1", optional = true }
 
 [dev-dependencies]
 actix-session = { version = "0.10", features = ["cookie-session"] }
+base64 = "0.22"
+rsa = "0.9"
 tokio = { version = "1", features = ["macros", "rt"] }

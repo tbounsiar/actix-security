@@ -1,0 +1,116 @@
+# OAuth2 Resource Server Example
+
+An API that accepts access tokens issued by Keycloak. Tokens are checked against the realm's JWK Set; nothing is shared between Keycloak and the API but the public keys.
+
+## Quick Start
+
+Add these dependencies to your `Cargo.toml`:
+
+```toml
+[dependencies]
+actix-web = "4"
+actix-security = { version = "0.3", features = ["resource-server"] }
+serde_json = "1"
+```
+
+## Features
+
+- Bearer JWT validation against a JWK Set URI (`JwkSetDecoder`)
+- Signature, `exp`, `iss` and `aud` checks
+- Key cache with refetch on unknown `kid` (key rotation)
+- Keycloak realm roles mapped from `realm_access.roles`
+- `401` with `WWW-Authenticate: Bearer` for requests without a valid token
+
+## Prerequisites
+
+The demo Keycloak in `examples/keycloak/` imports the `actix-demo` realm, with the `actix-cli` public client used below to get tokens from the command line. Its tokens carry the `actix-api` audience.
+
+```bash
+docker compose -f examples/keycloak/compose.yaml up -d --wait
+```
+
+| User | Password | Realm roles |
+|------|----------|-------------|
+| `alice` | `password` | `user`, `admin` |
+| `bob` | `password` | `user` |
+
+The import skips a realm that already exists. If your Keycloak container was created before `actix-cli` was added to the realm file, recreate it: `docker compose -f examples/keycloak/compose.yaml down`, then `up` again.
+
+## Running the Example
+
+```bash
+cargo run -p actix-security-examples --bin resource_server
+```
+
+The server starts at `http://127.0.0.1:8080`. The defaults match the demo realm; to use another provider, set these variables:
+
+| Variable | Default |
+|----------|---------|
+| `ISSUER` | `http://localhost:8180/realms/actix-demo` |
+| `JWK_SET_URI` | `$ISSUER/protocol/openid-connect/certs` |
+| `AUDIENCE` | `actix-api` |
+
+The JWK Set URI must be HTTPS, except on `localhost` and `127.0.0.1`.
+
+## Endpoints
+
+| Endpoint | Authorization | Description |
+|----------|---------------|-------------|
+| `/health` | None | Health check |
+| `/api/me` | Valid token | Subject, roles and authorities from the token |
+| `/api/admin` | Realm role `admin` | Admin area |
+
+## Testing
+
+```bash
+# Get an access token for bob (requires jq)
+TOKEN=$(curl -s -d grant_type=password -d client_id=actix-cli \
+  -d username=bob -d password=password \
+  http://localhost:8180/realms/actix-demo/protocol/openid-connect/token | jq -r .access_token)
+
+# Public health check (200 OK)
+curl http://127.0.0.1:8080/health
+
+# No token (401 Unauthorized, WWW-Authenticate: Bearer)
+curl -i http://127.0.0.1:8080/api/me
+
+# Valid token (200 OK)
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/me
+
+# bob is not admin (403 Forbidden)
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/admin
+
+# Tampered token (401 Unauthorized)
+curl -H "Authorization: Bearer ${TOKEN%?}x" http://127.0.0.1:8080/api/me
+```
+
+Repeat with `username=alice` to get `200 OK` on `/api/admin`.
+
+The password grant keeps the demo to plain `curl`. Real clients get their tokens through the authorization code flow (see the `oidc_keycloak` example) or client credentials.
+
+## Spring Security Equivalent
+
+```java
+@Bean
+SecurityFilterChain api(HttpSecurity http) throws Exception {
+    http
+        .authorizeHttpRequests(auth -> auth
+            .requestMatchers("/health").permitAll()
+            // needs a JwtAuthenticationConverter that maps realm_access.roles
+            .requestMatchers("/api/admin/**").hasAuthority("admin")
+            .anyRequest().authenticated())
+        .oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()));
+    return http.build();
+}
+```
+
+```properties
+spring.security.oauth2.resourceserver.jwt.jwk-set-uri=http://localhost:8180/realms/actix-demo/protocol/openid-connect/certs
+spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:8180/realms/actix-demo
+spring.security.oauth2.resourceserver.jwt.audiences=actix-api
+```
+
+## Related Examples
+
+- [OIDC with Keycloak](../oidc_keycloak/README.md) - Browser login against the same realm
+- [JWT Authentication](../jwt_auth/README.md) - Tokens signed with a key the application holds

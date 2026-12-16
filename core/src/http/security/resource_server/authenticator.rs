@@ -7,6 +7,8 @@ use actix_web::http::header::AUTHORIZATION;
 use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 
+use super::error::ResourceServerError;
+use super::introspection::OpaqueTokenIntrospector;
 use super::jwks::{JwkSetDecoder, TokenClaims};
 use crate::http::security::config::AsyncAuthenticator;
 use crate::http::security::User;
@@ -96,8 +98,25 @@ fn bearer_token(req: &ServiceRequest) -> Option<String> {
     valid.then(|| token.to_owned())
 }
 
-/// Authenticates requests carrying a JWT bearer token signed by a key of a
-/// JWK Set.
+/// How bearer tokens are checked.
+#[derive(Debug, Clone)]
+enum Verifier {
+    Jwt(JwkSetDecoder),
+    Opaque(OpaqueTokenIntrospector),
+}
+
+impl Verifier {
+    async fn verify(&self, token: &str) -> Result<TokenClaims, ResourceServerError> {
+        match self {
+            Self::Jwt(decoder) => decoder.decode(token).await,
+            Self::Opaque(introspector) => introspector.introspect(token).await,
+        }
+    }
+}
+
+/// Authenticates requests carrying a bearer token: a JWT signed by a key of
+/// a JWK Set ([`new`](Self::new)), or an opaque token checked at an
+/// introspection endpoint ([`opaque`](Self::opaque)).
 ///
 /// A request without a bearer token, or with one that fails validation, is
 /// anonymous: the authorizer then answers 401 where authentication is
@@ -108,7 +127,7 @@ fn bearer_token(req: &ServiceRequest) -> Option<String> {
 ///
 /// # Spring Equivalent
 /// `BearerTokenAuthenticationFilter` with `JwtAuthenticationProvider` and
-/// `JwtAuthenticationConverter`.
+/// `JwtAuthenticationConverter`, or with `OpaqueTokenAuthenticationProvider`.
 ///
 /// # Example
 ///
@@ -135,15 +154,27 @@ fn bearer_token(req: &ServiceRequest) -> Option<String> {
 /// ```
 #[derive(Debug, Clone)]
 pub struct BearerTokenAuthenticator {
-    decoder: JwkSetDecoder,
+    verifier: Verifier,
     mapping: Arc<ClaimsMapping>,
 }
 
 impl BearerTokenAuthenticator {
-    /// Creates an authenticator validating tokens with `decoder`.
+    /// Creates an authenticator validating JWTs with `decoder`.
     pub fn new(decoder: JwkSetDecoder) -> Self {
+        Self::with_verifier(Verifier::Jwt(decoder))
+    }
+
+    /// Creates an authenticator validating opaque tokens with
+    /// `introspector`. The members of the introspection response are mapped
+    /// like JWT claims; RFC 7662 providers usually put the login in
+    /// `username` and the subject in `sub`.
+    pub fn opaque(introspector: OpaqueTokenIntrospector) -> Self {
+        Self::with_verifier(Verifier::Opaque(introspector))
+    }
+
+    fn with_verifier(verifier: Verifier) -> Self {
         Self {
-            decoder,
+            verifier,
             mapping: Arc::new(ClaimsMapping {
                 principal_claim: "sub".to_owned(),
                 scope_prefix: Some("SCOPE_".to_owned()),
@@ -192,9 +223,21 @@ impl BearerTokenAuthenticator {
         self
     }
 
-    /// Returns the decoder.
-    pub fn decoder(&self) -> &JwkSetDecoder {
-        &self.decoder
+    /// Returns the JWT decoder, if this authenticator validates JWTs.
+    pub fn decoder(&self) -> Option<&JwkSetDecoder> {
+        match &self.verifier {
+            Verifier::Jwt(decoder) => Some(decoder),
+            Verifier::Opaque(_) => None,
+        }
+    }
+
+    /// Returns the introspector, if this authenticator validates opaque
+    /// tokens.
+    pub fn introspector(&self) -> Option<&OpaqueTokenIntrospector> {
+        match &self.verifier {
+            Verifier::Opaque(introspector) => Some(introspector),
+            Verifier::Jwt(_) => None,
+        }
     }
 }
 
@@ -203,19 +246,23 @@ impl AsyncAuthenticator for BearerTokenAuthenticator {
         let Some(token) = bearer_token(req) else {
             return Box::pin(std::future::ready(None));
         };
-        let decoder = self.decoder.clone();
+        let verifier = self.verifier.clone();
         let mapping = Arc::clone(&self.mapping);
         Box::pin(async move {
-            match decoder.decode(&token).await {
+            match verifier.verify(&token).await {
                 Ok(claims) => mapping.to_user(&claims),
                 Err(err) => {
                     #[cfg(feature = "audit")]
-                    if err == super::ResourceServerError::JwksUnavailable {
+                    if matches!(
+                        err,
+                        ResourceServerError::JwksUnavailable
+                            | ResourceServerError::IntrospectionUnavailable
+                    ) {
                         tracing::warn!(
                             target: "actix_security::audit",
                             event_type = "AUTHENTICATION_BACKEND_ERROR",
                             error = ?err,
-                            "Bearer token not checked: JWK Set unavailable"
+                            "Bearer token not checked: token verifier unavailable"
                         );
                     }
                     #[cfg(not(feature = "audit"))]

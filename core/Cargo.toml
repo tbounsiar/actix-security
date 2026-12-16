@@ -43,7 +43,7 @@ session = ["dep:actix-session", "dep:serde", "dep:serde_json"]  # Session-based 
 form-login = ["session", "csrf"]  # Form-based login (requires session + CSRF)
 remember-me = ["session", "dep:base64", "dep:hmac", "dep:sha2"]  # Remember-me authentication
 oauth2 = ["dep:oauth2", "dep:openidconnect", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:url"]  # OAuth2/OIDC
-resource-server = ["jwt", "dep:reqwest"]  # OAuth2 resource server: bearer JWT validation against a JWK Set
+resource-server = ["jwt", "dep:reqwest", "dep:base64", "dep:sha2", "dep:url"]  # OAuth2 resource server: bearer JWTs against a JWK Set, opaque tokens by introspection
 api-key = ["dep:urlencoding"]  # API Key authentication
 websocket = []  # WebSocket security (origin validation, auth during handshake)
 

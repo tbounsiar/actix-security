@@ -10,7 +10,7 @@ Add these dependencies to your `Cargo.toml`:
 [dependencies]
 actix-web = "4"
 actix-ws = "0.3"
-actix-security = { version = "0.3", features = ["websocket", "jwt"] }
+actix-security = { version = "0.4", features = ["websocket", "jwt"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

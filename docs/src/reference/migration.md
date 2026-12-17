@@ -1,5 +1,28 @@
 # Migration Guide
 
+## Upgrading from 0.3 to 0.4
+
+0.4 adds asynchronous authentication and the `resource-server` feature. Most applications only need the version bump. `CHANGELOG.md` has the full list.
+
+```toml
+[dependencies]
+actix-security = "0.4"
+```
+
+### Authenticators
+
+`SecurityTransform` now takes an `AsyncAuthenticator`. Every `Authenticator` implements it through a blanket implementation, so existing authenticators work unchanged. Because of that blanket implementation, a type cannot implement both traits: implement `AsyncAuthenticator` alone when authentication needs to await I/O.
+
+`UserDetailsAuthenticator`, `LdapAuthenticator` and the new `AsyncApiKeyAuthenticator` can be given to `SecurityTransform` directly (the first two read HTTP Basic credentials and need the `http-basic` feature). If you called them from a synchronous `Authenticator` by blocking on a nested runtime, drop that wrapper. To combine one of them with another authenticator, such as a session, use `DelegatingAuthenticator`.
+
+### UserDetailsAuthenticator
+
+`UserDetailsAuthenticator::authenticate` runs the password check on Actix's blocking thread pool. The encoder must now be `'static`, and the future must be awaited inside an Actix or Tokio runtime. Code that drove it with another executor, such as `futures::executor::block_on` in a test, must use `#[actix_web::test]` or `#[tokio::test]` instead.
+
+### Audit logs
+
+The `AUTHENTICATION_ANONYMOUS` event message reads "no valid credentials" instead of "no credentials provided", since it is also logged when credentials are rejected. Update log filters or alerts that match the old text.
+
 ## Upgrading from 0.2 to 0.3
 
 0.3 fixes the findings of a security audit. Most fixes are internal, but some change defaults or signatures. `CHANGELOG.md` has the full list; this section covers what can break a 0.2 application.
@@ -86,7 +109,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = "0.3"
+actix-security = "0.4"
 ```
 
 ### Step 2: Update Annotations

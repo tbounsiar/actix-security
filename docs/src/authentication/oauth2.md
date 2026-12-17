@@ -16,7 +16,7 @@ Enable OAuth2 support in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.3", features = ["oauth2"] }
+actix-security = { version = "0.4", features = ["oauth2"] }
 ```
 
 ## Quick Start

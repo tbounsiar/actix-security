@@ -8,7 +8,7 @@ Add the `account-lock` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.3", features = ["account-lock"] }
+actix-security = { version = "0.4", features = ["account-lock"] }
 ```
 
 ## Basic Usage

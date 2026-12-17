@@ -6,7 +6,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = "0.3"
+actix-security = "0.4"
 ```
 
 ## Feature Flags
@@ -27,7 +27,7 @@ For a minimal installation without optional features:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.3", default-features = false }
+actix-security = { version = "0.4", default-features = false }
 ```
 
 ### Full Installation
@@ -36,7 +36,7 @@ For all features:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.3", features = ["full"] }
+actix-security = { version = "0.4", features = ["full"] }
 ```
 
 ## Compatibility

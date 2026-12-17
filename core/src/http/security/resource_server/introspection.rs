@@ -186,10 +186,13 @@ impl OpaqueTokenIntrospector {
             }
         }
 
+        // A clock before 1970 would put every `exp` in the future and let
+        // expired tokens through: refuse to check anything rather than that.
+        let now =
+            unix_time(SystemTime::now()).ok_or(ResourceServerError::IntrospectionUnavailable)?;
         let body = self.inner.client.introspect(token).await?;
         let claims: TokenClaims = serde_json::from_slice(&body)
             .map_err(|_| ResourceServerError::IntrospectionUnavailable)?;
-        let now = unix_now();
         validate(&claims, config, now)?;
 
         if let (Some(key), Some(ttl)) = (cache_key, config.cache_ttl) {
@@ -249,11 +252,9 @@ impl OpaqueTokenIntrospector {
     }
 }
 
-fn unix_now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+/// Seconds since the Unix epoch, `None` when `at` is before it.
+fn unix_time(at: SystemTime) -> Option<f64> {
+    at.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
 }
 
 /// Checks an introspection response. Every failure is `InvalidToken`, so the
@@ -399,8 +400,18 @@ mod tests {
         OpaqueTokenIntrospector::with_client(config, Box::new(client.clone())).unwrap()
     }
 
+    fn unix_now() -> f64 {
+        unix_time(SystemTime::now()).unwrap()
+    }
+
     fn now() -> u64 {
         unix_now() as u64
+    }
+
+    #[test]
+    fn a_clock_before_the_epoch_gives_no_time() {
+        assert_eq!(unix_time(UNIX_EPOCH - Duration::from_secs(1)), None);
+        assert_eq!(unix_time(UNIX_EPOCH + Duration::from_secs(5)), Some(5.0));
     }
 
     fn active() -> Value {
@@ -680,6 +691,37 @@ mod tests {
         // "c" was not cached: it is introspected again.
         introspector.introspect("c").await.unwrap();
         assert_eq!(client.calls(), 4);
+    }
+
+    #[actix_web::test]
+    async fn full_cache_drops_expired_entries_at_most_once_per_interval() {
+        let client = FakeClient::answering(active());
+        let introspector = introspector(
+            config()
+                .cache_ttl(Duration::from_millis(50))
+                .max_cache_entries(2),
+            &client,
+        );
+        let cached = |token: &str| {
+            let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+            introspector.lock_cache().entries.contains_key(&key)
+        };
+        introspector.introspect("a").await.unwrap();
+        introspector.introspect("b").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Full of expired entries and no sweep yet: they go, "c" is cached.
+        introspector.introspect("c").await.unwrap();
+        assert!(cached("c"));
+        assert!(!cached("a") && !cached("b"));
+
+        introspector.introspect("d").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // "c" and "d" have expired, but the last sweep is too recent to run
+        // another one: "e" is not cached.
+        introspector.introspect("e").await.unwrap();
+        assert!(!cached("e"));
+        assert_eq!(introspector.lock_cache().entries.len(), 2);
     }
 
     mod over_http {

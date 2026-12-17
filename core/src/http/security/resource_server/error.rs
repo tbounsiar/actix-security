@@ -2,7 +2,8 @@
 
 use derive_more::{Display, Error};
 
-/// Errors raised while validating a bearer token against a JWK Set.
+/// Errors raised while validating a bearer token against a JWK Set or an
+/// introspection endpoint.
 ///
 /// Messages are deliberately generic: they never include the token, the
 /// claims or which check failed, so they are safe to log.
@@ -13,7 +14,8 @@ pub enum ResourceServerError {
     Configuration(#[error(not(source))] String),
 
     /// The token is malformed, expired, not yet valid, signed with a
-    /// disallowed algorithm, or fails signature or claim checks.
+    /// disallowed algorithm, fails signature or claim checks, or the
+    /// introspection endpoint reports it inactive.
     #[display("invalid bearer token")]
     InvalidToken,
 
@@ -24,4 +26,9 @@ pub enum ResourceServerError {
     /// The JWK Set could not be fetched or parsed and no cached key matches.
     #[display("JWK Set unavailable")]
     JwksUnavailable,
+
+    /// The introspection endpoint could not be reached, rejected the client
+    /// credentials, or returned an unreadable response.
+    #[display("token introspection unavailable")]
+    IntrospectionUnavailable,
 }

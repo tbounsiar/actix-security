@@ -39,26 +39,9 @@ impl JwkSetFetcher for HttpFetcher {
             .send();
         let max = self.max_response_bytes;
         Box::pin(async move {
-            let mut response = request
+            super::http::read_ok_body(request.await, max)
                 .await
-                .map_err(|_| ResourceServerError::JwksUnavailable)?;
-            if response.status() != reqwest::StatusCode::OK {
-                return Err(ResourceServerError::JwksUnavailable);
-            }
-            // Read in chunks so an oversized (or endless) response is cut off
-            // instead of being buffered whole.
-            let mut body = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| ResourceServerError::JwksUnavailable)?
-            {
-                if body.len() + chunk.len() > max {
-                    return Err(ResourceServerError::JwksUnavailable);
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(body)
+                .map_err(|_| ResourceServerError::JwksUnavailable)
         })
     }
 }
@@ -222,30 +205,8 @@ impl JwkSetDecoder {
     /// HTTPS (unless [`JwkSetConfig::dangerous_allow_http`]), or if the
     /// algorithm list is empty or contains an HMAC algorithm.
     pub fn new(config: JwkSetConfig) -> Result<Self, ResourceServerError> {
-        let url = reqwest::Url::parse(&config.jwk_set_uri)
-            .map_err(|_| ResourceServerError::Configuration("invalid JWK Set URI".into()))?;
-        match url.scheme() {
-            "https" => {}
-            "http" if config.allow_http => {}
-            _ => {
-                return Err(ResourceServerError::Configuration(
-                    "the JWK Set URI must use https".into(),
-                ))
-            }
-        }
-
-        // Redirects are not followed: a redirect could point the key
-        // download at a host the configuration never named.
-        let client = reqwest::ClientBuilder::new()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(config.http_timeout)
-            // Each Actix worker runs its own runtime; a pooled connection is
-            // bound to the runtime that opened it, so don't share any.
-            .pool_max_idle_per_host(0)
-            .build()
-            .map_err(|_| {
-                ResourceServerError::Configuration("failed to build HTTP client".into())
-            })?;
+        let url = super::http::endpoint_url(&config.jwk_set_uri, config.allow_http, "JWK Set URI")?;
+        let client = super::http::client(config.http_timeout)?;
         let fetcher = HttpFetcher {
             client,
             url,

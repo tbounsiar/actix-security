@@ -157,3 +157,157 @@ impl JwkSetConfig {
         self
     }
 }
+
+/// Configuration of an [`OpaqueTokenIntrospector`](super::OpaqueTokenIntrospector).
+///
+/// # Spring Equivalent
+/// `SpringOpaqueTokenIntrospector` together with the
+/// `spring.security.oauth2.resourceserver.opaquetoken.*` properties.
+///
+/// # Example
+///
+/// ```ignore
+/// use std::time::Duration;
+/// use actix_security::http::security::resource_server::IntrospectionConfig;
+///
+/// let config = IntrospectionConfig::new(
+///     "https://idp.example.com/realms/demo/protocol/openid-connect/token/introspect",
+///     "orders-api",
+///     std::env::var("INTROSPECTION_CLIENT_SECRET")?,
+/// )
+/// .issuer("https://idp.example.com/realms/demo")
+/// .audience("orders-api")
+/// .cache_ttl(Duration::from_secs(30));
+/// ```
+#[derive(Clone)]
+pub struct IntrospectionConfig {
+    pub(crate) introspection_uri: String,
+    pub(crate) client_id: String,
+    pub(crate) client_secret: String,
+    pub(crate) issuer: Option<String>,
+    pub(crate) audiences: Vec<String>,
+    pub(crate) leeway_secs: u64,
+    pub(crate) cache_ttl: Option<Duration>,
+    pub(crate) max_cache_entries: usize,
+    pub(crate) http_timeout: Duration,
+    pub(crate) max_response_bytes: usize,
+    pub(crate) allow_http: bool,
+}
+
+impl std::fmt::Debug for IntrospectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntrospectionConfig")
+            .field("introspection_uri", &self.introspection_uri)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("issuer", &self.issuer)
+            .field("audiences", &self.audiences)
+            .field("leeway_secs", &self.leeway_secs)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("max_cache_entries", &self.max_cache_entries)
+            .field("http_timeout", &self.http_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("allow_http", &self.allow_http)
+            .finish()
+    }
+}
+
+impl IntrospectionConfig {
+    /// Default timeout of an introspection request.
+    pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Default maximum size of an introspection response.
+    pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+    /// Default maximum number of cached introspection results.
+    pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 10_000;
+
+    /// Creates a configuration that asks `introspection_uri` about each
+    /// token (RFC 7662), authenticating with HTTP Basic as `client_id`.
+    ///
+    /// Defaults: no issuer or audience check, 60 seconds of clock leeway on
+    /// `exp` and `nbf`, no caching, HTTPS required.
+    ///
+    /// Read the secret from the environment or a secret store, not from
+    /// source code.
+    pub fn new(
+        introspection_uri: impl Into<String>,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+    ) -> Self {
+        Self {
+            introspection_uri: introspection_uri.into(),
+            client_id: client_id.into(),
+            client_secret: client_secret.into(),
+            issuer: None,
+            audiences: Vec::new(),
+            leeway_secs: 60,
+            cache_ttl: None,
+            max_cache_entries: Self::DEFAULT_MAX_CACHE_ENTRIES,
+            http_timeout: Self::DEFAULT_HTTP_TIMEOUT,
+            max_response_bytes: Self::DEFAULT_MAX_RESPONSE_BYTES,
+            allow_http: false,
+        }
+    }
+
+    /// Requires the `iss` member of the response to equal `issuer`.
+    pub fn issuer(mut self, issuer: impl Into<String>) -> Self {
+        self.issuer = Some(issuer.into());
+        self
+    }
+
+    /// Requires the `aud` member of the response to contain `audience`. Can
+    /// be called several times; the token must then carry at least one.
+    pub fn audience(mut self, audience: impl Into<String>) -> Self {
+        self.audiences.push(audience.into());
+        self
+    }
+
+    /// Clock skew tolerated on `exp` and `nbf`, in seconds (default: 60).
+    pub fn leeway_secs(mut self, secs: u64) -> Self {
+        self.leeway_secs = secs;
+        self
+    }
+
+    /// Caches active tokens for `ttl`, or until their `exp` if sooner
+    /// (default: no cache, every request is introspected).
+    ///
+    /// # Security
+    ///
+    /// A token revoked at the provider stays accepted until its cache entry
+    /// expires. Keep the TTL short.
+    pub fn cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = Some(ttl);
+        self
+    }
+
+    /// Maximum number of cached tokens (default: 10 000). When the cache is
+    /// full, expired entries are dropped, at most once a second; while it
+    /// stays full of live entries, new results are not cached.
+    pub fn max_cache_entries(mut self, entries: usize) -> Self {
+        self.max_cache_entries = entries;
+        self
+    }
+
+    /// Timeout of one introspection request (default: 10 seconds).
+    pub fn http_timeout(mut self, timeout: Duration) -> Self {
+        self.http_timeout = timeout;
+        self
+    }
+
+    /// Maximum size of an introspection response in bytes (default: 64 KiB).
+    pub fn max_response_bytes(mut self, bytes: usize) -> Self {
+        self.max_response_bytes = bytes;
+        self
+    }
+
+    /// Accepts a plain `http://` introspection URI.
+    ///
+    /// # Security
+    ///
+    /// The client secret and every token would cross the network in clear,
+    /// and anyone on the path could answer `"active": true`. Only use it for
+    /// a provider on the same host or in tests.
+    pub fn dangerous_allow_http(mut self) -> Self {
+        self.allow_http = true;
+        self
+    }
+}

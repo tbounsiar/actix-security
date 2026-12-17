@@ -1,4 +1,5 @@
-//! OAuth2 resource server: bearer JWT validation against a JWK Set.
+//! OAuth2 resource server: bearer JWT validation against a JWK Set, and
+//! opaque token introspection (RFC 7662).
 //!
 //! # Overview
 //!
@@ -7,6 +8,10 @@
 //! headers. [`JwkSetDecoder`] verifies them with the public keys the provider
 //! publishes at its JWK Set URI (`jwks_uri` in its discovery document), and
 //! [`BearerTokenAuthenticator`] turns the claims into a [`User`](crate::http::security::User).
+//!
+//! Providers that issue opaque tokens instead of JWTs are asked about each
+//! token by [`OpaqueTokenIntrospector`], at their introspection endpoint;
+//! [`BearerTokenAuthenticator::opaque`] maps the response the same way.
 //!
 //! # Key rotation
 //!
@@ -28,6 +33,14 @@
 //!   audience, any token the provider issued for another client is accepted.
 //! - The JWK Set URI must be HTTPS, redirects are not followed, and the
 //!   response size is capped.
+//! - Introspection: only `"active": true` is accepted. A response that
+//!   names another kind of token (`token_type` other than `Bearer`,
+//!   `token_use` other than `access_token`) or a bound token (`cnf`) is
+//!   refused, and `exp`, `nbf`, `iss` and `aud` are checked again when
+//!   present or configured. The same
+//!   HTTPS, redirect and size rules apply. Results are not cached unless
+//!   [`IntrospectionConfig::cache_ttl`] is set; a revoked token then stays
+//!   accepted until its entry expires.
 //!
 //! # Usage
 //!
@@ -67,13 +80,37 @@
 //! }
 //! ```
 //!
+//! Opaque tokens:
+//!
+//! ```ignore
+//! static INTROSPECTOR: OnceLock<OpaqueTokenIntrospector> = OnceLock::new();
+//!
+//! fn authenticator() -> BearerTokenAuthenticator {
+//!     BearerTokenAuthenticator::opaque(INTROSPECTOR.get().expect("set in main").clone())
+//!         .principal_claim("username")
+//! }
+//!
+//! // In main:
+//! INTROSPECTOR.set(OpaqueTokenIntrospector::new(
+//!     IntrospectionConfig::new(
+//!         "https://idp.example.com/realms/demo/protocol/openid-connect/token/introspect",
+//!         "orders-api",
+//!         std::env::var("INTROSPECTION_CLIENT_SECRET")?,
+//!     )
+//!     .audience("orders-api"),
+//! )?).unwrap();
+//! ```
+//!
 //! # Spring Security Comparison
 //!
 //! | Spring Security | Actix Security |
 //! |-----------------|----------------|
-//! | `oauth2ResourceServer().jwt()` | `BearerTokenAuthenticator` |
+//! | `oauth2ResourceServer().jwt()` | `BearerTokenAuthenticator::new` |
+//! | `oauth2ResourceServer().opaqueToken()` | `BearerTokenAuthenticator::opaque` |
 //! | `NimbusJwtDecoder.withJwkSetUri(...)` | `JwkSetDecoder` |
+//! | `SpringOpaqueTokenIntrospector` | `OpaqueTokenIntrospector` |
 //! | `jwt.issuer-uri`, `jwt.audiences`, `jws-algorithms` | `JwkSetConfig` |
+//! | `opaquetoken.introspection-uri`, `client-id`, `client-secret` | `IntrospectionConfig` |
 //! | `JwtAuthenticationConverter` (`SCOPE_` authorities, principal claim) | `BearerTokenAuthenticator` claim mapping |
 //!
 //! Unlike Spring, the issuer is not discovered from `issuer-uri`: give the
@@ -82,11 +119,14 @@
 mod authenticator;
 mod config;
 mod error;
+mod http;
+mod introspection;
 mod jwks;
 
 pub use authenticator::BearerTokenAuthenticator;
-pub use config::JwkSetConfig;
+pub use config::{IntrospectionConfig, JwkSetConfig};
 pub use error::ResourceServerError;
+pub use introspection::OpaqueTokenIntrospector;
 pub use jwks::{JwkSetDecoder, TokenClaims};
 
 #[cfg(test)]

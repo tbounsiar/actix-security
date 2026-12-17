@@ -1,6 +1,6 @@
 # OAuth2 Resource Server Example
 
-An API that accepts access tokens issued by Keycloak. Tokens are checked against the realm's JWK Set; nothing is shared between Keycloak and the API but the public keys.
+An API that accepts access tokens issued by Keycloak. By default tokens are checked against the realm's JWK Set; nothing is shared between Keycloak and the API but the public keys. With `INTROSPECTION_CLIENT_SECRET` set, the API asks Keycloak about each token instead (RFC 7662 introspection), so a revoked token is refused at once.
 
 ## Quick Start
 
@@ -18,6 +18,7 @@ serde_json = "1"
 - Bearer JWT validation against a JWK Set URI (`JwkSetDecoder`)
 - Signature, `exp`, `iss` and `aud` checks
 - Key cache with refetch on unknown `kid` (key rotation)
+- Opaque token introspection with a confidential client (`OpaqueTokenIntrospector`)
 - Keycloak realm roles mapped from `realm_access.roles`
 - `401` with `WWW-Authenticate: Bearer` for requests without a valid token
 
@@ -49,8 +50,17 @@ The server starts at `http://127.0.0.1:8080`. The defaults match the demo realm;
 | `ISSUER` | `http://localhost:8180/realms/actix-demo` |
 | `JWK_SET_URI` | `$ISSUER/protocol/openid-connect/certs` |
 | `AUDIENCE` | `actix-api` |
+| `INTROSPECTION_CLIENT_SECRET` | unset: JWK Set mode |
+| `INTROSPECTION_CLIENT_ID` | `actix-app` |
+| `INTROSPECTION_URI` | `$ISSUER/protocol/openid-connect/token/introspect` |
 
-The JWK Set URI must be HTTPS, except on `localhost` and `127.0.0.1`.
+The JWK Set and introspection URIs must be HTTPS, except on `localhost` and `127.0.0.1`.
+
+To introspect tokens with the demo realm's confidential client `actix-app`:
+
+```bash
+INTROSPECTION_CLIENT_SECRET=actix-app-local cargo run -p actix-security-examples --bin resource_server
+```
 
 ## Endpoints
 
@@ -86,6 +96,24 @@ curl -H "Authorization: Bearer ${TOKEN%?}x" http://127.0.0.1:8080/api/me
 
 Repeat with `username=alice` to get `200 OK` on `/api/admin`.
 
+In introspection mode, a refresh token is refused, and logging the session out at Keycloak makes its access token fail on the next request:
+
+```bash
+RESPONSE=$(curl -s -d grant_type=password -d client_id=actix-cli \
+  -d username=bob -d password=password \
+  http://localhost:8180/realms/actix-demo/protocol/openid-connect/token)
+TOKEN=$(echo "$RESPONSE" | jq -r .access_token)
+REFRESH=$(echo "$RESPONSE" | jq -r .refresh_token)
+
+# Refresh token used as an access token (401 Unauthorized)
+curl -H "Authorization: Bearer $REFRESH" http://127.0.0.1:8080/api/me
+
+# Log the session out, then retry the access token (401 Unauthorized)
+curl -d client_id=actix-cli -d "refresh_token=$REFRESH" \
+  http://localhost:8180/realms/actix-demo/protocol/openid-connect/logout
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/me
+```
+
 The password grant keeps the demo to plain `curl`. Real clients get their tokens through the authorization code flow (see the `oidc_keycloak` example) or client credentials.
 
 ## Spring Security Equivalent
@@ -109,6 +137,8 @@ spring.security.oauth2.resourceserver.jwt.jwk-set-uri=http://localhost:8180/real
 spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:8180/realms/actix-demo
 spring.security.oauth2.resourceserver.jwt.audiences=actix-api
 ```
+
+Introspection mode corresponds to `oauth2.opaqueToken(...)` with the `spring.security.oauth2.resourceserver.opaquetoken.introspection-uri`, `client-id` and `client-secret` properties.
 
 ## Related Examples
 

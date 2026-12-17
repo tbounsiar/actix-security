@@ -40,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a configurable claim such as `realm_access.roles`. New
   `resource_server` example against the demo Keycloak realm, which gains an
   `actix-cli` client to get tokens from the command line.
+- Opaque token introspection (RFC 7662) in the `resource-server` feature.
+  `OpaqueTokenIntrospector` posts each bearer token to the provider's
+  introspection endpoint with HTTP Basic client authentication and accepts
+  it only if the answer is `"active": true`, does not name a refresh or
+  other non-bearer token (`token_type`, `token_use`), carries no `cnf`
+  binding, and `exp`, `nbf`, `iss` and `aud` pass. Results can be
+  cached with a short TTL. `BearerTokenAuthenticator::opaque` maps the
+  response like JWT claims. The `resource_server` example introspects
+  tokens when `INTROSPECTION_CLIENT_SECRET` is set.
 - `RequestMatcherAuthorizer::bearer_challenge` answers unauthenticated
   requests with `401` and `WWW-Authenticate: Bearer` instead of redirecting
   to the login page.

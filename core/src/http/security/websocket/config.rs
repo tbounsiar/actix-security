@@ -466,4 +466,30 @@ mod tests {
 
         assert!(config.validate_upgrade(&req).is_ok());
     }
+
+    #[test]
+    fn required_roles_honour_role_hierarchy() {
+        let hierarchy =
+            crate::http::security::RoleHierarchy::from_hierarchy("ADMIN > STAFF > USER").unwrap();
+        let config = WebSocketSecurityConfig::new()
+            .allowed_origins(vec!["https://myapp.com".into()])
+            .required_roles(vec!["STAFF".into()]);
+        let request_for = |role: &str| {
+            let user = User::new("u".into(), "password".into())
+                .roles(&[role.to_string()])
+                .with_role_hierarchy(&hierarchy);
+            let req = TestRequest::default()
+                .insert_header(("origin", "https://myapp.com"))
+                .to_http_request();
+            req.extensions_mut().insert(user);
+            req
+        };
+
+        assert!(config.validate_upgrade(&request_for("ADMIN")).is_ok());
+        assert!(config.validate_upgrade(&request_for("STAFF")).is_ok());
+        assert!(matches!(
+            config.validate_upgrade(&request_for("USER")),
+            Err(WebSocketSecurityError::MissingRole { .. })
+        ));
+    }
 }

@@ -250,6 +250,31 @@ fn test_evaluate_has_role_success() {
 }
 
 #[test]
+fn test_evaluate_has_role_with_hierarchy() {
+    let evaluator = ExpressionEvaluator::new();
+    let hierarchy =
+        crate::http::security::RoleHierarchy::from_hierarchy("ADMIN > STAFF > USER").unwrap();
+    let staff = User::new("staff".to_string(), "password".to_string())
+        .roles(&["STAFF".to_string()])
+        .with_role_hierarchy(&hierarchy);
+
+    for (expr, expected) in [
+        ("hasRole('USER')", true),
+        ("hasRole('STAFF')", true),
+        ("hasRole('ADMIN')", false),
+        ("hasAnyRole('ADMIN', 'USER')", true),
+        ("hasAnyRole('ADMIN', 'GUEST')", false),
+        ("hasAuthority('USER')", false),
+    ] {
+        assert_eq!(
+            evaluator.evaluate_str(expr, Some(&staff)).unwrap(),
+            expected,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
 fn test_evaluate_has_role_failure() {
     let evaluator = ExpressionEvaluator::new();
     let user = create_user();

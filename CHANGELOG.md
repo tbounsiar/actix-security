@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `RoleHierarchy`: Spring-style role hierarchy built from relations such as
+  `ADMIN > STAFF > USER` (`RoleHierarchy::from_hierarchy` or
+  `RoleHierarchy::builder`). Cycles, empty or whitespace-containing role
+  names and lines without `>` are rejected when it is built. Configured with
+  `SecurityTransform::role_hierarchy`, it is attached to every authenticated
+  user, so URL rules, `#[secured]`, `#[roles_allowed]`, `#[pre_authorize]`,
+  `hasRole` / `hasAnyRole` and `User::has_role` accept implied roles. Roles
+  are compared exactly (no `ROLE_` prefix handling) and authorities are not
+  affected. `User::get_roles` still returns the granted roles;
+  `User::get_reachable_roles` adds the implied ones. Without a hierarchy,
+  role checks are unchanged.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

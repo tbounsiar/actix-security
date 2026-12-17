@@ -23,6 +23,7 @@
     - [URL-Based Authorization](./authorization/url-based.md)
     - [Method Security](./authorization/method-security.md)
     - [Roles vs Authorities](./authorization/roles-authorities.md)
+    - [Role Hierarchy](./authorization/role-hierarchy.md)
     - [Custom Authorizers](./authorization/custom.md)
 
 # Macros & Annotations

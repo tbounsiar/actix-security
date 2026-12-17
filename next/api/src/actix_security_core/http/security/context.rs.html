@@ -184,4 +184,26 @@
 <a href=#184 id=184 data-nosnippet>184</a>        SecurityContext::clear();
 <a href=#185 id=185 data-nosnippet>185</a>    }
 <a href=#186 id=186 data-nosnippet>186</a>}
+<a href=#187 id=187 data-nosnippet>187</a>
+<a href=#188 id=188 data-nosnippet>188</a><span class="attr">#[cfg(test)]
+<a href=#189 id=189 data-nosnippet>189</a></span><span class="kw">mod </span>tests {
+<a href=#190 id=190 data-nosnippet>190</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#191 id=191 data-nosnippet>191</a>    <span class="kw">use </span><span class="kw">crate</span>::http::security::RoleHierarchy;
+<a href=#192 id=192 data-nosnippet>192</a>
+<a href=#193 id=193 data-nosnippet>193</a>    <span class="attr">#[actix_web::test]
+<a href=#194 id=194 data-nosnippet>194</a>    </span><span class="kw">async fn </span>role_checks_honour_role_hierarchy() {
+<a href=#195 id=195 data-nosnippet>195</a>        <span class="kw">let </span>hierarchy = RoleHierarchy::from_hierarchy(<span class="string">"ADMIN &gt; STAFF &gt; USER"</span>).unwrap();
+<a href=#196 id=196 data-nosnippet>196</a>        <span class="kw">let </span>staff = User::new(<span class="string">"staff"</span>.into(), String::new())
+<a href=#197 id=197 data-nosnippet>197</a>            .roles(<span class="kw-2">&amp;</span>[<span class="string">"STAFF"</span>.into()])
+<a href=#198 id=198 data-nosnippet>198</a>            .with_role_hierarchy(<span class="kw-2">&amp;</span>hierarchy);
+<a href=#199 id=199 data-nosnippet>199</a>
+<a href=#200 id=200 data-nosnippet>200</a>        SecurityContext::run_with(<span class="prelude-val">Some</span>(staff), <span class="kw">async </span>{
+<a href=#201 id=201 data-nosnippet>201</a>            <span class="macro">assert!</span>(SecurityContext::has_role(<span class="string">"USER"</span>));
+<a href=#202 id=202 data-nosnippet>202</a>            <span class="macro">assert!</span>(SecurityContext::has_any_role(<span class="kw-2">&amp;</span>[<span class="string">"ADMIN"</span>, <span class="string">"USER"</span>]));
+<a href=#203 id=203 data-nosnippet>203</a>            <span class="macro">assert!</span>(!SecurityContext::has_role(<span class="string">"ADMIN"</span>));
+<a href=#204 id=204 data-nosnippet>204</a>            <span class="macro">assert!</span>(!SecurityContext::has_any_role(<span class="kw-2">&amp;</span>[<span class="string">"ADMIN"</span>, <span class="string">"GUEST"</span>]));
+<a href=#205 id=205 data-nosnippet>205</a>        })
+<a href=#206 id=206 data-nosnippet>206</a>        .<span class="kw">await</span>;
+<a href=#207 id=207 data-nosnippet>207</a>    }
+<a href=#208 id=208 data-nosnippet>208</a>}
 </code></pre></div></section></main></body></html>

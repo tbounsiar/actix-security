@@ -466,5 +466,31 @@
 <a href=#466 id=466 data-nosnippet>466</a>
 <a href=#467 id=467 data-nosnippet>467</a>        <span class="macro">assert!</span>(config.validate_upgrade(<span class="kw-2">&amp;</span>req).is_ok());
 <a href=#468 id=468 data-nosnippet>468</a>    }
-<a href=#469 id=469 data-nosnippet>469</a>}
+<a href=#469 id=469 data-nosnippet>469</a>
+<a href=#470 id=470 data-nosnippet>470</a>    <span class="attr">#[test]
+<a href=#471 id=471 data-nosnippet>471</a>    </span><span class="kw">fn </span>required_roles_honour_role_hierarchy() {
+<a href=#472 id=472 data-nosnippet>472</a>        <span class="kw">let </span>hierarchy =
+<a href=#473 id=473 data-nosnippet>473</a>            <span class="kw">crate</span>::http::security::RoleHierarchy::from_hierarchy(<span class="string">"ADMIN &gt; STAFF &gt; USER"</span>).unwrap();
+<a href=#474 id=474 data-nosnippet>474</a>        <span class="kw">let </span>config = WebSocketSecurityConfig::new()
+<a href=#475 id=475 data-nosnippet>475</a>            .allowed_origins(<span class="macro">vec!</span>[<span class="string">"https://myapp.com"</span>.into()])
+<a href=#476 id=476 data-nosnippet>476</a>            .required_roles(<span class="macro">vec!</span>[<span class="string">"STAFF"</span>.into()]);
+<a href=#477 id=477 data-nosnippet>477</a>        <span class="kw">let </span>request_for = |role: <span class="kw-2">&amp;</span>str| {
+<a href=#478 id=478 data-nosnippet>478</a>            <span class="kw">let </span>user = User::new(<span class="string">"u"</span>.into(), <span class="string">"password"</span>.into())
+<a href=#479 id=479 data-nosnippet>479</a>                .roles(<span class="kw-2">&amp;</span>[role.to_string()])
+<a href=#480 id=480 data-nosnippet>480</a>                .with_role_hierarchy(<span class="kw-2">&amp;</span>hierarchy);
+<a href=#481 id=481 data-nosnippet>481</a>            <span class="kw">let </span>req = TestRequest::default()
+<a href=#482 id=482 data-nosnippet>482</a>                .insert_header((<span class="string">"origin"</span>, <span class="string">"https://myapp.com"</span>))
+<a href=#483 id=483 data-nosnippet>483</a>                .to_http_request();
+<a href=#484 id=484 data-nosnippet>484</a>            req.extensions_mut().insert(user);
+<a href=#485 id=485 data-nosnippet>485</a>            req
+<a href=#486 id=486 data-nosnippet>486</a>        };
+<a href=#487 id=487 data-nosnippet>487</a>
+<a href=#488 id=488 data-nosnippet>488</a>        <span class="macro">assert!</span>(config.validate_upgrade(<span class="kw-2">&amp;</span>request_for(<span class="string">"ADMIN"</span>)).is_ok());
+<a href=#489 id=489 data-nosnippet>489</a>        <span class="macro">assert!</span>(config.validate_upgrade(<span class="kw-2">&amp;</span>request_for(<span class="string">"STAFF"</span>)).is_ok());
+<a href=#490 id=490 data-nosnippet>490</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#491 id=491 data-nosnippet>491</a>            config.validate_upgrade(<span class="kw-2">&amp;</span>request_for(<span class="string">"USER"</span>)),
+<a href=#492 id=492 data-nosnippet>492</a>            <span class="prelude-val">Err</span>(WebSocketSecurityError::MissingRole { .. })
+<a href=#493 id=493 data-nosnippet>493</a>        ));
+<a href=#494 id=494 data-nosnippet>494</a>    }
+<a href=#495 id=495 data-nosnippet>495</a>}
 </code></pre></div></section></main></body></html>

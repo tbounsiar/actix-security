@@ -184,3 +184,25 @@ impl Drop for SecurityContextGuard {
         SecurityContext::clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::security::RoleHierarchy;
+
+    #[actix_web::test]
+    async fn role_checks_honour_role_hierarchy() {
+        let hierarchy = RoleHierarchy::from_hierarchy("ADMIN > STAFF > USER").unwrap();
+        let staff = User::new("staff".into(), String::new())
+            .roles(&["STAFF".into()])
+            .with_role_hierarchy(&hierarchy);
+
+        SecurityContext::run_with(Some(staff), async {
+            assert!(SecurityContext::has_role("USER"));
+            assert!(SecurityContext::has_any_role(&["ADMIN", "USER"]));
+            assert!(!SecurityContext::has_role("ADMIN"));
+            assert!(!SecurityContext::has_any_role(&["ADMIN", "GUEST"]));
+        })
+        .await;
+    }
+}

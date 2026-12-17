@@ -17,6 +17,7 @@
 //! - `manager` - Factory methods (AuthenticationManager, AuthorizationManager)
 //! - `middleware` - Security middleware (SecurityTransform)
 //! - `user` - User model
+//! - `role_hierarchy` - Role hierarchy (`ADMIN > STAFF > USER`) applied by every role check
 //! - `web` - Re-exports for backward compatibility
 //! - `expression` - Security Expression Language (SpEL-like)
 //! - `context` - Security context for accessing current user
@@ -110,6 +111,9 @@ pub use resource_server::{
     BearerTokenAuthenticator, IntrospectionConfig, JwkSetConfig, JwkSetDecoder,
     OpaqueTokenIntrospector, ResourceServerError,
 };
+pub use role_hierarchy::{
+    RoleHierarchy, RoleHierarchyBuilder, RoleHierarchyError, RoleHierarchyRoleBuilder,
+};
 #[cfg(feature = "saml")]
 pub use saml::{
     AuthnContextClass, AuthnRequest, NameIdFormat, SamlAssertion, SamlAuthResult,
@@ -175,6 +179,7 @@ pub mod rate_limit;
 pub mod remember_me;
 #[cfg(feature = "resource-server")]
 pub mod resource_server;
+pub mod role_hierarchy;
 #[cfg(feature = "saml")]
 pub mod saml;
 #[cfg(feature = "session")]

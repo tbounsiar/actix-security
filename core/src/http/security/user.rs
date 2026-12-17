@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use crate::http::security::role_hierarchy::RoleHierarchy;
+
 /// Represents an authenticated user with roles and authorities.
 ///
 /// # Spring Equivalent
@@ -27,6 +29,8 @@ pub struct User {
     password: String,
     roles: Vec<String>,
     authorities: Vec<String>,
+    /// Applied by every role check; `roles` keeps only the granted roles.
+    role_hierarchy: Option<RoleHierarchy>,
 }
 
 impl fmt::Debug for User {
@@ -52,6 +56,7 @@ impl User {
             password,
             roles: Vec::new(),
             authorities: Vec::new(),
+            role_hierarchy: None,
         }
     }
 
@@ -76,6 +81,7 @@ impl User {
             password: encoded_password,
             roles: Vec::new(),
             authorities: Vec::new(),
+            role_hierarchy: None,
         }
     }
 
@@ -89,9 +95,32 @@ impl User {
         &self.password
     }
 
-    /// Returns the user's roles.
+    /// Returns the roles the user was granted.
+    ///
+    /// Roles implied by a [`RoleHierarchy`] are not included; see
+    /// [`User::get_reachable_roles`].
     pub fn get_roles(&self) -> &[String] {
         &self.roles
+    }
+
+    /// Returns the granted roles followed by the roles they imply through the
+    /// attached [`RoleHierarchy`] (the granted roles alone without one).
+    pub fn get_reachable_roles(&self) -> Vec<String> {
+        match &self.role_hierarchy {
+            Some(hierarchy) => hierarchy.reachable_roles(&self.roles),
+            None => self.roles.clone(),
+        }
+    }
+
+    /// Attaches a role hierarchy: from now on [`User::has_role`] and the
+    /// other role checks also accept roles implied by the granted ones.
+    ///
+    /// `SecurityTransform::role_hierarchy` calls this on every authenticated
+    /// user; call it yourself only for users that do not come from the
+    /// middleware.
+    pub fn with_role_hierarchy(mut self, hierarchy: &RoleHierarchy) -> Self {
+        self.role_hierarchy = Some(hierarchy.clone());
+        self
     }
 
     /// Returns the user's authorities.
@@ -119,9 +148,16 @@ impl User {
         self
     }
 
-    /// Checks if the user has a specific role.
+    /// Checks if the user has a specific role, granted or implied by the
+    /// attached [`RoleHierarchy`].
     pub fn has_role(&self, role: &str) -> bool {
-        self.roles.iter().any(|r| r == role)
+        // Every role check (`has_any_role`, `has_all_roles`, `has_roles`, the
+        // URL rules, the macros and the expression language) goes through
+        // here, so the hierarchy cannot be skipped by one of them.
+        match &self.role_hierarchy {
+            Some(hierarchy) => self.roles.iter().any(|r| hierarchy.reaches(r, role)),
+            None => self.roles.iter().any(|r| r == role),
+        }
     }
 
     /// Checks if the user has ANY of the specified roles (OR logic).
@@ -153,7 +189,7 @@ impl User {
 
     /// Checks if the user has ANY of the specified roles (legacy).
     pub fn has_roles(&self, roles: &[String]) -> bool {
-        roles.iter().any(|role| self.roles.contains(role))
+        roles.iter().any(|role| self.has_role(role))
     }
 
     /// Checks if the user has ANY of the specified authorities (legacy).
@@ -444,5 +480,83 @@ mod tests {
 
         assert!(user.has_authority("users:read"));
         assert!(!user.has_authority("USERS:READ")); // Case sensitive
+    }
+
+    fn staff_hierarchy() -> RoleHierarchy {
+        RoleHierarchy::from_hierarchy("ADMIN > STAFF > USER").unwrap()
+    }
+
+    #[test]
+    fn hierarchy_grants_implied_roles_to_higher_role() {
+        let staff = User::new("s".into(), String::new())
+            .roles(&["STAFF".into()])
+            .with_role_hierarchy(&staff_hierarchy());
+
+        assert!(staff.has_role("STAFF"));
+        assert!(staff.has_role("USER"));
+        assert!(staff.has_any_role(&["GUEST", "USER"]));
+        assert!(staff.has_all_roles(&["STAFF", "USER"]));
+        assert!(staff.has_roles(&["USER".into()]));
+    }
+
+    #[test]
+    fn hierarchy_does_not_leak_higher_roles_to_lower_role() {
+        let user = User::new("u".into(), String::new())
+            .roles(&["USER".into()])
+            .with_role_hierarchy(&staff_hierarchy());
+
+        assert!(user.has_role("USER"));
+        assert!(!user.has_role("STAFF"));
+        assert!(!user.has_role("ADMIN"));
+        assert!(!user.has_any_role(&["ADMIN", "STAFF"]));
+        assert!(!user.has_all_roles(&["USER", "ADMIN"]));
+        assert!(!user.has_roles(&["ADMIN".into(), "STAFF".into()]));
+    }
+
+    #[test]
+    fn hierarchy_does_not_turn_roles_into_authorities() {
+        let admin = User::new("a".into(), String::new())
+            .roles(&["ADMIN".into()])
+            .with_role_hierarchy(&staff_hierarchy());
+
+        assert!(admin.has_role("USER"));
+        assert!(!admin.has_authority("USER"));
+        assert!(!admin.has_authority("ADMIN"));
+        assert!(!admin.has_authority("ROLE_USER"));
+
+        // An authority named like a role in the hierarchy grants no role.
+        let holder = User::new("h".into(), String::new())
+            .authorities(&["ADMIN".into()])
+            .with_role_hierarchy(&staff_hierarchy());
+        assert!(!holder.has_role("ADMIN"));
+        assert!(!holder.has_role("USER"));
+    }
+
+    #[test]
+    fn hierarchy_keeps_granted_roles_separate_from_reachable() {
+        let admin = User::new("a".into(), String::new())
+            .roles(&["ADMIN".into()])
+            .with_role_hierarchy(&staff_hierarchy());
+
+        assert_eq!(admin.get_roles(), ["ADMIN".to_string()]);
+        assert_eq!(admin.get_reachable_roles(), ["ADMIN", "STAFF", "USER"]);
+    }
+
+    #[test]
+    fn roles_added_after_hierarchy_are_expanded_too() {
+        let user = User::new("u".into(), String::new())
+            .with_role_hierarchy(&staff_hierarchy())
+            .roles(&["STAFF".into()]);
+
+        assert!(user.has_role("USER"));
+        assert!(!user.has_role("ADMIN"));
+    }
+
+    #[test]
+    fn without_hierarchy_roles_are_exact() {
+        let admin = User::new("a".into(), String::new()).roles(&["ADMIN".into()]);
+
+        assert!(!admin.has_role("USER"));
+        assert_eq!(admin.get_reachable_roles(), ["ADMIN".to_string()]);
     }
 }

@@ -13,6 +13,7 @@ use futures_util::future::{ok, LocalBoxFuture, Ready};
 
 use crate::http::security::config::{AsyncAuthenticator, Authorizer};
 use crate::http::security::firewall::check_path;
+use crate::http::security::role_hierarchy::RoleHierarchy;
 
 /// IP address recorded in audit events: the socket peer, or `-` if unknown.
 ///
@@ -41,6 +42,7 @@ fn get_client_ip(req: &ServiceRequest) -> String {
 pub struct SecurityTransform<Auth, Autho> {
     authenticator: Option<fn() -> Auth>,
     authorizer: Option<fn() -> Autho>,
+    role_hierarchy: Option<RoleHierarchy>,
 }
 
 impl<Auth, Autho> SecurityTransform<Auth, Autho> {
@@ -48,6 +50,7 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
         SecurityTransform {
             authorizer: None,
             authenticator: None,
+            role_hierarchy: None,
         }
     }
 
@@ -58,6 +61,19 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
 
     pub fn config_authorizer(mut self, authorizer: fn() -> Autho) -> Self {
         self.authorizer = Some(authorizer);
+        self
+    }
+
+    /// Applies a role hierarchy to every authenticated user, before the
+    /// authorizer runs and before the user reaches handlers and extractors.
+    ///
+    /// URL rules, `#[secured]`, `#[roles_allowed]`, `#[pre_authorize]` and
+    /// `hasRole` / `hasAnyRole` expressions then accept implied roles.
+    ///
+    /// # Spring Security Equivalent
+    /// A `RoleHierarchy` bean
+    pub fn role_hierarchy(mut self, hierarchy: RoleHierarchy) -> Self {
+        self.role_hierarchy = Some(hierarchy);
         self
     }
 }
@@ -89,6 +105,7 @@ where
         ok(SecurityService {
             authenticator: authenticator.map(Rc::new),
             authorizer: authorizer.map(Rc::new),
+            role_hierarchy: self.role_hierarchy.clone(),
             service: Rc::new(service),
         })
     }
@@ -101,6 +118,7 @@ where
 pub struct SecurityService<Auth, Autho, S> {
     authenticator: Option<Rc<Auth>>,
     authorizer: Option<Rc<Autho>>,
+    role_hierarchy: Option<RoleHierarchy>,
     service: Rc<S>,
 }
 
@@ -136,11 +154,19 @@ where
             .as_ref()
             .map(|auth| auth.authenticate_request(&req));
         let authorizer = self.authorizer.clone();
+        let role_hierarchy = self.role_hierarchy.clone();
 
         Box::pin(async move {
             let user = match authentication {
                 Some(fut) => fut.await,
                 None => None,
+            };
+            // Attach the hierarchy here, the one place every user enters the
+            // request, so the authorizer, extractors, macros and expressions
+            // all see the same user.
+            let user = match (user, &role_hierarchy) {
+                (Some(u), Some(h)) => Some(u.with_role_hierarchy(h)),
+                (user, _) => user,
             };
 
             // Audit log authentication result. The username and path come

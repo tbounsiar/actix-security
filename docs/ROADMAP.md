@@ -1,12 +1,13 @@
 # Actix Security - Roadmap
 
-Where the project stands against Spring Security, and what comes next. The last release is 0.3.0, which ships the security audit fixes; several of them break the public API (see the 0.2 to 0.3 migration guide).
+Where the project stands against Spring Security, and what comes next. The last release is 0.4.0, which adds asynchronous authentication and the OAuth2 resource server (see the 0.3 to 0.4 migration guide).
 
 ## Implemented
 
 | Area | Spring equivalent | Cargo feature |
 |------|-------------------|---------------|
 | Middleware, `Authenticator` / `Authorizer` traits | `SecurityFilterChain` | always |
+| Async authentication (`AsyncAuthenticator`), several authenticators behind one middleware (`DelegatingAuthenticator`) | `AuthenticationProvider`, `ProviderManager` | always |
 | Request firewall (rejects non-canonical paths) | `StrictHttpFirewall` | always |
 | URL rules (anchored regex), first match wins | `authorizeHttpRequests()` | always |
 | Method security macros: `#[secured]`, `#[pre_authorize]`, `#[permit_all]`, `#[deny_all]`, `#[roles_allowed]` | `@Secured`, `@PreAuthorize`, JSR-250 | always |
@@ -42,12 +43,6 @@ Where the project stands against Spring Security, and what comes next. The last 
 - No concurrent session limit (`maximumSessions`).
 
 ## Next
-
-### 0.4.0: async authentication
-
-- Done in `[Unreleased]`: `AsyncAuthenticator`, awaited by the middleware, with a blanket implementation for existing sync authenticators; `UserDetailsAuthenticator`, `LdapAuthenticator` and `AsyncApiKeyAuthenticator` plug into the middleware directly; `DelegatingAuthenticator` combines several of them, sync or async, behind one `SecurityTransform`.
-- Done in `[Unreleased]`: OAuth2 resource server, JWT validation against a JWK Set URI with key rotation (`resource-server` feature).
-- Done in `[Unreleased]`: opaque token introspection (RFC 7662).
 
 ### 0.5.0: authorization
 

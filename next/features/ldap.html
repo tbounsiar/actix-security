@@ -185,7 +185,7 @@
 <h2 id="enabling-ldap-authentication"><a class="header" href="#enabling-ldap-authentication">Enabling LDAP Authentication</a></h2>
 <p>Add the <code>ldap</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.3", features = ["ldap"] }
+actix-security = { version = "0.4", features = ["ldap"] }
 </code></pre>
 <h2 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h2>
 <p>With the <code>http-basic</code> feature (on by default), <code>LdapAuthenticator</code> implements <code>AsyncAuthenticator</code>: it reads the <code>Authorization: Basic</code> header and binds the credentials against the directory. Give it to <code>SecurityTransform</code> directly. The middleware awaits the bind, so it never blocks a worker thread.</p>

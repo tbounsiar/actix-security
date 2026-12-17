@@ -181,6 +181,18 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="migration-guide"><a class="header" href="#migration-guide">Migration Guide</a></h1>
+<h2 id="upgrading-from-03-to-04"><a class="header" href="#upgrading-from-03-to-04">Upgrading from 0.3 to 0.4</a></h2>
+<p>0.4 adds asynchronous authentication and the <code>resource-server</code> feature. Most applications only need the version bump. <code>CHANGELOG.md</code> has the full list.</p>
+<pre><code class="language-toml">[dependencies]
+actix-security = "0.4"
+</code></pre>
+<h3 id="authenticators"><a class="header" href="#authenticators">Authenticators</a></h3>
+<p><code>SecurityTransform</code> now takes an <code>AsyncAuthenticator</code>. Every <code>Authenticator</code> implements it through a blanket implementation, so existing authenticators work unchanged. Because of that blanket implementation, a type cannot implement both traits: implement <code>AsyncAuthenticator</code> alone when authentication needs to await I/O.</p>
+<p><code>UserDetailsAuthenticator</code>, <code>LdapAuthenticator</code> and the new <code>AsyncApiKeyAuthenticator</code> can be given to <code>SecurityTransform</code> directly (the first two read HTTP Basic credentials and need the <code>http-basic</code> feature). If you called them from a synchronous <code>Authenticator</code> by blocking on a nested runtime, drop that wrapper. To combine one of them with another authenticator, such as a session, use <code>DelegatingAuthenticator</code>.</p>
+<h3 id="userdetailsauthenticator"><a class="header" href="#userdetailsauthenticator">UserDetailsAuthenticator</a></h3>
+<p><code>UserDetailsAuthenticator::authenticate</code> runs the password check on Actix's blocking thread pool. The encoder must now be <code>'static</code>, and the future must be awaited inside an Actix or Tokio runtime. Code that drove it with another executor, such as <code>futures::executor::block_on</code> in a test, must use <code>#[actix_web::test]</code> or <code>#[tokio::test]</code> instead.</p>
+<h3 id="audit-logs"><a class="header" href="#audit-logs">Audit logs</a></h3>
+<p>The <code>AUTHENTICATION_ANONYMOUS</code> event message reads "no valid credentials" instead of "no credentials provided", since it is also logged when credentials are rejected. Update log filters or alerts that match the old text.</p>
 <h2 id="upgrading-from-02-to-03"><a class="header" href="#upgrading-from-02-to-03">Upgrading from 0.2 to 0.3</a></h2>
 <p>0.3 fixes the findings of a security audit. Most fixes are internal, but some change defaults or signatures. <code>CHANGELOG.md</code> has the full list; this section covers what can break a 0.2 application.</p>
 <p>Bump the dependency:</p>
@@ -229,7 +241,7 @@ actix-security = "0.3"
 </code></pre>
 <p><strong>After (Cargo.toml):</strong></p>
 <pre><code class="language-toml">[dependencies]
-actix-security = "0.3"
+actix-security = "0.4"
 </code></pre>
 <h3 id="step-2-update-annotations"><a class="header" href="#step-2-update-annotations">Step 2: Update Annotations</a></h3>
 <p><strong>Before (Java):</strong></p>

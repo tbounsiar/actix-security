@@ -6058,7 +6058,7 @@ global_logger().log_login_success("admin", "127.0.0.1");</code></pre>
 <ul>
 <li><code>AUTHENTICATION_SUCCESS</code> - User authenticated successfully</li>
 <li><code>AUTHENTICATION_ANONYMOUS</code> - Anonymous request (debug level)</li>
-<li><code>AUTHENTICATION_BACKEND_ERROR</code> - <code>UserDetailsAuthenticator</code>, <code>LdapAuthenticator</code> or <code>BearerTokenAuthenticator</code> could not check credentials (storage or directory error, JWK Set unavailable); the request continues as anonymous (warn level)</li>
+<li><code>AUTHENTICATION_BACKEND_ERROR</code> - <code>UserDetailsAuthenticator</code>, <code>LdapAuthenticator</code> or <code>BearerTokenAuthenticator</code> could not check credentials (storage or directory error, JWK Set or introspection endpoint unavailable); the request continues as anonymous (warn level)</li>
 <li><code>JWKS_REFRESH_FAILED</code> - <code>JwkSetDecoder</code> could not fetch or parse the JWK Set; cached keys stay in use (warn level)</li>
 </ul>
 <h3 id="authorization-events"><a class="header" href="#authorization-events">Authorization Events</a></h3>
@@ -7055,7 +7055,7 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 <li><strong>Rate Limit</strong> - Prevent abuse with rate limiting per key</li>
 </ol>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="oauth2-resource-server"><a class="header" href="#oauth2-resource-server">OAuth2 Resource Server</a></h1>
-<p>An API protected by an OAuth2 or OpenID Connect provider (Keycloak, Auth0, Entra ID, Okta...) receives access tokens in <code>Authorization: Bearer</code> headers. The <code>resource-server</code> feature checks those tokens with the public keys the provider publishes at its JWK Set URI, and turns their claims into a <code>User</code>.</p>
+<p>An API protected by an OAuth2 or OpenID Connect provider (Keycloak, Auth0, Entra ID, Okta...) receives access tokens in <code>Authorization: Bearer</code> headers. The <code>resource-server</code> feature checks those tokens with the public keys the provider publishes at its JWK Set URI, or asks the provider about each one at its introspection endpoint, and turns their claims into a <code>User</code>.</p>
 <p>Use it when tokens are issued by someone else. When your application signs its own tokens with a key it holds, use <a href="features/../authentication/jwt.html">JWT Authentication</a> instead.</p>
 <h2 id="feature-flag-5"><a class="header" href="#feature-flag-5">Feature Flag</a></h2>
 <pre><code class="language-toml">[dependencies]
@@ -7123,7 +7123,7 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 <p>Set the audience. Without it, a token the provider issued for any other client of the same realm is accepted.</p>
 <h2 id="key-rotation"><a class="header" href="#key-rotation">Key Rotation</a></h2>
 <p>Keys are fetched on the first request, or earlier with <code>decoder.refresh().await</code>, and cached for <code>cache_ttl</code>. A token whose <code>kid</code> is not in the cache triggers a new fetch, so a key the provider just introduced is accepted at once. A key the provider removed stops working at the next fetch.</p>
-<p>Fetches are spaced by at least <code>refresh_cooldown</code>, so clients sending made-up key ids cannot make the server flood the provider. Concurrent requests that need a fetch share it. If a fetch fails, the cached keys stay in use until they are <code>max_stale</code> old (one hour by default); after that every token is rejected until a fetch succeeds, so a key the provider withdrew cannot stay accepted just because fetches keep failing. with the <code>audit</code> feature, a <code>JWKS_REFRESH_FAILED</code> warning is logged, and a request rejected because no key could be loaded logs <code>AUTHENTICATION_BACKEND_ERROR</code>.</p>
+<p>Fetches are spaced by at least <code>refresh_cooldown</code>, so clients sending made-up key ids cannot make the server flood the provider. Concurrent requests that need a fetch share it. If a fetch fails, the cached keys stay in use until they are <code>max_stale</code> old (one hour by default); after that every token is rejected until a fetch succeeds, so a key the provider withdrew cannot stay accepted just because fetches keep failing. With the <code>audit</code> feature, a <code>JWKS_REFRESH_FAILED</code> warning is logged, and a request rejected because no key could be loaded logs <code>AUTHENTICATION_BACKEND_ERROR</code>.</p>
 <h2 id="configuration-options-8"><a class="header" href="#configuration-options-8">Configuration Options</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Method</th><th>Default</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>JwkSetConfig::new(uri)</code></td><td></td><td>JWK Set URI; must be HTTPS</td></tr>
@@ -7150,15 +7150,68 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 </tbody></table>
 </div>
 <p>A claim is looked up by its exact name first, so <code>https://example.com/roles</code> works, then as a dotted path into nested objects. It may hold an array of strings or a space-separated string. Roles are taken as they are: with <code>roles_claim("realm_access.roles")</code>, a Keycloak realm role <code>admin</code> matches <code>Access::new().roles(vec!["admin"])</code>.</p>
+<h2 id="opaque-tokens"><a class="header" href="#opaque-tokens">Opaque Tokens</a></h2>
+<p>Some providers issue opaque access tokens: random strings that only the provider can read. <code>OpaqueTokenIntrospector</code> sends each one to the provider's introspection endpoint (RFC 7662), authenticating as a confidential client with HTTP Basic. Providers that issue JWTs usually accept them at that endpoint too, which gives immediate revocation at the cost of one request to the provider per API call.</p>
+<pre><code class="language-rust">use std::sync::OnceLock;
+
+use actix_security::http::security::resource_server::{
+    BearerTokenAuthenticator, IntrospectionConfig, OpaqueTokenIntrospector,
+};
+
+static INTROSPECTOR: OnceLock&lt;OpaqueTokenIntrospector&gt; = OnceLock::new();
+
+fn authenticator() -&gt; BearerTokenAuthenticator {
+    BearerTokenAuthenticator::opaque(INTROSPECTOR.get().expect("introspector set in main").clone())
+        .roles_claim("realm_access.roles")
+}
+
+// In main, before HttpServer::new:
+let introspector = OpaqueTokenIntrospector::new(
+    IntrospectionConfig::new(
+        "https://idp.example.com/realms/demo/protocol/openid-connect/token/introspect",
+        "orders-api",
+        std::env::var("INTROSPECTION_CLIENT_SECRET").expect("client secret"),
+    )
+    .issuer("https://idp.example.com/realms/demo")
+    .audience("orders-api"),
+)
+.expect("valid introspection configuration");
+INTROSPECTOR.set(introspector).unwrap();</code></pre>
+<p>The response members are mapped like JWT claims (see <a href="features/resource-server.html#claim-mapping">Claim Mapping</a>). A token is accepted only if:</p>
+<ul>
+<li>the response says <code>"active": true</code> (the boolean, not a string);</li>
+<li>its <code>token_type</code>, when present, is <code>Bearer</code>, and its <code>token_use</code>, when present, is <code>access_token</code>: providers also report refresh tokens as active, with the same audience;</li>
+<li>it has no <code>cnf</code> member: a token bound to a client certificate (RFC 8705) or a DPoP key (RFC 9449) is refused, since the binding cannot be checked here;</li>
+<li><code>exp</code> and <code>nbf</code>, when present, pass the same checks as for a JWT;</li>
+<li><code>iss</code> and <code>aud</code> match the configured issuer and audience, when they are set.</li>
+</ul>
+<p>If the endpoint cannot be reached, rejects the client credentials or returns something other than JSON, the request stays anonymous and, with the <code>audit</code> feature, <code>AUTHENTICATION_BACKEND_ERROR</code> is logged.</p>
+<div class="table-wrapper"><table><thead><tr><th>Method</th><th>Default</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>IntrospectionConfig::new(uri, client_id, client_secret)</code></td><td></td><td>Introspection endpoint and client credentials; the URI must be HTTPS</td></tr>
+<tr><td><code>issuer(iss)</code></td><td>none</td><td>Required <code>iss</code> value</td></tr>
+<tr><td><code>audience(aud)</code></td><td>none</td><td>Accepted <code>aud</code> value; call again to accept several</td></tr>
+<tr><td><code>leeway_secs(n)</code></td><td>60</td><td>Clock skew tolerated on <code>exp</code> and <code>nbf</code></td></tr>
+<tr><td><code>cache_ttl(d)</code></td><td>no cache</td><td>Cache active tokens for <code>d</code>, or until their <code>exp</code> if sooner</td></tr>
+<tr><td><code>max_cache_entries(n)</code></td><td>10 000</td><td>Largest number of cached tokens; once full of live entries, new results are not cached</td></tr>
+<tr><td><code>http_timeout(d)</code></td><td>10 seconds</td><td>Timeout of one request</td></tr>
+<tr><td><code>max_response_bytes(n)</code></td><td>64 KiB</td><td>Largest accepted response</td></tr>
+<tr><td><code>dangerous_allow_http()</code></td><td>off</td><td>Accept an <code>http://</code> URI, for a provider on localhost or in tests</td></tr>
+</tbody></table>
+</div>
+<p>Without a cache, a token revoked at the provider is refused on the next request. With <code>cache_ttl</code>, it stays accepted until its entry expires, so keep the TTL short. The cache is keyed by a SHA-256 of the token, so tokens are not kept in memory; inactive answers are not cached. Redirects are not followed, and <code>Debug</code> output hides the client secret.</p>
 <h2 id="example"><a class="header" href="#example">Example</a></h2>
 <p>The <code>resource_server</code> example runs against the demo Keycloak in <code>examples/keycloak/</code>:</p>
 <pre><code class="language-bash">docker compose -f examples/keycloak/compose.yaml up -d --wait
 cargo run -p actix-security-examples --bin resource_server
 </code></pre>
+<p>With <code>INTROSPECTION_CLIENT_SECRET</code> set, it introspects tokens instead of checking their signature.</p>
 <h2 id="spring-security-comparison-28"><a class="header" href="#spring-security-comparison-28">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
-<tr><td><code>oauth2ResourceServer().jwt()</code></td><td><code>BearerTokenAuthenticator</code></td></tr>
+<tr><td><code>oauth2ResourceServer().jwt()</code></td><td><code>BearerTokenAuthenticator::new</code></td></tr>
+<tr><td><code>oauth2ResourceServer().opaqueToken()</code></td><td><code>BearerTokenAuthenticator::opaque</code></td></tr>
 <tr><td><code>NimbusJwtDecoder.withJwkSetUri(...)</code></td><td><code>JwkSetDecoder</code></td></tr>
+<tr><td><code>SpringOpaqueTokenIntrospector</code></td><td><code>OpaqueTokenIntrospector</code></td></tr>
+<tr><td><code>...opaquetoken.introspection-uri</code>, <code>client-id</code>, <code>client-secret</code></td><td><code>IntrospectionConfig::new</code></td></tr>
 <tr><td><code>spring.security.oauth2.resourceserver.jwt.jwk-set-uri</code></td><td><code>JwkSetConfig::new</code></td></tr>
 <tr><td><code>...jwt.issuer-uri</code> (issuer check only)</td><td><code>JwkSetConfig::issuer</code></td></tr>
 <tr><td><code>...jwt.audiences</code></td><td><code>JwkSetConfig::audience</code></td></tr>
@@ -7168,7 +7221,7 @@ cargo run -p actix-security-examples --bin resource_server
 <tr><td><code>BearerTokenAuthenticationEntryPoint</code></td><td><code>RequestMatcherAuthorizer::bearer_challenge</code></td></tr>
 </tbody></table>
 </div>
-<p>Spring can discover the JWK Set URI from <code>issuer-uri</code>; here you give the JWK Set URI directly. Opaque token introspection (<code>opaqueToken()</code>) is not supported yet.</p>
+<p>Spring can discover the JWK Set URI from <code>issuer-uri</code>; here you give the JWK Set URI directly. Spring's introspector does not check <code>token_type</code> or <code>token_use</code>, so it accepts an active refresh token as an access token. This one refuses a refresh token when the provider says what kind of token it is, which Keycloak and Ory Hydra do; with a provider that does not, set an audience.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="ldap-authentication"><a class="header" href="#ldap-authentication">LDAP Authentication</a></h1>
 <p>LDAP authentication allows you to authenticate users against an LDAP or Active Directory server.</p>
 <h2 id="enabling-ldap-authentication"><a class="header" href="#enabling-ldap-authentication">Enabling LDAP Authentication</a></h2>

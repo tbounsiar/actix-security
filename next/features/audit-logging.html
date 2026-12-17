@@ -344,7 +344,7 @@ global_logger().log_login_success("admin", "127.0.0.1");</code></pre>
 <ul>
 <li><code>AUTHENTICATION_SUCCESS</code> - User authenticated successfully</li>
 <li><code>AUTHENTICATION_ANONYMOUS</code> - Anonymous request (debug level)</li>
-<li><code>AUTHENTICATION_BACKEND_ERROR</code> - <code>UserDetailsAuthenticator</code>, <code>LdapAuthenticator</code> or <code>BearerTokenAuthenticator</code> could not check credentials (storage or directory error, JWK Set unavailable); the request continues as anonymous (warn level)</li>
+<li><code>AUTHENTICATION_BACKEND_ERROR</code> - <code>UserDetailsAuthenticator</code>, <code>LdapAuthenticator</code> or <code>BearerTokenAuthenticator</code> could not check credentials (storage or directory error, JWK Set or introspection endpoint unavailable); the request continues as anonymous (warn level)</li>
 <li><code>JWKS_REFRESH_FAILED</code> - <code>JwkSetDecoder</code> could not fetch or parse the JWK Set; cached keys stay in use (warn level)</li>
 </ul>
 <h3 id="authorization-events"><a class="header" href="#authorization-events">Authorization Events</a></h3>

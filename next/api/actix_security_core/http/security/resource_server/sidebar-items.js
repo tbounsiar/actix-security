@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ResourceServerError"],"struct":["BearerTokenAuthenticator","JwkSetConfig","JwkSetDecoder"],"type":["TokenClaims"]};
+window.SIDEBAR_ITEMS = {"enum":["ResourceServerError"],"struct":["BearerTokenAuthenticator","IntrospectionConfig","JwkSetConfig","JwkSetDecoder","OpaqueTokenIntrospector"],"type":["TokenClaims"]};

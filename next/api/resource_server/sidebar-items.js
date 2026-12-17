@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["DEFAULT_AUDIENCE","DEFAULT_ISSUER"],"fn":["authenticator","authorizer","decoder_from_env","main"],"static":["DECODER"],"struct":["admin","health","me"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_AUDIENCE","DEFAULT_INTROSPECTION_CLIENT_ID","DEFAULT_ISSUER"],"fn":["authenticator","authorizer","is_local","jwt_authenticator","main","opaque_authenticator"],"static":["AUTHENTICATOR"],"struct":["admin","health","me"]};

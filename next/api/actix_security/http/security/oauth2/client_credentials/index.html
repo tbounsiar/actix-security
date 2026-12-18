@@ -1,0 +1,48 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="OAuth2 client credentials grant for service-to-service calls."><title>actix_security::http::security::oauth2::client_credentials - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../../../" data-static-root-path="../../../../../static.files/" data-current-crate="actix_security" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module client_credentials</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../../../actix_security/index.html">actix_<wbr>security</a><span class="version">0.5.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module client_<wbr>credentials</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#spring-security-comparison" title="Spring Security Comparison">Spring Security Comparison</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In actix_<wbr>security::<wbr>http::<wbr>security::<wbr>oauth2</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../../../index.html">actix_security</a>::<wbr><a href="../../../index.html">http</a>::<wbr><a href="../../index.html">security</a>::<wbr><a href="../index.html">oauth2</a></div><h1>Module <span>client_<wbr>credentials</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"></span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>OAuth2 client credentials grant for service-to-service calls.</p>
+<p><a href="../../struct.ClientCredentialsManager.html" title="struct actix_security::http::security::oauth2::ClientCredentialsManager"><code>ClientCredentialsManager</code></a> fetches an access token from the token
+endpoint with the client’s own credentials (RFC 6749 section 4.4), keeps
+it while it is valid and fetches a new one shortly before it expires.
+Concurrent callers share one token request.</p>
+
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>std::time::Duration;
+<span class="kw">use </span>actix_security_core::http::security::oauth2::{
+    ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
+};
+
+<span class="kw">let </span>manager = ClientCredentialsManager::new(
+    ClientCredentialsConfig::new(
+        <span class="string">"https://idp.example.com/realms/demo/protocol/openid-connect/token"</span>,
+        <span class="string">"orders-service"</span>,
+        std::env::var(<span class="string">"ORDERS_CLIENT_SECRET"</span>)<span class="question-mark">?</span>,
+    )
+    .scopes([<span class="string">"inventory.read"</span>])
+    .authentication_method(ClientAuthenticationMethod::ClientSecretBasic)
+    .clock_skew(Duration::from_secs(<span class="number">60</span>)),
+)<span class="question-mark">?</span>;
+
+<span class="comment">// Build the manager once and share it (it is cheap to clone).
+</span><span class="kw">let </span>http = reqwest::Client::new();
+<span class="kw">let </span>response = manager
+    .authorize(http.get(<span class="string">"https://inventory.internal/items"</span>))
+    .<span class="kw">await</span><span class="question-mark">?
+    </span>.send()
+    .<span class="kw">await</span><span class="question-mark">?</span>;
+
+<span class="comment">// To drop a token the resource server rejected, keep the token itself.
+</span><span class="kw">let </span>token = manager.access_token().<span class="kw">await</span><span class="question-mark">?</span>;
+<span class="kw">let </span>response = http
+    .get(<span class="string">"https://inventory.internal/items"</span>)
+    .bearer_auth(token.secret())
+    .send()
+    .<span class="kw">await</span><span class="question-mark">?</span>;
+<span class="kw">if </span>response.status() == reqwest::StatusCode::UNAUTHORIZED {
+    manager.invalidate(<span class="kw-2">&amp;</span>token).<span class="kw">await</span>;
+}</code></pre></div><h2 id="spring-security-comparison"><a class="doc-anchor" href="#spring-security-comparison">§</a>Spring Security Comparison</h2><div class="table"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
+<tr><td><code>ClientRegistration</code> with <code>AuthorizationGrantType.CLIENT_CREDENTIALS</code></td><td><code>ClientCredentialsConfig</code></td></tr>
+<tr><td><code>ClientAuthenticationMethod.CLIENT_SECRET_BASIC</code> / <code>CLIENT_SECRET_POST</code></td><td><code>ClientAuthenticationMethod</code></td></tr>
+<tr><td><code>AuthorizedClientServiceOAuth2AuthorizedClientManager</code> with <code>ClientCredentialsOAuth2AuthorizedClientProvider</code></td><td><code>ClientCredentialsManager</code></td></tr>
+<tr><td><code>OAuth2AuthorizedClientManager.authorize(...)</code></td><td><code>ClientCredentialsManager::access_token</code></td></tr>
+<tr><td><code>OAuth2AccessToken</code></td><td><code>ClientCredentialsToken</code></td></tr>
+<tr><td><code>ServletOAuth2AuthorizedClientExchangeFilterFunction</code></td><td><code>ClientCredentialsManager::authorize</code></td></tr>
+</tbody></table>
+</div></div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.ClientCredentialsConfig.html" title="struct actix_security::http::security::oauth2::client_credentials::ClientCredentialsConfig">Client<wbr>Credentials<wbr>Config</a></dt><dd>Configuration of a client credentials registration.</dd><dt><a class="struct" href="struct.ClientCredentialsManager.html" title="struct actix_security::http::security::oauth2::client_credentials::ClientCredentialsManager">Client<wbr>Credentials<wbr>Manager</a></dt><dd>Obtains and caches access tokens with the client credentials grant.</dd><dt><a class="struct" href="struct.ClientCredentialsToken.html" title="struct actix_security::http::security::oauth2::client_credentials::ClientCredentialsToken">Client<wbr>Credentials<wbr>Token</a></dt><dd>An access token obtained with the client credentials grant.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.ClientAuthenticationMethod.html" title="enum actix_security::http::security::oauth2::client_credentials::ClientAuthenticationMethod">Client<wbr>Authentication<wbr>Method</a></dt><dd>How the client authenticates to the token endpoint.</dd></dl></section></div></main></body></html>

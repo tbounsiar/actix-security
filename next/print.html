@@ -2188,6 +2188,59 @@ async fn profile(session: Session) -&gt; HttpResponse {
             .finish()
     }
 }</code></pre>
+<h2 id="client-credentials-service-to-service"><a class="header" href="#client-credentials-service-to-service">Client Credentials (service-to-service)</a></h2>
+<p>A service calling another service with its own identity uses the client credentials grant (RFC 6749 section 4.4). <code>ClientCredentialsManager</code> fetches the token from the token endpoint, reuses it until it is about to expire and attaches it to outgoing <code>reqwest</code> requests. It needs only the <code>oauth2</code> feature.</p>
+<pre><code class="language-rust">use std::time::Duration;
+use actix_security::http::security::oauth2::{
+    ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
+};
+
+let manager = ClientCredentialsManager::new(
+    ClientCredentialsConfig::new(
+        "https://idp.example.com/realms/demo/protocol/openid-connect/token",
+        "orders-service",
+        std::env::var("ORDERS_CLIENT_SECRET").expect("ORDERS_CLIENT_SECRET"),
+    )
+    .scopes(["inventory.read"])
+    .authentication_method(ClientAuthenticationMethod::ClientSecretBasic)
+    .clock_skew(Duration::from_secs(60)),
+)?;
+
+// Build it once, before HttpServer::new, and share it: clones share the token.
+let http = reqwest::Client::new();
+let response = manager
+    .authorize(http.get("https://inventory.internal/items"))
+    .await?
+    .send()
+    .await?;</code></pre>
+<p><code>access_token()</code> returns the token itself (<code>secret()</code>, <code>expires_at()</code>, <code>scopes()</code>), for clients other than <code>reqwest</code> or to drop a token the resource server rejected before it expired (revoked):</p>
+<pre><code class="language-rust">let token = manager.access_token().await?;
+let response = http
+    .get("https://inventory.internal/items")
+    .bearer_auth(token.secret())
+    .send()
+    .await?;
+if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+    // Only drops this token: if another request already replaced it, nothing happens.
+    manager.invalidate(&amp;token).await;
+}</code></pre>
+<p>How it behaves:</p>
+<ul>
+<li><code>ClientSecretBasic</code> (the default) sends the URL-encoded id and secret as HTTP Basic; <code>ClientSecretPost</code> sends them in the form body.</li>
+<li>A token is reused until it expires within the clock skew (60 seconds by default), then replaced. A response without <code>expires_in</code> is used for the request that fetched it and not cached.</li>
+<li>One token request runs at a time. Callers that arrive while it runs wait for it and get its token or its error. A failed request is not cached; the next call tries again.</li>
+<li>The token URI must use HTTPS (<code>dangerous_allow_http()</code> lifts this for local tests), redirects are not followed, the response is capped at 64 KiB (<code>max_response_bytes</code>) and each token request at 10 seconds (<code>http_timeout</code>).</li>
+<li>Only <code>Bearer</code> tokens are accepted.</li>
+<li>Errors are <code>OAuth2Error::TokenExchange</code> with a fixed message, plus the standard error code (<code>invalid_client</code>, <code>invalid_scope</code>...) when the token endpoint sent one. The error description, the secret and the token never appear in errors or <code>Debug</code> output.</li>
+</ul>
+<div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
+<tr><td><code>ClientRegistration</code> with <code>AuthorizationGrantType.CLIENT_CREDENTIALS</code></td><td><code>ClientCredentialsConfig</code></td></tr>
+<tr><td><code>AuthorizedClientServiceOAuth2AuthorizedClientManager</code> + <code>ClientCredentialsOAuth2AuthorizedClientProvider</code></td><td><code>ClientCredentialsManager</code></td></tr>
+<tr><td><code>OAuth2AuthorizedClientManager.authorize(...)</code></td><td><code>access_token()</code></td></tr>
+<tr><td><code>ServletOAuth2AuthorizedClientExchangeFilterFunction</code></td><td><code>authorize(request)</code></td></tr>
+<tr><td><code>clockSkew</code> (60 s)</td><td><code>clock_skew</code> (60 s)</td></tr>
+</tbody></table>
+</div>
 <h2 id="security-best-practices-2"><a class="header" href="#security-best-practices-2">Security Best Practices</a></h2>
 <ol>
 <li><strong>Always validate state</strong> - Use <code>validate_state</code>, which rejects a missing state on either side and compares in constant time</li>

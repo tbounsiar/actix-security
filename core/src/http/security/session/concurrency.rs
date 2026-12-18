@@ -54,7 +54,7 @@ use std::time::{Duration, Instant, SystemTime};
 ///
 /// # Spring Security Equivalent
 /// `SessionInformation`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionInformation {
     principal: String,
     session_id: String,
@@ -99,6 +99,18 @@ impl SessionInformation {
     }
 }
 
+// The session id is a credential: keep it out of `{:?}` output and logs.
+impl std::fmt::Debug for SessionInformation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionInformation")
+            .field("principal", &self.principal)
+            .field("session_id", &"[REDACTED]")
+            .field("last_request", &self.last_request)
+            .field("expired", &self.expired)
+            .finish()
+    }
+}
+
 /// The limit applied when a new session is registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionLimit {
@@ -139,7 +151,7 @@ pub trait SessionRegistry: Send + Sync {
     /// Sessions of `principal`, optionally including expired ones.
     fn get_all_sessions(&self, principal: &str, include_expired: bool) -> Vec<SessionInformation>;
 
-    /// Usernames with at least one registered session.
+    /// Usernames with at least one live session (not expired, not timed out).
     fn get_all_principals(&self) -> Vec<String>;
 
     /// Record a request made with `session_id`.
@@ -203,7 +215,10 @@ impl ConcurrentSessionControl {
     ///
     /// With `true`, a user who closes the browser without logging out cannot
     /// log in again until the old session is removed from the registry (idle
-    /// timeout, or an administrator calling `expire_session`).
+    /// timeout, or an administrator calling `expire_session`). The same
+    /// happens when a login form is submitted twice at once: the refused
+    /// request's cookie can arrive last and replace the accepted one. Disable
+    /// the submit button after the first click.
     pub fn max_sessions_prevents_login(mut self, prevents: bool) -> Self {
         self.prevents_login = prevents;
         self
@@ -471,7 +486,21 @@ impl SessionRegistry for InMemorySessionRegistry {
     }
 
     fn get_all_principals(&self) -> Vec<String> {
-        self.lock().by_principal.keys().cloned().collect()
+        let now = Instant::now();
+        let inner = self.lock();
+        inner
+            .by_principal
+            .iter()
+            .filter(|(_, ids)| {
+                ids.iter().any(|id| {
+                    inner
+                        .sessions
+                        .get(id)
+                        .is_some_and(|e| !e.expired && !self.is_idle(e, now))
+                })
+            })
+            .map(|(principal, _)| principal.clone())
+            .collect()
     }
 
     fn refresh_last_request(&self, session_id: &str) {
@@ -534,6 +563,29 @@ mod tests {
         assert!(!info.is_expired());
         assert!(registry.get_session_information("unknown").is_none());
         assert_eq!(registry.get_all_principals(), vec!["alice".to_string()]);
+    }
+
+    #[test]
+    fn debug_output_hides_the_session_id() {
+        let info = SessionInformation::new("alice", "secret-id", SystemTime::now(), false);
+        let debug = format!("{info:?}");
+        assert!(debug.contains("alice"));
+        assert!(!debug.contains("secret-id"));
+    }
+
+    #[test]
+    fn principals_without_live_sessions_are_not_listed() {
+        let registry = InMemorySessionRegistry::new().idle_timeout(Duration::from_millis(20));
+        registry
+            .register_new_session("s1", "alice", limit(1, false))
+            .unwrap();
+        registry
+            .register_new_session("s2", "bob", limit(1, false))
+            .unwrap();
+        registry.expire_session("s2");
+        assert_eq!(registry.get_all_principals(), vec!["alice".to_string()]);
+        thread::sleep(Duration::from_millis(40));
+        assert!(registry.get_all_principals().is_empty());
     }
 
     #[test]

@@ -124,7 +124,9 @@ Sessions expired to make room for a new login are removed at once, so repeated l
 
 The registry also serves administration: `get_all_principals`, `get_all_sessions(user, include_expired)` and `expire_session(id)` let you list a user's sessions and end one; its next request is rejected.
 
-With `max_sessions_prevents_login(true)`, a user who closes the browser without logging out cannot log in again until the old session times out in the registry or is expired.
+With `max_sessions_prevents_login(true)`, a user who closes the browser without logging out cannot log in again until the old session times out in the registry or is expired. A login form submitted twice at once can do the same: the refused request's cookie may reach the browser last and replace the accepted one, leaving the slot taken by a session the browser no longer holds. Disable the submit button after the first click.
+
+`SessionInformation` hides the session identifier from its `Debug` output; do not log `session_id()` yourself, it is a credential.
 
 ## Login/Logout
 

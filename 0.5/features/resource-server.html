@@ -1,0 +1,412 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>OAuth2 Resource Server - Actix Security</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="Spring Security-inspired authentication and authorization for Actix Web">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="../highlight.css">
+        <link rel="stylesheet" href="../tomorrow-night.css">
+        <link rel="stylesheet" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/pagetoc.css">
+
+    </head>
+    <body class="sidebar-visible no-js">
+    <div id="body-container">
+        <!-- Provide site root to javascript -->
+        <script>
+            var path_to_root = "../";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "ayu" : "light";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                var theme = localStorage.getItem('mdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            var theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('light')
+            html.classList.add(theme);
+            var body = document.querySelector('body');
+            body.classList.remove('no-js')
+            body.classList.add('js');
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            var body = document.querySelector('body');
+            var sidebar = null;
+            var sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            body.classList.remove('sidebar-visible');
+            body.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item affix "><a href="../introduction.html">Introduction</a></li><li class="chapter-item affix "><li class="part-title">Getting Started</li><li class="chapter-item "><a href="../getting-started/quick-start.html"><strong aria-hidden="true">1.</strong> Quick Start</a></li><li class="chapter-item "><a href="../getting-started/installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item "><a href="../getting-started/first-app.html"><strong aria-hidden="true">3.</strong> Your First Secured App</a></li><li class="chapter-item affix "><li class="part-title">Core Concepts</li><li class="chapter-item "><a href="../authentication/index.html"><strong aria-hidden="true">4.</strong> Authentication</a><a class="toggle"><div>❱</div></a></li><li><ol class="section"><li class="chapter-item "><a href="../authentication/memory.html"><strong aria-hidden="true">4.1.</strong> In-Memory Authentication</a></li><li class="chapter-item "><a href="../authentication/password-encoding.html"><strong aria-hidden="true">4.2.</strong> Password Encoding</a></li><li class="chapter-item "><a href="../authentication/http-basic.html"><strong aria-hidden="true">4.3.</strong> HTTP Basic</a></li><li class="chapter-item "><a href="../authentication/jwt.html"><strong aria-hidden="true">4.4.</strong> JWT Authentication</a></li><li class="chapter-item "><a href="../authentication/session-auth.html"><strong aria-hidden="true">4.5.</strong> Session Authentication</a></li><li class="chapter-item "><a href="../authentication/oauth2.html"><strong aria-hidden="true">4.6.</strong> OAuth2 / OIDC</a></li><li class="chapter-item "><a href="../authentication/custom.html"><strong aria-hidden="true">4.7.</strong> Custom Authenticators</a></li></ol></li><li class="chapter-item "><a href="../authorization/index.html"><strong aria-hidden="true">5.</strong> Authorization</a><a class="toggle"><div>❱</div></a></li><li><ol class="section"><li class="chapter-item "><a href="../authorization/url-based.html"><strong aria-hidden="true">5.1.</strong> URL-Based Authorization</a></li><li class="chapter-item "><a href="../authorization/method-security.html"><strong aria-hidden="true">5.2.</strong> Method Security</a></li><li class="chapter-item "><a href="../authorization/roles-authorities.html"><strong aria-hidden="true">5.3.</strong> Roles vs Authorities</a></li><li class="chapter-item "><a href="../authorization/role-hierarchy.html"><strong aria-hidden="true">5.4.</strong> Role Hierarchy</a></li><li class="chapter-item "><a href="../authorization/permissions.html"><strong aria-hidden="true">5.5.</strong> Domain Object Permissions</a></li><li class="chapter-item "><a href="../authorization/custom.html"><strong aria-hidden="true">5.6.</strong> Custom Authorizers</a></li></ol></li><li class="chapter-item "><li class="part-title">Macros & Annotations</li><li class="chapter-item "><a href="../macros/index.html"><strong aria-hidden="true">6.</strong> Overview</a></li><li class="chapter-item "><a href="../macros/secured.html"><strong aria-hidden="true">7.</strong> @secured</a></li><li class="chapter-item "><a href="../macros/pre-authorize.html"><strong aria-hidden="true">8.</strong> @pre_authorize</a></li><li class="chapter-item "><a href="../macros/post-authorize.html"><strong aria-hidden="true">9.</strong> @post_authorize</a></li><li class="chapter-item "><a href="../macros/permit-all.html"><strong aria-hidden="true">10.</strong> @permit_all</a></li><li class="chapter-item "><a href="../macros/deny-all.html"><strong aria-hidden="true">11.</strong> @deny_all</a></li><li class="chapter-item "><a href="../macros/roles-allowed.html"><strong aria-hidden="true">12.</strong> @roles_allowed</a></li><li class="chapter-item affix "><li class="part-title">Security Expressions</li><li class="chapter-item "><a href="../expressions/index.html"><strong aria-hidden="true">13.</strong> Expression Language</a></li><li class="chapter-item "><a href="../expressions/builtin.html"><strong aria-hidden="true">14.</strong> Built-in Functions</a></li><li class="chapter-item "><a href="../expressions/custom.html"><strong aria-hidden="true">15.</strong> Custom Expressions</a></li><li class="chapter-item affix "><li class="part-title">Additional Features</li><li class="chapter-item "><a href="../features/security-headers.html"><strong aria-hidden="true">16.</strong> Security Headers</a></li><li class="chapter-item "><a href="../features/security-context.html"><strong aria-hidden="true">17.</strong> Security Context</a></li><li class="chapter-item "><a href="../features/csrf-protection.html"><strong aria-hidden="true">18.</strong> CSRF Protection</a></li><li class="chapter-item "><a href="../features/rate-limiting.html"><strong aria-hidden="true">19.</strong> Rate Limiting</a></li><li class="chapter-item "><a href="../features/account-locking.html"><strong aria-hidden="true">20.</strong> Account Locking</a></li><li class="chapter-item "><a href="../features/audit-logging.html"><strong aria-hidden="true">21.</strong> Audit Logging</a></li><li class="chapter-item "><a href="../features/remember-me.html"><strong aria-hidden="true">22.</strong> Remember-Me</a></li><li class="chapter-item "><a href="../features/channel-security.html"><strong aria-hidden="true">23.</strong> Channel Security</a></li><li class="chapter-item "><a href="../features/websocket.html"><strong aria-hidden="true">24.</strong> WebSocket Security</a></li><li class="chapter-item "><a href="../features/api-key.html"><strong aria-hidden="true">25.</strong> API Key Authentication</a></li><li class="chapter-item expanded "><a href="../features/resource-server.html" class="active"><strong aria-hidden="true">26.</strong> OAuth2 Resource Server</a></li><li class="chapter-item "><a href="../features/ldap.html"><strong aria-hidden="true">27.</strong> LDAP Authentication</a></li><li class="chapter-item "><a href="../features/saml.html"><strong aria-hidden="true">28.</strong> SAML 2.0 Authentication</a></li><li class="chapter-item affix "><li class="part-title">Advanced Topics</li><li class="chapter-item "><a href="../advanced/architecture.html"><strong aria-hidden="true">29.</strong> Architecture</a></li><li class="chapter-item "><a href="../advanced/extending.html"><strong aria-hidden="true">30.</strong> Extending the Framework</a></li><li class="chapter-item "><a href="../advanced/testing.html"><strong aria-hidden="true">31.</strong> Testing</a></li><li class="chapter-item affix "><li class="part-title">Reference</li><li class="chapter-item "><a href="../reference/api.html"><strong aria-hidden="true">32.</strong> API Documentation</a></li><li class="chapter-item "><a href="../reference/spring-comparison.html"><strong aria-hidden="true">33.</strong> Spring Security Comparison</a></li><li class="chapter-item "><a href="../reference/migration.html"><strong aria-hidden="true">34.</strong> Migration Guide</a></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <!-- Track and set sidebar scroll position -->
+        <script>
+            var sidebarScrollbox = document.querySelector('#sidebar .sidebar-scrollbox');
+            sidebarScrollbox.addEventListener('click', function(e) {
+                if (e.target.tagName === 'A') {
+                    sessionStorage.setItem('sidebar-scroll', sidebarScrollbox.scrollTop);
+                }
+            }, { passive: true });
+            var sidebarScrollTop = sessionStorage.getItem('sidebar-scroll');
+            sessionStorage.removeItem('sidebar-scroll');
+            if (sidebarScrollTop) {
+                // preserve sidebar scroll position when navigating via links within sidebar
+                sidebarScrollbox.scrollTop = sidebarScrollTop;
+            } else {
+                // scroll sidebar to current active section when navigating via "next/previous chapter" buttons
+                var activeSection = document.querySelector('#sidebar .active');
+                if (activeSection) {
+                    activeSection.scrollIntoView({ block: 'center' });
+                }
+            }
+        </script>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Actix Security</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/tbounsiar/actix-security" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/tbounsiar/actix-security/edit/main/docs/src/features/resource-server.md" title="Suggest an edit" aria-label="Suggest an edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="oauth2-resource-server"><a class="header" href="#oauth2-resource-server">OAuth2 Resource Server</a></h1>
+<p>An API protected by an OAuth2 or OpenID Connect provider (Keycloak, Auth0, Entra ID, Okta...) receives access tokens in <code>Authorization: Bearer</code> headers. The <code>resource-server</code> feature checks those tokens with the public keys the provider publishes at its JWK Set URI, or asks the provider about each one at its introspection endpoint, and turns their claims into a <code>User</code>.</p>
+<p>Use it when tokens are issued by someone else. When your application signs its own tokens with a key it holds, use <a href="../authentication/jwt.html">JWT Authentication</a> instead.</p>
+<h2 id="feature-flag"><a class="header" href="#feature-flag">Feature Flag</a></h2>
+<pre><code class="language-toml">[dependencies]
+actix-security = { version = "0.5", features = ["resource-server"] }
+</code></pre>
+<p>The feature enables <code>jwt</code>.</p>
+<h2 id="setup"><a class="header" href="#setup">Setup</a></h2>
+<p><code>SecurityTransform</code> takes a plain function, so the decoder lives in a static. Build it once in <code>main</code>, before <code>HttpServer::new</code>: every worker then shares the same key cache.</p>
+<pre><code class="language-rust">use std::sync::OnceLock;
+
+use actix_security::http::security::middleware::SecurityTransform;
+use actix_security::http::security::resource_server::{
+    BearerTokenAuthenticator, JwkSetConfig, JwkSetDecoder,
+};
+use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
+use actix_security::http::security::AuthorizationManager;
+use actix_web::{App, HttpServer};
+
+static DECODER: OnceLock&lt;JwkSetDecoder&gt; = OnceLock::new();
+
+fn authenticator() -&gt; BearerTokenAuthenticator {
+    BearerTokenAuthenticator::new(DECODER.get().expect("decoder set in main").clone())
+        .roles_claim("realm_access.roles")
+}
+
+fn authorizer() -&gt; RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        .bearer_challenge()
+        .add_matcher("/api/admin.*", Access::new().roles(vec!["admin"]))
+        .add_matcher("/api/.*", Access::new().authenticated())
+}
+
+#[actix_web::main]
+async fn main() -&gt; std::io::Result&lt;()&gt; {
+    let decoder = JwkSetDecoder::new(
+        JwkSetConfig::new("https://idp.example.com/realms/demo/protocol/openid-connect/certs")
+            .issuer("https://idp.example.com/realms/demo")
+            .audience("orders-api"),
+    )
+    .expect("valid resource server configuration");
+    DECODER.set(decoder).unwrap();
+
+    HttpServer::new(|| {
+        App::new().wrap(
+            SecurityTransform::new()
+                .config_authenticator(authenticator)
+                .config_authorizer(authorizer),
+        )
+    })
+    .bind("127.0.0.1:8080")?
+    .run()
+    .await
+}</code></pre>
+<p><code>bearer_challenge()</code> makes the authorizer answer requests without a valid token with <code>401 Unauthorized</code> and <code>WWW-Authenticate: Bearer</code>. Without it, they are redirected to the login page.</p>
+<p>A missing, malformed, expired or forged token leaves the request anonymous, so the client gets the same 401 whatever the reason. To combine bearer tokens with another method (a session, HTTP Basic), put <code>BearerTokenAuthenticator</code> in a <code>DelegatingAuthenticator</code>.</p>
+<h2 id="token-validation"><a class="header" href="#token-validation">Token Validation</a></h2>
+<p><code>JwkSetDecoder::decode</code> accepts a token only if:</p>
+<ul>
+<li>its header names an algorithm from <code>JwkSetConfig::algorithms</code> (default <code>RS256</code>);</li>
+<li>a key of the JWK Set matches its <code>kid</code> (a token without <code>kid</code> is accepted only when exactly one key fits) and verifies its signature;</li>
+<li><code>exp</code> is present and in the future, and <code>nbf</code>, when present, is in the past, give or take the leeway;</li>
+<li><code>iss</code> equals the configured issuer and <code>aud</code> contains a configured audience, when they are set.</li>
+</ul>
+<p>HMAC algorithms cannot be configured, and symmetric (<code>oct</code>) keys in the JWK Set are ignored: a JWK Set is public, so such a key would let anyone sign tokens. Keys marked for encryption (<code>"use": "enc"</code>) are ignored too.</p>
+<p>Set the audience. Without it, a token the provider issued for any other client of the same realm is accepted.</p>
+<h2 id="key-rotation"><a class="header" href="#key-rotation">Key Rotation</a></h2>
+<p>Keys are fetched on the first request, or earlier with <code>decoder.refresh().await</code>, and cached for <code>cache_ttl</code>. A token whose <code>kid</code> is not in the cache triggers a new fetch, so a key the provider just introduced is accepted at once. A key the provider removed stops working at the next fetch.</p>
+<p>Fetches are spaced by at least <code>refresh_cooldown</code>, so clients sending made-up key ids cannot make the server flood the provider. Concurrent requests that need a fetch share it. If a fetch fails, the cached keys stay in use until they are <code>max_stale</code> old (one hour by default); after that every token is rejected until a fetch succeeds, so a key the provider withdrew cannot stay accepted just because fetches keep failing. With the <code>audit</code> feature, a <code>JWKS_REFRESH_FAILED</code> warning is logged, and a request rejected because no key could be loaded logs <code>AUTHENTICATION_BACKEND_ERROR</code>.</p>
+<h2 id="configuration-options"><a class="header" href="#configuration-options">Configuration Options</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Method</th><th>Default</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>JwkSetConfig::new(uri)</code></td><td></td><td>JWK Set URI; must be HTTPS</td></tr>
+<tr><td><code>issuer(iss)</code></td><td>none</td><td>Required <code>iss</code> value</td></tr>
+<tr><td><code>audience(aud)</code></td><td>none</td><td>Accepted <code>aud</code> value; call again to accept several</td></tr>
+<tr><td><code>algorithms(vec)</code></td><td><code>[RS256]</code></td><td>Accepted signature algorithms (RSA, RSA-PSS, ECDSA, EdDSA)</td></tr>
+<tr><td><code>leeway_secs(n)</code></td><td>60</td><td>Clock skew tolerated on <code>exp</code> and <code>nbf</code></td></tr>
+<tr><td><code>cache_ttl(d)</code></td><td>5 minutes</td><td>How long fetched keys are used before fetching again</td></tr>
+<tr><td><code>max_stale(d)</code></td><td>1 hour</td><td>How long cached keys stay usable while fetches fail</td></tr>
+<tr><td><code>refresh_cooldown(d)</code></td><td>30 seconds</td><td>Minimum delay between two fetches</td></tr>
+<tr><td><code>http_timeout(d)</code></td><td>10 seconds</td><td>Timeout of one fetch</td></tr>
+<tr><td><code>max_response_bytes(n)</code></td><td>512 KiB</td><td>Largest accepted JWK Set document</td></tr>
+<tr><td><code>dangerous_allow_http()</code></td><td>off</td><td>Accept an <code>http://</code> URI, for a provider on localhost or in tests</td></tr>
+</tbody></table>
+</div>
+<p>Redirects are not followed when fetching the JWK Set.</p>
+<h2 id="claim-mapping"><a class="header" href="#claim-mapping">Claim Mapping</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Method</th><th>Default</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>principal_claim(name)</code></td><td><code>sub</code></td><td>Claim used as the username; a token without it is rejected</td></tr>
+<tr><td><code>scope_authority_prefix(p)</code></td><td><code>SCOPE_</code></td><td>Each entry of <code>scope</code> / <code>scp</code> becomes the authority <code>&lt;p&gt;&lt;entry&gt;</code></td></tr>
+<tr><td><code>without_scope_authorities()</code></td><td></td><td>Do not map <code>scope</code> / <code>scp</code></td></tr>
+<tr><td><code>roles_claim(path)</code></td><td>none</td><td>Claim holding the roles, e.g. <code>realm_access.roles</code> (Keycloak)</td></tr>
+<tr><td><code>authorities_claim(path)</code></td><td>none</td><td>Claim whose entries are added as authorities, without prefix</td></tr>
+</tbody></table>
+</div>
+<p>A claim is looked up by its exact name first, so <code>https://example.com/roles</code> works, then as a dotted path into nested objects. It may hold an array of strings or a space-separated string. Roles are taken as they are: with <code>roles_claim("realm_access.roles")</code>, a Keycloak realm role <code>admin</code> matches <code>Access::new().roles(vec!["admin"])</code>.</p>
+<h2 id="opaque-tokens"><a class="header" href="#opaque-tokens">Opaque Tokens</a></h2>
+<p>Some providers issue opaque access tokens: random strings that only the provider can read. <code>OpaqueTokenIntrospector</code> sends each one to the provider's introspection endpoint (RFC 7662), authenticating as a confidential client with HTTP Basic. Providers that issue JWTs usually accept them at that endpoint too, which gives immediate revocation at the cost of one request to the provider per API call.</p>
+<pre><code class="language-rust">use std::sync::OnceLock;
+
+use actix_security::http::security::resource_server::{
+    BearerTokenAuthenticator, IntrospectionConfig, OpaqueTokenIntrospector,
+};
+
+static INTROSPECTOR: OnceLock&lt;OpaqueTokenIntrospector&gt; = OnceLock::new();
+
+fn authenticator() -&gt; BearerTokenAuthenticator {
+    BearerTokenAuthenticator::opaque(INTROSPECTOR.get().expect("introspector set in main").clone())
+        .roles_claim("realm_access.roles")
+}
+
+// In main, before HttpServer::new:
+let introspector = OpaqueTokenIntrospector::new(
+    IntrospectionConfig::new(
+        "https://idp.example.com/realms/demo/protocol/openid-connect/token/introspect",
+        "orders-api",
+        std::env::var("INTROSPECTION_CLIENT_SECRET").expect("client secret"),
+    )
+    .issuer("https://idp.example.com/realms/demo")
+    .audience("orders-api"),
+)
+.expect("valid introspection configuration");
+INTROSPECTOR.set(introspector).unwrap();</code></pre>
+<p>The response members are mapped like JWT claims (see <a href="#claim-mapping">Claim Mapping</a>). A token is accepted only if:</p>
+<ul>
+<li>the response says <code>"active": true</code> (the boolean, not a string);</li>
+<li>its <code>token_type</code>, when present, is <code>Bearer</code>, and its <code>token_use</code>, when present, is <code>access_token</code>: providers also report refresh tokens as active, with the same audience;</li>
+<li>it has no <code>cnf</code> member: a token bound to a client certificate (RFC 8705) or a DPoP key (RFC 9449) is refused, since the binding cannot be checked here;</li>
+<li><code>exp</code> and <code>nbf</code>, when present, pass the same checks as for a JWT;</li>
+<li><code>iss</code> and <code>aud</code> match the configured issuer and audience, when they are set.</li>
+</ul>
+<p>If the endpoint cannot be reached, rejects the client credentials or returns something other than JSON, the request stays anonymous and, with the <code>audit</code> feature, <code>AUTHENTICATION_BACKEND_ERROR</code> is logged.</p>
+<div class="table-wrapper"><table><thead><tr><th>Method</th><th>Default</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>IntrospectionConfig::new(uri, client_id, client_secret)</code></td><td></td><td>Introspection endpoint and client credentials; the URI must be HTTPS</td></tr>
+<tr><td><code>issuer(iss)</code></td><td>none</td><td>Required <code>iss</code> value</td></tr>
+<tr><td><code>audience(aud)</code></td><td>none</td><td>Accepted <code>aud</code> value; call again to accept several</td></tr>
+<tr><td><code>leeway_secs(n)</code></td><td>60</td><td>Clock skew tolerated on <code>exp</code> and <code>nbf</code></td></tr>
+<tr><td><code>cache_ttl(d)</code></td><td>no cache</td><td>Cache active tokens for <code>d</code>, or until their <code>exp</code> if sooner</td></tr>
+<tr><td><code>max_cache_entries(n)</code></td><td>10 000</td><td>Largest number of cached tokens; once full of live entries, new results are not cached</td></tr>
+<tr><td><code>http_timeout(d)</code></td><td>10 seconds</td><td>Timeout of one request</td></tr>
+<tr><td><code>max_response_bytes(n)</code></td><td>64 KiB</td><td>Largest accepted response</td></tr>
+<tr><td><code>dangerous_allow_http()</code></td><td>off</td><td>Accept an <code>http://</code> URI, for a provider on localhost or in tests</td></tr>
+</tbody></table>
+</div>
+<p>Without a cache, a token revoked at the provider is refused on the next request. With <code>cache_ttl</code>, it stays accepted until its entry expires, so keep the TTL short. The cache is keyed by a SHA-256 of the token, so tokens are not kept in memory; inactive answers are not cached. Redirects are not followed, and <code>Debug</code> output hides the client secret.</p>
+<h2 id="example"><a class="header" href="#example">Example</a></h2>
+<p>The <code>resource_server</code> example runs against the demo Keycloak in <code>examples/keycloak/</code>:</p>
+<pre><code class="language-bash">docker compose -f examples/keycloak/compose.yaml up -d --wait
+cargo run -p actix-security-examples --bin resource_server
+</code></pre>
+<p>With <code>INTROSPECTION_CLIENT_SECRET</code> set, it introspects tokens instead of checking their signature.</p>
+<h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
+<tr><td><code>oauth2ResourceServer().jwt()</code></td><td><code>BearerTokenAuthenticator::new</code></td></tr>
+<tr><td><code>oauth2ResourceServer().opaqueToken()</code></td><td><code>BearerTokenAuthenticator::opaque</code></td></tr>
+<tr><td><code>NimbusJwtDecoder.withJwkSetUri(...)</code></td><td><code>JwkSetDecoder</code></td></tr>
+<tr><td><code>SpringOpaqueTokenIntrospector</code></td><td><code>OpaqueTokenIntrospector</code></td></tr>
+<tr><td><code>...opaquetoken.introspection-uri</code>, <code>client-id</code>, <code>client-secret</code></td><td><code>IntrospectionConfig::new</code></td></tr>
+<tr><td><code>spring.security.oauth2.resourceserver.jwt.jwk-set-uri</code></td><td><code>JwkSetConfig::new</code></td></tr>
+<tr><td><code>...jwt.issuer-uri</code> (issuer check only)</td><td><code>JwkSetConfig::issuer</code></td></tr>
+<tr><td><code>...jwt.audiences</code></td><td><code>JwkSetConfig::audience</code></td></tr>
+<tr><td><code>...jwt.jws-algorithms</code></td><td><code>JwkSetConfig::algorithms</code></td></tr>
+<tr><td><code>JwtGrantedAuthoritiesConverter</code> (<code>SCOPE_</code> prefix)</td><td><code>scope_authority_prefix</code>, <code>authorities_claim</code></td></tr>
+<tr><td><code>JwtAuthenticationConverter.setPrincipalClaimName</code></td><td><code>principal_claim</code></td></tr>
+<tr><td><code>BearerTokenAuthenticationEntryPoint</code></td><td><code>RequestMatcherAuthorizer::bearer_challenge</code></td></tr>
+</tbody></table>
+</div>
+<p>Spring can discover the JWK Set URI from <code>issuer-uri</code>; here you give the JWK Set URI directly. Spring's introspector does not check <code>token_type</code> or <code>token_use</code>, so it accepts an active refresh token as an access token. This one refuses a refresh token when the provider says what kind of token it is, which Keycloak and Ory Hydra do; with a provider that does not, set an audience.</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../features/api-key.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../features/ldap.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../features/api-key.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../features/ldap.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+        <script>
+            window.playground_line_numbers = true;
+        </script>
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+        <script src="../ace.js"></script>
+        <script src="../editor.js"></script>
+        <script src="../mode-rust.js"></script>
+        <script src="../theme-dawn.js"></script>
+        <script src="../theme-tomorrow_night.js"></script>
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/pagetoc.js"></script>
+        <script src="../theme/version-selector.js"></script>
+
+
+    </div>
+    </body>
+</html>

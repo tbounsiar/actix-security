@@ -1,0 +1,64 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Role hierarchy: a higher role implies the roles below it."><title>actix_security_core::http::security::role_hierarchy - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="actix_security_core" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module role_hierarchy</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../../actix_security_core/index.html">actix_<wbr>security_<wbr>core</a><span class="version">0.5.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module role_<wbr>hierarchy</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#usage" title="Usage">Usage</a></li><li><a href="#rules" title="Rules">Rules</a></li><li><a href="#spring-security-comparison" title="Spring Security Comparison">Spring Security Comparison</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In actix_<wbr>security_<wbr>core::<wbr>http::<wbr>security</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../../index.html">actix_security_core</a>::<wbr><a href="../../index.html">http</a>::<wbr><a href="../index.html">security</a></div><h1>Module <span>role_<wbr>hierarchy</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../../src/actix_security_core/http/security/role_hierarchy.rs.html#1-463">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Role hierarchy: a higher role implies the roles below it.</p>
+<p>A <a href="struct.RoleHierarchy.html" title="struct actix_security_core::http::security::role_hierarchy::RoleHierarchy"><code>RoleHierarchy</code></a> is built from relations such as <code>ADMIN &gt; STAFF &gt; USER</code>
+and answers which roles a user reaches from the roles it was granted. With
+that hierarchy a user granted <code>ADMIN</code> passes <code>hasRole('USER')</code>, while a
+user granted <code>USER</code> still fails <code>hasRole('ADMIN')</code>: reach only goes down.</p>
+<p>Configure it once on the security middleware. Every role check then
+honours it: <code>hasRole</code> / <code>hasAnyRole</code> in expressions, <code>#[secured]</code>,
+<code>#[roles_allowed]</code>, <code>#[pre_authorize]</code>, the URL rules of
+<a href="../authorizer/struct.RequestMatcherAuthorizer.html" title="struct actix_security_core::http::security::authorizer::RequestMatcherAuthorizer"><code>RequestMatcherAuthorizer</code></a>, the
+WebSocket role checks and <a href="../context/struct.SecurityContext.html" title="struct actix_security_core::http::security::context::SecurityContext"><code>SecurityContext</code></a>.</p>
+<h2 id="usage"><a class="doc-anchor" href="#usage">§</a>Usage</h2>
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security::http::security::{RoleHierarchy, middleware::SecurityTransform};
+
+<span class="kw">let </span>hierarchy = RoleHierarchy::from_hierarchy(
+    <span class="string">"ADMIN &gt; STAFF &gt; USER
+     STAFF &gt; GUEST"</span>,
+)
+.expect(<span class="string">"valid role hierarchy"</span>);
+
+<span class="comment">// Or with the builder:
+</span><span class="kw">let </span>hierarchy = RoleHierarchy::builder()
+    .role(<span class="string">"ADMIN"</span>).implies(<span class="kw-2">&amp;</span>[<span class="string">"STAFF"</span>])
+    .role(<span class="string">"STAFF"</span>).implies(<span class="kw-2">&amp;</span>[<span class="string">"USER"</span>, <span class="string">"GUEST"</span>])
+    .build()
+    .expect(<span class="string">"valid role hierarchy"</span>);
+
+App::new().wrap(
+    SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .config_authorizer(authorizer)
+        .role_hierarchy(hierarchy),
+);</code></pre></div><h2 id="rules"><a class="doc-anchor" href="#rules">§</a>Rules</h2>
+<ul>
+<li>Roles are compared exactly, as everywhere else in this crate: no
+<code>ROLE_</code> prefix is added or stripped. Write the relations with the same
+strings your authenticator puts in <a href="../struct.User.html#method.get_roles" title="method actix_security_core::http::security::User::get_roles"><code>User::get_roles</code></a>
+(<code>ROLE_ADMINS</code> for LDAP group mapping, <code>ADMIN</code> for most others).</li>
+<li>The hierarchy applies to roles only. Authorities
+(<a href="../struct.User.html#method.has_authority" title="method actix_security_core::http::security::User::has_authority"><code>User::has_authority</code></a>) are never implied
+by a role, and a role named in the hierarchy is never granted as an
+authority.</li>
+<li>Reach is transitive and goes down only.</li>
+<li>A role that does not appear in the hierarchy reaches only itself.</li>
+<li>A cycle (<code>A &gt; B</code> and <code>B &gt; A</code>, or <code>A &gt; A</code>), an empty role name or a role
+name containing whitespace is rejected when the hierarchy is built.</li>
+<li><a href="../struct.User.html#method.get_roles" title="method actix_security_core::http::security::User::get_roles"><code>User::get_roles</code></a> still returns the roles the
+user was granted, so sessions and tokens built from the user do not
+store the implied roles.</li>
+</ul>
+<h2 id="spring-security-comparison"><a class="doc-anchor" href="#spring-security-comparison">§</a>Spring Security Comparison</h2><div class="table"><table><thead><tr><th>Spring Security</th><th>actix-security</th></tr></thead><tbody>
+<tr><td><code>RoleHierarchy</code> interface, <code>RoleHierarchyImpl</code></td><td><a href="struct.RoleHierarchy.html" title="struct actix_security_core::http::security::role_hierarchy::RoleHierarchy"><code>RoleHierarchy</code></a></td></tr>
+<tr><td><code>RoleHierarchyImpl.fromHierarchy("ROLE_A &gt; ROLE_B")</code></td><td><a href="struct.RoleHierarchy.html#method.from_hierarchy" title="associated function actix_security_core::http::security::role_hierarchy::RoleHierarchy::from_hierarchy"><code>RoleHierarchy::from_hierarchy</code></a></td></tr>
+<tr><td><code>RoleHierarchyImpl.withNoRolePrefix().role("A").implies("B").build()</code></td><td><a href="struct.RoleHierarchy.html#method.builder" title="associated function actix_security_core::http::security::role_hierarchy::RoleHierarchy::builder"><code>RoleHierarchy::builder</code></a></td></tr>
+<tr><td><code>getReachableGrantedAuthorities</code></td><td><a href="struct.RoleHierarchy.html#method.reachable_roles" title="method actix_security_core::http::security::role_hierarchy::RoleHierarchy::reachable_roles"><code>RoleHierarchy::reachable_roles</code></a></td></tr>
+<tr><td><code>CycleInRoleHierarchyException</code></td><td><a href="enum.RoleHierarchyError.html#variant.Cycle" title="variant actix_security_core::http::security::role_hierarchy::RoleHierarchyError::Cycle"><code>RoleHierarchyError::Cycle</code></a></td></tr>
+<tr><td><code>@Bean RoleHierarchy</code> picked up by method security and <code>authorizeHttpRequests</code></td><td><code>SecurityTransform::role_hierarchy</code></td></tr>
+</tbody></table>
+</div>
+<p>Differences: Spring applies the hierarchy to every <code>GrantedAuthority</code> and
+relies on the <code>ROLE_</code> prefix to tell roles apart; this crate keeps roles
+and authorities in separate lists, so the hierarchy covers roles only.
+Spring silently ignores a line holding a single role; this crate rejects
+it, so a malformed relation cannot pass unnoticed.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.RoleHierarchy.html" title="struct actix_security_core::http::security::role_hierarchy::RoleHierarchy">Role<wbr>Hierarchy</a></dt><dd>Which roles a granted role implies, computed once at construction.</dd><dt><a class="struct" href="struct.RoleHierarchyBuilder.html" title="struct actix_security_core::http::security::role_hierarchy::RoleHierarchyBuilder">Role<wbr>Hierarchy<wbr>Builder</a></dt><dd>Builder for <a href="struct.RoleHierarchy.html" title="struct actix_security_core::http::security::role_hierarchy::RoleHierarchy"><code>RoleHierarchy</code></a>; see <a href="struct.RoleHierarchy.html#method.builder" title="associated function actix_security_core::http::security::role_hierarchy::RoleHierarchy::builder"><code>RoleHierarchy::builder</code></a>.</dd><dt><a class="struct" href="struct.RoleHierarchyRoleBuilder.html" title="struct actix_security_core::http::security::role_hierarchy::RoleHierarchyRoleBuilder">Role<wbr>Hierarchy<wbr>Role<wbr>Builder</a></dt><dd>Second step of <code>.role(..).implies(..)</code>; see <a href="struct.RoleHierarchy.html#method.builder" title="associated function actix_security_core::http::security::role_hierarchy::RoleHierarchy::builder"><code>RoleHierarchy::builder</code></a>.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.RoleHierarchyError.html" title="enum actix_security_core::http::security::role_hierarchy::RoleHierarchyError">Role<wbr>Hierarchy<wbr>Error</a></dt><dd>Errors raised when building a <a href="struct.RoleHierarchy.html" title="struct actix_security_core::http::security::role_hierarchy::RoleHierarchy"><code>RoleHierarchy</code></a>.</dd></dl></section></div></main></body></html>

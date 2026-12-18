@@ -101,11 +101,9 @@ public PasswordEncoder passwordEncoder() {
 ```rust
 let encoder = Argon2PasswordEncoder::new();
 
-// Or delegating
-let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .with_encoder("noop", Box::new(NoOpPasswordEncoder::new()))
-    .default_encoder("argon2");
+// Or delegating: reads {argon2}, {bcrypt}, {pbkdf2} and {scrypt} prefixes,
+// encodes new passwords with Argon2
+let encoder = DelegatingPasswordEncoder::new();
 ```
 
 ### HTTP Basic

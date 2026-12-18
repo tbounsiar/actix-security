@@ -152,12 +152,7 @@ impl PasswordEncoder for BcryptEncoder {
 
 ### Use with DelegatingPasswordEncoder
 
-```rust
-let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("bcrypt", Box::new(BcryptEncoder::new(12)))
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .default_encoder("argon2");
-```
+`DelegatingPasswordEncoder` only dispatches to the built-in encoders (`argon2`, `bcrypt`, `pbkdf2`, `scrypt`); it cannot register a custom one. Use your encoder directly wherever a `PasswordEncoder` is expected, or wrap it in your own type that reads the `{id}` prefix and delegates.
 
 ## Custom Expression Functions
 

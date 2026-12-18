@@ -5,12 +5,17 @@ Never store passwords in plain text. Actix Security provides secure password enc
 ## The PasswordEncoder Trait
 
 ```rust
-pub trait PasswordEncoder: Clone + Send + Sync + 'static {
+pub trait PasswordEncoder: Send + Sync {
     /// Encode a raw password.
     fn encode(&self, raw_password: &str) -> String;
 
     /// Check if a raw password matches an encoded password.
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool;
+
+    /// Whether the encoded password should be re-encoded. Defaults to `false`.
+    fn upgrade_encoding(&self, _encoded_password: &str) -> bool {
+        false
+    }
 }
 ```
 
@@ -102,7 +107,7 @@ Stores passwords in plain text. **Only use for testing!**
 ```rust
 use actix_security::http::security::{NoOpPasswordEncoder, PasswordEncoder};
 
-let encoder = NoOpPasswordEncoder::new();
+let encoder = NoOpPasswordEncoder;
 
 let encoded = encoder.encode("password");
 assert_eq!(encoded, "password"); // No encoding!
@@ -173,14 +178,20 @@ let encoder = Argon2PasswordEncoder::new();
 
 ### 2. Migrate Existing Passwords
 
-Use `DelegatingPasswordEncoder` to gradually migrate:
+Use `DelegatingPasswordEncoder` to gradually migrate. It reads the `{id}` prefix of each stored hash, so old `{bcrypt}` hashes keep working while new passwords use the default encoder (Argon2). `upgrade_encoding` tells you when a hash should be re-encoded after a successful login:
 
 ```rust
-let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .with_encoder("bcrypt", Box::new(BcryptEncoder::new())) // Your old encoder
-    .default_encoder("argon2"); // New passwords use argon2
+use actix_security::http::security::{DelegatingPasswordEncoder, PasswordEncoder};
+
+let encoder = DelegatingPasswordEncoder::new(); // new passwords: {argon2}
+
+if encoder.matches(raw_password, &stored_hash) && encoder.upgrade_encoding(&stored_hash) {
+    let new_hash = encoder.encode(raw_password);
+    // save new_hash for this user
+}
 ```
+
+It knows the built-in encoders only (`argon2`, `bcrypt`, `pbkdf2`, `scrypt`, each behind its feature). To pick another default, use `default_encoder(DefaultEncoder::BCrypt)` or `use_bcrypt()`, `use_pbkdf2()`, `use_scrypt()`.
 
 ### 3. Never Log or Display Passwords
 

@@ -193,7 +193,7 @@ pub fn pre_authorize(attrs: TokenStream, input: TokenStream) -> TokenStream {
 /// - `#param` references are a compile error: the handler has consumed its
 ///   parameters by the time the check runs. Check them with
 ///   `#[pre_authorize]` on the same handler, written below
-///   `#[post_authorize]`.
+///   `#[post_authorize]` (the other order is a compile error).
 /// - `returnObject` cannot be passed to a function (`hasPermission`, custom
 ///   functions).
 /// - With a return type written as `impl Responder`, the handler body's

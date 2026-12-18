@@ -1011,6 +1011,17 @@ impl ExpressionParser {
     }
 }
 
+/// A `#[post_authorize]` attribute still on the function, i.e. written below
+/// `#[pre_authorize]`.
+fn post_authorize_below(item_fn: &ItemFn) -> Option<&syn::Attribute> {
+    item_fn.attrs.iter().find(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "post_authorize")
+    })
+}
+
 /// Checks a `hasIpAddress` argument at compile time, with the rules of
 /// `IpAddressMatcher::new` in the core crate.
 fn validate_ip_spec(spec: &str) -> Result<(), String> {
@@ -1216,6 +1227,18 @@ fn validate_ip_spec(spec: &str) -> Result<(), String> {
 pub fn pre_authorize_impl(attrs: TokenStream, input: TokenStream) -> TokenStream {
     let item_fn = parse_macro_input!(input as ItemFn);
     let args = parse_macro_input!(attrs as PreAuthorizeArgs);
+
+    // Expanded after this macro, #[post_authorize] would check the result
+    // wrapped in `Result<_, AuthError>`; refuse the order instead of
+    // producing confusing type errors.
+    if let Some(attr) = post_authorize_below(&item_fn) {
+        return syn::Error::new_spanned(
+            attr,
+            "write #[post_authorize] above #[pre_authorize], not below it",
+        )
+        .to_compile_error()
+        .into();
+    }
 
     let user_param = match find_user_param(&item_fn) {
         Some(param) => param,
@@ -1489,6 +1512,21 @@ mod tests {
         assert!(compile("#post. == 'x'").is_err());
         assert!(compile("hasRole('A') == 'x'").is_err());
         assert!(compile_err("hasRole").contains("expected '('"));
+    }
+
+    #[test]
+    fn post_authorize_below_is_detected() {
+        let below: ItemFn = syn::parse_quote! {
+            #[actix_security::post_authorize("returnObject.owner == authentication.name")]
+            #[get("/x")]
+            async fn x(user: AuthenticatedUser) -> Json<Doc> { todo!() }
+        };
+        assert!(post_authorize_below(&below).is_some());
+        let alone: ItemFn = syn::parse_quote! {
+            #[get("/x")]
+            async fn x(user: AuthenticatedUser) -> Json<Doc> { todo!() }
+        };
+        assert!(post_authorize_below(&alone).is_none());
     }
 
     #[test]

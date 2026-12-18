@@ -29,7 +29,7 @@ async fn get_document(id: Path<u64>, user: AuthenticatedUser) -> Json<Document> 
 }
 ```
 
-Write `#[post_authorize]` above `#[pre_authorize]`. The `#[pre_authorize]` check runs before the handler, so a request it refuses never reaches it. In the other order `#[post_authorize]` sees the result wrapped by `#[pre_authorize]`, and a handler returning a `Result` no longer compiles.
+Write `#[post_authorize]` above `#[pre_authorize]`; the other order is a compile error. The `#[pre_authorize]` check runs before the handler, so a request it refuses never reaches it.
 
 ## Expressions
 

@@ -1,5 +1,28 @@
 # Migration Guide
 
+## Upgrading from 0.4 to 0.5
+
+0.5 adds role hierarchies, `hasPermission`, `hasIpAddress`, `isFullyAuthenticated`, `isRememberMe`, principal access in expressions, `#[post_authorize]`, and the PBKDF2 and scrypt encoders. Most applications only need the version bump. `CHANGELOG.md` has the full list.
+
+```toml
+[dependencies]
+actix-security = "0.5"
+```
+
+### Expressions
+
+`#[pre_authorize]` used to ignore anything after a complete expression: `"hasRole('USER') denyAll()"` compiled as `"hasRole('USER')"`. Trailing tokens are now a compile error, so an expression that compiled before can fail to build. Fix the expression; the old one did not check what it said.
+
+`isAnonymous`, `isFullyAuthenticated`, `isRememberMe` and `hasIpAddress` (and their snake_case forms) are now built-in. A custom authorization function with one of these names is no longer called: rename it.
+
+`Expression`, `EvaluationError` and `SessionUser` have new variants or fields. Code that matches them exhaustively or builds `SessionUser` with a struct literal needs updating.
+
+### Password encoders
+
+`DefaultEncoder` has two new variants, `Pbkdf2` and `Scrypt`. An exhaustive `match` on it needs new arms.
+
+`DelegatingPasswordEncoder::upgrade_encoding` now also asks the default encoder when the stored hash already carries its `{id}`, as Spring does. A `{bcrypt}` hash with a lower cost than the configured one is now reported for upgrade.
+
 ## Upgrading from 0.3 to 0.4
 
 0.4 adds asynchronous authentication and the `resource-server` feature. Most applications only need the version bump. `CHANGELOG.md` has the full list.
@@ -109,7 +132,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = "0.4"
+actix-security = "0.5"
 ```
 
 ### Step 2: Update Annotations

@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.4", features = ["full"] }
+actix-security = { version = "0.5", features = ["full"] }
 actix-session = { version = "0.10", features = ["cookie-session"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,7 +23,7 @@ Or with only the specific features used:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.4", features = [
+actix-security = { version = "0.5", features = [
     "form-login",
     "csrf",
     "rate-limit",

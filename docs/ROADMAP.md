@@ -1,6 +1,6 @@
 # Actix Security - Roadmap
 
-Where the project stands against Spring Security, and what comes next. The last release is 0.4.0, which adds asynchronous authentication and the OAuth2 resource server (see the 0.3 to 0.4 migration guide).
+Where the project stands against Spring Security, and what comes next. The last release is 0.5.0, which adds role hierarchies, `hasPermission`, IP and authentication-level expressions, `#[post_authorize]` and the PBKDF2 and scrypt encoders (see the 0.4 to 0.5 migration guide).
 
 ## Implemented
 

@@ -8,7 +8,7 @@ Add the `ldap` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.4", features = ["ldap"] }
+actix-security = { version = "0.5", features = ["ldap"] }
 ```
 
 ## Basic Usage

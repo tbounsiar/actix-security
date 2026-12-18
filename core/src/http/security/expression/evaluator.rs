@@ -4,16 +4,26 @@
 
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
+
 use super::ast::{BinaryOp, Expression, UnaryOp};
 use super::root::{DefaultExpressionRoot, ExpressionRoot};
 use super::ParseError;
-use crate::http::security::User;
+use crate::http::security::{PermissionError, User};
 
 /// Error type for expression evaluation.
 #[derive(Debug, Clone)]
 pub enum EvaluationError {
     /// Unknown function in the expression
     UnknownFunction(String),
+    /// A function called with the wrong number of arguments
+    InvalidArguments(String),
+    /// A function that needs [`ExpressionEvaluator::evaluate_async`]
+    /// (`hasPermission`) was evaluated synchronously
+    RequiresAsync(String),
+    /// A permission check could not be decided: the permission evaluator
+    /// failed or none is configured
+    Permission(PermissionError),
 }
 
 impl std::fmt::Display for EvaluationError {
@@ -22,11 +32,22 @@ impl std::fmt::Display for EvaluationError {
             EvaluationError::UnknownFunction(name) => {
                 write!(f, "unknown function: '{}'", name)
             }
+            EvaluationError::InvalidArguments(name) => {
+                write!(f, "wrong number of arguments for '{}'", name)
+            }
+            EvaluationError::RequiresAsync(name) => {
+                write!(f, "'{}' must be evaluated with evaluate_async", name)
+            }
+            EvaluationError::Permission(err) => write!(f, "{}", err),
         }
     }
 }
 
 impl std::error::Error for EvaluationError {}
+
+/// Name of the built-in permission function, answered by the user's
+/// `PermissionEvaluator` in [`ExpressionEvaluator::evaluate_async`].
+const HAS_PERMISSION: &str = "hasPermission";
 
 /// Evaluates security expressions against a user.
 ///
@@ -86,10 +107,17 @@ impl ExpressionEvaluator {
         match expr {
             Expression::Boolean(value) => Ok(*value),
 
-            Expression::Function { name, args } => self
-                .root
-                .evaluate_function(name, args, user)
-                .ok_or_else(|| EvaluationError::UnknownFunction(name.clone())),
+            Expression::Function { name, args } => {
+                match self.root.evaluate_function(name, args, user) {
+                    Some(result) => Ok(result),
+                    // Permission checks await the evaluator: refuse (and so
+                    // deny) rather than answer without asking it.
+                    None if name == HAS_PERMISSION => {
+                        Err(EvaluationError::RequiresAsync(name.clone()))
+                    }
+                    None => Err(EvaluationError::UnknownFunction(name.clone())),
+                }
+            }
 
             Expression::Binary { left, op, right } => {
                 let left_result = self.evaluate(left, user)?;
@@ -121,6 +149,73 @@ impl ExpressionEvaluator {
 
             Expression::Group(inner) => self.evaluate(inner, user),
         }
+    }
+
+    /// Evaluates an expression that may call `hasPermission`.
+    ///
+    /// `hasPermission('target', 'permission')` and
+    /// `hasPermission('targetId', 'TargetType', 'permission')` are answered by
+    /// the [`PermissionEvaluator`](crate::http::security::PermissionEvaluator)
+    /// attached to the user (see `SecurityTransform::permission_evaluator`);
+    /// the target of the two-argument form is passed as a `String`. No user, an
+    /// evaluator error, a missing evaluator or any other number of arguments
+    /// is an error, which must be read as a
+    /// denial of the whole expression. In this method `hasPermission` is always the
+    /// built-in one, even if the expression root defines a function with that
+    /// name; every other function goes to the root as in [`Self::evaluate`].
+    ///
+    /// # Returns
+    /// * `Ok(true)` - Access granted
+    /// * `Ok(false)` - Access denied
+    /// * `Err(EvaluationError)` - Evaluation failed; treat it as a denial
+    pub fn evaluate_async<'a>(
+        &'a self,
+        expr: &'a Expression,
+        user: Option<&'a User>,
+    ) -> BoxFuture<'a, Result<bool, EvaluationError>> {
+        Box::pin(async move {
+            match expr {
+                Expression::Function { name, args } if name == HAS_PERMISSION => {
+                    // An evaluator error (or no evaluator) aborts the whole
+                    // expression instead of reading as `false`, so that
+                    // `not hasPermission(...)` cannot turn it into a grant.
+                    let result = match (args.as_slice(), user) {
+                        ([target, permission], Some(user)) => {
+                            user.check_permission(target, permission).await
+                        }
+                        ([target_id, target_type, permission], Some(user)) => {
+                            user.check_permission_by_id(target_id, target_type, permission)
+                                .await
+                        }
+                        // No user means no evaluator to ask: an error, so
+                        // that `not hasPermission(...)` cannot grant.
+                        ([_, _] | [_, _, _], None) => Err(PermissionError::anonymous()),
+                        _ => return Err(EvaluationError::InvalidArguments(name.clone())),
+                    };
+                    result.map_err(EvaluationError::Permission)
+                }
+
+                Expression::Boolean(_) | Expression::Function { .. } => self.evaluate(expr, user),
+
+                Expression::Binary { left, op, right } => {
+                    let left_result = self.evaluate_async(left, user).await?;
+                    match op {
+                        BinaryOp::And if !left_result => Ok(false),
+                        BinaryOp::Or if left_result => Ok(true),
+                        _ => self.evaluate_async(right, user).await,
+                    }
+                }
+
+                Expression::Unary { op, expr } => {
+                    let result = self.evaluate_async(expr, user).await?;
+                    match op {
+                        UnaryOp::Not => Ok(!result),
+                    }
+                }
+
+                Expression::Group(inner) => self.evaluate_async(inner, user).await,
+            }
+        })
     }
 
     /// Parses and evaluates an expression string.

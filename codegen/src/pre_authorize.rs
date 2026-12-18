@@ -254,13 +254,14 @@ fn generate_param_extraction(
 fn compile_expression(
     expr: &str,
     user_param: &proc_macro2::Ident,
+    core_path: &TokenStream2,
 ) -> Result<ParsedExpression, String> {
     let tokens = tokenize_expression(expr)?;
     if tokens.is_empty() {
         return Err("empty expression".to_string());
     }
 
-    let parser = ExpressionParser::new(tokens);
+    let parser = ExpressionParser::new(tokens, core_path.clone());
     parser.parse(user_param)
 }
 
@@ -285,6 +286,8 @@ enum ExprToken {
 enum FunctionArg {
     /// A string literal argument: 'value'
     StringLit(String),
+    /// An unquoted identifier: value (read as a string, except by hasPermission)
+    Bare(String),
     /// A parameter reference: #param_name
     ParamRef(String),
 }
@@ -400,6 +403,8 @@ struct ParsedExpression {
     param_refs: Vec<String>,
     /// Whether the expression contains custom async functions
     has_custom_functions: bool,
+    /// Handler parameters passed by reference to hasPermission (no clone)
+    permission_param_refs: Vec<String>,
 }
 
 struct ExpressionParser {
@@ -409,15 +414,20 @@ struct ExpressionParser {
     param_refs: Vec<String>,
     /// Whether we've seen any custom (non-builtin) functions
     has_custom_functions: bool,
+    /// Parameter references used as hasPermission targets
+    permission_param_refs: Vec<String>,
+    core_path: TokenStream2,
 }
 
 impl ExpressionParser {
-    fn new(tokens: Vec<ExprToken>) -> Self {
+    fn new(tokens: Vec<ExprToken>, core_path: TokenStream2) -> Self {
         ExpressionParser {
             tokens,
             pos: 0,
             param_refs: Vec::new(),
             has_custom_functions: false,
+            permission_param_refs: Vec::new(),
+            core_path,
         }
     }
 
@@ -437,6 +447,7 @@ impl ExpressionParser {
             code,
             param_refs: self.param_refs,
             has_custom_functions: self.has_custom_functions,
+            permission_param_refs: self.permission_param_refs,
         })
     }
 
@@ -524,14 +535,10 @@ impl ExpressionParser {
                     }
                     Some(ExprToken::Ident(s)) => {
                         self.advance();
-                        args.push(FunctionArg::StringLit(s));
+                        args.push(FunctionArg::Bare(s));
                     }
                     Some(ExprToken::ParamRef(param_name)) => {
                         self.advance();
-                        // Track this parameter reference
-                        if !self.param_refs.contains(&param_name) {
-                            self.param_refs.push(param_name.clone());
-                        }
                         args.push(FunctionArg::ParamRef(param_name));
                     }
                     Some(token) => {
@@ -564,9 +571,20 @@ impl ExpressionParser {
 
         // Check if this is a built-in function or custom function
         if Self::is_builtin_function(name) {
+            if Self::normalize_builtin_function(name) == "hasPermission" {
+                return self.generate_has_permission_code(name, &args, user);
+            }
             self.generate_builtin_function_code(name, &args, user)
         } else {
             self.has_custom_functions = true;
+            // Track parameter references so the handler values get extracted
+            for arg in &args {
+                if let FunctionArg::ParamRef(param_name) = arg {
+                    if !self.param_refs.contains(param_name) {
+                        self.param_refs.push(param_name.clone());
+                    }
+                }
+            }
             self.generate_custom_function_code(name, &args, user)
         }
     }
@@ -582,6 +600,7 @@ impl ExpressionParser {
                 | "isAuthenticated"
                 | "permitAll"
                 | "denyAll"
+                | "hasPermission"
                 // snake_case (Rust style)
                 | "has_role"
                 | "has_any_role"
@@ -590,6 +609,7 @@ impl ExpressionParser {
                 | "is_authenticated"
                 | "permit_all"
                 | "deny_all"
+                | "has_permission"
         )
     }
 
@@ -604,6 +624,7 @@ impl ExpressionParser {
             "isAuthenticated" | "is_authenticated" => "isAuthenticated",
             "permitAll" | "permit_all" => "permitAll",
             "denyAll" | "deny_all" => "denyAll",
+            "hasPermission" | "has_permission" => "hasPermission",
             // This should never be reached if is_builtin_function was called first
             _ => unreachable!(
                 "normalize_builtin_function called with non-builtin: {}",
@@ -622,7 +643,7 @@ impl ExpressionParser {
         let string_args: Result<Vec<&str>, String> = args
             .iter()
             .map(|arg| match arg {
-                FunctionArg::StringLit(s) => Ok(s.as_str()),
+                FunctionArg::StringLit(s) | FunctionArg::Bare(s) => Ok(s.as_str()),
                 FunctionArg::ParamRef(p) => Err(format!(
                     "built-in function '{}' does not support parameter references (got #{})",
                     name, p
@@ -671,6 +692,93 @@ impl ExpressionParser {
         }
     }
 
+    /// `hasPermission(target, 'perm')` and
+    /// `hasPermission(targetId, 'Type', 'perm')`, answered by the user's
+    /// `PermissionEvaluator`.
+    fn generate_has_permission_code(
+        &mut self,
+        name: &str,
+        args: &[FunctionArg],
+        user: &proc_macro2::Ident,
+    ) -> Result<TokenStream2, String> {
+        // The permission and the target type must be quoted: a bare word
+        // here is more likely a forgotten `#` or quote than a constant.
+        let quoted = |arg: &FunctionArg, what: &str| -> Result<String, String> {
+            match arg {
+                FunctionArg::StringLit(s) => Ok(s.clone()),
+                FunctionArg::Bare(s) => Err(format!(
+                    "{}: the {} must be a quoted string, got bare '{}'",
+                    name, what, s
+                )),
+                FunctionArg::ParamRef(p) => Err(format!(
+                    "{}: the {} must be a quoted string, got #{}",
+                    name, what, p
+                )),
+            }
+        };
+
+        let call = match args {
+            [target, permission] => {
+                let permission = quoted(permission, "permission")?;
+                // A literal target reaches the evaluator as a `String`.
+                let target = self.permission_target(name, target, |s| {
+                    quote! { &::std::string::String::from(#s) }
+                })?;
+                quote! { #user.check_permission(#target, #permission) }
+            }
+            [target_id, target_type, permission] => {
+                let target_type = quoted(target_type, "target type")?;
+                let permission = quoted(permission, "permission")?;
+                let target_id = self.permission_target(name, target_id, |s| quote! { #s })?;
+                quote! { #user.check_permission_by_id(#target_id, #target_type, #permission) }
+            }
+            _ => {
+                return Err(format!(
+                    "{} expects (target, 'permission') or (targetId, 'TargetType', 'permission'), got {} argument(s)",
+                    name,
+                    args.len()
+                ))
+            }
+        };
+
+        let core_path = &self.core_path;
+        // An evaluator error, or no evaluator at all, rejects the request
+        // here instead of reading as `false`, which `not` would turn into a
+        // grant.
+        Ok(quote! {
+            match #call.await {
+                ::std::result::Result::Ok(__granted) => __granted,
+                ::std::result::Result::Err(_) => {
+                    return ::std::result::Result::Err(#core_path::http::error::AuthError::Forbidden);
+                }
+            }
+        })
+    }
+
+    /// Tokens for a hasPermission target: a borrowed handler parameter
+    /// (`#param`) or a quoted literal. A bare word is rejected.
+    fn permission_target(
+        &mut self,
+        name: &str,
+        arg: &FunctionArg,
+        literal: impl Fn(&str) -> TokenStream2,
+    ) -> Result<TokenStream2, String> {
+        match arg {
+            FunctionArg::ParamRef(p) => {
+                if !self.permission_param_refs.contains(p) {
+                    self.permission_param_refs.push(p.clone());
+                }
+                let ident = format_ident!("{}", p);
+                Ok(quote! { &*#ident })
+            }
+            FunctionArg::StringLit(s) => Ok(literal(s)),
+            FunctionArg::Bare(s) => Err(format!(
+                "{}: write #{} for a handler parameter or '{}' for a literal target",
+                name, s, s
+            )),
+        }
+    }
+
     fn generate_custom_function_code(
         &self,
         name: &str,
@@ -683,7 +791,7 @@ impl ExpressionParser {
         let arg_tokens: Vec<TokenStream2> = args
             .iter()
             .map(|arg| match arg {
-                FunctionArg::StringLit(s) => quote! { #s },
+                FunctionArg::StringLit(s) | FunctionArg::Bare(s) => quote! { #s },
                 FunctionArg::ParamRef(param_name) => {
                     let param_var = format_ident!("__param_{}", param_name);
                     quote! { #param_var }
@@ -823,6 +931,24 @@ impl ExpressionParser {
 /// - `isAuthenticated()` - Check if user is authenticated (always true with AuthenticatedUser)
 /// - `permitAll()` - Always returns true
 /// - `denyAll()` - Always returns false
+/// - `hasPermission(#target, 'perm')` - Asks the configured
+///   `PermissionEvaluator` about the value of the handler parameter `target`
+/// - `hasPermission(#id, 'Type', 'perm')` - Same, for the object of type
+///   `Type` whose id is the value of `id` (passed in its `Display` form)
+///
+/// `hasPermission` needs `SecurityTransform::permission_evaluator(...)`.
+/// When the call is evaluated without one, or the evaluator returns an
+/// error, the handler answers 403, even under `not`; `and` / `or` still
+/// short-circuit before reaching it. The permission and target
+/// type must be quoted strings, and the target a `#param` or a quoted literal.
+///
+/// ```ignore
+/// #[pre_authorize("hasRole('ADMIN') or hasPermission(#id, 'Post', 'edit')")]
+/// #[put("/posts/{id}")]
+/// async fn edit_post(id: Path<i64>, user: AuthenticatedUser) -> impl Responder {
+///     HttpResponse::Ok()
+/// }
+/// ```
 ///
 /// ## Custom Functions
 /// Any function matching signature: `async fn name(user: &User, ...) -> bool`
@@ -888,9 +1014,20 @@ pub fn pre_authorize_impl(attrs: TokenStream, input: TokenStream) -> TokenStream
             }
         }
         PreAuthorizeCheck::Expression(expr_str) => {
-            match compile_expression(&expr_str, &user_param) {
+            match compile_expression(&expr_str, &user_param, &core_path) {
                 Ok(parsed_expr) => {
                     let expr_code = parsed_expr.code;
+
+                    // hasPermission targets are borrowed from the handler
+                    // parameters; check they exist as supported extractors.
+                    for param_ref in &parsed_expr.permission_param_refs {
+                        if let Err(err) = generate_param_extraction(param_ref, &handler_params) {
+                            let err_msg = format!("invalid parameter reference: {}", err);
+                            return syn::Error::new_spanned(&item_fn.sig.ident, err_msg)
+                                .to_compile_error()
+                                .into();
+                        }
+                    }
 
                     // If expression has custom functions with param refs, generate extraction code
                     if parsed_expr.has_custom_functions && !parsed_expr.param_refs.is_empty() {
@@ -947,4 +1084,93 @@ pub fn pre_authorize_impl(attrs: TokenStream, input: TokenStream) -> TokenStream
     };
 
     expanded.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile(expr: &str) -> Result<String, String> {
+        let user = format_ident!("user");
+        compile_expression(expr, &user, &quote! { ::core_path })
+            .map(|parsed| parsed.code.to_string())
+    }
+
+    fn compile_err(expr: &str) -> String {
+        compile(expr).expect_err(expr)
+    }
+
+    #[test]
+    fn has_permission_by_id_borrows_the_parameter() {
+        let user = format_ident!("user");
+        let parsed = compile_expression(
+            "hasPermission(#id, 'Post', 'edit')",
+            &user,
+            &quote! { ::core_path },
+        )
+        .unwrap();
+        let code = parsed.code.to_string();
+        assert!(code.contains("check_permission_by_id"), "{code}");
+        assert!(code.contains("& * id"), "{code}");
+        assert!(code.contains("AuthError :: Forbidden"), "{code}");
+        assert_eq!(parsed.permission_param_refs, vec!["id".to_string()]);
+        // Borrowed, not cloned through the custom-function extraction.
+        assert!(parsed.param_refs.is_empty());
+        assert!(!parsed.has_custom_functions);
+    }
+
+    #[test]
+    fn has_permission_object_form_and_snake_case() {
+        let code = compile("has_permission(#post, 'read')").unwrap();
+        assert!(code.contains("check_permission"), "{code}");
+        assert!(!code.contains("check_permission_by_id"), "{code}");
+    }
+
+    #[test]
+    fn has_permission_literal_targets() {
+        let code = compile("hasPermission('42', 'Post', 'read')").unwrap();
+        assert!(code.contains("\"42\""), "{code}");
+        let code = compile("hasPermission('public', 'read')").unwrap();
+        assert!(code.contains("String :: from"), "{code}");
+    }
+
+    #[test]
+    fn has_permission_wrong_arity_is_rejected() {
+        for expr in [
+            "hasPermission()",
+            "hasPermission('read')",
+            "hasPermission(#id, 'Post', 'read', 'x')",
+        ] {
+            assert!(compile_err(expr).contains("expects"), "{expr}");
+        }
+    }
+
+    #[test]
+    fn has_permission_bare_target_is_rejected() {
+        let err = compile_err("hasPermission(id, 'Post', 'read')");
+        assert!(err.contains("#id"), "{err}");
+        let err = compile_err("hasPermission(post, 'read')");
+        assert!(err.contains("#post"), "{err}");
+    }
+
+    #[test]
+    fn has_permission_unquoted_or_param_permission_is_rejected() {
+        assert!(compile_err("hasPermission(#id, 'Post', read)").contains("quoted"));
+        assert!(compile_err("hasPermission(#id, Post, 'read')").contains("quoted"));
+        assert!(compile_err("hasPermission(#id, 'Post', #perm)").contains("quoted"));
+        assert!(compile_err("hasPermission(#post, #perm)").contains("quoted"));
+    }
+
+    #[test]
+    fn has_permission_malformed_call_is_rejected() {
+        assert!(compile("hasPermission(#id, 'Post', 'read'").is_err());
+        assert!(compile("hasPermission #id").is_err());
+        assert!(compile("hasPermission(#, 'read')").is_err());
+    }
+
+    #[test]
+    fn existing_builtins_still_accept_bare_words() {
+        let code = compile("hasRole(ADMIN)").unwrap();
+        assert!(code.contains("has_role"), "{code}");
+    }
 }

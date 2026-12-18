@@ -3,8 +3,11 @@
 //! # Spring Equivalent
 //! `UserDetails` interface
 
+use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 
+use crate::http::security::permission::{self, PermissionError, PermissionEvaluator};
 use crate::http::security::role_hierarchy::RoleHierarchy;
 
 /// Represents an authenticated user with roles and authorities.
@@ -31,6 +34,8 @@ pub struct User {
     authorities: Vec<String>,
     /// Applied by every role check; `roles` keeps only the granted roles.
     role_hierarchy: Option<RoleHierarchy>,
+    /// Answers `hasPermission`; `None` denies every permission.
+    permission_evaluator: Option<Arc<dyn PermissionEvaluator>>,
 }
 
 impl fmt::Debug for User {
@@ -57,6 +62,7 @@ impl User {
             roles: Vec::new(),
             authorities: Vec::new(),
             role_hierarchy: None,
+            permission_evaluator: None,
         }
     }
 
@@ -82,6 +88,7 @@ impl User {
             roles: Vec::new(),
             authorities: Vec::new(),
             role_hierarchy: None,
+            permission_evaluator: None,
         }
     }
 
@@ -121,6 +128,100 @@ impl User {
     pub fn with_role_hierarchy(mut self, hierarchy: &RoleHierarchy) -> Self {
         self.role_hierarchy = Some(hierarchy.clone());
         self
+    }
+
+    /// Attaches the [`PermissionEvaluator`] that answers
+    /// [`User::has_permission`] and [`User::has_permission_by_id`].
+    ///
+    /// `SecurityTransform::permission_evaluator` calls this on every
+    /// authenticated user; call it yourself only for users that do not come
+    /// from the middleware. Without one, every permission check fails.
+    pub fn with_permission_evaluator(mut self, evaluator: Arc<dyn PermissionEvaluator>) -> Self {
+        self.permission_evaluator = Some(evaluator);
+        self
+    }
+
+    /// `hasPermission(target, permission)`: asks the attached
+    /// [`PermissionEvaluator`] whether this user holds `permission` on
+    /// `target`.
+    ///
+    /// Returns `true` only when the evaluator answers `Ok(true)`: no
+    /// evaluator, an evaluator error or an unknown target deny. Do not negate
+    /// the result (`!user.has_permission(..)`), since that turns those
+    /// denials into grants; use [`User::check_permission`] for that.
+    pub async fn has_permission<T>(&self, target: &T, permission: &str) -> bool
+    where
+        T: Any + Send + Sync,
+    {
+        matches!(self.check_permission(target, permission).await, Ok(true))
+    }
+
+    /// `hasPermission(targetId, targetType, permission)`: asks the attached
+    /// [`PermissionEvaluator`] whether this user holds `permission` on the
+    /// object of type `target_type` identified by `target_id`.
+    ///
+    /// The id is passed to the evaluator in its `Display` form. Returns `true`
+    /// only when the evaluator answers `Ok(true)`; see
+    /// [`User::has_permission`] about negation.
+    pub async fn has_permission_by_id<I>(
+        &self,
+        target_id: I,
+        target_type: &str,
+        permission: &str,
+    ) -> bool
+    where
+        I: fmt::Display,
+    {
+        matches!(
+            self.check_permission_by_id(target_id, target_type, permission)
+                .await,
+            Ok(true)
+        )
+    }
+
+    /// Like [`User::has_permission`], but keeps the evaluator's error, and
+    /// returns an error when no evaluator is attached.
+    ///
+    /// `#[pre_authorize]` uses this so that an error denies the whole
+    /// expression, including under `not`.
+    pub async fn check_permission<T>(
+        &self,
+        target: &T,
+        permission: &str,
+    ) -> Result<bool, PermissionError>
+    where
+        T: Any + Send + Sync,
+    {
+        let result = match &self.permission_evaluator {
+            Some(evaluator) => evaluator.has_permission(self, target, permission).await,
+            None => Err(PermissionError::not_configured()),
+        };
+        permission::log_failure(self, &result);
+        result
+    }
+
+    /// Like [`User::has_permission_by_id`], but keeps the evaluator's error,
+    /// and returns an error when no evaluator is attached.
+    pub async fn check_permission_by_id<I>(
+        &self,
+        target_id: I,
+        target_type: &str,
+        permission: &str,
+    ) -> Result<bool, PermissionError>
+    where
+        I: fmt::Display,
+    {
+        let target_id = target_id.to_string();
+        let result = match &self.permission_evaluator {
+            Some(evaluator) => {
+                evaluator
+                    .has_permission_by_id(self, &target_id, target_type, permission)
+                    .await
+            }
+            None => Err(PermissionError::not_configured()),
+        };
+        permission::log_failure(self, &result);
+        result
     }
 
     /// Returns the user's authorities.

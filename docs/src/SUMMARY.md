@@ -24,6 +24,7 @@
     - [Method Security](./authorization/method-security.md)
     - [Roles vs Authorities](./authorization/roles-authorities.md)
     - [Role Hierarchy](./authorization/role-hierarchy.md)
+    - [Domain Object Permissions](./authorization/permissions.md)
     - [Custom Authorizers](./authorization/custom.md)
 
 # Macros & Annotations

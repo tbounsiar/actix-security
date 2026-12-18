@@ -7,7 +7,7 @@ How the library is put together and where each piece lives. The user guide cover
 | Crate | Directory | Role |
 |-------|-----------|------|
 | `actix-security-core` | `core/` | The library. Everything is under `core/src/http/security/`. |
-| `actix-security-codegen` | `codegen/` | Proc macros: `#[secured]`, `#[pre_authorize]`, `#[permit_all]`, `#[deny_all]`, `#[roles_allowed]`. |
+| `actix-security-codegen` | `codegen/` | Proc macros: `#[secured]`, `#[pre_authorize]`, `#[post_authorize]`, `#[permit_all]`, `#[deny_all]`, `#[roles_allowed]`. |
 | `actix-security` | `actix-security/` | Re-exports core and codegen. Its Cargo features mirror core's one to one. |
 | `actix-security-examples` | `examples/` | One binary per directory in `examples/src/`, integration tests in `examples/tests/`. Not published. |
 | `actix-security-test` | `test/` | Test application and integration tests for the core and the macros. Not published. |
@@ -60,7 +60,7 @@ pub trait Authorizer<B> {
 
 ## Method security
 
-The macros work at compile time. `#[pre_authorize]` parses its expression into an AST and generates plain Rust checks on the `AuthenticatedUser` argument: `hasRole('ADMIN') or hasAuthority('write')` becomes `user.has_role("ADMIN") || user.has_authority("write")`. A custom function becomes a call to an async function with the same name, taking `&User`. An expression that doesn't parse is a compile error. On failure the handler returns `AuthError::Forbidden` (403).
+The macros work at compile time. `#[pre_authorize]` parses its expression into an AST and generates plain Rust checks on the `AuthenticatedUser` argument: `hasRole('ADMIN') or hasAuthority('write')` becomes `user.has_role("ADMIN") || user.has_authority("write")`. A custom function becomes a call to an async function with the same name, taking `&User`. An expression that doesn't parse is a compile error. On failure the handler returns `AuthError::Forbidden` (403). `#[post_authorize]` compiles its expression the same way but runs the handler body first, in an `async` block, and checks the result, bound to `returnObject`.
 
 The runtime expression language in `expression/` (`parser.rs`, `ast.rs`, `evaluator.rs`, `root.rs`) evaluates the same syntax for code that needs it at runtime, with custom functions provided by implementing the `ExpressionRoot` trait.
 

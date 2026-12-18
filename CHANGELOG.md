@@ -77,6 +77,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `SessionUser` keeps it in the session (`remember_me` field, `false`
   when absent).
 
+- `#[post_authorize("...")]`: runs the handler, then checks the expression
+  against its result, available as `returnObject` (`returnObject.owner ==
+  authentication.name`, nested fields, any `Deref` wrapper such as
+  `Json<T>`). A false expression replaces the response with 403; the
+  handler's side effects are not undone, as with Spring's `@PostAuthorize`.
+  For a `Result` return type only the `Ok` value is checked. `#param`
+  references and `returnObject` as a function argument are compile errors.
+  It can be combined with `#[pre_authorize]`, written below it, on the same
+  handler.
+
 ### Changed
 - `Expression` has a new `Comparison` variant (with `Operand` and
   `ComparisonOp`), `EvaluationError` new `IpAddress`, `UnknownProperty` and

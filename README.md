@@ -12,7 +12,7 @@ Actix Security brings the power and familiarity of Spring Security to Rust, prov
 ## Features
 
 ### Core Security
-- **Declarative Security** - Attribute macros like `#[secured]`, `#[pre_authorize]`, `#[permit_all]`
+- **Declarative Security** - Attribute macros like `#[secured]`, `#[pre_authorize]`, `#[post_authorize]`, `#[permit_all]`
 - **Expression Language** - Write rules like `hasRole('ADMIN') OR hasAuthority('users:write')`
 - **Compile-Time Validation** - Security expressions are validated at build time
 - **Pluggable Architecture** - Easy to extend with custom authenticators and authorizers
@@ -347,8 +347,9 @@ Coming from Spring Security? See our [Migration Guide](./docs/src/reference/migr
 |-----------------|----------------|--------|
 | `@Secured` | `#[secured]` | Supported |
 | `@RolesAllowed` | `#[roles_allowed]` | Supported |
-| `@PreAuthorize` | `#[pre_authorize]` | Partial: role, authority and authentication functions with `AND`/`OR`/`NOT`, plus custom functions; no SpEL, no `hasPermission` |
-| `@PostAuthorize`, `@PreFilter`, `@PostFilter` | - | Not supported |
+| `@PreAuthorize` | `#[pre_authorize]` | Partial: role, authority, authentication, `hasPermission` and `hasIpAddress` functions, `authentication.name` comparisons, `AND`/`OR`/`NOT`, custom functions; no full SpEL |
+| `@PostAuthorize` | `#[post_authorize]` | Partial: `returnObject` fields compared with `==` / `!=`; no `#param` |
+| `@PreFilter`, `@PostFilter` | - | Not supported |
 | `@PermitAll` / `@DenyAll` | `#[permit_all]` / `#[deny_all]` | Supported |
 | `RoleHierarchy` | `RoleHierarchy` | Supported, no `ROLE_` prefix handling |
 | URL security (`requestMatchers`) | `RequestMatcherAuthorizer` | Supported, with regex patterns instead of Ant patterns |

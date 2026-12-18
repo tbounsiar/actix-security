@@ -11,6 +11,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 | Request firewall (rejects non-canonical paths) | `StrictHttpFirewall` | always |
 | URL rules (anchored regex), first match wins | `authorizeHttpRequests()` | always |
 | Method security macros: `#[secured]`, `#[pre_authorize]`, `#[permit_all]`, `#[deny_all]`, `#[roles_allowed]` | `@Secured`, `@PreAuthorize`, JSR-250 | always |
+| `#[post_authorize]`: expression checked against the handler's result (`returnObject`) | `@PostAuthorize` | always |
 | Role hierarchy (`ADMIN > STAFF > USER`) applied to URL rules, macros and expressions | `RoleHierarchy`, `RoleHierarchyImpl` | always |
 | Expression language (`hasRole`, `hasAnyRole`, `hasAuthority`, `hasAnyAuthority`, `isAuthenticated`, `isAnonymous`, `isFullyAuthenticated`, `isRememberMe`, `hasIpAddress`, `permitAll`, `denyAll`, `hasPermission`, `authentication.name` / `principal.username` comparisons, custom functions) | SpEL in `@PreAuthorize` | always |
 | Client address for `hasIpAddress`: socket peer, `X-Forwarded-For` only from trusted proxies | `IpAddressMatcher`, `RemoteIpValve` | always |
@@ -46,10 +47,6 @@ Where the project stands against Spring Security, and what comes next. The last 
 - No concurrent session limit (`maximumSessions`).
 
 ## Next
-
-### 0.5.0: authorization
-
-- `#[post_authorize]` on handler results.
 
 ### Later
 

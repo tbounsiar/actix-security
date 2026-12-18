@@ -256,13 +256,43 @@ fn compile_expression(
     user_param: &proc_macro2::Ident,
     core_path: &TokenStream2,
 ) -> Result<ParsedExpression, String> {
+    compile(expr, user_param, core_path, false)
+}
+
+/// Compiles a `#[post_authorize]` expression: `returnObject` is available
+/// (as the variable `__return_object`, a reference to the handler result)
+/// and `#param` references are not, since the handler has consumed its
+/// parameters.
+pub(crate) fn compile_post_expression(
+    expr: &str,
+    user_param: &proc_macro2::Ident,
+    core_path: &TokenStream2,
+) -> Result<TokenStream2, String> {
+    compile(expr, user_param, core_path, true).map(|parsed| parsed.code)
+}
+
+fn compile(
+    expr: &str,
+    user_param: &proc_macro2::Ident,
+    core_path: &TokenStream2,
+    post: bool,
+) -> Result<ParsedExpression, String> {
     let tokens = tokenize_expression(expr)?;
     if tokens.is_empty() {
         return Err("empty expression".to_string());
     }
 
-    let parser = ExpressionParser::new(tokens, core_path.clone());
+    let mut parser = ExpressionParser::new(tokens, core_path.clone());
+    parser.post = post;
     parser.parse(user_param)
+}
+
+/// Error for a `#param` reference in `#[post_authorize]`.
+fn param_in_post_error(param: &str) -> String {
+    format!(
+        "#{} cannot be used in #[post_authorize]: the handler has already consumed its parameters; check them with #[pre_authorize]",
+        param
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -440,6 +470,9 @@ struct ExpressionParser {
     /// Parameter references used as hasPermission targets or in comparisons
     borrowed_param_refs: Vec<String>,
     core_path: TokenStream2,
+    /// Compiling for `#[post_authorize]`: `returnObject` is allowed, `#param`
+    /// is not
+    post: bool,
 }
 
 impl ExpressionParser {
@@ -451,6 +484,7 @@ impl ExpressionParser {
             has_custom_functions: false,
             borrowed_param_refs: Vec::new(),
             core_path,
+            post: false,
         }
     }
 
@@ -576,6 +610,14 @@ impl ExpressionParser {
     fn parse_operand(&mut self, user: &proc_macro2::Ident) -> Result<TokenStream2, String> {
         match self.advance() {
             Some(ExprToken::String(value)) => Ok(quote! { #value }),
+            Some(ExprToken::Ident(first)) if first == "returnObject" => {
+                if !self.post {
+                    return Err("returnObject is only available in #[post_authorize]".to_string());
+                }
+                let fields = self.parse_field_path(Vec::new())?;
+                let fields = fields.iter().map(|f| format_ident!("{}", f));
+                Ok(quote! { __return_object #(.#fields)* })
+            }
             Some(ExprToken::Ident(first)) => {
                 let path = self.parse_field_path(vec![first])?;
                 match path.join(".").as_str() {
@@ -589,6 +631,9 @@ impl ExpressionParser {
                 }
             }
             Some(ExprToken::ParamRef(param)) => {
+                if self.post {
+                    return Err(param_in_post_error(&param));
+                }
                 let fields = self.parse_field_path(Vec::new())?;
                 if !self.borrowed_param_refs.contains(&param) {
                     self.borrowed_param_refs.push(param.clone());
@@ -641,10 +686,22 @@ impl ExpressionParser {
                         args.push(FunctionArg::StringLit(s));
                     }
                     Some(ExprToken::Ident(s)) => {
+                        // Bare words are read as strings by most functions;
+                        // here that would silently pass the text
+                        // "returnObject" instead of the result.
+                        if self.post && s == "returnObject" {
+                            return Err(format!(
+                                "returnObject cannot be passed to '{}'; compare its fields with == or !=",
+                                name
+                            ));
+                        }
                         self.advance();
                         args.push(FunctionArg::Bare(s));
                     }
                     Some(ExprToken::ParamRef(param_name)) => {
+                        if self.post {
+                            return Err(param_in_post_error(&param_name));
+                        }
                         self.advance();
                         args.push(FunctionArg::ParamRef(param_name));
                     }
@@ -954,6 +1011,17 @@ impl ExpressionParser {
     }
 }
 
+/// A `#[post_authorize]` attribute still on the function, i.e. written below
+/// `#[pre_authorize]`.
+fn post_authorize_below(item_fn: &ItemFn) -> Option<&syn::Attribute> {
+    item_fn.attrs.iter().find(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "post_authorize")
+    })
+}
+
 /// Checks a `hasIpAddress` argument at compile time, with the rules of
 /// `IpAddressMatcher::new` in the core crate.
 fn validate_ip_spec(spec: &str) -> Result<(), String> {
@@ -1159,6 +1227,18 @@ fn validate_ip_spec(spec: &str) -> Result<(), String> {
 pub fn pre_authorize_impl(attrs: TokenStream, input: TokenStream) -> TokenStream {
     let item_fn = parse_macro_input!(input as ItemFn);
     let args = parse_macro_input!(attrs as PreAuthorizeArgs);
+
+    // Expanded after this macro, #[post_authorize] would check the result
+    // wrapped in `Result<_, AuthError>`; refuse the order instead of
+    // producing confusing type errors.
+    if let Some(attr) = post_authorize_below(&item_fn) {
+        return syn::Error::new_spanned(
+            attr,
+            "write #[post_authorize] above #[pre_authorize], not below it",
+        )
+        .to_compile_error()
+        .into();
+    }
 
     let user_param = match find_user_param(&item_fn) {
         Some(param) => param,
@@ -1432,6 +1512,27 @@ mod tests {
         assert!(compile("#post. == 'x'").is_err());
         assert!(compile("hasRole('A') == 'x'").is_err());
         assert!(compile_err("hasRole").contains("expected '('"));
+    }
+
+    #[test]
+    fn post_authorize_below_is_detected() {
+        let below: ItemFn = syn::parse_quote! {
+            #[actix_security::post_authorize("returnObject.owner == authentication.name")]
+            #[get("/x")]
+            async fn x(user: AuthenticatedUser) -> Json<Doc> { todo!() }
+        };
+        assert!(post_authorize_below(&below).is_some());
+        let alone: ItemFn = syn::parse_quote! {
+            #[get("/x")]
+            async fn x(user: AuthenticatedUser) -> Json<Doc> { todo!() }
+        };
+        assert!(post_authorize_below(&alone).is_none());
+    }
+
+    #[test]
+    fn return_object_is_only_for_post_authorize() {
+        let err = compile_err("returnObject.owner == authentication.name");
+        assert!(err.contains("#[post_authorize]"), "{err}");
     }
 
     #[test]

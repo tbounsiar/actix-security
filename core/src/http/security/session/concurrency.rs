@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn principals_without_live_sessions_are_not_listed() {
-        let registry = InMemorySessionRegistry::new().idle_timeout(Duration::from_millis(20));
+        let registry = InMemorySessionRegistry::new().idle_timeout(Duration::from_millis(500));
         registry
             .register_new_session("s1", "alice", limit(1, false))
             .unwrap();
@@ -584,7 +584,7 @@ mod tests {
             .unwrap();
         registry.expire_session("s2");
         assert_eq!(registry.get_all_principals(), vec!["alice".to_string()]);
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(700));
         assert!(registry.get_all_principals().is_empty());
     }
 

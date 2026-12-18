@@ -29,6 +29,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 | Remember-me (HMAC-SHA256 signed) | `rememberMe()` | `remember-me` |
 | CSRF tokens | `csrf()` | `csrf` |
 | OAuth2 / OIDC login (authorization code, PKCE, discovery) | `oauth2Login()` | `oauth2` |
+| OAuth2 client credentials for service-to-service calls, cached token | `OAuth2AuthorizedClientManager` (client credentials) | `oauth2` |
 | OAuth2 resource server: bearer JWT against a JWK Set URI, key rotation | `oauth2ResourceServer().jwt()` | `resource-server` |
 | OAuth2 resource server: opaque token introspection (RFC 7662) | `oauth2ResourceServer().opaqueToken()` | `resource-server` |
 | API keys | custom filter | `api-key` |
@@ -51,7 +52,6 @@ Where the project stands against Spring Security, and what comes next. The last 
 ### Later
 
 - SAML single logout (IdP-initiated and `LogoutResponse`), encrypted assertions.
-- OAuth2 client credentials for service-to-service calls.
 - One-time token login, passkeys (WebAuthn), multi-factor authentication.
 - Security metrics.
 

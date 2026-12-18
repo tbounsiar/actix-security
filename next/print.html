@@ -938,12 +938,17 @@ AuthenticationManager::in_memory_authentication()
 <div style="break-before: page; page-break-before: always;"></div><h1 id="password-encoding"><a class="header" href="#password-encoding">Password Encoding</a></h1>
 <p>Never store passwords in plain text. Actix Security provides secure password encoding out of the box.</p>
 <h2 id="the-passwordencoder-trait"><a class="header" href="#the-passwordencoder-trait">The PasswordEncoder Trait</a></h2>
-<pre><code class="language-rust">pub trait PasswordEncoder: Clone + Send + Sync + 'static {
+<pre><code class="language-rust">pub trait PasswordEncoder: Send + Sync {
     /// Encode a raw password.
     fn encode(&amp;self, raw_password: &amp;str) -&gt; String;
 
     /// Check if a raw password matches an encoded password.
     fn matches(&amp;self, raw_password: &amp;str, encoded_password: &amp;str) -&gt; bool;
+
+    /// Whether the encoded password should be re-encoded. Defaults to `false`.
+    fn upgrade_encoding(&amp;self, _encoded_password: &amp;str) -&gt; bool {
+        false
+    }
 }</code></pre>
 <h2 id="available-encoders"><a class="header" href="#available-encoders">Available Encoders</a></h2>
 <h3 id="argon2passwordencoder-recommended"><a class="header" href="#argon2passwordencoder-recommended">Argon2PasswordEncoder (Recommended)</a></h3>
@@ -1015,7 +1020,7 @@ application cannot be verified and have to be reset or rehashed.</p>
 <p>Stores passwords in plain text. <strong>Only use for testing!</strong></p>
 <pre><code class="language-rust">use actix_security::http::security::{NoOpPasswordEncoder, PasswordEncoder};
 
-let encoder = NoOpPasswordEncoder::new();
+let encoder = NoOpPasswordEncoder;
 
 let encoded = encoder.encode("password");
 assert_eq!(encoded, "password"); // No encoding!
@@ -1069,11 +1074,16 @@ assert!(encoder.upgrade_encoding("{argon2}$argon2id$..."));</code></pre>
 <h3 id="1-use-argon2-for-new-applications"><a class="header" href="#1-use-argon2-for-new-applications">1. Use Argon2 for New Applications</a></h3>
 <pre><code class="language-rust">let encoder = Argon2PasswordEncoder::new();</code></pre>
 <h3 id="2-migrate-existing-passwords"><a class="header" href="#2-migrate-existing-passwords">2. Migrate Existing Passwords</a></h3>
-<p>Use <code>DelegatingPasswordEncoder</code> to gradually migrate:</p>
-<pre><code class="language-rust">let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .with_encoder("bcrypt", Box::new(BcryptEncoder::new())) // Your old encoder
-    .default_encoder("argon2"); // New passwords use argon2</code></pre>
+<p>Use <code>DelegatingPasswordEncoder</code> to gradually migrate. It reads the <code>{id}</code> prefix of each stored hash, so old <code>{bcrypt}</code> hashes keep working while new passwords use the default encoder (Argon2). <code>upgrade_encoding</code> tells you when a hash should be re-encoded after a successful login:</p>
+<pre><code class="language-rust">use actix_security::http::security::{DelegatingPasswordEncoder, PasswordEncoder};
+
+let encoder = DelegatingPasswordEncoder::new(); // new passwords: {argon2}
+
+if encoder.matches(raw_password, &amp;stored_hash) &amp;&amp; encoder.upgrade_encoding(&amp;stored_hash) {
+    let new_hash = encoder.encode(raw_password);
+    // save new_hash for this user
+}</code></pre>
+<p>It knows the built-in encoders only (<code>argon2</code>, <code>bcrypt</code>, <code>pbkdf2</code>, <code>scrypt</code>, each behind its feature). To pick another default, use <code>default_encoder(DefaultEncoder::BCrypt)</code> or <code>use_bcrypt()</code>, <code>use_pbkdf2()</code>, <code>use_scrypt()</code>.</p>
 <h3 id="3-never-log-or-display-passwords"><a class="header" href="#3-never-log-or-display-passwords">3. Never Log or Display Passwords</a></h3>
 <pre><code class="language-rust">// Bad - logs the password
 log::info!("User {} with password {}", username, password);
@@ -8366,10 +8376,7 @@ impl PasswordEncoder for BcryptEncoder {
     }
 }</code></pre>
 <h3 id="use-with-delegatingpasswordencoder"><a class="header" href="#use-with-delegatingpasswordencoder">Use with DelegatingPasswordEncoder</a></h3>
-<pre><code class="language-rust">let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("bcrypt", Box::new(BcryptEncoder::new(12)))
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .default_encoder("argon2");</code></pre>
+<p><code>DelegatingPasswordEncoder</code> only dispatches to the built-in encoders (<code>argon2</code>, <code>bcrypt</code>, <code>pbkdf2</code>, <code>scrypt</code>); it cannot register a custom one. Use your encoder directly wherever a <code>PasswordEncoder</code> is expected, or wrap it in your own type that reads the <code>{id}</code> prefix and delegates.</p>
 <h2 id="custom-expression-functions"><a class="header" href="#custom-expression-functions">Custom Expression Functions</a></h2>
 <p>Add domain-specific expression functions.</p>
 <h3 id="implement-expressionroot"><a class="header" href="#implement-expressionroot">Implement ExpressionRoot</a></h3>
@@ -9079,11 +9086,9 @@ public PasswordEncoder passwordEncoder() {
 <p><strong>Actix Security:</strong></p>
 <pre><code class="language-rust">let encoder = Argon2PasswordEncoder::new();
 
-// Or delegating
-let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .with_encoder("noop", Box::new(NoOpPasswordEncoder::new()))
-    .default_encoder("argon2");</code></pre>
+// Or delegating: reads {argon2}, {bcrypt}, {pbkdf2} and {scrypt} prefixes,
+// encodes new passwords with Argon2
+let encoder = DelegatingPasswordEncoder::new();</code></pre>
 <h3 id="http-basic"><a class="header" href="#http-basic">HTTP Basic</a></h3>
 <p><strong>Spring Security:</strong></p>
 <pre><code class="language-java">http.httpBasic(Customizer.withDefaults());

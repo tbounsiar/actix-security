@@ -306,10 +306,7 @@ impl PasswordEncoder for BcryptEncoder {
     }
 }</code></pre>
 <h3 id="use-with-delegatingpasswordencoder"><a class="header" href="#use-with-delegatingpasswordencoder">Use with DelegatingPasswordEncoder</a></h3>
-<pre><code class="language-rust">let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("bcrypt", Box::new(BcryptEncoder::new(12)))
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .default_encoder("argon2");</code></pre>
+<p><code>DelegatingPasswordEncoder</code> only dispatches to the built-in encoders (<code>argon2</code>, <code>bcrypt</code>, <code>pbkdf2</code>, <code>scrypt</code>); it cannot register a custom one. Use your encoder directly wherever a <code>PasswordEncoder</code> is expected, or wrap it in your own type that reads the <code>{id}</code> prefix and delegates.</p>
 <h2 id="custom-expression-functions"><a class="header" href="#custom-expression-functions">Custom Expression Functions</a></h2>
 <p>Add domain-specific expression functions.</p>
 <h3 id="implement-expressionroot"><a class="header" href="#implement-expressionroot">Implement ExpressionRoot</a></h3>

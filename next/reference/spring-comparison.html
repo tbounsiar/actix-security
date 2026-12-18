@@ -262,11 +262,9 @@ public PasswordEncoder passwordEncoder() {
 <p><strong>Actix Security:</strong></p>
 <pre><code class="language-rust">let encoder = Argon2PasswordEncoder::new();
 
-// Or delegating
-let encoder = DelegatingPasswordEncoder::new()
-    .with_encoder("argon2", Box::new(Argon2PasswordEncoder::new()))
-    .with_encoder("noop", Box::new(NoOpPasswordEncoder::new()))
-    .default_encoder("argon2");</code></pre>
+// Or delegating: reads {argon2}, {bcrypt}, {pbkdf2} and {scrypt} prefixes,
+// encodes new passwords with Argon2
+let encoder = DelegatingPasswordEncoder::new();</code></pre>
 <h3 id="http-basic"><a class="header" href="#http-basic">HTTP Basic</a></h3>
 <p><strong>Spring Security:</strong></p>
 <pre><code class="language-java">http.httpBasic(Customizer.withDefaults());

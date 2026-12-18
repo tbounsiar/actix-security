@@ -68,22 +68,40 @@ use actix_security::http::security::{
 };
 use actix_security::http::security::middleware::SecurityTransform;
 
+#[secured("USER")]
+#[get("/posts")]
+async fn list_posts(user: AuthenticatedUser) -> impl Responder {
+    HttpResponse::Ok().body(format!("Posts visible to {}", user.get_username()))
+}
+
+#[pre_authorize("hasRole('USER') AND hasAuthority('posts:write')")]
+#[post("/posts")]
+async fn create_post(user: AuthenticatedUser) -> impl Responder {
+    HttpResponse::Created().body(format!("Post created by {}", user.get_username()))
+}
+
 #[secured("ADMIN")]
 #[get("/admin")]
 async fn admin(user: AuthenticatedUser) -> impl Responder {
     HttpResponse::Ok().body(format!("Welcome, Admin {}!", user.get_username()))
 }
 
-#[pre_authorize("hasRole('USER') AND hasAuthority('posts:write')")]
-#[post("/posts")]
-async fn create_post(user: AuthenticatedUser) -> impl Responder {
-    HttpResponse::Created().body("Post created")
-}
-
 fn authenticator() -> MemoryAuthenticator {
     let encoder = Argon2PasswordEncoder::new();
     AuthenticationManager::in_memory_authentication()
         .password_encoder(encoder.clone())
+        // Reads posts only.
+        .with_user(
+            User::with_encoded_password("bob", encoder.encode("bob"))
+                .roles(&["USER".into()])
+        )
+        // Reads and writes posts.
+        .with_user(
+            User::with_encoded_password("alice", encoder.encode("alice"))
+                .roles(&["USER".into()])
+                .authorities(&["posts:write".into()])
+        )
+        // Everything, including /admin.
         .with_user(
             User::with_encoded_password("admin", encoder.encode("admin"))
                 .roles(&["ADMIN".into(), "USER".into()])
@@ -105,13 +123,25 @@ async fn main() -> std::io::Result<()> {
                     .config_authenticator(authenticator)
                     .config_authorizer(authorizer)
             )
-            .service(admin)
+            .service(list_posts)
             .service(create_post)
+            .service(admin)
     })
     .bind("127.0.0.1:8080")?
     .run()
     .await
 }
+```
+
+Three users, three levels of access. Without credentials or with a wrong password, the request gets `401`; with valid credentials but missing rights, `403`:
+
+```bash
+curl -i http://127.0.0.1:8080/posts                        # 401
+curl -i -u bob:bob http://127.0.0.1:8080/posts             # 200
+curl -i -u bob:bob -X POST http://127.0.0.1:8080/posts     # 403: no posts:write
+curl -i -u alice:alice -X POST http://127.0.0.1:8080/posts # 201
+curl -i -u alice:alice http://127.0.0.1:8080/admin         # 403: not ADMIN
+curl -i -u admin:admin http://127.0.0.1:8080/admin         # 200
 ```
 
 ## Security Macros

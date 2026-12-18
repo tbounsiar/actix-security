@@ -36,8 +36,12 @@
 //! When the peer address matches a trusted proxy, `X-Forwarded-For` is read
 //! from right to left, skipping addresses of trusted proxies; the first other
 //! address is the client. If every address belongs to a trusted proxy the
-//! leftmost one is used. An entry that is not an IP address (or `ip:port`)
-//! makes the client address unknown, and `hasIpAddress` then denies.
+//! leftmost one is used. A request from a trusted proxy without
+//! `X-Forwarded-For`, or with an entry that is not an IP address (or
+//! `ip:port`), has an unknown client address, and `hasIpAddress` then denies.
+//! The proxy's own address is never used as the client address: a proxy that
+//! forgets the header on one route would otherwise make every client behind it
+//! look like it is on the proxy's network.
 //!
 //! IPv4-mapped IPv6 addresses (`::ffff:10.0.0.1`) are compared as the IPv4
 //! address they carry, so a dual-stack listener does not let them slip past an
@@ -236,6 +240,11 @@ pub(crate) fn resolve_remote_address<'a>(
     for value in forwarded_for {
         entries.extend(value?.split(','));
     }
+    // A trusted proxy that did not say who the client is: unknown, rather
+    // than the proxy's own (internal) address.
+    if entries.is_empty() {
+        return None;
+    }
 
     // Proxies append, so the right end was written by the closest (trusted)
     // proxy and everything left of the first untrusted address may be forged.
@@ -402,11 +411,8 @@ mod tests {
     }
 
     #[test]
-    fn trusted_proxy_without_header_is_the_client() {
-        assert_eq!(
-            resolve(Some("10.0.0.5"), &[], &["10.0.0.0/8"]),
-            Some(ip("10.0.0.5"))
-        );
+    fn trusted_proxy_without_header_is_unknown() {
+        assert_eq!(resolve(Some("10.0.0.5"), &[], &["10.0.0.0/8"]), None);
     }
 
     #[test]

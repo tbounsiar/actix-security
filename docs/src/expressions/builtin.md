@@ -184,9 +184,10 @@ When the peer is one of them, the header is read from right to left and the
 first address that is not a trusted proxy is the client. Addresses further
 left are never read, since the client can write them.
 
-When the address is unknown (no socket peer, or an entry from a trusted proxy
-that is not an IP address), the request is refused with 403, even under
-`not`. IPv4-mapped IPv6 addresses (`::ffff:192.168.1.20`) are compared as
+When the address is unknown (no socket peer, a request from a trusted proxy
+without `X-Forwarded-For`, or an entry from a trusted proxy that is not an IP
+address), the request is refused with 403, even under `not`. The proxy's own
+address is never taken as the client address. IPv4-mapped IPv6 addresses (`::ffff:192.168.1.20`) are compared as
 IPv4.
 
 Spring only allows `hasIpAddress` in URL rules. Here the middleware records

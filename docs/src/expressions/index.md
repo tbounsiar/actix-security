@@ -22,7 +22,7 @@ Security expressions allow you to write complex authorization rules in a readabl
 
 ### Functions
 
-Both camelCase (Spring Security style) and snake_case (Rust style) are supported:
+Both camelCase (Spring Security style) and snake_case (Rust style) are supported in `#[pre_authorize]`; `ExpressionEvaluator` accepts camelCase only:
 
 | Spring Style | Rust Style | Description |
 |--------------|------------|-------------|
@@ -31,6 +31,10 @@ Both camelCase (Spring Security style) and snake_case (Rust style) are supported
 | `hasAuthority('A')` | `has_authority('A')` | User has authority A |
 | `hasAnyAuthority('A1', 'A2')` | `has_any_authority('A1', 'A2')` | User has any of the authorities |
 | `isAuthenticated()` | `is_authenticated()` | User is authenticated |
+| `isAnonymous()` | `is_anonymous()` | No authenticated user |
+| `isFullyAuthenticated()` | `is_fully_authenticated()` | Authenticated, not from a remember-me cookie |
+| `isRememberMe()` | `is_remember_me()` | Authenticated from a remember-me cookie |
+| `hasIpAddress('10.0.0.0/8')` | `has_ip_address('10.0.0.0/8')` | Client address is in the network |
 | `permitAll()` | `permit_all()` | Always true |
 | `denyAll()` | `deny_all()` | Always false |
 
@@ -43,6 +47,8 @@ Both Spring Security style and Rust style operators are supported:
 | `AND` | `&&` | Both must be true |
 | `OR` | `\|\|` | Either can be true |
 | `NOT` | `!` | Negation |
+| `==` | `==` | Equal, for `authentication.name` / `principal.username` comparisons |
+| `!=` | `!=` | Not equal |
 | `( )` | `( )` | Grouping |
 
 **Note:** Operators are case-insensitive (`AND`, `and`, `And` all work).

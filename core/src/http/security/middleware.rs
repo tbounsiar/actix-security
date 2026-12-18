@@ -21,7 +21,9 @@ use crate::http::security::role_hierarchy::RoleHierarchy;
 /// IP address recorded in audit events: the socket peer, or `-` if unknown.
 ///
 /// `X-Forwarded-For` and `Forwarded` are ignored because any client can set
-/// them; behind a reverse proxy the audit log shows the proxy's address.
+/// them; behind a reverse proxy this is the proxy's address. Events also carry
+/// `client_ip`, the address `hasIpAddress` uses (see
+/// `SecurityTransform::trusted_proxies`).
 #[cfg(feature = "audit")]
 fn get_client_ip(req: &ServiceRequest) -> String {
     req.peer_addr()
@@ -242,6 +244,7 @@ where
                         event_type = "AUTHENTICATION_SUCCESS",
                         user = ?u.get_username(),
                         ip = %ip,
+                        client_ip = ?remote_address,
                         path = ?path,
                         method = %method,
                         "User authenticated successfully"
@@ -251,6 +254,7 @@ where
                         target: "actix_security::audit",
                         event_type = "AUTHENTICATION_ANONYMOUS",
                         ip = %ip,
+                        client_ip = ?remote_address,
                         path = ?path,
                         method = %method,
                         "Anonymous request (no valid credentials)"

@@ -227,6 +227,13 @@ async fn unknown_client_address_denies_even_negated() {
     assert_eq!(status!(app, get("/office", "alice")), FORBIDDEN);
     assert_eq!(status!(app, get("/outside", "alice")), FORBIDDEN);
 
+    // A trusted proxy that sends no X-Forwarded-For: its own address is
+    // not used.
+    for uri in ["/office", "/outside"] {
+        let req = get(uri, "alice").peer_addr("10.0.0.5:5000".parse().unwrap());
+        assert_eq!(status!(app, req), FORBIDDEN, "{uri}");
+    }
+
     // Unreadable header from a trusted proxy.
     for uri in ["/office", "/outside"] {
         let req = get(uri, "alice")

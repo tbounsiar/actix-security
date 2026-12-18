@@ -821,3 +821,194 @@ mod has_permission {
             .is_err());
     }
 }
+
+// =============================================================================
+// hasIpAddress, isFullyAuthenticated, isRememberMe, principal comparisons
+// =============================================================================
+
+mod request_and_principal {
+    use super::*;
+    use crate::http::security::IpAddressError;
+
+    fn eval(expr: &str, user: Option<&User>) -> Result<bool, ExpressionError> {
+        ExpressionEvaluator::new().evaluate_str(expr, user)
+    }
+
+    fn alice_from(address: &str) -> User {
+        User::new("alice".into(), String::new()).with_remote_address(Some(address.parse().unwrap()))
+    }
+
+    #[test]
+    fn has_ip_address_matches_ipv4_and_ipv6() {
+        let alice = alice_from("10.1.2.3");
+        assert!(eval("hasIpAddress('10.0.0.0/8')", Some(&alice)).unwrap());
+        assert!(!eval("hasIpAddress('192.168.0.0/16')", Some(&alice)).unwrap());
+        assert!(eval("NOT hasIpAddress('192.168.0.0/16')", Some(&alice)).unwrap());
+
+        let alice = alice_from("2001:db8::7");
+        assert!(eval("hasIpAddress('2001:db8::/32')", Some(&alice)).unwrap());
+        assert!(!eval("hasIpAddress('10.0.0.0/8')", Some(&alice)).unwrap());
+    }
+
+    #[test]
+    fn has_ip_address_without_address_is_an_error_even_negated() {
+        let alice = User::new("alice".into(), String::new());
+        for expr in [
+            "hasIpAddress('10.0.0.0/8')",
+            "NOT hasIpAddress('10.0.0.0/8')",
+            "!hasIpAddress('10.0.0.0/8') OR denyAll()",
+        ] {
+            assert!(
+                matches!(
+                    eval(expr, Some(&alice)),
+                    Err(ExpressionError::Evaluation(EvaluationError::IpAddress(
+                        IpAddressError::UnknownRemoteAddress
+                    )))
+                ),
+                "{expr}"
+            );
+            assert!(eval(expr, None).is_err(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn has_ip_address_with_bad_arguments_is_an_error() {
+        let alice = alice_from("10.1.2.3");
+        assert!(matches!(
+            eval("NOT hasIpAddress('10.0.0.0/33')", Some(&alice)),
+            Err(ExpressionError::Evaluation(EvaluationError::IpAddress(
+                IpAddressError::InvalidPrefix { .. }
+            )))
+        ));
+        assert!(matches!(
+            eval("hasIpAddress()", Some(&alice)),
+            Err(ExpressionError::Evaluation(
+                EvaluationError::InvalidArguments(_)
+            ))
+        ));
+        assert!(matches!(
+            eval("hasIpAddress('10.0.0.0/8', '::1')", Some(&alice)),
+            Err(ExpressionError::Evaluation(
+                EvaluationError::InvalidArguments(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn has_ip_address_in_evaluate_async() {
+        let alice = alice_from("10.1.2.3");
+        let parsed = SecurityExpression::parse("hasIpAddress('10.0.0.0/8')").unwrap();
+        assert!(ExpressionEvaluator::new()
+            .evaluate_async(parsed.ast(), Some(&alice))
+            .await
+            .unwrap());
+    }
+
+    #[test]
+    fn remember_me_and_fully_authenticated() {
+        let interactive = User::new("alice".into(), String::new());
+        let remembered = User::new("alice".into(), String::new()).with_remember_me(true);
+
+        assert!(eval("isFullyAuthenticated()", Some(&interactive)).unwrap());
+        assert!(!eval("isRememberMe()", Some(&interactive)).unwrap());
+        assert!(!eval("isFullyAuthenticated()", Some(&remembered)).unwrap());
+        assert!(eval("isRememberMe()", Some(&remembered)).unwrap());
+        assert!(eval("isAuthenticated()", Some(&remembered)).unwrap());
+
+        assert!(!eval("isFullyAuthenticated()", None).unwrap());
+        assert!(!eval("isRememberMe()", None).unwrap());
+    }
+
+    #[test]
+    fn principal_comparisons() {
+        let alice = User::new("alice".into(), String::new());
+        assert!(eval("authentication.name == 'alice'", Some(&alice)).unwrap());
+        assert!(eval("principal.username == 'alice'", Some(&alice)).unwrap());
+        assert!(eval("'alice' == authentication.name", Some(&alice)).unwrap());
+        assert!(!eval("authentication.name == 'bob'", Some(&alice)).unwrap());
+        assert!(eval("authentication.name != 'bob'", Some(&alice)).unwrap());
+        assert!(eval("principal.username == authentication.name", Some(&alice)).unwrap());
+        assert!(eval(
+            "hasRole('ADMIN') OR authentication.name == 'alice'",
+            Some(&alice)
+        )
+        .unwrap());
+        assert!(!eval("NOT authentication.name == 'alice'", Some(&alice)).unwrap());
+        // Comparison is exact.
+        assert!(!eval("authentication.name == 'Alice'", Some(&alice)).unwrap());
+        assert!(!eval("authentication.name == 'alice '", Some(&alice)).unwrap());
+    }
+
+    #[test]
+    fn principal_without_user_is_an_error_even_negated() {
+        for expr in [
+            "authentication.name == 'alice'",
+            "authentication.name != 'alice'",
+            "NOT principal.username == 'alice'",
+        ] {
+            assert!(
+                matches!(
+                    eval(expr, None),
+                    Err(ExpressionError::Evaluation(
+                        EvaluationError::Unauthenticated(_)
+                    ))
+                ),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_properties_are_errors() {
+        let alice = User::new("alice".into(), String::new());
+        for expr in [
+            "authentication.password != 'x'",
+            "principal != 'x'",
+            "principal.username.length == '5'",
+            "name == 'alice'",
+        ] {
+            assert!(
+                matches!(
+                    eval(expr, Some(&alice)),
+                    Err(ExpressionError::Evaluation(
+                        EvaluationError::UnknownProperty(_)
+                    ))
+                ),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_comparisons_do_not_parse() {
+        for expr in [
+            "authentication.name",
+            "authentication.name ==",
+            "authentication.name = 'alice'",
+            "authentication. == 'alice'",
+            "'alice'",
+            "hasRole('A') == 'x'",
+            "authentication.name == hasRole('A')",
+            "#name == 'alice'",
+        ] {
+            assert!(SecurityExpression::parse(expr).is_err(), "{expr}");
+        }
+        assert_eq!(
+            SecurityExpression::parse("hasRole").unwrap_err(),
+            ParseError::InvalidFunction("hasRole".into())
+        );
+    }
+
+    #[test]
+    fn comparison_ast() {
+        let parsed = SecurityExpression::parse("authentication.name != 'bob'").unwrap();
+        assert_eq!(
+            parsed.ast(),
+            &Expression::Comparison {
+                left: Operand::Property(vec!["authentication".into(), "name".into()]),
+                op: ComparisonOp::Ne,
+                right: Operand::Literal("bob".into()),
+            }
+        );
+    }
+}

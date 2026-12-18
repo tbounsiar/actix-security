@@ -14,13 +14,16 @@ use futures_util::future::{ok, LocalBoxFuture, Ready};
 
 use crate::http::security::config::{AsyncAuthenticator, Authorizer};
 use crate::http::security::firewall::check_path;
+use crate::http::security::ip_address::{resolve_remote_address, IpAddressMatcher};
 use crate::http::security::permission::PermissionEvaluator;
 use crate::http::security::role_hierarchy::RoleHierarchy;
 
 /// IP address recorded in audit events: the socket peer, or `-` if unknown.
 ///
 /// `X-Forwarded-For` and `Forwarded` are ignored because any client can set
-/// them; behind a reverse proxy the audit log shows the proxy's address.
+/// them; behind a reverse proxy this is the proxy's address. Events also carry
+/// `client_ip`, the address `hasIpAddress` uses (see
+/// `SecurityTransform::trusted_proxies`).
 #[cfg(feature = "audit")]
 fn get_client_ip(req: &ServiceRequest) -> String {
     req.peer_addr()
@@ -46,6 +49,7 @@ pub struct SecurityTransform<Auth, Autho> {
     authorizer: Option<fn() -> Autho>,
     role_hierarchy: Option<RoleHierarchy>,
     permission_evaluator: Option<Arc<dyn PermissionEvaluator>>,
+    trusted_proxies: Arc<[IpAddressMatcher]>,
 }
 
 impl<Auth, Autho> SecurityTransform<Auth, Autho> {
@@ -55,6 +59,7 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
             authenticator: None,
             role_hierarchy: None,
             permission_evaluator: None,
+            trusted_proxies: Arc::from(Vec::new()),
         }
     }
 
@@ -93,6 +98,27 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
         self.permission_evaluator = Some(Arc::new(evaluator));
         self
     }
+
+    /// Proxies whose `X-Forwarded-For` header is believed when they are the
+    /// socket peer.
+    ///
+    /// The client address read by `hasIpAddress(...)` and
+    /// [`User::get_remote_address`](crate::http::security::User::get_remote_address)
+    /// is the socket peer by default, and `X-Forwarded-For` is ignored, since
+    /// any client can send it. List here only the proxies in front of the
+    /// application that append to that header; the header is then read from
+    /// right to left, skipping these proxies (see
+    /// [`crate::http::security::ip_address`]). A request from a listed proxy
+    /// without `X-Forwarded-For` (a health check, for example) has an unknown
+    /// client address, so `hasIpAddress` denies it.
+    ///
+    /// # Spring Security Equivalent
+    /// Tomcat's `RemoteIpValve` `internalProxies`, or Spring's
+    /// `ForwardedHeaderFilter`
+    pub fn trusted_proxies(mut self, proxies: impl IntoIterator<Item = IpAddressMatcher>) -> Self {
+        self.trusted_proxies = proxies.into_iter().collect::<Vec<_>>().into();
+        self
+    }
 }
 
 impl<Auth, Autho> Default for SecurityTransform<Auth, Autho> {
@@ -124,6 +150,7 @@ where
             authorizer: authorizer.map(Rc::new),
             role_hierarchy: self.role_hierarchy.clone(),
             permission_evaluator: self.permission_evaluator.clone(),
+            trusted_proxies: Arc::clone(&self.trusted_proxies),
             service: Rc::new(service),
         })
     }
@@ -138,6 +165,7 @@ pub struct SecurityService<Auth, Autho, S> {
     authorizer: Option<Rc<Autho>>,
     role_hierarchy: Option<RoleHierarchy>,
     permission_evaluator: Option<Arc<dyn PermissionEvaluator>>,
+    trusted_proxies: Arc<[IpAddressMatcher]>,
     service: Rc<S>,
 }
 
@@ -175,6 +203,13 @@ where
         let authorizer = self.authorizer.clone();
         let role_hierarchy = self.role_hierarchy.clone();
         let permission_evaluator = self.permission_evaluator.clone();
+        let remote_address = resolve_remote_address(
+            req.peer_addr().map(|addr| addr.ip()),
+            req.headers()
+                .get_all("x-forwarded-for")
+                .map(|value| value.to_str().ok()),
+            &self.trusted_proxies,
+        );
 
         Box::pin(async move {
             let user = match authentication {
@@ -192,6 +227,9 @@ where
                 (Some(u), Some(e)) => Some(u.with_permission_evaluator(Arc::clone(e))),
                 (user, _) => user,
             };
+            // Always overwritten, so an address set by the authenticator or
+            // kept from an earlier request is never used.
+            let user = user.map(|u| u.with_remote_address(remote_address));
 
             // Audit log authentication result. The username and path come
             // from the request: `?` (Debug) escapes line breaks and quotes so
@@ -201,6 +239,7 @@ where
                 let path = req.path().to_string();
                 let method = req.method().to_string();
                 let ip = get_client_ip(&req);
+                let client_ip = remote_address.map_or_else(|| "-".to_string(), |a| a.to_string());
 
                 if let Some(ref u) = user {
                     tracing::info!(
@@ -208,6 +247,7 @@ where
                         event_type = "AUTHENTICATION_SUCCESS",
                         user = ?u.get_username(),
                         ip = %ip,
+                        client_ip = %client_ip,
                         path = ?path,
                         method = %method,
                         "User authenticated successfully"
@@ -217,6 +257,7 @@ where
                         target: "actix_security::audit",
                         event_type = "AUTHENTICATION_ANONYMOUS",
                         ip = %ip,
+                        client_ip = %client_ip,
                         path = ?path,
                         method = %method,
                         "Anonymous request (no valid credentials)"

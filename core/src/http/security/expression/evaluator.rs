@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 
-use super::ast::{BinaryOp, Expression, UnaryOp};
+use super::ast::{BinaryOp, ComparisonOp, Expression, Operand, UnaryOp};
 use super::root::{DefaultExpressionRoot, ExpressionRoot};
 use super::ParseError;
-use crate::http::security::{PermissionError, User};
+use crate::http::security::{IpAddressError, PermissionError, User};
 
 /// Error type for expression evaluation.
 #[derive(Debug, Clone)]
@@ -24,6 +24,14 @@ pub enum EvaluationError {
     /// A permission check could not be decided: the permission evaluator
     /// failed or none is configured
     Permission(PermissionError),
+    /// `hasIpAddress` got an invalid network, or the client address is
+    /// unknown (no user, or no address recorded on it)
+    IpAddress(IpAddressError),
+    /// A property that does not exist, e.g. `principal.password`
+    UnknownProperty(String),
+    /// A property of the authentication was read without an authenticated
+    /// user
+    Unauthenticated(String),
 }
 
 impl std::fmt::Display for EvaluationError {
@@ -39,6 +47,13 @@ impl std::fmt::Display for EvaluationError {
                 write!(f, "'{}' must be evaluated with evaluate_async", name)
             }
             EvaluationError::Permission(err) => write!(f, "{}", err),
+            EvaluationError::IpAddress(err) => write!(f, "{}", err),
+            EvaluationError::UnknownProperty(name) => {
+                write!(f, "unknown property: '{}'", name)
+            }
+            EvaluationError::Unauthenticated(name) => {
+                write!(f, "'{}' needs an authenticated user", name)
+            }
         }
     }
 }
@@ -48,6 +63,34 @@ impl std::error::Error for EvaluationError {}
 /// Name of the built-in permission function, answered by the user's
 /// `PermissionEvaluator` in [`ExpressionEvaluator::evaluate_async`].
 const HAS_PERMISSION: &str = "hasPermission";
+
+/// Name of the built-in IP address function, answered from the client
+/// address recorded on the user.
+const HAS_IP_ADDRESS: &str = "hasIpAddress";
+
+/// The value of a property of the current authentication.
+///
+/// `authentication.name` and `principal.username` are both the username, as
+/// in Spring where the principal is the `UserDetails`.
+fn property_value<'a>(path: &[String], user: Option<&'a User>) -> Result<&'a str, EvaluationError> {
+    let name = path.join(".");
+    match name.as_str() {
+        "authentication.name" | "principal.username" => user
+            .map(User::get_username)
+            .ok_or(EvaluationError::Unauthenticated(name)),
+        _ => Err(EvaluationError::UnknownProperty(name)),
+    }
+}
+
+fn operand_value<'a>(
+    operand: &'a Operand,
+    user: Option<&'a User>,
+) -> Result<&'a str, EvaluationError> {
+    match operand {
+        Operand::Literal(value) => Ok(value),
+        Operand::Property(path) => property_value(path, user),
+    }
+}
 
 /// Evaluates security expressions against a user.
 ///
@@ -115,6 +158,17 @@ impl ExpressionEvaluator {
                     None if name == HAS_PERMISSION => {
                         Err(EvaluationError::RequiresAsync(name.clone()))
                     }
+                    // An unknown address or a bad network is an error, not
+                    // `false`, so that `not hasIpAddress(...)` cannot grant.
+                    None if name == HAS_IP_ADDRESS => match (args.as_slice(), user) {
+                        ([spec], Some(user)) => user
+                            .check_ip_address(spec)
+                            .map_err(EvaluationError::IpAddress),
+                        ([_], None) => Err(EvaluationError::IpAddress(
+                            IpAddressError::UnknownRemoteAddress,
+                        )),
+                        _ => Err(EvaluationError::InvalidArguments(name.clone())),
+                    },
                     None => Err(EvaluationError::UnknownFunction(name.clone())),
                 }
             }
@@ -145,6 +199,15 @@ impl ExpressionEvaluator {
                 match op {
                     UnaryOp::Not => Ok(!result),
                 }
+            }
+
+            Expression::Comparison { left, op, right } => {
+                let left = operand_value(left, user)?;
+                let right = operand_value(right, user)?;
+                Ok(match op {
+                    ComparisonOp::Eq => left == right,
+                    ComparisonOp::Ne => left != right,
+                })
             }
 
             Expression::Group(inner) => self.evaluate(inner, user),
@@ -195,7 +258,9 @@ impl ExpressionEvaluator {
                     result.map_err(EvaluationError::Permission)
                 }
 
-                Expression::Boolean(_) | Expression::Function { .. } => self.evaluate(expr, user),
+                Expression::Boolean(_)
+                | Expression::Function { .. }
+                | Expression::Comparison { .. } => self.evaluate(expr, user),
 
                 Expression::Binary { left, op, right } => {
                     let left_result = self.evaluate_async(left, user).await?;

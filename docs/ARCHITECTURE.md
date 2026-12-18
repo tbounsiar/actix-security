@@ -76,6 +76,7 @@ Each optional capability is a Cargo feature, gated with `#[cfg(feature = "...")]
 | `user.rs`, `extractor.rs`, `context.rs` | always | `UserDetails`, `SecurityContextHolder` |
 | `authenticator.rs`, `authorizer.rs`, `web.rs`, `ant_matcher.rs` | always | `InMemoryUserDetailsManager`, `authorizeHttpRequests()` |
 | `expression/` | always | SpEL |
+| `ip_address.rs` | always | `IpAddressMatcher`, `hasIpAddress` |
 | `crypto.rs`, `constant_time.rs` | `argon2`, `bcrypt`, `pbkdf2`, `scrypt` for the encoders | `PasswordEncoder` |
 | `headers.rs`, `channel.rs` | always | `headers()`, `requiresChannel()` |
 | `http_basic.rs` | `http-basic` | `httpBasic()` |

@@ -16,6 +16,25 @@ pub enum UnaryOp {
     Not,
 }
 
+/// Comparison operators between two [`Operand`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComparisonOp {
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+}
+
+/// One side of a comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Operand {
+    /// A quoted string, e.g. `'alice'`
+    Literal(String),
+    /// A property of the current authentication, e.g. `authentication.name`
+    /// -> `Property(vec!["authentication", "name"])`
+    Property(Vec<String>),
+}
+
 /// A security expression AST node.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expression {
@@ -37,6 +56,14 @@ pub enum Expression {
     /// A unary operation on an expression
     /// e.g., `NOT hasRole('ADMIN')`
     Unary { op: UnaryOp, expr: Box<Expression> },
+
+    /// A comparison between two operands
+    /// e.g., `authentication.name == 'alice'`
+    Comparison {
+        left: Operand,
+        op: ComparisonOp,
+        right: Operand,
+    },
 
     /// A grouped expression (parentheses)
     /// e.g., `(hasRole('ADMIN') OR hasRole('USER'))`

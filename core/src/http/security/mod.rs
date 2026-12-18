@@ -100,6 +100,7 @@ pub use form_login::{
 pub use headers::SecurityHeaders;
 #[cfg(feature = "http-basic")]
 pub use http_basic::HttpBasicConfig;
+pub use ip_address::{IpAddressError, IpAddressMatcher};
 #[cfg(feature = "jwt")]
 pub use jwt::{Claims as JwtClaims, JwtAuthenticator, JwtConfig, JwtTokenService};
 #[cfg(feature = "ldap")]
@@ -175,6 +176,7 @@ pub mod firewall;
 pub mod form_login;
 pub mod headers;
 pub mod http_basic;
+pub mod ip_address;
 #[cfg(feature = "jwt")]
 pub mod jwt;
 #[cfg(feature = "ldap")]

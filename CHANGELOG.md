@@ -57,13 +57,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exported from `expression`; the synchronous `evaluate` returns
   `RequiresAsync` for `hasPermission`. Without a user, `evaluate_async`
   returns an error for `hasPermission`, so its negation cannot grant.
+- Expression functions `hasIpAddress('10.0.0.0/8')` (IPv4 and IPv6 CIDR or
+  single address, `IpAddressMatcher`), `isFullyAuthenticated()`,
+  `isRememberMe()` and, in `#[pre_authorize]`, `isAnonymous()`. The client
+  address is the socket peer, recorded on every authenticated user by the
+  middleware (`User::get_remote_address`, `User::has_ip_address`,
+  `User::check_ip_address`). `X-Forwarded-For` is read only when the peer is
+  listed in `SecurityTransform::trusted_proxies`, from right to left; a
+  request from a trusted proxy without that header has an unknown address.
+  An unknown address refuses the request even under `not`; an invalid
+  network is a compile error in `#[pre_authorize]`. With `audit`,
+  authentication events carry the resolved address as `client_ip`.
+- Principal access in expressions: `authentication.name` and
+  `principal.username` compared with `==` / `!=` to a quoted string or, in
+  `#[pre_authorize]`, to a handler parameter or one of its fields
+  (`#username == authentication.name`, `#post.owner == principal.username`).
+- Remember-me logins are marked: `RememberMeServices::auto_login` returns
+  users with `User::is_remember_me()` set, `User::with_remember_me` sets it,
+  and `SessionUser` keeps it in the session (`remember_me` field, `false`
+  when absent).
 
 ### Changed
+- `Expression` has a new `Comparison` variant (with `Operand` and
+  `ComparisonOp`), `EvaluationError` new `IpAddress`, `UnknownProperty` and
+  `Unauthenticated` variants, and `SessionUser` a new public `remember_me`
+  field: exhaustive matches and struct literals need updating.
+- `isAnonymous`, `isFullyAuthenticated`, `isRememberMe`, `hasIpAddress` and
+  their snake_case forms are now built-in names in `#[pre_authorize]`: a
+  custom authorization function with one of these names is no longer
+  called; rename it.
 - `DefaultEncoder` has two new variants, `Pbkdf2` and `Scrypt`: an
   exhaustive `match` on it needs new arms.
 - `DelegatingPasswordEncoder::upgrade_encoding` now also asks the default
   encoder when the stored hash already has its `{id}`, so a `{bcrypt}` hash
   with a lower cost is reported for upgrade, as in Spring.
+
+### Fixed
+- `#[pre_authorize]` ignored tokens after a complete expression, so
+  `"hasRole('USER') denyAll()"` compiled as `"hasRole('USER')"`. Trailing
+  tokens are now a compile error.
 
 ## [0.4.0] - 2026-12-17
 

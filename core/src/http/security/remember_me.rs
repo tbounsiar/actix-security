@@ -373,6 +373,9 @@ impl RememberMeServices {
     /// that user's stored password hash, so a token stops working as soon as
     /// the password changes or the user is deleted.
     ///
+    /// The returned user is marked as a remember-me login
+    /// ([`User::is_remember_me`]), so `isFullyAuthenticated()` denies it.
+    ///
     /// # Spring Equivalent
     /// `RememberMeServices.autoLogin()`
     pub fn auto_login<F>(&self, cookie_value: &str, lookup: F) -> Option<User>
@@ -386,7 +389,7 @@ impl RememberMeServices {
         }
 
         if token.validate(&self.config.key, user.get_password()) {
-            Some(user)
+            Some(user.with_remember_me(true))
         } else {
             None
         }
@@ -516,6 +519,16 @@ mod tests {
         );
         assert_eq!(config.get_cookie_name(), "my-remember-me");
         assert_eq!(config.get_parameter_name(), "rememberMe");
+    }
+
+    #[test]
+    fn auto_login_marks_the_user_as_remember_me() {
+        let services = RememberMeServices::new(RememberMeConfig::new(KEY));
+        let cookie = services.login_success(&test_user());
+        assert!(!test_user().is_remember_me());
+        let user = services.auto_login(cookie.value(), lookup).unwrap();
+        assert!(user.is_remember_me());
+        assert!(!user.is_fully_authenticated());
     }
 
     #[test]

@@ -230,12 +230,12 @@ When the `audit` feature is enabled, the security middleware automatically emits
 - `ACCESS_DENIED` - User lacks required permissions (warning level)
 - `AUTHENTICATION_REQUIRED` - Redirecting to login or returning 401
 
-The `ip` field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address.
+The `ip` field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address. Authentication events also carry `client_ip`: the address `hasIpAddress` checks, read from `X-Forwarded-For` only when the peer is listed in `SecurityTransform::trusted_proxies`, and `-` when unknown.
 
 Example output with `tracing-subscriber`:
 
 ```
-INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1" path="/api/users" method="GET"
+INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1" client_ip="192.168.1.1" path="/api/users" method="GET"
 WARN actix_security::audit: Access denied: insufficient permissions event_type="ACCESS_DENIED" user="user1" path="/admin" required_roles=["ADMIN"]
 ```
 

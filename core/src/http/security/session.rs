@@ -100,6 +100,10 @@ pub struct SessionUser {
     pub roles: Vec<String>,
     /// User authorities/permissions
     pub authorities: Vec<String>,
+    /// Whether the user logged in from a remember-me cookie
+    /// (`User::is_remember_me`). Absent in sessions written by older versions.
+    #[serde(default)]
+    pub remember_me: bool,
 }
 
 impl SessionUser {
@@ -109,6 +113,7 @@ impl SessionUser {
             username: user.get_username().to_string(),
             roles: user.get_roles().to_vec(),
             authorities: user.get_authorities().to_vec(),
+            remember_me: user.is_remember_me(),
         }
     }
 
@@ -117,6 +122,7 @@ impl SessionUser {
         User::new(self.username.clone(), String::new())
             .roles(&self.roles)
             .authorities(&self.authorities)
+            .with_remember_me(self.remember_me)
     }
 }
 
@@ -707,6 +713,23 @@ mod tests {
         // Deserialize back
         let deserialized: SessionUser = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.username, "testuser");
+    }
+
+    #[test]
+    fn session_user_keeps_the_remember_me_flag() {
+        let user = test_user().with_remember_me(true);
+        let json = serde_json::to_string(&SessionUser::from_user(&user)).unwrap();
+        let restored: SessionUser = serde_json::from_str(&json).unwrap();
+        assert!(restored.to_user().is_remember_me());
+
+        assert!(!SessionUser::from_user(&test_user())
+            .to_user()
+            .is_remember_me());
+
+        // Sessions written before the field existed are full logins.
+        let old: SessionUser =
+            serde_json::from_str(r#"{"username":"u","roles":[],"authorities":[]}"#).unwrap();
+        assert!(!old.remember_me);
     }
 
     #[test]

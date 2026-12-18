@@ -35,6 +35,8 @@ default = ["argon2", "http-basic"]
 # Password Encoders
 argon2 = ["dep:argon2"]           # Argon2 password hashing (recommended)
 bcrypt = ["dep:bcrypt"]           # BCrypt password hashing (compatible)
+pbkdf2 = ["dep:pbkdf2"]           # PBKDF2-HMAC-SHA256 password hashing (FIPS-friendly)
+scrypt = ["dep:scrypt"]           # scrypt password hashing (memory-hard)
 
 # Authentication Methods
 http-basic = ["dep:base64"]       # HTTP Basic Authentication (RFC 7617)
@@ -62,7 +64,7 @@ ldap = ["dep:async-trait"]  # LDAP/Active Directory Authentication
 saml = ["dep:base64", "dep:urlencoding", "dep:roxmltree", "dep:rsa", "dep:sha2", "dep:sha1", "dep:x509-cert", "dep:flate2"]  # SAML 2.0 Single Sign-On
 
 # Full feature set (includes all available features)
-full = ["argon2", "bcrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "websocket"]
+full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "websocket"]
 
 [dependencies]
 # Actix Web 4.x
@@ -83,6 +85,8 @@ derive_more = { version = "1", features = ["display", "error"] }
 # Password encoding (optional - Spring's PasswordEncoder equivalent)
 argon2 = { version = "0.5", optional = true }
 bcrypt = { version = "0.16", optional = true }
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["phc", "getrandom"], optional = true }
+scrypt = { version = "0.12.0", default-features = false, features = ["phc", "getrandom"], optional = true }
 
 # HTTP Basic Auth (optional)
 base64 = { version = "0.22", optional = true }

@@ -41,6 +41,60 @@ assert!(!encoder.matches("wrong_password", &encoded));
 
 > Requires the `argon2` feature flag (enabled by default).
 
+### Pbkdf2PasswordEncoder
+
+PBKDF2-HMAC-SHA256 with Spring's `SPRING_SECURITY_v5_8` defaults: 310,000
+iterations, a 16-byte random salt and a 256-bit hash. Use it when a
+FIPS-140 validated algorithm is required; otherwise prefer Argon2.
+
+```rust
+use actix_security::http::security::{PasswordEncoder, Pbkdf2PasswordEncoder};
+
+let encoder = Pbkdf2PasswordEncoder::new();
+let encoded = encoder.encode("my_secure_password");
+// Output: $pbkdf2-sha256$i=310000,l=32$<salt>$<hash>
+assert!(encoder.matches("my_secure_password", &encoded));
+
+// More iterations: 1,000 to 2,000,000 are accepted
+let stronger = Pbkdf2PasswordEncoder::with_iterations(600_000)?;
+```
+
+Verification reads the iteration count from the stored hash. Hashes asking
+for more than 2,000,000 iterations are refused without being computed, which
+bounds the work a tampered hash can cause.
+`$pbkdf2-sha512$` hashes are verified as well.
+
+> Requires the `pbkdf2` feature flag.
+
+### SCryptPasswordEncoder
+
+scrypt with Spring's `SPRING_SECURITY_v5_8` defaults: CPU cost N = 65536,
+memory cost r = 8, parallelization p = 1, a 32-byte key and a 16-byte random
+salt. Each hash uses 64 MiB of memory (128 * r * N bytes).
+
+```rust
+use actix_security::http::security::{PasswordEncoder, SCryptPasswordEncoder};
+
+let encoder = SCryptPasswordEncoder::new();
+let encoded = encoder.encode("my_secure_password");
+// Output: $scrypt$ln=16,r=8,p=1$<salt>$<hash>
+assert!(encoder.matches("my_secure_password", &encoded));
+
+// Custom costs: log2(N), r, p
+let custom = SCryptPasswordEncoder::with_params(17, 8, 1)?;
+```
+
+Verification reads the costs from the stored hash. Hashes are refused without
+being computed when 128 * r * N exceeds 256 MiB, N * r * p exceeds 8 times the
+default work, r exceeds 64 or p exceeds 16. A tampered hash can therefore cost
+at most about 256 MiB and 8 times a normal login.
+
+> Requires the `scrypt` feature flag.
+
+Both encoders write PHC strings. Spring's `Pbkdf2PasswordEncoder` and
+`SCryptPasswordEncoder` use their own formats, so hashes copied from a Spring
+application cannot be verified and have to be reset or rehashed.
+
 ### NoOpPasswordEncoder
 
 Stores passwords in plain text. **Only use for testing!**
@@ -77,6 +131,8 @@ assert!(encoder.matches("password", &hash));
 // Explicitly marked formats are accepted
 assert!(encoder.matches("old_password", "{noop}old_password"));   // testing only
 assert!(encoder.matches("password", "{bcrypt}$2b$12$..."));        // bcrypt feature
+assert!(encoder.matches("password", "{pbkdf2}$pbkdf2-sha256$..."));  // pbkdf2 feature
+assert!(encoder.matches("password", "{scrypt}$scrypt$..."));         // scrypt feature
 
 // Anything else never matches: no plain-text fallback
 assert!(!encoder.matches("password", "password"));
@@ -84,11 +140,28 @@ assert!(!encoder.matches("{null}", "{null}"));
 ```
 
 Supported prefixes: `{argon2}`, `{bcrypt}` (with the `bcrypt` feature),
-`{noop}` (plain text, for tests) and `{null}` (never matches, for accounts
-that authenticate externally through SAML, OAuth2 or LDAP). Un-prefixed
-`$argon2...` and `$2...` hashes are accepted to ease migration of existing
-stores. Any other stored value is rejected, as Spring's
+`{pbkdf2}` (with the `pbkdf2` feature), `{scrypt}` (with the `scrypt`
+feature), `{noop}` (plain text, for tests) and `{null}` (never matches, for
+accounts that authenticate externally through SAML, OAuth2 or LDAP).
+Un-prefixed `$argon2...`, `$2...`, `$pbkdf2-...` and `$scrypt$...` hashes are
+accepted to ease migration of existing stores. Any other stored value is rejected, as Spring's
 `DelegatingPasswordEncoder` does for an unknown id.
+
+New passwords can be encoded with another algorithm, and the encoders can be
+replaced to change their parameters. A default whose feature is disabled
+falls back to Argon2.
+
+```rust
+let encoder = DelegatingPasswordEncoder::new()
+    .pbkdf2_encoder(Pbkdf2PasswordEncoder::with_iterations(600_000)?)
+    .use_pbkdf2(); // or .use_scrypt(), .use_bcrypt()
+
+let hash = encoder.encode("password");
+assert!(hash.starts_with("{pbkdf2}$pbkdf2-sha256$i=600000"));
+
+// true for hashes from another encoder or with weaker parameters
+assert!(encoder.upgrade_encoding("{argon2}$argon2id$..."));
+```
 
 ## Best Practices
 
@@ -125,6 +198,8 @@ log::info!("User {} logged in", username);
 |-----------------|----------------|
 | `PasswordEncoder` | `PasswordEncoder` trait |
 | `BCryptPasswordEncoder` | `Argon2PasswordEncoder` |
+| `Pbkdf2PasswordEncoder` | `Pbkdf2PasswordEncoder` (PHC format) |
+| `SCryptPasswordEncoder` | `SCryptPasswordEncoder` (PHC format) |
 | `NoOpPasswordEncoder` | `NoOpPasswordEncoder` |
 | `DelegatingPasswordEncoder` | `DelegatingPasswordEncoder` |
 

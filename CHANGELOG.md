@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Pbkdf2PasswordEncoder` (`pbkdf2` feature): PBKDF2-HMAC-SHA256 with
+  Spring's `SPRING_SECURITY_v5_8` defaults (310,000 iterations, 16-byte
+  random salt, 256-bit hash), written as a PHC string
+  (`$pbkdf2-sha256$...`). `with_iterations` accepts 1,000 to 2,000,000;
+  stored hashes above that are refused without being computed.
+- `SCryptPasswordEncoder` (`scrypt` feature): scrypt with Spring's defaults
+  (N = 65536, r = 8, p = 1, 32-byte key, 16-byte random salt), written as a
+  PHC string (`$scrypt$...`). `with_params` and verification refuse,
+  before hashing, costs above 256 MiB (128 * r * N), 8 times the default
+  work (N * r * p), r above 64 or p above 16, which bounds what a tampered
+  stored hash can cost.
+- `DelegatingPasswordEncoder` reads `{pbkdf2}` and `{scrypt}` hashes (and
+  bare `$pbkdf2-...` / `$scrypt$...` ones), and can encode with them
+  (`use_pbkdf2`, `use_scrypt`, `DefaultEncoder::Pbkdf2`,
+  `DefaultEncoder::Scrypt`). `pbkdf2_encoder` and `scrypt_encoder` replace
+  the encoders to change their parameters. Hashes from Spring's own PBKDF2
+  and scrypt encoders use a different format and are not readable.
 - `RoleHierarchy`: Spring-style role hierarchy built from relations such as
   `ADMIN > STAFF > USER` (`RoleHierarchy::from_hierarchy` or
   `RoleHierarchy::builder`). Cycles, empty or whitespace-containing role
@@ -40,6 +57,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exported from `expression`; the synchronous `evaluate` returns
   `RequiresAsync` for `hasPermission`. Without a user, `evaluate_async`
   returns an error for `hasPermission`, so its negation cannot grant.
+
+### Changed
+- `DefaultEncoder` has two new variants, `Pbkdf2` and `Scrypt`: an
+  exhaustive `match` on it needs new arms.
+- `DelegatingPasswordEncoder::upgrade_encoding` now also asks the default
+  encoder when the stored hash already has its `{id}`, so a `{bcrypt}` hash
+  with a lower cost is reported for upgrade, as in Spring.
 
 ## [0.4.0] - 2026-12-17
 

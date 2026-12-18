@@ -39,6 +39,8 @@ Actix Security brings the power and familiarity of Spring Security to Rust, prov
 ### Password Encoding
 - **Argon2** - Recommended password hashing algorithm
 - **BCrypt** - Compatible with existing BCrypt hashes
+- **PBKDF2** - PBKDF2-HMAC-SHA256, for FIPS-140 environments
+- **scrypt** - Memory-hard alternative to Argon2
 - **Delegating Encoder** - Automatic encoder detection from hash prefix
 
 ### Utilities
@@ -301,6 +303,8 @@ cargo run -p actix-security-examples --bin <example_name>
 | `argon2` | Yes | Argon2 password encoder |
 | `http-basic` | Yes | HTTP Basic authentication |
 | `bcrypt` | No | BCrypt password encoder |
+| `pbkdf2` | No | PBKDF2-HMAC-SHA256 password encoder |
+| `scrypt` | No | scrypt password encoder |
 | `jwt` | No | JWT authentication (HS256, RS256, ES256) |
 | `session` | No | Session-based authentication |
 | `form-login` | No | Form-based login |
@@ -359,7 +363,7 @@ Coming from Spring Security? See our [Migration Guide](./docs/src/reference/migr
 | OAuth2 Client (client credentials) | - | Not supported |
 | LDAP Authentication | `ldap` feature | Supported |
 | SAML 2.0 | `saml` feature | Partial: no single logout handling, encrypted assertions rejected |
-| Password Encoding | `argon2`, `bcrypt` features | Partial: no PBKDF2 or scrypt |
+| Password Encoding | `argon2`, `bcrypt`, `pbkdf2`, `scrypt` features | Supported; PBKDF2 and scrypt hashes use the PHC format, not Spring's |
 | One-time token, passkeys, MFA | - | Not supported |
 | Security Headers | `SecurityHeaders` middleware | Supported |
 

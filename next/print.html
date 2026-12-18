@@ -1598,7 +1598,43 @@ let config = SessionConfig::new()
 <tr><td><code>None</code></td><td>Nothing; only for tests</td></tr>
 </tbody></table>
 </div>
-<p>Session timeout is configured on <code>SessionMiddleware</code> (<code>session_lifecycle</code>), not on <code>SessionConfig</code>. The <code>maximum_sessions</code>, <code>timeout</code> and <code>expire_oldest_session</code> setters still exist but are deprecated: they were never enforced, as there is no registry of active sessions.</p>
+<p>Session timeout is configured on <code>SessionMiddleware</code> (<code>session_lifecycle</code>), not on <code>SessionConfig</code>. The <code>maximum_sessions</code>, <code>timeout</code> and <code>expire_oldest_session</code> setters still exist but are deprecated and do nothing; use <code>concurrent_sessions</code> below for the limit.</p>
+<h3 id="concurrent-session-control"><a class="header" href="#concurrent-session-control">Concurrent session control</a></h3>
+<p><code>concurrent_sessions</code> limits how many sessions one user can hold, like Spring's <code>sessionManagement().maximumSessions(n)</code>:</p>
+<pre><code class="language-rust">use std::sync::Arc;
+use actix_security::http::security::session::{
+    ConcurrentSessionControl, InMemorySessionRegistry, SessionConfig,
+};
+
+let registry = Arc::new(InMemorySessionRegistry::new());
+
+let config = SessionConfig::new().concurrent_sessions(
+    ConcurrentSessionControl::new(registry.clone())
+        // Default: 1
+        .maximum_sessions(1)
+        // false (default): a new login expires the least recently used session.
+        // true: the new login fails with SessionError::MaxSessionsExceeded.
+        .max_sessions_prevents_login(false),
+);</code></pre>
+<p>Use the same <code>SessionConfig</code> (and so the same registry) for the <code>SessionAuthenticator</code> and for the handlers that call <code>login</code> and <code>logout</code>. <code>SecurityTransform::config_authenticator</code> takes a plain <code>fn</code>, so keep the registry in a static (<code>once_cell::sync::Lazy</code> or <code>std::sync::LazyLock</code>).</p>
+<p>How it works:</p>
+<ul>
+<li><code>login</code> generates a random session identifier (32 bytes from the OS-seeded CSPRNG), registers it under the username and stores it in the session (key <code>security_session_id</code>, see <code>session_id_key</code>). Counting the user's sessions and registering the new one happen under one lock, so two logins at the same moment cannot both get past a limit of one.</li>
+<li>On each request <code>SessionAuthenticator</code> looks the identifier up. A session that was expired, removed or never registered is purged and the request continues as anonymous: the authorizer answers 401 with a challenge, or redirects to its login URL, as for any unauthenticated request.</li>
+<li><code>logout</code> removes the identifier from the registry. <code>clear_session</code> does not; the entry then stays until it times out.</li>
+<li><code>FormLoginHandler</code> goes through <code>login</code>, so a refused login redirects to the failure URL.</li>
+</ul>
+<p>Unlike Spring, a session the registry does not know is rejected rather than let through. With <code>InMemorySessionRegistry</code> this means a restart logs every user out, and several instances need a shared registry: implement the <code>SessionRegistry</code> trait over your store. Its <code>register_new_session</code> must check the limit and insert atomically.</p>
+<p><code>InMemorySessionRegistry</code> bounds its memory:</p>
+<div class="table-wrapper"><table><thead><tr><th>Setting</th><th>Default</th><th>Effect</th></tr></thead><tbody>
+<tr><td><code>idle_timeout</code></td><td>30 minutes</td><td>A session with no request for this long is forgotten (and so logged out). Set it to at least the idle timeout of <code>SessionMiddleware</code>.</td></tr>
+<tr><td><code>maximum_entries</code></td><td>100,000</td><td>Logins are refused once this many sessions are registered.</td></tr>
+</tbody></table>
+</div>
+<p>Sessions expired to make room for a new login are removed at once, so repeated logins by one user never hold more than <code>maximum_sessions</code> entries.</p>
+<p>The registry also serves administration: <code>get_all_principals</code>, <code>get_all_sessions(user, include_expired)</code> and <code>expire_session(id)</code> let you list a user's sessions and end one; its next request is rejected.</p>
+<p>With <code>max_sessions_prevents_login(true)</code>, a user who closes the browser without logging out cannot log in again until the old session times out in the registry or is expired. A login form submitted twice at once can do the same: the refused request's cookie may reach the browser last and replace the accepted one, leaving the slot taken by a session the browser no longer holds. Disable the submit button after the first click.</p>
+<p><code>SessionInformation</code> hides the session identifier from its <code>Debug</code> output; do not log <code>session_id()</code> yourself, it is a credential.</p>
 <h2 id="loginlogout"><a class="header" href="#loginlogout">Login/Logout</a></h2>
 <h3 id="login-handler"><a class="header" href="#login-handler">Login Handler</a></h3>
 <pre><code class="language-rust">use actix_session::Session;

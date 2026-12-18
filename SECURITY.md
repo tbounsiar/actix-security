@@ -1,0 +1,33 @@
+# Security Policy
+
+## Supported versions
+
+Only the latest minor release gets security fixes. Before 1.0.0, a fix may require upgrading to the next minor version.
+
+| Version | Supported |
+|---------|-----------|
+| 0.4.x   | Yes       |
+| < 0.4   | No        |
+
+## Reporting a vulnerability
+
+Do not open a public issue for a security problem.
+
+Report it privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability** (https://github.com/tbounsiar/actix-security/security/advisories/new).
+
+Include the affected version, the feature flags in use, and a minimal way to reproduce the problem. Once a fix is released, the advisory is published with credit to the reporter unless you prefer otherwise.
+
+## Scope
+
+This crate makes access decisions, so these count as vulnerabilities:
+
+- an authentication or authorization bypass, including a request that reaches a handler it should not;
+- a check that fails open on bad input or a configuration error;
+- a secret (password, token, API key, session ID) leaked through logs, errors or responses;
+- a timing difference that reveals a secret or whether a user exists.
+
+Bugs in your application's own configuration, and denial of service through request volume, are out of scope.
+
+## Audit status
+
+The project has not had an external security audit. Dependencies are checked with `cargo audit` in CI.

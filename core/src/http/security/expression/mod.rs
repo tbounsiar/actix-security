@@ -15,11 +15,26 @@
 //! - `hasAuthority('AUTH')` - Check if user has the specified authority
 //! - `hasAnyAuthority('AUTH1', 'AUTH2')` - Check if user has any authority
 //! - `isAuthenticated()` - Check if user is authenticated
+//! - `isAnonymous()` - Check if there is no authenticated user
+//! - `isFullyAuthenticated()` - Check if user is authenticated, not from a
+//!   remember-me cookie
+//! - `isRememberMe()` - Check if user was authenticated from a remember-me
+//!   cookie
+//! - `hasIpAddress('10.0.0.0/8')` - Check if the client address is in an IPv4
+//!   or IPv6 network (see [`super::ip_address`]); an unknown address is an
+//!   error, so the expression is denied even under `not`
 //! - `permitAll()` - Always returns true
 //! - `denyAll()` - Always returns false
 //! - `hasPermission('target', 'perm')` / `hasPermission('id', 'Type', 'perm')` -
 //!   Asks the user's [`PermissionEvaluator`](super::PermissionEvaluator); only
 //!   with [`ExpressionEvaluator::evaluate_async`] (see [`super::permission`])
+//!
+//! ## Principal
+//! - `authentication.name` / `principal.username` - The username, compared
+//!   with `==` or `!=` to a quoted string, e.g.
+//!   `authentication.name == 'alice'`. Without a user the comparison is an
+//!   error. In `#[pre_authorize]` the other side can also be a handler
+//!   parameter (`#username`, `#post.owner`).
 //!
 //! ## Operators
 //! - `AND` / `and` / `&&` - Logical AND
@@ -50,10 +65,6 @@
 //!     fn evaluate_function(&self, name: &str, args: &[String], user: Option<&User>) -> Option<bool> {
 //!         match name {
 //!             "isAdmin" => Some(user.map_or(false, |u| u.has_role("ADMIN"))),
-//!             "hasIpAddress" => {
-//!                 // Custom IP check logic
-//!                 Some(true)
-//!             }
 //!             _ => self.default.evaluate_function(name, args, user),
 //!         }
 //!     }
@@ -65,7 +76,7 @@ mod evaluator;
 mod parser;
 mod root;
 
-pub use ast::{BinaryOp, Expression, UnaryOp};
+pub use ast::{BinaryOp, ComparisonOp, Expression, Operand, UnaryOp};
 pub use evaluator::{EvaluationError, ExpressionError, ExpressionEvaluator};
 pub use parser::{ParseError, SecurityExpression};
 pub use root::{DefaultExpressionRoot, ExpressionRoot};

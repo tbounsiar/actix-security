@@ -6,7 +6,7 @@ use std::fmt;
 use std::iter::Peekable;
 use std::str::Chars;
 
-use super::ast::{BinaryOp, Expression, UnaryOp};
+use super::ast::{BinaryOp, ComparisonOp, Expression, Operand, UnaryOp};
 
 /// Error type for expression parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +66,12 @@ enum Token {
     True,
     /// Boolean false
     False,
+    /// Property access dot
+    Dot,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
 }
 
 /// A parsed security expression.
@@ -182,7 +188,25 @@ fn tokenize(expr: &str) -> Result<Vec<Token>, ParseError> {
             }
             '!' => {
                 chars.next();
-                tokens.push(Token::Not);
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    tokens.push(Token::Ne);
+                } else {
+                    tokens.push(Token::Not);
+                }
+            }
+            '=' => {
+                chars.next();
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    tokens.push(Token::Eq);
+                } else {
+                    return Err(ParseError::UnexpectedChar('='));
+                }
+            }
+            '.' => {
+                chars.next();
+                tokens.push(Token::Dot);
             }
 
             // Identifiers and keywords
@@ -354,9 +378,54 @@ impl Parser {
                 self.advance();
                 Ok(Expression::Group(Box::new(expr)))
             }
-            Some(Token::Ident(name)) => {
+            Some(Token::Ident(name))
+                if matches!(self.tokens.get(self.pos + 1), Some(Token::LParen)) =>
+            {
                 self.advance();
                 self.parse_function_call(name)
+            }
+            Some(Token::Ident(_)) | Some(Token::String(_)) => self.parse_comparison(),
+            Some(token) => Err(ParseError::UnexpectedToken(format!("{:?}", token))),
+            None => Err(ParseError::UnexpectedEof),
+        }
+    }
+
+    /// Parse `operand ('==' | '!=') operand`
+    fn parse_comparison(&mut self) -> Result<Expression, ParseError> {
+        let left = self.parse_operand()?;
+        let op = match self.advance() {
+            Some(Token::Eq) => ComparisonOp::Eq,
+            Some(Token::Ne) => ComparisonOp::Ne,
+            Some(token) => return Err(ParseError::UnexpectedToken(format!("{:?}", token))),
+            // A lone word is a function name missing its parentheses.
+            None => match left {
+                Operand::Property(path) if path.len() == 1 => {
+                    return Err(ParseError::InvalidFunction(path[0].clone()))
+                }
+                _ => return Err(ParseError::UnexpectedEof),
+            },
+        };
+        let right = self.parse_operand()?;
+        Ok(Expression::Comparison { left, op, right })
+    }
+
+    /// Parse a quoted string or a property path such as `authentication.name`
+    fn parse_operand(&mut self) -> Result<Operand, ParseError> {
+        match self.advance().cloned() {
+            Some(Token::String(value)) => Ok(Operand::Literal(value)),
+            Some(Token::Ident(first)) => {
+                let mut path = vec![first];
+                while matches!(self.peek(), Some(Token::Dot)) {
+                    self.advance();
+                    match self.advance().cloned() {
+                        Some(Token::Ident(segment)) => path.push(segment),
+                        Some(token) => {
+                            return Err(ParseError::UnexpectedToken(format!("{:?}", token)))
+                        }
+                        None => return Err(ParseError::UnexpectedEof),
+                    }
+                }
+                Ok(Operand::Property(path))
             }
             Some(token) => Err(ParseError::UnexpectedToken(format!("{:?}", token))),
             None => Err(ParseError::UnexpectedEof),

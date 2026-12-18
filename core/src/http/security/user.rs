@@ -5,8 +5,10 @@
 
 use std::any::Any;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::http::security::ip_address::{IpAddressError, IpAddressMatcher};
 use crate::http::security::permission::{self, PermissionError, PermissionEvaluator};
 use crate::http::security::role_hierarchy::RoleHierarchy;
 
@@ -36,6 +38,10 @@ pub struct User {
     role_hierarchy: Option<RoleHierarchy>,
     /// Answers `hasPermission`; `None` denies every permission.
     permission_evaluator: Option<Arc<dyn PermissionEvaluator>>,
+    /// Client address of the current request, set by the middleware.
+    remote_address: Option<IpAddr>,
+    /// Authenticated from a remember-me cookie rather than credentials.
+    remember_me: bool,
 }
 
 impl fmt::Debug for User {
@@ -45,6 +51,8 @@ impl fmt::Debug for User {
             .field("password", &"[REDACTED]")
             .field("roles", &self.roles)
             .field("authorities", &self.authorities)
+            .field("remote_address", &self.remote_address)
+            .field("remember_me", &self.remember_me)
             .finish()
     }
 }
@@ -63,6 +71,8 @@ impl User {
             authorities: Vec::new(),
             role_hierarchy: None,
             permission_evaluator: None,
+            remote_address: None,
+            remember_me: false,
         }
     }
 
@@ -89,6 +99,8 @@ impl User {
             authorities: Vec::new(),
             role_hierarchy: None,
             permission_evaluator: None,
+            remote_address: None,
+            remember_me: false,
         }
     }
 
@@ -139,6 +151,82 @@ impl User {
     pub fn with_permission_evaluator(mut self, evaluator: Arc<dyn PermissionEvaluator>) -> Self {
         self.permission_evaluator = Some(evaluator);
         self
+    }
+
+    /// Records the client address of the current request, read by
+    /// `hasIpAddress(...)`.
+    ///
+    /// `SecurityTransform` calls this on every authenticated user, with the
+    /// socket peer address or, behind a trusted proxy, the address from
+    /// `X-Forwarded-For` (see [`crate::http::security::ip_address`]). It
+    /// replaces any address the authenticator set, so a user restored from a
+    /// session never carries the address of an earlier request.
+    pub fn with_remote_address(mut self, address: Option<IpAddr>) -> Self {
+        self.remote_address = address;
+        self
+    }
+
+    /// Returns the client address recorded by [`User::with_remote_address`],
+    /// `None` when it is unknown.
+    ///
+    /// # Spring Security Equivalent
+    /// `WebAuthenticationDetails.getRemoteAddress()`
+    pub fn get_remote_address(&self) -> Option<IpAddr> {
+        self.remote_address
+    }
+
+    /// `hasIpAddress(spec)`: whether the client address is inside `spec`, an
+    /// IPv4 or IPv6 network in CIDR notation or a single address.
+    ///
+    /// Returns `false` when the address is unknown or `spec` is invalid. Do
+    /// not negate the result; use [`User::check_ip_address`] for that.
+    pub fn has_ip_address(&self, spec: &str) -> bool {
+        matches!(self.check_ip_address(spec), Ok(true))
+    }
+
+    /// Like [`User::has_ip_address`], but an invalid `spec` or an unknown
+    /// client address is an error instead of `false`.
+    ///
+    /// `#[pre_authorize]` uses this so that `not hasIpAddress(...)` cannot
+    /// grant access when the address is unknown.
+    pub fn check_ip_address(&self, spec: &str) -> Result<bool, IpAddressError> {
+        let matcher = IpAddressMatcher::new(spec)?;
+        let address = self
+            .remote_address
+            .ok_or(IpAddressError::UnknownRemoteAddress)?;
+        Ok(matcher.matches(address))
+    }
+
+    /// Marks the user as authenticated from a remember-me cookie (`true`) or
+    /// from credentials (`false`, the default).
+    ///
+    /// `RememberMeServices::auto_login` marks the users it returns. An
+    /// authenticator that restores remember-me logins by other means should
+    /// call this, so that `isFullyAuthenticated()` denies them.
+    ///
+    /// # Spring Security Equivalent
+    /// `RememberMeAuthenticationToken`
+    pub fn with_remember_me(mut self, remember_me: bool) -> Self {
+        self.remember_me = remember_me;
+        self
+    }
+
+    /// `isRememberMe()`: the user was authenticated from a remember-me
+    /// cookie.
+    ///
+    /// # Spring Security Equivalent
+    /// `AuthenticationTrustResolver.isRememberMe(authentication)`
+    pub fn is_remember_me(&self) -> bool {
+        self.remember_me
+    }
+
+    /// `isFullyAuthenticated()`: the user was authenticated from credentials,
+    /// not from a remember-me cookie.
+    ///
+    /// # Spring Security Equivalent
+    /// `AuthenticationTrustResolver.isFullyAuthenticated(authentication)`
+    pub fn is_fully_authenticated(&self) -> bool {
+        !self.remember_me
     }
 
     /// `hasPermission(target, permission)`: asks the attached
@@ -315,6 +403,43 @@ impl fmt::Display for User {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_address_and_ip_checks() {
+        let user = User::new("alice".into(), String::new());
+        assert_eq!(user.get_remote_address(), None);
+        assert!(!user.has_ip_address("0.0.0.0/0"));
+        assert_eq!(
+            user.check_ip_address("0.0.0.0/0"),
+            Err(IpAddressError::UnknownRemoteAddress)
+        );
+
+        let user = user.with_remote_address(Some("192.168.1.20".parse().unwrap()));
+        assert!(user.has_ip_address("192.168.1.0/24"));
+        assert!(!user.has_ip_address("192.168.2.0/24"));
+        assert!(!user.has_ip_address("not-a-network"));
+        assert!(matches!(
+            user.check_ip_address("not-a-network"),
+            Err(IpAddressError::InvalidAddress { .. })
+        ));
+
+        let user = user.with_remote_address(None);
+        assert!(!user.has_ip_address("192.168.1.0/24"));
+    }
+
+    #[test]
+    fn remember_me_flag() {
+        let user = User::new("alice".into(), String::new());
+        assert!(user.is_fully_authenticated());
+        assert!(!user.is_remember_me());
+        let user = user.with_remember_me(true);
+        assert!(!user.is_fully_authenticated());
+        assert!(user.is_remember_me());
+        assert!(user
+            .clone()
+            .with_remember_me(false)
+            .is_fully_authenticated());
+    }
 
     #[test]
     fn debug_output_redacts_password() {

@@ -117,6 +117,110 @@ async fn profile(user: AuthenticatedUser) -> impl Responder {
 }
 ```
 
+### isAnonymous
+
+`true` when there is no authenticated user. In `#[pre_authorize]` the
+`AuthenticatedUser` parameter guarantees a user, so it is always `false`
+there; it is useful with `ExpressionEvaluator`.
+
+### isFullyAuthenticated
+
+Checks that the user logged in with credentials, not from a remember-me
+cookie.
+
+```rust
+#[pre_authorize("isFullyAuthenticated()")]
+#[post("/account/password")]
+async fn change_password(user: AuthenticatedUser) -> impl Responder {
+    HttpResponse::Ok()
+}
+```
+
+**Parameters:** None
+
+**Returns:** `false` for users returned by `RememberMeServices::auto_login`
+or marked with `User::with_remember_me(true)`, `true` for other users.
+
+### isRememberMe
+
+The opposite case: `true` only for a remember-me login.
+
+```rust
+#[pre_authorize("isRememberMe()")]
+```
+
+## Request Functions
+
+### hasIpAddress
+
+Checks that the client address is inside an IPv4 or IPv6 network, written in
+CIDR notation or as a single address.
+
+```rust
+#[pre_authorize("hasIpAddress('192.168.1.0/24')")]
+#[pre_authorize("hasRole('ADMIN') and hasIpAddress('2001:db8::/32')")]
+#[pre_authorize("hasIpAddress('10.0.0.5')")]
+```
+
+**Parameters:**
+- `network` - A quoted network. An invalid one is a compile error.
+
+**Returns:** `true` if the client address is in the network.
+
+The client address is the socket peer. `X-Forwarded-For` is ignored, because
+any client can send it. Behind a reverse proxy, list the proxies that append
+to that header:
+
+```rust
+use actix_security::http::security::IpAddressMatcher;
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(authorizer)
+    .trusted_proxies([IpAddressMatcher::new("10.0.0.0/8").unwrap()])
+```
+
+When the peer is one of them, the header is read from right to left and the
+first address that is not a trusted proxy is the client. Addresses further
+left are never read, since the client can write them.
+
+When the address is unknown (no socket peer, or an entry from a trusted proxy
+that is not an IP address), the request is refused with 403, even under
+`not`. IPv4-mapped IPv6 addresses (`::ffff:192.168.1.20`) are compared as
+IPv4.
+
+Spring only allows `hasIpAddress` in URL rules. Here the middleware records
+the address on the user (`User::get_remote_address()`), so it works in
+`#[pre_authorize]`.
+
+## Principal
+
+`authentication.name` and `principal.username` are the username of the
+current user. Compare them with `==` or `!=` to a quoted string or a handler
+parameter:
+
+```rust
+// Users can read their own profile; admins can read all of them.
+#[pre_authorize("#username == authentication.name or hasRole('ADMIN')")]
+#[get("/users/{username}")]
+async fn profile(username: Path<String>, user: AuthenticatedUser) -> impl Responder {
+    HttpResponse::Ok()
+}
+
+// A field of a Json, Form, Query or Path parameter.
+#[pre_authorize("#post.owner == principal.username")]
+#[put("/posts")]
+async fn save_post(post: Json<Post>, user: AuthenticatedUser) -> impl Responder {
+    HttpResponse::Ok()
+}
+```
+
+Both sides are compared in their `Display` form, exactly (no case folding or
+trimming). An unknown property such as `principal.password` is a compile
+error. With `ExpressionEvaluator`, comparing without a user is an evaluation
+error, so `not authentication.name == 'bob'` does not grant an anonymous
+request.
+
 ## Access Control Functions
 
 ### permitAll
@@ -191,6 +295,10 @@ See [Domain Object Permissions](../authorization/permissions.md) for the evaluat
 | `hasAuthority(auth)` | 1 string | bool | User has authority |
 | `hasAnyAuthority(a1, a2, ...)` | 1+ strings | bool | User has any authority |
 | `isAuthenticated()` | none | bool | User is authenticated |
+| `isAnonymous()` | none | bool | No authenticated user |
+| `isFullyAuthenticated()` | none | bool | Authenticated, not from a remember-me cookie |
+| `isRememberMe()` | none | bool | Authenticated from a remember-me cookie |
+| `hasIpAddress(network)` | 1 string | bool | Client address is in the network |
 | `permitAll()` | none | bool | Always true |
 | `denyAll()` | none | bool | Always false |
 | `hasPermission(target, perm)` | `#param` or string, string | bool | Evaluator grants `perm` on the object |
@@ -221,6 +329,15 @@ Negates a condition:
 ```rust
 #[pre_authorize("NOT hasRole('GUEST')")]
 #[pre_authorize("isAuthenticated() AND NOT hasRole('SUSPENDED')")]
+```
+
+### With Comparisons
+
+`==` and `!=` bind tighter than `NOT`, `AND` and `OR`:
+
+```rust
+#[pre_authorize("hasRole('ADMIN') OR authentication.name == 'ops'")]
+#[pre_authorize("NOT authentication.name == 'guest'")]
 ```
 
 ### With Grouping

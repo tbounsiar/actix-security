@@ -147,6 +147,23 @@ async fn check_remember_me(
 }
 ```
 
+Users returned by `auto_login` are marked as remember-me logins
+(`User::is_remember_me()`). `SessionUser` keeps the mark when the user is
+stored in the session. Use `isFullyAuthenticated()` to ask for a fresh login
+before sensitive operations:
+
+```rust
+#[pre_authorize("isFullyAuthenticated()")]
+#[post("/account/password")]
+async fn change_password(user: AuthenticatedUser) -> impl Responder {
+    HttpResponse::Ok()
+}
+```
+
+A remember-me user gets 403 here; send them to the login form. An
+authenticator that restores remember-me logins without `auto_login` should
+call `User::with_remember_me(true)` itself.
+
 ## Logout with Remember-Me
 
 Clear the remember-me cookie on logout:
@@ -240,6 +257,8 @@ let remember_me = PersistentRememberMeServices::new(
 | `PersistentTokenRepository` | `PersistentTokenRepository` trait |
 | `.rememberMe().key()` | `.key()` |
 | `.tokenValiditySeconds()` | `.validity_seconds()` |
+| `RememberMeAuthenticationToken` | `User::is_remember_me()` |
+| `isFullyAuthenticated()` / `isRememberMe()` | `isFullyAuthenticated()` / `isRememberMe()` |
 
 ## Security Considerations
 

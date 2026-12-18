@@ -61,6 +61,9 @@ pub trait ExpressionRoot: Send + Sync {
 /// - `hasAnyAuthority(auth1, auth2, ...)` - Check any of multiple authorities
 /// - `isAuthenticated()` - Check if authenticated
 /// - `isAnonymous()` - Check if anonymous (not authenticated)
+/// - `isRememberMe()` - Check if authenticated from a remember-me cookie
+/// - `isFullyAuthenticated()` - Check if authenticated, not from a
+///   remember-me cookie
 /// - `permitAll()` - Always true
 /// - `denyAll()` - Always false
 #[derive(Debug, Clone, Default)]
@@ -103,6 +106,8 @@ impl ExpressionRoot for DefaultExpressionRoot {
             // Authentication state functions
             "isAuthenticated" => Some(user.is_some()),
             "isAnonymous" => Some(user.is_none()),
+            "isRememberMe" => Some(user.is_some_and(|u| u.is_remember_me())),
+            "isFullyAuthenticated" => Some(user.is_some_and(|u| u.is_fully_authenticated())),
 
             // Permission functions
             "permitAll" => Some(true),

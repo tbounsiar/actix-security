@@ -1,0 +1,515 @@
+//! IP address matching for `hasIpAddress(...)`.
+//!
+//! [`IpAddressMatcher`] matches an address against an IPv4 or IPv6 network
+//! written in CIDR notation (`10.0.0.0/8`, `2001:db8::/32`) or a single
+//! address (`192.168.1.10`, `::1`).
+//!
+//! The address checked by `hasIpAddress` is the client address recorded on the
+//! [`User`](super::User) by the security middleware. By default it is the
+//! socket peer address. `X-Forwarded-For` is ignored because any client can
+//! set it, unless the peer is one of the proxies passed to
+//! `SecurityTransform::trusted_proxies`.
+//!
+//! # Usage
+//!
+//! ```ignore
+//! use actix_security::http::security::{middleware::SecurityTransform, IpAddressMatcher};
+//! use actix_security::pre_authorize;
+//!
+//! // Behind a load balancer in 10.0.0.0/8 that appends to X-Forwarded-For
+//! App::new().wrap(
+//!     SecurityTransform::new()
+//!         .config_authenticator(authenticator)
+//!         .config_authorizer(authorizer)
+//!         .trusted_proxies([IpAddressMatcher::new("10.0.0.0/8")?]),
+//! );
+//!
+//! #[pre_authorize("hasRole('ADMIN') and hasIpAddress('192.168.1.0/24')")]
+//! #[get("/admin")]
+//! async fn admin(user: AuthenticatedUser) -> impl Responder {
+//!     HttpResponse::Ok()
+//! }
+//! ```
+//!
+//! # Trusted proxies
+//!
+//! When the peer address matches a trusted proxy, `X-Forwarded-For` is read
+//! from right to left, skipping addresses of trusted proxies; the first other
+//! address is the client. If every address belongs to a trusted proxy the
+//! leftmost one is used. An entry that is not an IP address (or `ip:port`)
+//! makes the client address unknown, and `hasIpAddress` then denies.
+//!
+//! IPv4-mapped IPv6 addresses (`::ffff:10.0.0.1`) are compared as the IPv4
+//! address they carry, so a dual-stack listener does not let them slip past an
+//! IPv4 network.
+//!
+//! # Spring Security Comparison
+//!
+//! | Spring Security | actix-security |
+//! |---|---|
+//! | `IpAddressMatcher` | [`IpAddressMatcher`] |
+//! | `hasIpAddress('10.0.0.0/8')` | `hasIpAddress('10.0.0.0/8')` |
+//! | `HttpServletRequest.getRemoteAddr()` | [`User::get_remote_address`](super::User::get_remote_address) |
+//! | `RemoteIpValve` / `ForwardedHeaderFilter` | `SecurityTransform::trusted_proxies` |
+//!
+//! Spring only offers `hasIpAddress` in web (URL) expressions, where the
+//! request is at hand. Here the middleware stores the address on the user so
+//! that `#[pre_authorize]` can use it too. Spring treats an IPv4 network and
+//! an IPv4-mapped IPv6 address as different families; this module does not.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
+
+use derive_more::{Display, Error};
+
+/// Errors raised by [`IpAddressMatcher::new`] and `User::check_ip_address`.
+#[derive(Debug, Clone, Display, Error, PartialEq, Eq)]
+pub enum IpAddressError {
+    /// The address part is not an IPv4 or IPv6 address.
+    #[display("invalid IP address in {spec:?}")]
+    InvalidAddress {
+        /// The rejected specification.
+        spec: String,
+    },
+    /// The prefix length is not a number, or is longer than the address.
+    #[display("invalid prefix length in {spec:?}")]
+    InvalidPrefix {
+        /// The rejected specification.
+        spec: String,
+    },
+    /// The client address of the request is not known (no socket peer, or an
+    /// unreadable `X-Forwarded-For` from a trusted proxy).
+    #[display("the client IP address is unknown")]
+    UnknownRemoteAddress,
+}
+
+/// Matches IP addresses against an IPv4 or IPv6 network.
+///
+/// # Spring Security Equivalent
+/// `org.springframework.security.web.util.matcher.IpAddressMatcher`
+///
+/// # Example
+/// ```
+/// use actix_security_core::http::security::IpAddressMatcher;
+///
+/// let matcher = IpAddressMatcher::new("10.0.0.0/8").unwrap();
+/// assert!(matcher.matches("10.1.2.3".parse().unwrap()));
+/// assert!(!matcher.matches("11.0.0.1".parse().unwrap()));
+///
+/// let single = IpAddressMatcher::new("2001:db8::1").unwrap();
+/// assert!(single.matches("2001:db8::1".parse().unwrap()));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpAddressMatcher {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl IpAddressMatcher {
+    /// Parses `address/prefix` or a single address.
+    ///
+    /// Host bits set below the prefix are ignored (`10.1.2.3/8` is
+    /// `10.0.0.0/8`), as in Spring. Whitespace, zone ids and signs in the
+    /// prefix are rejected.
+    pub fn new(spec: &str) -> Result<Self, IpAddressError> {
+        let (address, prefix) = match spec.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (spec, None),
+        };
+        let address = IpAddr::from_str(address).map_err(|_| IpAddressError::InvalidAddress {
+            spec: spec.to_string(),
+        })?;
+        let max = match address {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        let prefix = match prefix {
+            None => max,
+            // `u8::from_str` accepts a leading `+`; only plain digits are a
+            // prefix length.
+            Some(p) if !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()) => {
+                p.parse::<u8>().ok().filter(|p| *p <= max).ok_or_else(|| {
+                    IpAddressError::InvalidPrefix {
+                        spec: spec.to_string(),
+                    }
+                })?
+            }
+            Some(_) => {
+                return Err(IpAddressError::InvalidPrefix {
+                    spec: spec.to_string(),
+                })
+            }
+        };
+
+        // An IPv4-mapped network is stored as IPv4, matching how addresses
+        // are compared.
+        let (address, prefix) = match address {
+            IpAddr::V6(v6) if prefix >= 96 => match v6.to_ipv4_mapped() {
+                Some(v4) => (IpAddr::V4(v4), prefix - 96),
+                None => (address, prefix),
+            },
+            _ => (address, prefix),
+        };
+
+        Ok(IpAddressMatcher {
+            network: mask(address, prefix),
+            prefix,
+        })
+    }
+
+    /// Returns `true` if `address` is inside the network.
+    ///
+    /// An IPv4-mapped IPv6 address is compared as its IPv4 address; otherwise
+    /// an IPv4 address never matches an IPv6 network, and the reverse.
+    pub fn matches(&self, address: IpAddr) -> bool {
+        let address = canonical(address);
+        match (self.network, address) {
+            (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_)) => {
+                mask(address, self.prefix) == self.network
+            }
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for IpAddressMatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
+    }
+}
+
+impl FromStr for IpAddressMatcher {
+    type Err = IpAddressError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        IpAddressMatcher::new(s)
+    }
+}
+
+/// An IPv4-mapped IPv6 address as IPv4, any other address unchanged.
+pub(crate) fn canonical(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => address,
+        },
+        IpAddr::V4(_) => address,
+    }
+}
+
+fn mask(address: IpAddr, prefix: u8) -> IpAddr {
+    match address {
+        IpAddr::V4(v4) => {
+            let bits = u32::from(v4);
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            IpAddr::V4(Ipv4Addr::from(bits & mask))
+        }
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6);
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            IpAddr::V6(Ipv6Addr::from(bits & mask))
+        }
+    }
+}
+
+/// The client address of a request: the socket peer, or, when the peer is a
+/// trusted proxy, the address found in `X-Forwarded-For` (see the module
+/// documentation). `None` when it cannot be determined.
+///
+/// `forwarded_for` holds the `X-Forwarded-For` header values in the order
+/// they appear; `None` stands for a value that is not valid UTF-8.
+pub(crate) fn resolve_remote_address<'a>(
+    peer: Option<IpAddr>,
+    forwarded_for: impl IntoIterator<Item = Option<&'a str>>,
+    trusted_proxies: &[IpAddressMatcher],
+) -> Option<IpAddr> {
+    let peer = canonical(peer?);
+    let is_trusted = |ip: IpAddr| trusted_proxies.iter().any(|m| m.matches(ip));
+    // The header is only as trustworthy as whoever sent it: a direct client
+    // can write anything there.
+    if !is_trusted(peer) {
+        return Some(peer);
+    }
+
+    let mut entries = Vec::new();
+    for value in forwarded_for {
+        entries.extend(value?.split(','));
+    }
+
+    // Proxies append, so the right end was written by the closest (trusted)
+    // proxy and everything left of the first untrusted address may be forged.
+    let mut client = peer;
+    for entry in entries.iter().rev() {
+        client = canonical(parse_forwarded_entry(entry)?);
+        if !is_trusted(client) {
+            return Some(client);
+        }
+    }
+    Some(client)
+}
+
+/// One `X-Forwarded-For` entry: `ip`, `ipv4:port` or `[ipv6]:port`.
+fn parse_forwarded_entry(entry: &str) -> Option<IpAddr> {
+    let entry = entry.trim();
+    IpAddr::from_str(entry)
+        .ok()
+        .or_else(|| SocketAddr::from_str(entry).ok().map(|s| s.ip()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn matcher(s: &str) -> IpAddressMatcher {
+        IpAddressMatcher::new(s).unwrap()
+    }
+
+    #[test]
+    fn ipv4_network() {
+        let m = matcher("10.0.0.0/8");
+        assert!(m.matches(ip("10.0.0.0")));
+        assert!(m.matches(ip("10.255.255.255")));
+        assert!(!m.matches(ip("11.0.0.0")));
+        assert!(!m.matches(ip("9.255.255.255")));
+    }
+
+    #[test]
+    fn ipv4_odd_prefix_and_host_bits() {
+        let m = matcher("192.168.1.130/25");
+        assert_eq!(m.to_string(), "192.168.1.128/25");
+        assert!(m.matches(ip("192.168.1.128")));
+        assert!(m.matches(ip("192.168.1.255")));
+        assert!(!m.matches(ip("192.168.1.127")));
+    }
+
+    #[test]
+    fn single_addresses() {
+        let m = matcher("192.168.1.10");
+        assert!(m.matches(ip("192.168.1.10")));
+        assert!(!m.matches(ip("192.168.1.11")));
+        let m = matcher("::1");
+        assert!(m.matches(ip("::1")));
+        assert!(!m.matches(ip("::2")));
+    }
+
+    #[test]
+    fn zero_prefix_matches_the_whole_family_only() {
+        let m = matcher("0.0.0.0/0");
+        assert!(m.matches(ip("203.0.113.9")));
+        assert!(!m.matches(ip("2001:db8::1")));
+        let m = matcher("::/0");
+        assert!(m.matches(ip("2001:db8::1")));
+        assert!(!m.matches(ip("203.0.113.9")));
+    }
+
+    #[test]
+    fn ipv6_network() {
+        let m = matcher("2001:db8::/32");
+        assert!(m.matches(ip("2001:db8::1")));
+        assert!(m.matches(ip("2001:db8:ffff:ffff::1")));
+        assert!(!m.matches(ip("2001:db9::1")));
+        let m = matcher("fe80::/10");
+        assert!(m.matches(ip("febf::1")));
+        assert!(!m.matches(ip("fec0::1")));
+    }
+
+    #[test]
+    fn ipv4_mapped_addresses_match_ipv4_networks() {
+        let m = matcher("10.0.0.0/8");
+        assert!(m.matches(ip("::ffff:10.1.2.3")));
+        assert!(!m.matches(ip("::ffff:11.1.2.3")));
+        let m = matcher("::ffff:10.0.0.0/104");
+        assert_eq!(m.to_string(), "10.0.0.0/8");
+        assert!(m.matches(ip("10.9.9.9")));
+    }
+
+    #[test]
+    fn families_do_not_mix() {
+        assert!(!matcher("10.0.0.0/8").matches(ip("2001:db8::1")));
+        assert!(!matcher("::/1").matches(ip("10.0.0.1")));
+    }
+
+    #[test]
+    fn invalid_specs_are_rejected() {
+        for spec in [
+            "",
+            "/8",
+            "10.0.0/8",
+            "10.0.0.0.0",
+            "localhost",
+            " 10.0.0.1",
+            "fe80::1%eth0",
+        ] {
+            assert!(
+                matches!(
+                    IpAddressMatcher::new(spec),
+                    Err(IpAddressError::InvalidAddress { .. })
+                ),
+                "{spec:?}"
+            );
+        }
+        for spec in [
+            "10.0.0.0/33",
+            "10.0.0.0/",
+            "10.0.0.0/+8",
+            "10.0.0.0/-1",
+            "10.0.0.0/ 8",
+            "10.0.0.0/0008",
+            "10.0.0.0/8/8",
+            "::/129",
+            "::/256",
+        ] {
+            assert!(
+                matches!(
+                    IpAddressMatcher::new(spec),
+                    Err(IpAddressError::InvalidPrefix { .. })
+                ),
+                "{spec:?}"
+            );
+        }
+    }
+
+    fn resolve(peer: Option<&str>, xff: &[&str], trusted: &[&str]) -> Option<IpAddr> {
+        let trusted: Vec<_> = trusted.iter().map(|t| matcher(t)).collect();
+        resolve_remote_address(peer.map(ip), xff.iter().map(|v| Some(*v)), &trusted)
+    }
+
+    #[test]
+    fn forwarded_header_is_ignored_without_trusted_proxies() {
+        assert_eq!(
+            resolve(Some("192.0.2.10"), &["10.1.1.1"], &[]),
+            Some(ip("192.0.2.10"))
+        );
+    }
+
+    #[test]
+    fn forwarded_header_is_ignored_from_untrusted_peer() {
+        assert_eq!(
+            resolve(Some("192.0.2.10"), &["10.1.1.1"], &["10.0.0.0/8"]),
+            Some(ip("192.0.2.10"))
+        );
+    }
+
+    #[test]
+    fn no_peer_is_unknown() {
+        assert_eq!(resolve(None, &["10.1.1.1"], &["10.0.0.0/8"]), None);
+        assert_eq!(resolve(None, &[], &[]), None);
+    }
+
+    #[test]
+    fn trusted_proxy_without_header_is_the_client() {
+        assert_eq!(
+            resolve(Some("10.0.0.5"), &[], &["10.0.0.0/8"]),
+            Some(ip("10.0.0.5"))
+        );
+    }
+
+    #[test]
+    fn rightmost_untrusted_entry_wins_over_forged_ones() {
+        // The client sent "X-Forwarded-For: 10.9.9.9" itself; the proxy
+        // appended the real address.
+        assert_eq!(
+            resolve(
+                Some("10.0.0.5"),
+                &["10.9.9.9, 203.0.113.7"],
+                &["10.0.0.0/8"]
+            ),
+            Some(ip("203.0.113.7"))
+        );
+        assert_eq!(
+            resolve(
+                Some("10.0.0.5"),
+                &["198.51.100.1, 203.0.113.7, 10.0.0.6"],
+                &["10.0.0.0/8"]
+            ),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn several_header_lines_are_read_in_order() {
+        assert_eq!(
+            resolve(
+                Some("10.0.0.5"),
+                &["198.51.100.1", "203.0.113.7"],
+                &["10.0.0.0/8"]
+            ),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn all_trusted_entries_give_the_leftmost() {
+        assert_eq!(
+            resolve(Some("10.0.0.5"), &["10.0.0.7, 10.0.0.6"], &["10.0.0.0/8"]),
+            Some(ip("10.0.0.7"))
+        );
+    }
+
+    #[test]
+    fn ports_and_brackets_are_accepted() {
+        assert_eq!(
+            resolve(Some("10.0.0.5"), &["203.0.113.7:4711"], &["10.0.0.0/8"]),
+            Some(ip("203.0.113.7"))
+        );
+        assert_eq!(
+            resolve(Some("10.0.0.5"), &["[2001:db8::7]:4711"], &["10.0.0.0/8"]),
+            Some(ip("2001:db8::7"))
+        );
+        assert_eq!(
+            resolve(Some("10.0.0.5"), &["::ffff:203.0.113.7"], &["10.0.0.0/8"]),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn unreadable_entry_before_the_client_is_unknown() {
+        assert_eq!(
+            resolve(Some("10.0.0.5"), &["unknown"], &["10.0.0.0/8"]),
+            None
+        );
+        assert_eq!(resolve(Some("10.0.0.5"), &[""], &["10.0.0.0/8"]), None);
+        assert_eq!(
+            resolve(
+                Some("10.0.0.5"),
+                &["203.0.113.7,,10.0.0.6"],
+                &["10.0.0.0/8"]
+            ),
+            None
+        );
+        let trusted = [matcher("10.0.0.0/8")];
+        assert_eq!(
+            resolve_remote_address(Some(ip("10.0.0.5")), [None], &trusted),
+            None
+        );
+    }
+
+    #[test]
+    fn garbage_left_of_the_client_is_never_read() {
+        assert_eq!(
+            resolve(
+                Some("10.0.0.5"),
+                &["not-an-ip, 203.0.113.7"],
+                &["10.0.0.0/8"]
+            ),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn mapped_peer_is_canonical() {
+        assert_eq!(
+            resolve(Some("::ffff:192.0.2.10"), &[], &[]),
+            Some(ip("192.0.2.10"))
+        );
+        assert_eq!(
+            resolve(Some("::ffff:10.0.0.5"), &["203.0.113.7"], &["10.0.0.0/8"]),
+            Some(ip("203.0.113.7"))
+        );
+    }
+}

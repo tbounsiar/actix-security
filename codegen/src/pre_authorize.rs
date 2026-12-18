@@ -279,6 +279,11 @@ enum ExprToken {
     Not,
     True,
     False,
+    Dot,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
 }
 
 /// Represents a function argument - either a string literal or a parameter reference
@@ -350,7 +355,25 @@ fn tokenize_expression(expr: &str) -> Result<Vec<ExprToken>, String> {
             }
             '!' => {
                 chars.next();
-                tokens.push(ExprToken::Not);
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    tokens.push(ExprToken::Ne);
+                } else {
+                    tokens.push(ExprToken::Not);
+                }
+            }
+            '=' => {
+                chars.next();
+                if chars.peek() == Some(&'=') {
+                    chars.next();
+                    tokens.push(ExprToken::Eq);
+                } else {
+                    return Err("expected == operator".to_string());
+                }
+            }
+            '.' => {
+                chars.next();
+                tokens.push(ExprToken::Dot);
             }
             // Parameter reference: #param_name
             '#' => {
@@ -403,8 +426,8 @@ struct ParsedExpression {
     param_refs: Vec<String>,
     /// Whether the expression contains custom async functions
     has_custom_functions: bool,
-    /// Handler parameters passed by reference to hasPermission (no clone)
-    permission_param_refs: Vec<String>,
+    /// Handler parameters borrowed by hasPermission and comparisons (no clone)
+    borrowed_param_refs: Vec<String>,
 }
 
 struct ExpressionParser {
@@ -414,8 +437,8 @@ struct ExpressionParser {
     param_refs: Vec<String>,
     /// Whether we've seen any custom (non-builtin) functions
     has_custom_functions: bool,
-    /// Parameter references used as hasPermission targets
-    permission_param_refs: Vec<String>,
+    /// Parameter references used as hasPermission targets or in comparisons
+    borrowed_param_refs: Vec<String>,
     core_path: TokenStream2,
 }
 
@@ -426,7 +449,7 @@ impl ExpressionParser {
             pos: 0,
             param_refs: Vec::new(),
             has_custom_functions: false,
-            permission_param_refs: Vec::new(),
+            borrowed_param_refs: Vec::new(),
             core_path,
         }
     }
@@ -443,11 +466,16 @@ impl ExpressionParser {
 
     fn parse(mut self, user: &proc_macro2::Ident) -> Result<ParsedExpression, String> {
         let code = self.parse_or(user)?;
+        // Trailing tokens are an error: silently dropping them would compile
+        // `hasRole('USER') denyAll()` as `hasRole('USER')`.
+        if let Some(token) = self.peek() {
+            return Err(format!("unexpected token after expression: {:?}", token));
+        }
         Ok(ParsedExpression {
             code,
             param_refs: self.param_refs,
             has_custom_functions: self.has_custom_functions,
-            permission_param_refs: self.permission_param_refs,
+            borrowed_param_refs: self.borrowed_param_refs,
         })
     }
 
@@ -504,13 +532,92 @@ impl ExpressionParser {
                 self.advance();
                 Ok(quote! { (#expr) })
             }
-            Some(ExprToken::Ident(name)) => {
+            Some(ExprToken::Ident(name))
+                if matches!(self.tokens.get(self.pos + 1), Some(ExprToken::LParen)) =>
+            {
                 self.advance();
                 self.parse_function_call(&name, user)
+            }
+            Some(ExprToken::Ident(name))
+                if !matches!(
+                    self.tokens.get(self.pos + 1),
+                    Some(ExprToken::Dot | ExprToken::Eq | ExprToken::Ne)
+                ) =>
+            {
+                Err(format!("expected '(' after function name '{}'", name))
+            }
+            Some(ExprToken::Ident(_) | ExprToken::String(_) | ExprToken::ParamRef(_)) => {
+                self.parse_comparison(user)
             }
             Some(token) => Err(format!("unexpected token: {:?}", token)),
             None => Err("unexpected end of expression".to_string()),
         }
+    }
+
+    /// `operand ('==' | '!=') operand`. Both sides are compared in their
+    /// `Display` form.
+    fn parse_comparison(&mut self, user: &proc_macro2::Ident) -> Result<TokenStream2, String> {
+        let left = self.parse_operand(user)?;
+        let op = match self.advance() {
+            Some(ExprToken::Eq) => quote! { == },
+            Some(ExprToken::Ne) => quote! { != },
+            Some(token) => return Err(format!("expected == or != but found {:?}", token)),
+            None => return Err("expected == or != at end of expression".to_string()),
+        };
+        let right = self.parse_operand(user)?;
+        Ok(quote! {
+            ::std::string::ToString::to_string(&#left) #op ::std::string::ToString::to_string(&#right)
+        })
+    }
+
+    /// A quoted string, a property of the authentication
+    /// (`authentication.name`, `principal.username`) or a handler parameter
+    /// with optional fields (`#post.owner`).
+    fn parse_operand(&mut self, user: &proc_macro2::Ident) -> Result<TokenStream2, String> {
+        match self.advance() {
+            Some(ExprToken::String(value)) => Ok(quote! { #value }),
+            Some(ExprToken::Ident(first)) => {
+                let path = self.parse_field_path(vec![first])?;
+                match path.join(".").as_str() {
+                    "authentication.name" | "principal.username" => {
+                        Ok(quote! { #user.get_username() })
+                    }
+                    other => Err(format!(
+                        "unknown property '{}' (expected authentication.name or principal.username, a quoted string or a #parameter)",
+                        other
+                    )),
+                }
+            }
+            Some(ExprToken::ParamRef(param)) => {
+                let fields = self.parse_field_path(Vec::new())?;
+                if !self.borrowed_param_refs.contains(&param) {
+                    self.borrowed_param_refs.push(param.clone());
+                }
+                let ident = format_ident!("{}", param);
+                let fields = fields.iter().map(|f| format_ident!("{}", f));
+                Ok(quote! { (*#ident) #(.#fields)* })
+            }
+            Some(token) => Err(format!("unexpected token in comparison: {:?}", token)),
+            None => Err("unexpected end of expression".to_string()),
+        }
+    }
+
+    /// Reads `.field` segments following an operand.
+    fn parse_field_path(&mut self, mut path: Vec<String>) -> Result<Vec<String>, String> {
+        while matches!(self.peek(), Some(ExprToken::Dot)) {
+            self.advance();
+            match self.advance() {
+                Some(ExprToken::Ident(field)) => path.push(field),
+                Some(token) => {
+                    return Err(format!(
+                        "expected a field name after '.', found {:?}",
+                        token
+                    ))
+                }
+                None => return Err("expected a field name after '.'".to_string()),
+            }
+        }
+        Ok(path)
     }
 
     fn parse_function_call(
@@ -598,6 +705,10 @@ impl ExpressionParser {
                 | "hasAuthority"
                 | "hasAnyAuthority"
                 | "isAuthenticated"
+                | "isAnonymous"
+                | "isFullyAuthenticated"
+                | "isRememberMe"
+                | "hasIpAddress"
                 | "permitAll"
                 | "denyAll"
                 | "hasPermission"
@@ -607,6 +718,10 @@ impl ExpressionParser {
                 | "has_authority"
                 | "has_any_authority"
                 | "is_authenticated"
+                | "is_anonymous"
+                | "is_fully_authenticated"
+                | "is_remember_me"
+                | "has_ip_address"
                 | "permit_all"
                 | "deny_all"
                 | "has_permission"
@@ -622,6 +737,10 @@ impl ExpressionParser {
             "hasAuthority" | "has_authority" => "hasAuthority",
             "hasAnyAuthority" | "has_any_authority" => "hasAnyAuthority",
             "isAuthenticated" | "is_authenticated" => "isAuthenticated",
+            "isAnonymous" | "is_anonymous" => "isAnonymous",
+            "isFullyAuthenticated" | "is_fully_authenticated" => "isFullyAuthenticated",
+            "isRememberMe" | "is_remember_me" => "isRememberMe",
+            "hasIpAddress" | "has_ip_address" => "hasIpAddress",
             "permitAll" | "permit_all" => "permitAll",
             "denyAll" | "deny_all" => "denyAll",
             "hasPermission" | "has_permission" => "hasPermission",
@@ -685,6 +804,35 @@ impl ExpressionParser {
             "isAuthenticated" => {
                 // AuthenticatedUser extractor guarantees authentication
                 Ok(quote! { true })
+            }
+            "isAnonymous" => {
+                // AuthenticatedUser extractor guarantees authentication
+                Ok(quote! { false })
+            }
+            "isFullyAuthenticated" => Ok(quote! { #user.is_fully_authenticated() }),
+            "isRememberMe" => Ok(quote! { #user.is_remember_me() }),
+            "hasIpAddress" => {
+                let spec = match (args, string_args.as_slice()) {
+                    ([FunctionArg::StringLit(_)], [spec]) => *spec,
+                    _ => {
+                        return Err(format!(
+                            "{} expects one quoted network such as '10.0.0.0/8'",
+                            name
+                        ))
+                    }
+                };
+                validate_ip_spec(spec).map_err(|err| format!("{}: {}", name, err))?;
+                let core_path = &self.core_path;
+                // An unknown client address rejects the request here instead
+                // of reading as `false`, which `not` would turn into a grant.
+                Ok(quote! {
+                    match #user.check_ip_address(#spec) {
+                        ::std::result::Result::Ok(__matched) => __matched,
+                        ::std::result::Result::Err(_) => {
+                            return ::std::result::Result::Err(#core_path::http::error::AuthError::Forbidden);
+                        }
+                    }
+                })
             }
             "permitAll" => Ok(quote! { true }),
             "denyAll" => Ok(quote! { false }),
@@ -765,8 +913,8 @@ impl ExpressionParser {
     ) -> Result<TokenStream2, String> {
         match arg {
             FunctionArg::ParamRef(p) => {
-                if !self.permission_param_refs.contains(p) {
-                    self.permission_param_refs.push(p.clone());
+                if !self.borrowed_param_refs.contains(p) {
+                    self.borrowed_param_refs.push(p.clone());
                 }
                 let ident = format_ident!("{}", p);
                 Ok(quote! { &*#ident })
@@ -803,6 +951,32 @@ impl ExpressionParser {
         // The function signature should be: async fn name(user: &User, ...) -> bool
         // Use &* to dereference AuthenticatedUser (which implements Deref<Target=User>)
         Ok(quote! { #func_ident(&*#user, #(#arg_tokens),*).await })
+    }
+}
+
+/// Checks a `hasIpAddress` argument at compile time, with the rules of
+/// `IpAddressMatcher::new` in the core crate.
+fn validate_ip_spec(spec: &str) -> Result<(), String> {
+    let (address, prefix) = match spec.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (spec, None),
+    };
+    let max = match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => 32,
+        Ok(std::net::IpAddr::V6(_)) => 128,
+        Err(_) => return Err(format!("invalid IP address in '{}'", spec)),
+    };
+    match prefix {
+        None => Ok(()),
+        Some(p)
+            if !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|p| p <= max) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(format!("invalid prefix length in '{}'", spec)),
     }
 }
 
@@ -929,6 +1103,13 @@ impl ExpressionParser {
 /// - `hasAuthority('AUTH')` - Check if user has the specified authority
 /// - `hasAnyAuthority('AUTH1', 'AUTH2')` - Check if user has any authority
 /// - `isAuthenticated()` - Check if user is authenticated (always true with AuthenticatedUser)
+/// - `isAnonymous()` - Always false with AuthenticatedUser
+/// - `isFullyAuthenticated()` - Check the user did not log in from a
+///   remember-me cookie
+/// - `isRememberMe()` - Check the user logged in from a remember-me cookie
+/// - `hasIpAddress('10.0.0.0/8')` - Check the client address is in an IPv4 or
+///   IPv6 network; an invalid network is a compile error, and an unknown
+///   address answers 403, even under `not`
 /// - `permitAll()` - Always returns true
 /// - `denyAll()` - Always returns false
 /// - `hasPermission(#target, 'perm')` - Asks the configured
@@ -946,6 +1127,22 @@ impl ExpressionParser {
 /// #[pre_authorize("hasRole('ADMIN') or hasPermission(#id, 'Post', 'edit')")]
 /// #[put("/posts/{id}")]
 /// async fn edit_post(id: Path<i64>, user: AuthenticatedUser) -> impl Responder {
+///     HttpResponse::Ok()
+/// }
+/// ```
+///
+/// ## Principal and comparisons
+///
+/// `authentication.name` and `principal.username` are the username. They
+/// can be compared with `==` or `!=` to a quoted string or to a handler
+/// parameter, optionally followed by fields (`#username`, `#post.owner`,
+/// borrowed from the `Path`, `Query`, `Json` or `Form` extractor). Both sides
+/// are compared in their `Display` form.
+///
+/// ```ignore
+/// #[pre_authorize("hasRole('ADMIN') or #username == authentication.name")]
+/// #[get("/users/{username}")]
+/// async fn profile(username: Path<String>, user: AuthenticatedUser) -> impl Responder {
 ///     HttpResponse::Ok()
 /// }
 /// ```
@@ -1020,7 +1217,7 @@ pub fn pre_authorize_impl(attrs: TokenStream, input: TokenStream) -> TokenStream
 
                     // hasPermission targets are borrowed from the handler
                     // parameters; check they exist as supported extractors.
-                    for param_ref in &parsed_expr.permission_param_refs {
+                    for param_ref in &parsed_expr.borrowed_param_refs {
                         if let Err(err) = generate_param_extraction(param_ref, &handler_params) {
                             let err_msg = format!("invalid parameter reference: {}", err);
                             return syn::Error::new_spanned(&item_fn.sig.ident, err_msg)
@@ -1113,7 +1310,7 @@ mod tests {
         assert!(code.contains("check_permission_by_id"), "{code}");
         assert!(code.contains("& * id"), "{code}");
         assert!(code.contains("AuthError :: Forbidden"), "{code}");
-        assert_eq!(parsed.permission_param_refs, vec!["id".to_string()]);
+        assert_eq!(parsed.borrowed_param_refs, vec!["id".to_string()]);
         // Borrowed, not cloned through the custom-function extraction.
         assert!(parsed.param_refs.is_empty());
         assert!(!parsed.has_custom_functions);
@@ -1166,6 +1363,87 @@ mod tests {
         assert!(compile("hasPermission(#id, 'Post', 'read'").is_err());
         assert!(compile("hasPermission #id").is_err());
         assert!(compile("hasPermission(#, 'read')").is_err());
+    }
+
+    #[test]
+    fn authentication_state_functions() {
+        assert!(compile("isFullyAuthenticated()")
+            .unwrap()
+            .contains("is_fully_authenticated"));
+        assert!(compile("is_remember_me()")
+            .unwrap()
+            .contains("is_remember_me"));
+        assert_eq!(compile("isAnonymous()").unwrap(), "false");
+    }
+
+    #[test]
+    fn has_ip_address_checks_the_network_at_compile_time() {
+        let code = compile("hasIpAddress('10.0.0.0/8')").unwrap();
+        assert!(code.contains("check_ip_address (\"10.0.0.0/8\")"), "{code}");
+        assert!(code.contains("AuthError :: Forbidden"), "{code}");
+        assert!(compile("has_ip_address('2001:db8::/32')").is_ok());
+        assert!(compile("hasIpAddress('::1')").is_ok());
+        for expr in [
+            "hasIpAddress('10.0.0.0/33')",
+            "hasIpAddress('10.0.0.0/+8')",
+            "hasIpAddress('10.0.0/8')",
+            "hasIpAddress('::/129')",
+            "hasIpAddress('localhost')",
+            "hasIpAddress(10)",
+            "hasIpAddress()",
+            "hasIpAddress('10.0.0.0/8', '::1')",
+            "hasIpAddress(#ip)",
+        ] {
+            assert!(compile(expr).is_err(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn principal_comparisons() {
+        let user = format_ident!("user");
+        let parsed = compile_expression(
+            "#username == authentication.name or principal.username != #post.owner",
+            &user,
+            &quote! { ::core_path },
+        )
+        .unwrap();
+        let code = parsed.code.to_string();
+        assert!(code.contains("(* username)"), "{code}");
+        assert!(code.contains("(* post) . owner"), "{code}");
+        assert!(code.contains("user . get_username ()"), "{code}");
+        assert!(code.contains("=="), "{code}");
+        assert!(code.contains("!="), "{code}");
+        assert_eq!(
+            parsed.borrowed_param_refs,
+            vec!["username".to_string(), "post".to_string()]
+        );
+        assert!(compile("'alice' == authentication.name").is_ok());
+        assert!(compile("not authentication.name == 'bob'").is_ok());
+    }
+
+    #[test]
+    fn malformed_comparisons_are_rejected() {
+        assert!(compile_err("authentication.password == 'x'").contains("unknown property"));
+        assert!(compile_err("principal == 'x'").contains("unknown property"));
+        assert!(compile_err("bob == authentication.name").contains("unknown property"));
+        assert!(compile("authentication.name").is_err());
+        assert!(compile("authentication.name ==").is_err());
+        assert!(compile("authentication.name = 'x'").is_err());
+        assert!(compile("#post. == 'x'").is_err());
+        assert!(compile("hasRole('A') == 'x'").is_err());
+        assert!(compile_err("hasRole").contains("expected '('"));
+    }
+
+    #[test]
+    fn trailing_tokens_are_rejected() {
+        for expr in [
+            "hasRole('USER') denyAll()",
+            "hasRole('USER') )",
+            "permitAll() 'x'",
+            "hasRole('USER'),",
+        ] {
+            assert!(compile_err(expr).contains("unexpected token"), "{expr}");
+        }
     }
 
     #[test]

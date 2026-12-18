@@ -8,7 +8,7 @@
 //! - `authenticator` - User authentication implementations (MemoryAuthenticator)
 //! - `authorizer` - Request authorization implementations (RequestMatcherAuthorizer)
 //! - `config` - Core traits (Authenticator, Authorizer)
-//! - `crypto` - Password encoding (Argon2, BCrypt, NoOp, Delegating)
+//! - `crypto` - Password encoding (Argon2, BCrypt, PBKDF2, scrypt, NoOp, Delegating)
 //! - `delegating_authenticator` - Chains several authenticators (DelegatingAuthenticator)
 //! - `extractor` - Actix Web extractors (AuthenticatedUser, OptionalUser)
 //! - `http_basic` - HTTP Basic Authentication support
@@ -35,6 +35,8 @@
 //! # Feature Flags
 //! - `argon2`: Enables `Argon2PasswordEncoder` and `DelegatingPasswordEncoder`
 //! - `bcrypt`: Enables `BCryptPasswordEncoder`
+//! - `pbkdf2`: Enables `Pbkdf2PasswordEncoder`
+//! - `scrypt`: Enables `SCryptPasswordEncoder`
 //! - `http-basic`: Enables HTTP Basic Authentication
 //! - `jwt`: Enables JWT Authentication
 //! - `session`: Enables Session-based Authentication
@@ -73,6 +75,12 @@ pub use constant_time::{constant_time_eq, constant_time_eq_str};
 pub use context::SecurityContext;
 #[cfg(feature = "bcrypt")]
 pub use crypto::BCryptPasswordEncoder;
+#[cfg(any(feature = "pbkdf2", feature = "scrypt"))]
+pub use crypto::InvalidEncoderParams;
+#[cfg(feature = "pbkdf2")]
+pub use crypto::Pbkdf2PasswordEncoder;
+#[cfg(feature = "scrypt")]
+pub use crypto::SCryptPasswordEncoder;
 #[cfg(feature = "argon2")]
 pub use crypto::{Argon2PasswordEncoder, DefaultEncoder, DelegatingPasswordEncoder};
 pub use crypto::{NoOpPasswordEncoder, PasswordEncoder};

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Concurrent session control (`session` feature), Spring's
+  `sessionManagement().maximumSessions(n)`:
+  `SessionConfig::concurrent_sessions(ConcurrentSessionControl)` with
+  `maximum_sessions(n)` (default 1), `unlimited_sessions()` and
+  `max_sessions_prevents_login(bool)`. `login` registers a random session
+  identifier in a `SessionRegistry`; a login over the limit either fails
+  with `SessionError::MaxSessionsExceeded` or expires the user's least
+  recently used sessions. `SessionAuthenticator` rejects and purges a
+  session that is expired, removed or not registered, so the request is
+  answered as unauthenticated (401 or redirect to the login URL), and
+  `logout` removes it from the registry. The check and the registration are
+  atomic, so simultaneous logins cannot exceed the limit.
+- `SessionRegistry` trait and `InMemorySessionRegistry`, bounded by an idle
+  timeout (30 minutes by default) and a maximum number of entries (100,000
+  by default); `SessionInformation`, `SessionLimit`,
+  `SessionAuthenticator::check_concurrent_session`.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

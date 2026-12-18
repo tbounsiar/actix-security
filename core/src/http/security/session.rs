@@ -7,11 +7,11 @@
 //! - Store user in session after login
 //! - Session fixation protection (migrate, new session, or none)
 //! - Session invalidation on logout
+//! - Concurrent session control (Spring's `maximumSessions`), see [`concurrency`]
 //! - Integration with actix-session
 //!
 //! Session timeout is configured on `SessionMiddleware` (`session_lifecycle`),
-//! not here. Concurrent session limits (Spring's `maximumSessions`) are not
-//! implemented.
+//! not here.
 //!
 //! # Example
 //! ```rust,ignore
@@ -39,6 +39,13 @@
 //!         .config_authenticator(move || authenticator.clone())
 //!         .config_authorizer(|| /* ... */))
 //! ```
+
+pub mod concurrency;
+
+pub use concurrency::{
+    ConcurrentSessionControl, InMemorySessionRegistry, SessionInformation, SessionLimit,
+    SessionRegistry,
+};
 
 use crate::http::security::config::Authenticator;
 use crate::http::security::User;
@@ -161,8 +168,12 @@ pub struct SessionConfig {
     authenticated_key: String,
     /// Session key for storing the original request URL (for redirect after login)
     saved_request_key: String,
+    /// Session key for the identifier registered with concurrent session control
+    session_id_key: String,
     /// Session fixation protection strategy
     fixation_strategy: SessionFixationStrategy,
+    /// Concurrent session control, off when `None`
+    concurrency: Option<ConcurrentSessionControl>,
     /// Deprecated, never enforced
     maximum_sessions: Option<usize>,
     /// Deprecated, never enforced
@@ -184,7 +195,9 @@ impl SessionConfig {
             user_key: "security_user".to_string(),
             authenticated_key: "security_authenticated".to_string(),
             saved_request_key: "security_saved_request".to_string(),
+            session_id_key: "security_session_id".to_string(),
             fixation_strategy: SessionFixationStrategy::MigrateSession,
+            concurrency: None,
             maximum_sessions: None,
             timeout: None,
             expire_oldest_session: false,
@@ -218,14 +231,31 @@ impl SessionConfig {
         self
     }
 
+    /// Set the session key for the identifier registered with concurrent
+    /// session control.
+    pub fn session_id_key(mut self, key: &str) -> Self {
+        self.session_id_key = key.to_string();
+        self
+    }
+
+    /// Enable concurrent session control.
+    ///
+    /// Every login is registered in the control's [`SessionRegistry`], logins
+    /// beyond the limit are refused or expire older sessions, and requests
+    /// with a session the registry does not accept are anonymous.
+    ///
+    /// # Spring Equivalent
+    /// `sessionManagement().maximumSessions(n).maxSessionsPreventsLogin(bool)`
+    pub fn concurrent_sessions(mut self, control: ConcurrentSessionControl) -> Self {
+        self.concurrency = Some(control);
+        self
+    }
+
     /// Store a maximum number of concurrent sessions per user.
     ///
-    /// Not enforced: the library has no registry of active sessions, so this
-    /// value is informational only. Spring's `maximumSessions(1)` has no
-    /// equivalent yet.
-    #[deprecated(
-        note = "not enforced; the value is stored but no concurrent session limit is applied"
-    )]
+    /// Not enforced. Use [`SessionConfig::concurrent_sessions`] with
+    /// [`ConcurrentSessionControl::maximum_sessions`] instead.
+    #[deprecated(note = "not enforced; use concurrent_sessions(ConcurrentSessionControl)")]
     pub fn maximum_sessions(mut self, max: usize) -> Self {
         self.maximum_sessions = Some(max);
         self
@@ -243,8 +273,9 @@ impl SessionConfig {
 
     /// Store whether to expire the oldest session when the maximum is exceeded.
     ///
-    /// Not enforced, see [`SessionConfig::maximum_sessions`].
-    #[deprecated(note = "not enforced; no concurrent session limit is applied")]
+    /// Not enforced. Use [`SessionConfig::concurrent_sessions`] with
+    /// [`ConcurrentSessionControl::max_sessions_prevents_login`] instead.
+    #[deprecated(note = "not enforced; use concurrent_sessions(ConcurrentSessionControl)")]
     pub fn expire_oldest_session(mut self, expire: bool) -> Self {
         self.expire_oldest_session = expire;
         self
@@ -268,6 +299,16 @@ impl SessionConfig {
     /// Get the fixation strategy.
     pub fn get_fixation_strategy(&self) -> SessionFixationStrategy {
         self.fixation_strategy
+    }
+
+    /// Get the session id key.
+    pub fn get_session_id_key(&self) -> &str {
+        &self.session_id_key
+    }
+
+    /// Get the concurrent session control, if enabled.
+    pub fn get_concurrent_sessions(&self) -> Option<&ConcurrentSessionControl> {
+        self.concurrency.as_ref()
     }
 
     /// Get maximum sessions (informational, not enforced).
@@ -344,8 +385,11 @@ impl SessionAuthenticator {
     ///
     /// This method:
     /// 1. Applies session fixation protection based on configuration
-    /// 2. Stores user data in the session
-    /// 3. Sets the authenticated flag
+    /// 2. With concurrent session control, registers a new session identifier
+    ///    (refused with [`SessionError::MaxSessionsExceeded`] when the limit is
+    ///    reached and `max_sessions_prevents_login` is set)
+    /// 3. Stores user data in the session
+    /// 4. Sets the authenticated flag
     ///
     /// # Spring Equivalent
     /// Similar to `SecurityContextHolder.getContext().setAuthentication(...)`
@@ -372,21 +416,117 @@ impl SessionAuthenticator {
         user: &User,
         config: &SessionConfig,
     ) -> Result<(), SessionError> {
+        // A login in a session that is already registered (logging in again,
+        // or as another user) replaces that registration.
+        let previous_id = config
+            .concurrency
+            .as_ref()
+            .and_then(|_| session.get::<String>(&config.session_id_key).ok().flatten());
+
         // Apply session fixation protection
         Self::apply_fixation_protection(session, config)?;
 
-        // Store user in session
-        let session_user = SessionUser::from_user(user);
+        let registered_id = match &config.concurrency {
+            Some(control) => {
+                if let Some(id) = &previous_id {
+                    control.registry().remove_session_information(id);
+                }
+                let id = concurrency::generate_session_id();
+                if let Err(e) = control.registry().register_new_session(
+                    &id,
+                    user.get_username(),
+                    control.limit(),
+                ) {
+                    Self::remove_security_keys(session, config);
+                    return Err(e);
+                }
+                Some((control, id))
+            }
+            None => None,
+        };
 
-        session
-            .insert(&config.user_key, &session_user)
-            .map_err(|e| SessionError::InsertError(e.to_string()))?;
-
-        session
-            .insert(&config.authenticated_key, true)
-            .map_err(|e| SessionError::InsertError(e.to_string()))?;
+        if let Err(e) = Self::store_user(session, user, config, registered_id.as_ref()) {
+            if let Some((control, id)) = &registered_id {
+                control.registry().remove_session_information(id);
+            }
+            Self::remove_security_keys(session, config);
+            return Err(e);
+        }
 
         Ok(())
+    }
+
+    fn store_user(
+        session: &actix_session::Session,
+        user: &User,
+        config: &SessionConfig,
+        registered_id: Option<&(&ConcurrentSessionControl, String)>,
+    ) -> Result<(), SessionError> {
+        let insert_error =
+            |e: actix_session::SessionInsertError| SessionError::InsertError(e.to_string());
+        match registered_id {
+            Some((_, id)) => session.insert(&config.session_id_key, id),
+            None => {
+                session.remove(&config.session_id_key);
+                Ok(())
+            }
+        }
+        .map_err(insert_error)?;
+        session
+            .insert(&config.user_key, SessionUser::from_user(user))
+            .map_err(insert_error)?;
+        session
+            .insert(&config.authenticated_key, true)
+            .map_err(insert_error)?;
+        Ok(())
+    }
+
+    fn remove_security_keys(session: &actix_session::Session, config: &SessionConfig) {
+        session.remove(&config.user_key);
+        session.remove(&config.authenticated_key);
+        session.remove(&config.session_id_key);
+    }
+
+    /// Check the session against the concurrent session registry.
+    ///
+    /// Returns `true` when concurrent session control is off, or when the
+    /// session's identifier is registered, not expired and belongs to
+    /// `username`; the request is then recorded in the registry. Otherwise
+    /// the session is purged and `false` is returned.
+    ///
+    /// # Spring Equivalent
+    /// `ConcurrentSessionFilter`
+    pub fn check_concurrent_session(
+        session: &actix_session::Session,
+        username: &str,
+        config: &SessionConfig,
+    ) -> bool {
+        let Some(control) = &config.concurrency else {
+            return true;
+        };
+        let registry = control.registry();
+        let id = session.get::<String>(&config.session_id_key).ok().flatten();
+        let info = id
+            .as_deref()
+            .and_then(|id| registry.get_session_information(id));
+
+        match (id, info) {
+            (Some(id), Some(info)) if !info.is_expired() && info.principal() == username => {
+                registry.refresh_last_request(&id);
+                true
+            }
+            (id, info) => {
+                if let (Some(id), Some(info)) = (id, info) {
+                    // Only drop the entry this session owns: a session claiming
+                    // another user's identifier must not log that user out.
+                    if info.principal() == username {
+                        registry.remove_session_information(&id);
+                    }
+                }
+                session.purge();
+                false
+            }
+        }
     }
 
     /// Apply session fixation protection based on configuration.
@@ -430,11 +570,18 @@ impl SessionAuthenticator {
     ///     HttpResponse::Ok().body("Logged out")
     /// }
     /// ```
-    pub fn logout(session: &actix_session::Session, _config: &SessionConfig) {
+    pub fn logout(session: &actix_session::Session, config: &SessionConfig) {
+        if let Some(control) = &config.concurrency {
+            if let Some(id) = session.get::<String>(&config.session_id_key).ok().flatten() {
+                control.registry().remove_session_information(&id);
+            }
+        }
         session.purge();
     }
 
-    /// Clear entire session. Same effect as [`SessionAuthenticator::logout`].
+    /// Clear entire session. Same effect as [`SessionAuthenticator::logout`],
+    /// except that a concurrent session registry entry is left until it
+    /// times out; prefer `logout`.
     pub fn clear_session(session: &actix_session::Session) {
         session.purge();
     }
@@ -514,7 +661,12 @@ impl Authenticator for SessionAuthenticator {
         }
 
         // Get user from session
-        Self::get_session_user(&session, &self.config)
+        let user = Self::get_session_user(&session, &self.config)?;
+
+        if !Self::check_concurrent_session(&session, user.get_username(), &self.config) {
+            return None;
+        }
+        Some(user)
     }
 }
 
@@ -881,6 +1033,199 @@ mod tests {
             let app = app!(SessionConfig::new());
             let resp = call_service(&app, TestRequest::get().uri("/me").to_request()).await;
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        mod concurrent {
+            use super::*;
+            use std::sync::Arc;
+
+            fn config(registry: &Arc<InMemorySessionRegistry>, prevents: bool) -> SessionConfig {
+                SessionConfig::new().concurrent_sessions(
+                    ConcurrentSessionControl::new(registry.clone())
+                        .maximum_sessions(1)
+                        .max_sessions_prevents_login(prevents),
+                )
+            }
+
+            async fn check(session: Session, config: web::Data<SessionConfig>) -> HttpResponse {
+                let ok = SessionAuthenticator::get_session_user(&session, &config)
+                    .filter(|_| SessionAuthenticator::is_authenticated(&session, &config))
+                    .is_some_and(|u| {
+                        SessionAuthenticator::check_concurrent_session(
+                            &session,
+                            u.get_username(),
+                            &config,
+                        )
+                    });
+                if ok {
+                    HttpResponse::Ok().finish()
+                } else {
+                    HttpResponse::Unauthorized().finish()
+                }
+            }
+
+            macro_rules! concurrent_app {
+                ($config:expr) => {
+                    init_service(
+                        App::new()
+                            .wrap(
+                                SessionMiddleware::builder(
+                                    CookieSessionStore::default(),
+                                    Key::generate(),
+                                )
+                                .cookie_secure(false)
+                                .build(),
+                            )
+                            .app_data(web::Data::new($config))
+                            .route("/login", web::post().to(login))
+                            .route("/check", web::get().to(check))
+                            .route("/logout", web::post().to(logout)),
+                    )
+                    .await
+                };
+            }
+
+            #[actix_web::test]
+            async fn login_registers_and_logout_removes() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let app = concurrent_app!(config(&registry, true));
+
+                let resp = call_service(&app, TestRequest::post().uri("/login").to_request()).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let cookie = session_cookie(&resp).expect("login cookie");
+                assert_eq!(registry.get_all_sessions("alice", false).len(), 1);
+
+                let req = TestRequest::get()
+                    .uri("/check")
+                    .cookie(cookie.clone())
+                    .to_request();
+                assert_eq!(call_service(&app, req).await.status(), StatusCode::OK);
+
+                let req = TestRequest::post()
+                    .uri("/logout")
+                    .cookie(cookie)
+                    .to_request();
+                call_service(&app, req).await;
+                assert!(registry.is_empty());
+            }
+
+            #[actix_web::test]
+            async fn refused_login_stores_no_user() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let app = concurrent_app!(config(&registry, true));
+
+                let resp = call_service(&app, TestRequest::post().uri("/login").to_request()).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let resp = call_service(&app, TestRequest::post().uri("/login").to_request()).await;
+                assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                if let Some(cookie) = session_cookie(&resp) {
+                    let req = TestRequest::get().uri("/check").cookie(cookie).to_request();
+                    assert_eq!(
+                        call_service(&app, req).await.status(),
+                        StatusCode::UNAUTHORIZED
+                    );
+                }
+                assert_eq!(registry.len(), 1);
+            }
+
+            #[actix_web::test]
+            async fn logging_in_again_in_the_same_session_replaces_its_entry() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let app = concurrent_app!(config(&registry, true));
+
+                let resp = call_service(&app, TestRequest::post().uri("/login").to_request()).await;
+                let cookie = session_cookie(&resp).expect("login cookie");
+                let req = TestRequest::post()
+                    .uri("/login")
+                    .cookie(cookie)
+                    .to_request();
+                let resp = call_service(&app, req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(registry.len(), 1);
+            }
+
+            #[actix_web::test]
+            async fn expired_or_unknown_session_is_purged() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let app = concurrent_app!(config(&registry, false));
+
+                let resp = call_service(&app, TestRequest::post().uri("/login").to_request()).await;
+                let cookie = session_cookie(&resp).expect("login cookie");
+                let id = registry.get_all_sessions("alice", false)[0]
+                    .session_id()
+                    .to_string();
+                registry.expire_session(&id);
+
+                let req = TestRequest::get()
+                    .uri("/check")
+                    .cookie(cookie.clone())
+                    .to_request();
+                let resp = call_service(&app, req).await;
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                let cleared = session_cookie(&resp).expect("clearing cookie");
+                assert_eq!(cleared.value(), "");
+                assert!(registry.is_empty());
+
+                // A registry that lost the session (restart) rejects it too.
+                let resp = call_service(&app, TestRequest::post().uri("/login").to_request()).await;
+                let cookie = session_cookie(&resp).expect("login cookie");
+                let id = registry.get_all_sessions("alice", false)[0]
+                    .session_id()
+                    .to_string();
+                registry.remove_session_information(&id);
+                let req = TestRequest::get().uri("/check").cookie(cookie).to_request();
+                assert_eq!(
+                    call_service(&app, req).await.status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+
+            #[actix_web::test]
+            async fn session_without_identifier_is_rejected() {
+                // An authenticated session written before concurrent session
+                // control was enabled carries no identifier.
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let req = TestRequest::default().to_http_request();
+                let session = actix_session::SessionExt::get_session(&req);
+                session
+                    .insert("security_user", SessionUser::from_user(&user()))
+                    .unwrap();
+                session.insert("security_authenticated", true).unwrap();
+
+                assert!(!SessionAuthenticator::check_concurrent_session(
+                    &session,
+                    "alice",
+                    &config(&registry, false)
+                ));
+                assert!(SessionAuthenticator::check_concurrent_session(
+                    &session,
+                    "alice",
+                    &SessionConfig::new()
+                ));
+            }
+
+            #[actix_web::test]
+            async fn identifier_of_another_user_is_rejected_without_logging_them_out() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let config = config(&registry, false);
+                registry
+                    .register_new_session(
+                        "bob-session",
+                        "bob",
+                        config.get_concurrent_sessions().unwrap().limit(),
+                    )
+                    .unwrap();
+                let req = TestRequest::default().to_http_request();
+                let session = actix_session::SessionExt::get_session(&req);
+                session
+                    .insert("security_session_id", "bob-session")
+                    .unwrap();
+
+                assert!(!SessionAuthenticator::check_concurrent_session(
+                    &session, "alice", &config
+                ));
+                assert!(registry.get_session_information("bob-session").is_some());
+            }
         }
 
         #[actix_web::test]

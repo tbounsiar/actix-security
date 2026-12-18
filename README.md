@@ -307,25 +307,31 @@ Coming from Spring Security? See our [Migration Guide](./docs/src/reference/migr
 
 ### Feature Parity
 
+"Supported" means the feature works for the common cases; it does not mean every Spring option exists. Gaps are listed in the [roadmap](./docs/ROADMAP.md).
+
 | Spring Security | Actix Security | Status |
 |-----------------|----------------|--------|
-| `@Secured` | `#[secured]` | Complete |
-| `@PreAuthorize` | `#[pre_authorize]` | Complete |
-| `@PermitAll` / `@DenyAll` | `#[permit_all]` / `#[deny_all]` | Complete |
-| HTTP Basic | `http-basic` feature | Complete |
-| Form Login | `form-login` feature | Complete |
-| Session Management | `session` feature | Complete |
-| Remember-Me | `remember-me` feature | Complete |
-| CSRF Protection | `csrf` feature | Complete |
-| JWT (locally configured keys) | `jwt` feature | Complete |
-| OAuth2 Login | `oauth2` feature | Complete |
-| OAuth2 Resource Server (JWT, JWK Set URI, opaque token introspection) | `resource-server` feature | Complete |
-| LDAP Authentication | `ldap` feature | Complete |
-| SAML 2.0 | `saml` feature | Complete |
-| Password Encoding | `argon2`, `bcrypt` features | Complete |
-| Security Headers | `SecurityHeaders` middleware | Complete |
-| Method Security | Expression macros | Complete |
-| URL-Based Security | `RequestMatcherAuthorizer` | Complete |
+| `@Secured` | `#[secured]` | Supported |
+| `@RolesAllowed` | `#[roles_allowed]` | Supported |
+| `@PreAuthorize` | `#[pre_authorize]` | Partial: role, authority and authentication functions with `AND`/`OR`/`NOT`, plus custom functions; no SpEL, no `hasPermission` |
+| `@PostAuthorize`, `@PreFilter`, `@PostFilter` | - | Not supported |
+| `@PermitAll` / `@DenyAll` | `#[permit_all]` / `#[deny_all]` | Supported |
+| `RoleHierarchy` | `RoleHierarchy` | Supported, no `ROLE_` prefix handling |
+| URL security (`requestMatchers`) | `RequestMatcherAuthorizer` | Supported, with regex patterns instead of Ant patterns |
+| HTTP Basic | `http-basic` feature | Supported |
+| Form Login | `form-login` feature | Supported |
+| Session Management | `session` feature | Partial: no concurrent session control (`maximumSessions`) |
+| Remember-Me | `remember-me` feature | Supported |
+| CSRF Protection | `csrf` feature | Supported |
+| JWT (locally configured keys) | `jwt` feature | Supported |
+| OAuth2 Login | `oauth2` feature | Supported, runs in handlers rather than the filter chain |
+| OAuth2 Resource Server (JWT, JWK Set URI, opaque token introspection) | `resource-server` feature | Partial: no issuer discovery document |
+| OAuth2 Client (client credentials) | - | Not supported |
+| LDAP Authentication | `ldap` feature | Supported |
+| SAML 2.0 | `saml` feature | Partial: no single logout handling, encrypted assertions rejected |
+| Password Encoding | `argon2`, `bcrypt` features | Partial: no PBKDF2 or scrypt |
+| One-time token, passkeys, MFA | - | Not supported |
+| Security Headers | `SecurityHeaders` middleware | Supported |
 
 ## Contributing
 

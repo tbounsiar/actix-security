@@ -335,7 +335,7 @@ Coming from Spring Security? See our [Migration Guide](./docs/src/reference/migr
 
 ## Contributing
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+Contributions are welcome through pull requests from a fork. See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and the checks to run first, and [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## License
 

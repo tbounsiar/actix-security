@@ -244,9 +244,40 @@ async fn overflowing_expiry_is_not_cached() {
 #[actix_web::test]
 async fn invalidate_forces_a_new_token() {
     let (manager, hits) = setup("basic");
-    manager.access_token().await.unwrap();
-    manager.invalidate().await;
+    let rejected = manager.access_token().await.unwrap();
+    manager.invalidate(&rejected).await;
     assert_eq!(manager.access_token().await.unwrap().secret(), "tok-2");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[actix_web::test]
+async fn invalidating_a_replaced_token_keeps_the_new_one() {
+    let (manager, hits) = setup("basic");
+    let rejected = manager.access_token().await.unwrap();
+    // Several requests failed with the same revoked token.
+    manager.invalidate(&rejected).await;
+    let fresh = manager.access_token().await.unwrap();
+    manager.invalidate(&rejected).await;
+    manager.invalidate(&rejected).await;
+    assert_eq!(
+        manager.access_token().await.unwrap().secret(),
+        fresh.secret()
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[actix_web::test]
+async fn a_waiter_fetches_when_the_request_in_flight_is_cancelled() {
+    let (manager, hits) = setup("slow");
+    let cancelled = manager.access_token();
+    let waiter = manager.access_token();
+    let cancel_soon = async {
+        // Dropping the first fetch mid-request releases the lock without
+        // recording an attempt; the waiter must send its own request.
+        let _ = actix_web::rt::time::timeout(Duration::from_millis(100), cancelled).await;
+    };
+    let (_, token) = futures_util::join!(cancel_soon, waiter);
+    assert_eq!(token.unwrap().secret(), "tok-2");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 

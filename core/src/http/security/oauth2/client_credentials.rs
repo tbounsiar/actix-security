@@ -29,6 +29,17 @@
 //!     .await?
 //!     .send()
 //!     .await?;
+//!
+//! // To drop a token the resource server rejected, keep the token itself.
+//! let token = manager.access_token().await?;
+//! let response = http
+//!     .get("https://inventory.internal/items")
+//!     .bearer_auth(token.secret())
+//!     .send()
+//!     .await?;
+//! if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+//!     manager.invalidate(&token).await;
+//! }
 //! ```
 //!
 //! # Spring Security Comparison
@@ -152,8 +163,9 @@ impl ClientCredentialsConfig {
         self
     }
 
-    /// Timeout of a token request. Callers waiting for a token wait at most
-    /// this long for the request in flight.
+    /// Timeout of one token request. Callers that arrive while a request is
+    /// in flight wait for it; if the caller that sent it is cancelled, the
+    /// next one sends its own, so a wait can exceed this timeout.
     pub fn http_timeout(mut self, timeout: Duration) -> Self {
         self.http_timeout = timeout;
         self
@@ -421,11 +433,23 @@ impl ClientCredentialsManager {
         Ok(request.bearer_auth(token.secret()))
     }
 
-    /// Drops the cached token, so the next call fetches a new one. Call it
-    /// when a resource server rejects the token (`401`) before it expired,
-    /// for example after it was revoked.
-    pub async fn invalidate(&self) {
-        self.inner.state.lock().await.token = None;
+    /// Drops `rejected` from the cache, so the next call fetches a new token.
+    /// Call it when a resource server rejects a token (`401`) before it
+    /// expired, for example after it was revoked.
+    ///
+    /// Nothing happens if the cache already holds another token: when several
+    /// requests fail with the same revoked token, only one new token is
+    /// fetched.
+    pub async fn invalidate(&self, rejected: &ClientCredentialsToken) {
+        let mut state = self.inner.state.lock().await;
+        // Pointer identity, not a comparison of the secret bytes.
+        if state
+            .token
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(&cached.value, &rejected.value))
+        {
+            state.token = None;
+        }
     }
 
     async fn fetch(&self) -> Result<ClientCredentialsToken, OAuth2Error> {

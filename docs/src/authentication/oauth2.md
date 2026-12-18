@@ -471,21 +471,29 @@ let response = manager
     .await?
     .send()
     .await?;
-
-// The resource server rejected a token that had not expired (revoked):
-if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-    manager.invalidate().await;
-}
 ```
 
-`access_token()` returns the token itself (`secret()`, `expires_at()`, `scopes()`) for clients other than `reqwest`.
+`access_token()` returns the token itself (`secret()`, `expires_at()`, `scopes()`), for clients other than `reqwest` or to drop a token the resource server rejected before it expired (revoked):
+
+```rust
+let token = manager.access_token().await?;
+let response = http
+    .get("https://inventory.internal/items")
+    .bearer_auth(token.secret())
+    .send()
+    .await?;
+if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+    // Only drops this token: if another request already replaced it, nothing happens.
+    manager.invalidate(&token).await;
+}
+```
 
 How it behaves:
 
 - `ClientSecretBasic` (the default) sends the URL-encoded id and secret as HTTP Basic; `ClientSecretPost` sends them in the form body.
 - A token is reused until it expires within the clock skew (60 seconds by default), then replaced. A response without `expires_in` is used for the request that fetched it and not cached.
 - One token request runs at a time. Callers that arrive while it runs wait for it and get its token or its error. A failed request is not cached; the next call tries again.
-- The token URI must use HTTPS (`dangerous_allow_http()` lifts this for local tests), redirects are not followed, the response is capped at 64 KiB (`max_response_bytes`) and the request at 10 seconds (`http_timeout`).
+- The token URI must use HTTPS (`dangerous_allow_http()` lifts this for local tests), redirects are not followed, the response is capped at 64 KiB (`max_response_bytes`) and each token request at 10 seconds (`http_timeout`).
 - Only `Bearer` tokens are accepted.
 - Errors are `OAuth2Error::TokenExchange` with a fixed message, plus the standard error code (`invalid_client`, `invalid_scope`...) when the token endpoint sent one. The error description, the secret and the token never appear in errors or `Debug` output.
 

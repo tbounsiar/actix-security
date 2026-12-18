@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaced once it expires within the clock skew (60 seconds by default);
   concurrent callers share one token request. `authorize` attaches the token
   to a `reqwest` request as a sensitive `Authorization: Bearer` header,
-  `invalidate` drops it. The token URI must use HTTPS, redirects are not
+  `invalidate` drops a token a resource server rejected. The token URI must use HTTPS, redirects are not
   followed, responses are capped in size and time, only `Bearer` tokens are
   accepted, and the secret, the token and the endpoint's error description
   stay out of errors and `Debug` output.

@@ -110,8 +110,8 @@ pub use ldap::{
 pub use manager::{AuthenticationManager, AuthorizationManager};
 #[cfg(feature = "oauth2")]
 pub use oauth2::{
-    ClientCredentialsConfig, ClientCredentialsManager, OAuth2Client, OAuth2Config, OAuth2Provider,
-    OAuth2User, OidcUser,
+    ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
+    ClientCredentialsToken, OAuth2Client, OAuth2Config, OAuth2Provider, OAuth2User, OidcUser,
 };
 pub use permission::{DenyAllPermissionEvaluator, PermissionError, PermissionEvaluator};
 #[cfg(feature = "rate-limit")]

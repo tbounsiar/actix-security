@@ -11,13 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Pbkdf2PasswordEncoder` (`pbkdf2` feature): PBKDF2-HMAC-SHA256 with
   Spring's `SPRING_SECURITY_v5_8` defaults (310,000 iterations, 16-byte
   random salt, 256-bit hash), written as a PHC string
-  (`$pbkdf2-sha256$...`). `with_iterations` accepts 1,000 to 10,000,000;
+  (`$pbkdf2-sha256$...`). `with_iterations` accepts 1,000 to 2,000,000;
   stored hashes above that are refused without being computed.
 - `SCryptPasswordEncoder` (`scrypt` feature): scrypt with Spring's defaults
   (N = 65536, r = 8, p = 1, 32-byte key, 16-byte random salt), written as a
-  PHC string (`$scrypt$...`). `with_params` and verification refuse costs
-  above 256 MiB of memory or a parallelization above 16, so a tampered
-  stored hash cannot exhaust memory.
+  PHC string (`$scrypt$...`). `with_params` and verification refuse,
+  before hashing, costs above 256 MiB (128 * r * N), 8 times the default
+  work (N * r * p), r above 64 or p above 16, which bounds what a tampered
+  stored hash can cost.
 - `DelegatingPasswordEncoder` reads `{pbkdf2}` and `{scrypt}` hashes (and
   bare `$pbkdf2-...` / `$scrypt$...` ones), and can encode with them
   (`use_pbkdf2`, `use_scrypt`, `DefaultEncoder::Pbkdf2`,

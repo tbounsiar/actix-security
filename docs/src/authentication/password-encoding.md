@@ -55,12 +55,13 @@ let encoded = encoder.encode("my_secure_password");
 // Output: $pbkdf2-sha256$i=310000,l=32$<salt>$<hash>
 assert!(encoder.matches("my_secure_password", &encoded));
 
-// More iterations: 1,000 to 10,000,000 are accepted
+// More iterations: 1,000 to 2,000,000 are accepted
 let stronger = Pbkdf2PasswordEncoder::with_iterations(600_000)?;
 ```
 
 Verification reads the iteration count from the stored hash. Hashes asking
-for more than 10,000,000 iterations are refused without being computed.
+for more than 2,000,000 iterations are refused without being computed, which
+bounds the work a tampered hash can cause.
 `$pbkdf2-sha512$` hashes are verified as well.
 
 > Requires the `pbkdf2` feature flag.
@@ -83,9 +84,10 @@ assert!(encoder.matches("my_secure_password", &encoded));
 let custom = SCryptPasswordEncoder::with_params(17, 8, 1)?;
 ```
 
-Verification reads the costs from the stored hash. Hashes that need more than
-256 MiB or a parallelization above 16 are refused without being computed, so a
-tampered hash cannot exhaust the server's memory.
+Verification reads the costs from the stored hash. Hashes are refused without
+being computed when 128 * r * N exceeds 256 MiB, N * r * p exceeds 8 times the
+default work, r exceeds 64 or p exceeds 16. A tampered hash can therefore cost
+at most about 256 MiB and 8 times a normal login.
 
 > Requires the `scrypt` feature flag.
 

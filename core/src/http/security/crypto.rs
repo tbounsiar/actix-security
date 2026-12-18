@@ -235,8 +235,8 @@ pub struct InvalidEncoderParams {
 /// so hashes produced by Spring's `Pbkdf2PasswordEncoder` cannot be verified.
 ///
 /// Verification reads the iteration count from the stored hash and refuses
-/// hashes above [`Pbkdf2PasswordEncoder::MAX_ITERATIONS`], so a tampered hash
-/// cannot pin a CPU. `$pbkdf2-sha512$` hashes are verified too.
+/// hashes above [`Pbkdf2PasswordEncoder::MAX_ITERATIONS`], so the work a
+/// tampered hash can cause is bounded to a few times the default. `$pbkdf2-sha512$` hashes are verified too.
 ///
 /// # Feature Flag
 /// Requires the `pbkdf2` feature.
@@ -266,7 +266,7 @@ impl Pbkdf2PasswordEncoder {
     pub const MIN_ITERATIONS: u32 = pbkdf2::Params::MIN_ROUNDS;
     /// Highest iteration count accepted, when building an encoder and when
     /// verifying a stored hash.
-    pub const MAX_ITERATIONS: u32 = 10_000_000;
+    pub const MAX_ITERATIONS: u32 = 2_000_000;
     const HASH_LENGTH: usize = 32;
 
     /// Creates an encoder with Spring's defaults (310,000 iterations).
@@ -362,11 +362,13 @@ impl PasswordEncoder for Pbkdf2PasswordEncoder {
 /// (`$scrypt$ln=16,r=8,p=1$<salt>$<hash>`), not in Spring's own format, so
 /// hashes produced by Spring's `SCryptPasswordEncoder` cannot be verified.
 ///
-/// Verification reads the cost parameters from the stored hash and refuses
-/// hashes that would need more than
-/// [`SCryptPasswordEncoder::MAX_MEMORY_BYTES`] of memory or a parallelization
-/// above [`SCryptPasswordEncoder::MAX_PARALLELISM`], so a tampered hash cannot
-/// exhaust the server's memory.
+/// Verification reads the cost parameters from the stored hash and refuses,
+/// before computing anything, hashes whose main buffer (128 * r * N bytes)
+/// exceeds [`SCryptPasswordEncoder::MAX_MEMORY_BYTES`], whose work (N * r * p)
+/// exceeds [`SCryptPasswordEncoder::MAX_WORK`], or whose r or p exceed
+/// [`SCryptPasswordEncoder::MAX_BLOCK_SIZE`] and
+/// [`SCryptPasswordEncoder::MAX_PARALLELISM`]. A tampered hash can therefore
+/// cost at most about 256 MiB and 8 times the default work.
 ///
 /// # Feature Flag
 /// Requires the `scrypt` feature.
@@ -396,10 +398,17 @@ impl SCryptPasswordEncoder {
     pub const DEFAULT_R: u32 = 8;
     /// Default parallelization.
     pub const DEFAULT_P: u32 = 1;
-    /// Highest memory use (128 * r * N bytes) accepted, when building an
-    /// encoder and when verifying a stored hash. The default parameters use
-    /// 64 MiB.
+    /// Highest size of the main buffer (128 * r * N bytes) accepted, when
+    /// building an encoder and when verifying a stored hash. The default
+    /// parameters use 64 MiB.
     pub const MAX_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+    /// Highest work (N * r * p) accepted, when building an encoder and when
+    /// verifying a stored hash: 8 times the default 2^16 * 8 * 1.
+    pub const MAX_WORK: u64 = 1 << 22;
+    /// Highest block size r accepted. With [`MAX_PARALLELISM`](Self::MAX_PARALLELISM)
+    /// it keeps the second buffer scrypt allocates (128 * r * p bytes) at
+    /// 128 KiB or less.
+    pub const MAX_BLOCK_SIZE: u32 = 64;
     /// Highest parallelization accepted, when building an encoder and when
     /// verifying a stored hash.
     pub const MAX_PARALLELISM: u32 = 16;
@@ -416,8 +425,9 @@ impl SCryptPasswordEncoder {
     ///
     /// # Errors
     /// When the parameters are invalid for scrypt (`log_n` of 0, `r` or `p`
-    /// of 0), need more than [`MAX_MEMORY_BYTES`](Self::MAX_MEMORY_BYTES), or
-    /// `p` is above [`MAX_PARALLELISM`](Self::MAX_PARALLELISM).
+    /// of 0) or exceed [`MAX_MEMORY_BYTES`](Self::MAX_MEMORY_BYTES),
+    /// [`MAX_WORK`](Self::MAX_WORK), [`MAX_BLOCK_SIZE`](Self::MAX_BLOCK_SIZE)
+    /// or [`MAX_PARALLELISM`](Self::MAX_PARALLELISM).
     pub fn with_params(log_n: u8, r: u32, p: u32) -> Result<Self, InvalidEncoderParams> {
         let invalid = InvalidEncoderParams {
             reason: "scrypt parameters out of range",
@@ -430,13 +440,19 @@ impl SCryptPasswordEncoder {
         Ok(Self { params })
     }
 
-    /// Also keeps `r * p` far below `u32::MAX`: r is at most 2^21 here.
+    /// Also keeps `r * p` (at most 1024 here) far below the `u32` overflow
+    /// in `scrypt::Params::new`.
     fn within_limits(log_n: u8, r: u32, p: u32) -> bool {
-        if !(1..64).contains(&log_n) || r == 0 || p == 0 || p > Self::MAX_PARALLELISM {
+        if !(1..64).contains(&log_n)
+            || !(1..=Self::MAX_BLOCK_SIZE).contains(&r)
+            || !(1..=Self::MAX_PARALLELISM).contains(&p)
+        {
             return false;
         }
-        let memory = 128u128 * u128::from(r) * (1u128 << log_n);
-        memory <= u128::from(Self::MAX_MEMORY_BYTES)
+        let n = 1u128 << log_n;
+        let memory = 128 * u128::from(r) * n;
+        let work = n * u128::from(r) * u128::from(p);
+        memory <= u128::from(Self::MAX_MEMORY_BYTES) && work <= u128::from(Self::MAX_WORK)
     }
 
     /// Parses a stored hash and checks its parameters are within limits.
@@ -451,14 +467,20 @@ impl SCryptPasswordEncoder {
         let mut log_n = u32::from(scrypt::Params::RECOMMENDED_LOG_N);
         let mut r = scrypt::Params::RECOMMENDED_R;
         let mut p = scrypt::Params::RECOMMENDED_P;
+        let mut seen = [false; 3];
         for (ident, value) in hash.params.iter() {
             let value = value.decimal().ok()?;
-            match ident.as_str() {
-                "ln" => log_n = value,
-                "r" => r = value,
-                "p" => p = value,
+            let (slot, index) = match ident.as_str() {
+                "ln" => (&mut log_n, 0),
+                "r" => (&mut r, 1),
+                "p" => (&mut p, 2),
                 _ => return None,
+            };
+            if std::mem::replace(&mut seen[index], true) {
+                // A repeated parameter makes the hash ambiguous.
+                return None;
             }
+            *slot = value;
         }
         if !Self::within_limits(u8::try_from(log_n).ok()?, r, p) {
             return None;
@@ -946,7 +968,10 @@ mod pbkdf2_tests {
             "$pbkdf2-sha256$i={},l=32$c2FsdFNBTFRzYWx0U0FMVA$UGjxXYfPSI1yBu4Pg8LMH9O3fugNapmmHukhaXL8eeY",
             u32::MAX
         );
+        assert!(Pbkdf2PasswordEncoder::parse(&hash).is_none());
         assert!(!encoder.matches("password", &hash));
+        let just_above = hash.replace(&u32::MAX.to_string(), "2000001");
+        assert!(Pbkdf2PasswordEncoder::parse(&just_above).is_none());
     }
 
     #[test]
@@ -1075,8 +1100,16 @@ mod scrypt_tests {
             "ln=10,r=134217728,p=16",
             "ln=0,r=8,p=1",
             "ln=10,r=8,p=1,r=9",
+            // Within the main buffer cap, but a 2 GiB second buffer.
+            "ln=1,r=1048576,p=16",
+            // 256 MiB main buffer, 64 times the default work.
+            "ln=14,r=128,p=16",
+            "ln=14,r=64,p=16",
+            "ln=19,r=8,p=1",
+            "ln=10,r=65,p=1",
         ] {
             let hash = format!("$scrypt${params}${salt_and_hash}");
+            assert!(SCryptPasswordEncoder::parse(&hash).is_none(), "{hash}");
             assert!(!encoder.matches("password", &hash), "{hash}");
         }
     }
@@ -1089,6 +1122,9 @@ mod scrypt_tests {
         assert!(SCryptPasswordEncoder::with_params(10, 8, 17).is_err());
         assert!(SCryptPasswordEncoder::with_params(18, 16, 1).is_err());
         assert!(SCryptPasswordEncoder::with_params(64, 8, 1).is_err());
+        assert!(SCryptPasswordEncoder::with_params(14, 64, 16).is_err());
+        assert!(SCryptPasswordEncoder::with_params(10, 65, 1).is_err());
+        assert!(SCryptPasswordEncoder::with_params(14, 64, 4).is_ok());
         assert!(SCryptPasswordEncoder::with_params(18, 8, 1).is_ok());
     }
 

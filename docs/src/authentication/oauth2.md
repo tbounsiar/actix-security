@@ -443,6 +443,60 @@ async fn profile(session: Session) -> HttpResponse {
 }
 ```
 
+## Client Credentials (service-to-service)
+
+A service calling another service with its own identity uses the client credentials grant (RFC 6749 section 4.4). `ClientCredentialsManager` fetches the token from the token endpoint, reuses it until it is about to expire and attaches it to outgoing `reqwest` requests. It needs only the `oauth2` feature.
+
+```rust
+use std::time::Duration;
+use actix_security::http::security::oauth2::{
+    ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
+};
+
+let manager = ClientCredentialsManager::new(
+    ClientCredentialsConfig::new(
+        "https://idp.example.com/realms/demo/protocol/openid-connect/token",
+        "orders-service",
+        std::env::var("ORDERS_CLIENT_SECRET").expect("ORDERS_CLIENT_SECRET"),
+    )
+    .scopes(["inventory.read"])
+    .authentication_method(ClientAuthenticationMethod::ClientSecretBasic)
+    .clock_skew(Duration::from_secs(60)),
+)?;
+
+// Build it once, before HttpServer::new, and share it: clones share the token.
+let http = reqwest::Client::new();
+let response = manager
+    .authorize(http.get("https://inventory.internal/items"))
+    .await?
+    .send()
+    .await?;
+
+// The resource server rejected a token that had not expired (revoked):
+if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+    manager.invalidate().await;
+}
+```
+
+`access_token()` returns the token itself (`secret()`, `expires_at()`, `scopes()`) for clients other than `reqwest`.
+
+How it behaves:
+
+- `ClientSecretBasic` (the default) sends the URL-encoded id and secret as HTTP Basic; `ClientSecretPost` sends them in the form body.
+- A token is reused until it expires within the clock skew (60 seconds by default), then replaced. A response without `expires_in` is used for the request that fetched it and not cached.
+- One token request runs at a time. Callers that arrive while it runs wait for it and get its token or its error. A failed request is not cached; the next call tries again.
+- The token URI must use HTTPS (`dangerous_allow_http()` lifts this for local tests), redirects are not followed, the response is capped at 64 KiB (`max_response_bytes`) and the request at 10 seconds (`http_timeout`).
+- Only `Bearer` tokens are accepted.
+- Errors are `OAuth2Error::TokenExchange` with a fixed message, plus the standard error code (`invalid_client`, `invalid_scope`...) when the token endpoint sent one. The error description, the secret and the token never appear in errors or `Debug` output.
+
+| Spring Security | Actix Security |
+|-----------------|----------------|
+| `ClientRegistration` with `AuthorizationGrantType.CLIENT_CREDENTIALS` | `ClientCredentialsConfig` |
+| `AuthorizedClientServiceOAuth2AuthorizedClientManager` + `ClientCredentialsOAuth2AuthorizedClientProvider` | `ClientCredentialsManager` |
+| `OAuth2AuthorizedClientManager.authorize(...)` | `access_token()` |
+| `ServletOAuth2AuthorizedClientExchangeFilterFunction` | `authorize(request)` |
+| `clockSkew` (60 s) | `clock_skew` (60 s) |
+
 ## Security Best Practices
 
 1. **Always validate state** - Use `validate_state`, which rejects a missing state on either side and compares in constant time

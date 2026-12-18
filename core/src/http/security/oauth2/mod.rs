@@ -42,6 +42,16 @@
 //! | `OAuth2AuthorizedClient` | `OAuth2Client` |
 //! | `OAuth2User` | `OAuth2User` |
 //! | `OidcUser` | `OidcUser` |
+//!
+//! For service-to-service calls with the client credentials grant, see
+//! [`client_credentials`].
+
+pub mod client_credentials;
+
+pub use client_credentials::{
+    ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
+    ClientCredentialsToken,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -97,7 +107,7 @@ pub fn generate_state() -> String {
 }
 
 /// OAuth2 error types
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OAuth2Error {
     /// Configuration error
     Configuration(String),

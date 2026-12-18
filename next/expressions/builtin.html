@@ -252,6 +252,78 @@ async fn list_posts(user: AuthenticatedUser) -&gt; impl Responder {
 async fn profile(user: AuthenticatedUser) -&gt; impl Responder {
     HttpResponse::Ok().body(format!("Hello, {}!", user.get_username()))
 }</code></pre>
+<h3 id="isanonymous"><a class="header" href="#isanonymous">isAnonymous</a></h3>
+<p><code>true</code> when there is no authenticated user. In <code>#[pre_authorize]</code> the
+<code>AuthenticatedUser</code> parameter guarantees a user, so it is always <code>false</code>
+there; it is useful with <code>ExpressionEvaluator</code>.</p>
+<h3 id="isfullyauthenticated"><a class="header" href="#isfullyauthenticated">isFullyAuthenticated</a></h3>
+<p>Checks that the user logged in with credentials, not from a remember-me
+cookie.</p>
+<pre><code class="language-rust">#[pre_authorize("isFullyAuthenticated()")]
+#[post("/account/password")]
+async fn change_password(user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}</code></pre>
+<p><strong>Parameters:</strong> None</p>
+<p><strong>Returns:</strong> <code>false</code> for users returned by <code>RememberMeServices::auto_login</code>
+or marked with <code>User::with_remember_me(true)</code>, <code>true</code> for other users.</p>
+<h3 id="isrememberme"><a class="header" href="#isrememberme">isRememberMe</a></h3>
+<p>The opposite case: <code>true</code> only for a remember-me login.</p>
+<pre><code class="language-rust">#[pre_authorize("isRememberMe()")]</code></pre>
+<h2 id="request-functions"><a class="header" href="#request-functions">Request Functions</a></h2>
+<h3 id="hasipaddress"><a class="header" href="#hasipaddress">hasIpAddress</a></h3>
+<p>Checks that the client address is inside an IPv4 or IPv6 network, written in
+CIDR notation or as a single address.</p>
+<pre><code class="language-rust">#[pre_authorize("hasIpAddress('192.168.1.0/24')")]
+#[pre_authorize("hasRole('ADMIN') and hasIpAddress('2001:db8::/32')")]
+#[pre_authorize("hasIpAddress('10.0.0.5')")]</code></pre>
+<p><strong>Parameters:</strong></p>
+<ul>
+<li><code>network</code> - A quoted network. An invalid one is a compile error.</li>
+</ul>
+<p><strong>Returns:</strong> <code>true</code> if the client address is in the network.</p>
+<p>The client address is the socket peer. <code>X-Forwarded-For</code> is ignored, because
+any client can send it. Behind a reverse proxy, list the proxies that append
+to that header:</p>
+<pre><code class="language-rust">use actix_security::http::security::IpAddressMatcher;
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(authorizer)
+    .trusted_proxies([IpAddressMatcher::new("10.0.0.0/8").unwrap()])</code></pre>
+<p>When the peer is one of them, the header is read from right to left and the
+first address that is not a trusted proxy is the client. Addresses further
+left are never read, since the client can write them.</p>
+<p>When the address is unknown (no socket peer, a request from a trusted proxy
+without <code>X-Forwarded-For</code>, or an entry from a trusted proxy that is not an IP
+address), the request is refused with 403, even under <code>not</code>. The socket peer's
+address is never taken as the client address when the peer is a trusted proxy. IPv4-mapped IPv6 addresses (<code>::ffff:192.168.1.20</code>) are compared as
+IPv4.</p>
+<p>Spring only allows <code>hasIpAddress</code> in URL rules. Here the middleware records
+the address on the user (<code>User::get_remote_address()</code>), so it works in
+<code>#[pre_authorize]</code>.</p>
+<h2 id="principal"><a class="header" href="#principal">Principal</a></h2>
+<p><code>authentication.name</code> and <code>principal.username</code> are the username of the
+current user. Compare them with <code>==</code> or <code>!=</code> to a quoted string or a handler
+parameter:</p>
+<pre><code class="language-rust">// Users can read their own profile; admins can read all of them.
+#[pre_authorize("#username == authentication.name or hasRole('ADMIN')")]
+#[get("/users/{username}")]
+async fn profile(username: Path&lt;String&gt;, user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}
+
+// A field of a Json, Form, Query or Path parameter.
+#[pre_authorize("#post.owner == principal.username")]
+#[put("/posts")]
+async fn save_post(post: Json&lt;Post&gt;, user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}</code></pre>
+<p>Both sides are compared in their <code>Display</code> form, exactly (no case folding or
+trimming). An unknown property such as <code>principal.password</code> is a compile
+error. With <code>ExpressionEvaluator</code>, comparing without a user is an evaluation
+error, so <code>not authentication.name == 'bob'</code> does not grant an anonymous
+request.</p>
 <h2 id="access-control-functions"><a class="header" href="#access-control-functions">Access Control Functions</a></h2>
 <h3 id="permitall"><a class="header" href="#permitall">permitAll</a></h3>
 <p>Always returns true. Allows all access.</p>
@@ -296,6 +368,10 @@ async fn disabled(_user: AuthenticatedUser) -&gt; impl Responder {
 <tr><td><code>hasAuthority(auth)</code></td><td>1 string</td><td>bool</td><td>User has authority</td></tr>
 <tr><td><code>hasAnyAuthority(a1, a2, ...)</code></td><td>1+ strings</td><td>bool</td><td>User has any authority</td></tr>
 <tr><td><code>isAuthenticated()</code></td><td>none</td><td>bool</td><td>User is authenticated</td></tr>
+<tr><td><code>isAnonymous()</code></td><td>none</td><td>bool</td><td>No authenticated user</td></tr>
+<tr><td><code>isFullyAuthenticated()</code></td><td>none</td><td>bool</td><td>Authenticated, not from a remember-me cookie</td></tr>
+<tr><td><code>isRememberMe()</code></td><td>none</td><td>bool</td><td>Authenticated from a remember-me cookie</td></tr>
+<tr><td><code>hasIpAddress(network)</code></td><td>1 string</td><td>bool</td><td>Client address is in the network</td></tr>
 <tr><td><code>permitAll()</code></td><td>none</td><td>bool</td><td>Always true</td></tr>
 <tr><td><code>denyAll()</code></td><td>none</td><td>bool</td><td>Always false</td></tr>
 <tr><td><code>hasPermission(target, perm)</code></td><td><code>#param</code> or string, string</td><td>bool</td><td>Evaluator grants <code>perm</code> on the object</td></tr>
@@ -313,6 +389,10 @@ async fn disabled(_user: AuthenticatedUser) -&gt; impl Responder {
 <p>Negates a condition:</p>
 <pre><code class="language-rust">#[pre_authorize("NOT hasRole('GUEST')")]
 #[pre_authorize("isAuthenticated() AND NOT hasRole('SUSPENDED')")]</code></pre>
+<h3 id="with-comparisons"><a class="header" href="#with-comparisons">With Comparisons</a></h3>
+<p><code>==</code> and <code>!=</code> bind tighter than <code>NOT</code>, <code>AND</code> and <code>OR</code>:</p>
+<pre><code class="language-rust">#[pre_authorize("hasRole('ADMIN') OR authentication.name == 'ops'")]
+#[pre_authorize("NOT authentication.name == 'guest'")]</code></pre>
 <h3 id="with-grouping"><a class="header" href="#with-grouping">With Grouping</a></h3>
 <p>Use parentheses for complex logic:</p>
 <pre><code class="language-rust">#[pre_authorize("(hasRole('ADMIN') OR hasRole('MANAGER')) AND hasAuthority('reports:view')")]</code></pre>

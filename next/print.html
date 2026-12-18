@@ -4633,13 +4633,17 @@ async fn management(user: AuthenticatedUser) -&gt; Result&lt;impl Responder, Aut
 </ul>
 <h2 id="expression-syntax-1"><a class="header" href="#expression-syntax-1">Expression Syntax</a></h2>
 <h3 id="functions"><a class="header" href="#functions">Functions</a></h3>
-<p>Both camelCase (Spring Security style) and snake_case (Rust style) are supported:</p>
+<p>Both camelCase (Spring Security style) and snake_case (Rust style) are supported in <code>#[pre_authorize]</code>; <code>ExpressionEvaluator</code> accepts camelCase only:</p>
 <div class="table-wrapper"><table><thead><tr><th>Spring Style</th><th>Rust Style</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>hasRole('R')</code></td><td><code>has_role('R')</code></td><td>User has role R</td></tr>
 <tr><td><code>hasAnyRole('R1', 'R2')</code></td><td><code>has_any_role('R1', 'R2')</code></td><td>User has any of the roles</td></tr>
 <tr><td><code>hasAuthority('A')</code></td><td><code>has_authority('A')</code></td><td>User has authority A</td></tr>
 <tr><td><code>hasAnyAuthority('A1', 'A2')</code></td><td><code>has_any_authority('A1', 'A2')</code></td><td>User has any of the authorities</td></tr>
 <tr><td><code>isAuthenticated()</code></td><td><code>is_authenticated()</code></td><td>User is authenticated</td></tr>
+<tr><td><code>isAnonymous()</code></td><td><code>is_anonymous()</code></td><td>No authenticated user</td></tr>
+<tr><td><code>isFullyAuthenticated()</code></td><td><code>is_fully_authenticated()</code></td><td>Authenticated, not from a remember-me cookie</td></tr>
+<tr><td><code>isRememberMe()</code></td><td><code>is_remember_me()</code></td><td>Authenticated from a remember-me cookie</td></tr>
+<tr><td><code>hasIpAddress('10.0.0.0/8')</code></td><td><code>has_ip_address('10.0.0.0/8')</code></td><td>Client address is in the network</td></tr>
 <tr><td><code>permitAll()</code></td><td><code>permit_all()</code></td><td>Always true</td></tr>
 <tr><td><code>denyAll()</code></td><td><code>deny_all()</code></td><td>Always false</td></tr>
 </tbody></table>
@@ -4650,6 +4654,8 @@ async fn management(user: AuthenticatedUser) -&gt; Result&lt;impl Responder, Aut
 <tr><td><code>AND</code></td><td><code>&amp;&amp;</code></td><td>Both must be true</td></tr>
 <tr><td><code>OR</code></td><td><code>||</code></td><td>Either can be true</td></tr>
 <tr><td><code>NOT</code></td><td><code>!</code></td><td>Negation</td></tr>
+<tr><td><code>==</code></td><td><code>==</code></td><td>Equal, for <code>authentication.name</code> / <code>principal.username</code> comparisons</td></tr>
+<tr><td><code>!=</code></td><td><code>!=</code></td><td>Not equal</td></tr>
 <tr><td><code>( )</code></td><td><code>( )</code></td><td>Grouping</td></tr>
 </tbody></table>
 </div>
@@ -4846,6 +4852,78 @@ async fn list_posts(user: AuthenticatedUser) -&gt; impl Responder {
 async fn profile(user: AuthenticatedUser) -&gt; impl Responder {
     HttpResponse::Ok().body(format!("Hello, {}!", user.get_username()))
 }</code></pre>
+<h3 id="isanonymous"><a class="header" href="#isanonymous">isAnonymous</a></h3>
+<p><code>true</code> when there is no authenticated user. In <code>#[pre_authorize]</code> the
+<code>AuthenticatedUser</code> parameter guarantees a user, so it is always <code>false</code>
+there; it is useful with <code>ExpressionEvaluator</code>.</p>
+<h3 id="isfullyauthenticated"><a class="header" href="#isfullyauthenticated">isFullyAuthenticated</a></h3>
+<p>Checks that the user logged in with credentials, not from a remember-me
+cookie.</p>
+<pre><code class="language-rust">#[pre_authorize("isFullyAuthenticated()")]
+#[post("/account/password")]
+async fn change_password(user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}</code></pre>
+<p><strong>Parameters:</strong> None</p>
+<p><strong>Returns:</strong> <code>false</code> for users returned by <code>RememberMeServices::auto_login</code>
+or marked with <code>User::with_remember_me(true)</code>, <code>true</code> for other users.</p>
+<h3 id="isrememberme"><a class="header" href="#isrememberme">isRememberMe</a></h3>
+<p>The opposite case: <code>true</code> only for a remember-me login.</p>
+<pre><code class="language-rust">#[pre_authorize("isRememberMe()")]</code></pre>
+<h2 id="request-functions"><a class="header" href="#request-functions">Request Functions</a></h2>
+<h3 id="hasipaddress"><a class="header" href="#hasipaddress">hasIpAddress</a></h3>
+<p>Checks that the client address is inside an IPv4 or IPv6 network, written in
+CIDR notation or as a single address.</p>
+<pre><code class="language-rust">#[pre_authorize("hasIpAddress('192.168.1.0/24')")]
+#[pre_authorize("hasRole('ADMIN') and hasIpAddress('2001:db8::/32')")]
+#[pre_authorize("hasIpAddress('10.0.0.5')")]</code></pre>
+<p><strong>Parameters:</strong></p>
+<ul>
+<li><code>network</code> - A quoted network. An invalid one is a compile error.</li>
+</ul>
+<p><strong>Returns:</strong> <code>true</code> if the client address is in the network.</p>
+<p>The client address is the socket peer. <code>X-Forwarded-For</code> is ignored, because
+any client can send it. Behind a reverse proxy, list the proxies that append
+to that header:</p>
+<pre><code class="language-rust">use actix_security::http::security::IpAddressMatcher;
+
+SecurityTransform::new()
+    .config_authenticator(authenticator)
+    .config_authorizer(authorizer)
+    .trusted_proxies([IpAddressMatcher::new("10.0.0.0/8").unwrap()])</code></pre>
+<p>When the peer is one of them, the header is read from right to left and the
+first address that is not a trusted proxy is the client. Addresses further
+left are never read, since the client can write them.</p>
+<p>When the address is unknown (no socket peer, a request from a trusted proxy
+without <code>X-Forwarded-For</code>, or an entry from a trusted proxy that is not an IP
+address), the request is refused with 403, even under <code>not</code>. The socket peer's
+address is never taken as the client address when the peer is a trusted proxy. IPv4-mapped IPv6 addresses (<code>::ffff:192.168.1.20</code>) are compared as
+IPv4.</p>
+<p>Spring only allows <code>hasIpAddress</code> in URL rules. Here the middleware records
+the address on the user (<code>User::get_remote_address()</code>), so it works in
+<code>#[pre_authorize]</code>.</p>
+<h2 id="principal"><a class="header" href="#principal">Principal</a></h2>
+<p><code>authentication.name</code> and <code>principal.username</code> are the username of the
+current user. Compare them with <code>==</code> or <code>!=</code> to a quoted string or a handler
+parameter:</p>
+<pre><code class="language-rust">// Users can read their own profile; admins can read all of them.
+#[pre_authorize("#username == authentication.name or hasRole('ADMIN')")]
+#[get("/users/{username}")]
+async fn profile(username: Path&lt;String&gt;, user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}
+
+// A field of a Json, Form, Query or Path parameter.
+#[pre_authorize("#post.owner == principal.username")]
+#[put("/posts")]
+async fn save_post(post: Json&lt;Post&gt;, user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}</code></pre>
+<p>Both sides are compared in their <code>Display</code> form, exactly (no case folding or
+trimming). An unknown property such as <code>principal.password</code> is a compile
+error. With <code>ExpressionEvaluator</code>, comparing without a user is an evaluation
+error, so <code>not authentication.name == 'bob'</code> does not grant an anonymous
+request.</p>
 <h2 id="access-control-functions"><a class="header" href="#access-control-functions">Access Control Functions</a></h2>
 <h3 id="permitall"><a class="header" href="#permitall">permitAll</a></h3>
 <p>Always returns true. Allows all access.</p>
@@ -4890,6 +4968,10 @@ async fn disabled(_user: AuthenticatedUser) -&gt; impl Responder {
 <tr><td><code>hasAuthority(auth)</code></td><td>1 string</td><td>bool</td><td>User has authority</td></tr>
 <tr><td><code>hasAnyAuthority(a1, a2, ...)</code></td><td>1+ strings</td><td>bool</td><td>User has any authority</td></tr>
 <tr><td><code>isAuthenticated()</code></td><td>none</td><td>bool</td><td>User is authenticated</td></tr>
+<tr><td><code>isAnonymous()</code></td><td>none</td><td>bool</td><td>No authenticated user</td></tr>
+<tr><td><code>isFullyAuthenticated()</code></td><td>none</td><td>bool</td><td>Authenticated, not from a remember-me cookie</td></tr>
+<tr><td><code>isRememberMe()</code></td><td>none</td><td>bool</td><td>Authenticated from a remember-me cookie</td></tr>
+<tr><td><code>hasIpAddress(network)</code></td><td>1 string</td><td>bool</td><td>Client address is in the network</td></tr>
 <tr><td><code>permitAll()</code></td><td>none</td><td>bool</td><td>Always true</td></tr>
 <tr><td><code>denyAll()</code></td><td>none</td><td>bool</td><td>Always false</td></tr>
 <tr><td><code>hasPermission(target, perm)</code></td><td><code>#param</code> or string, string</td><td>bool</td><td>Evaluator grants <code>perm</code> on the object</td></tr>
@@ -4907,6 +4989,10 @@ async fn disabled(_user: AuthenticatedUser) -&gt; impl Responder {
 <p>Negates a condition:</p>
 <pre><code class="language-rust">#[pre_authorize("NOT hasRole('GUEST')")]
 #[pre_authorize("isAuthenticated() AND NOT hasRole('SUSPENDED')")]</code></pre>
+<h3 id="with-comparisons"><a class="header" href="#with-comparisons">With Comparisons</a></h3>
+<p><code>==</code> and <code>!=</code> bind tighter than <code>NOT</code>, <code>AND</code> and <code>OR</code>:</p>
+<pre><code class="language-rust">#[pre_authorize("hasRole('ADMIN') OR authentication.name == 'ops'")]
+#[pre_authorize("NOT authentication.name == 'guest'")]</code></pre>
 <h3 id="with-grouping"><a class="header" href="#with-grouping">With Grouping</a></h3>
 <p>Use parentheses for complex logic:</p>
 <pre><code class="language-rust">#[pre_authorize("(hasRole('ADMIN') OR hasRole('MANAGER')) AND hasAuthority('reports:view')")]</code></pre>
@@ -6349,9 +6435,9 @@ global_logger().log_login_success("admin", "127.0.0.1");</code></pre>
 <li><code>ACCESS_DENIED</code> - User lacks required permissions (warning level)</li>
 <li><code>AUTHENTICATION_REQUIRED</code> - Redirecting to login or returning 401</li>
 </ul>
-<p>The <code>ip</code> field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address.</p>
+<p>The <code>ip</code> field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address. Authentication events also carry <code>client_ip</code>: the address <code>hasIpAddress</code> checks, read from <code>X-Forwarded-For</code> only when the peer is listed in <code>SecurityTransform::trusted_proxies</code>, and <code>-</code> when unknown.</p>
 <p>Example output with <code>tracing-subscriber</code>:</p>
-<pre><code>INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1" path="/api/users" method="GET"
+<pre><code>INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1" client_ip="192.168.1.1" path="/api/users" method="GET"
 WARN actix_security::audit: Access denied: insufficient permissions event_type="ACCESS_DENIED" user="user1" path="/admin" required_roles=["ADMIN"]
 </code></pre>
 <h3 id="filtering-by-target"><a class="header" href="#filtering-by-target">Filtering by Target</a></h3>
@@ -6542,6 +6628,18 @@ async fn check_remember_me(
 
     None
 }</code></pre>
+<p>Users returned by <code>auto_login</code> are marked as remember-me logins
+(<code>User::is_remember_me()</code>). <code>SessionUser</code> keeps the mark when the user is
+stored in the session. Use <code>isFullyAuthenticated()</code> to ask for a fresh login
+before sensitive operations:</p>
+<pre><code class="language-rust">#[pre_authorize("isFullyAuthenticated()")]
+#[post("/account/password")]
+async fn change_password(user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}</code></pre>
+<p>A remember-me user gets 403 here; send them to the login form. An
+authenticator that restores remember-me logins without <code>auto_login</code> should
+call <code>User::with_remember_me(true)</code> itself.</p>
 <h2 id="logout-with-remember-me"><a class="header" href="#logout-with-remember-me">Logout with Remember-Me</a></h2>
 <p>Clear the remember-me cookie on logout:</p>
 <pre><code class="language-rust">async fn logout(
@@ -6616,6 +6714,8 @@ let remember_me = PersistentRememberMeServices::new(
 <tr><td><code>PersistentTokenRepository</code></td><td><code>PersistentTokenRepository</code> trait</td></tr>
 <tr><td><code>.rememberMe().key()</code></td><td><code>.key()</code></td></tr>
 <tr><td><code>.tokenValiditySeconds()</code></td><td><code>.validity_seconds()</code></td></tr>
+<tr><td><code>RememberMeAuthenticationToken</code></td><td><code>User::is_remember_me()</code></td></tr>
+<tr><td><code>isFullyAuthenticated()</code> / <code>isRememberMe()</code></td><td><code>isFullyAuthenticated()</code> / <code>isRememberMe()</code></td></tr>
 </tbody></table>
 </div>
 <h2 id="security-considerations-2"><a class="header" href="#security-considerations-2">Security Considerations</a></h2>

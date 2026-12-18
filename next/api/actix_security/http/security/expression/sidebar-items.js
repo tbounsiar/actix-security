@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["BinaryOp","EvaluationError","Expression","ExpressionError","ParseError","UnaryOp"],"struct":["DefaultExpressionRoot","ExpressionEvaluator","SecurityExpression"],"trait":["ExpressionRoot"]};
+window.SIDEBAR_ITEMS = {"enum":["BinaryOp","ComparisonOp","EvaluationError","Expression","ExpressionError","Operand","ParseError","UnaryOp"],"struct":["DefaultExpressionRoot","ExpressionEvaluator","SecurityExpression"],"trait":["ExpressionRoot"]};

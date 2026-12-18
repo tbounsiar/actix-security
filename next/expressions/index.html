@@ -195,13 +195,17 @@
 </ul>
 <h2 id="expression-syntax"><a class="header" href="#expression-syntax">Expression Syntax</a></h2>
 <h3 id="functions"><a class="header" href="#functions">Functions</a></h3>
-<p>Both camelCase (Spring Security style) and snake_case (Rust style) are supported:</p>
+<p>Both camelCase (Spring Security style) and snake_case (Rust style) are supported in <code>#[pre_authorize]</code>; <code>ExpressionEvaluator</code> accepts camelCase only:</p>
 <div class="table-wrapper"><table><thead><tr><th>Spring Style</th><th>Rust Style</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>hasRole('R')</code></td><td><code>has_role('R')</code></td><td>User has role R</td></tr>
 <tr><td><code>hasAnyRole('R1', 'R2')</code></td><td><code>has_any_role('R1', 'R2')</code></td><td>User has any of the roles</td></tr>
 <tr><td><code>hasAuthority('A')</code></td><td><code>has_authority('A')</code></td><td>User has authority A</td></tr>
 <tr><td><code>hasAnyAuthority('A1', 'A2')</code></td><td><code>has_any_authority('A1', 'A2')</code></td><td>User has any of the authorities</td></tr>
 <tr><td><code>isAuthenticated()</code></td><td><code>is_authenticated()</code></td><td>User is authenticated</td></tr>
+<tr><td><code>isAnonymous()</code></td><td><code>is_anonymous()</code></td><td>No authenticated user</td></tr>
+<tr><td><code>isFullyAuthenticated()</code></td><td><code>is_fully_authenticated()</code></td><td>Authenticated, not from a remember-me cookie</td></tr>
+<tr><td><code>isRememberMe()</code></td><td><code>is_remember_me()</code></td><td>Authenticated from a remember-me cookie</td></tr>
+<tr><td><code>hasIpAddress('10.0.0.0/8')</code></td><td><code>has_ip_address('10.0.0.0/8')</code></td><td>Client address is in the network</td></tr>
 <tr><td><code>permitAll()</code></td><td><code>permit_all()</code></td><td>Always true</td></tr>
 <tr><td><code>denyAll()</code></td><td><code>deny_all()</code></td><td>Always false</td></tr>
 </tbody></table>
@@ -212,6 +216,8 @@
 <tr><td><code>AND</code></td><td><code>&amp;&amp;</code></td><td>Both must be true</td></tr>
 <tr><td><code>OR</code></td><td><code>||</code></td><td>Either can be true</td></tr>
 <tr><td><code>NOT</code></td><td><code>!</code></td><td>Negation</td></tr>
+<tr><td><code>==</code></td><td><code>==</code></td><td>Equal, for <code>authentication.name</code> / <code>principal.username</code> comparisons</td></tr>
+<tr><td><code>!=</code></td><td><code>!=</code></td><td>Not equal</td></tr>
 <tr><td><code>( )</code></td><td><code>( )</code></td><td>Grouping</td></tr>
 </tbody></table>
 </div>

@@ -353,9 +353,9 @@ global_logger().log_login_success("admin", "127.0.0.1");</code></pre>
 <li><code>ACCESS_DENIED</code> - User lacks required permissions (warning level)</li>
 <li><code>AUTHENTICATION_REQUIRED</code> - Redirecting to login or returning 401</li>
 </ul>
-<p>The <code>ip</code> field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address.</p>
+<p>The <code>ip</code> field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address. Authentication events also carry <code>client_ip</code>: the address <code>hasIpAddress</code> checks, read from <code>X-Forwarded-For</code> only when the peer is listed in <code>SecurityTransform::trusted_proxies</code>, and <code>-</code> when unknown.</p>
 <p>Example output with <code>tracing-subscriber</code>:</p>
-<pre><code>INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1" path="/api/users" method="GET"
+<pre><code>INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1" client_ip="192.168.1.1" path="/api/users" method="GET"
 WARN actix_security::audit: Access denied: insufficient permissions event_type="ACCESS_DENIED" user="user1" path="/admin" required_roles=["ADMIN"]
 </code></pre>
 <h3 id="filtering-by-target"><a class="header" href="#filtering-by-target">Filtering by Target</a></h3>

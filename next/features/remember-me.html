@@ -304,6 +304,18 @@ async fn check_remember_me(
 
     None
 }</code></pre>
+<p>Users returned by <code>auto_login</code> are marked as remember-me logins
+(<code>User::is_remember_me()</code>). <code>SessionUser</code> keeps the mark when the user is
+stored in the session. Use <code>isFullyAuthenticated()</code> to ask for a fresh login
+before sensitive operations:</p>
+<pre><code class="language-rust">#[pre_authorize("isFullyAuthenticated()")]
+#[post("/account/password")]
+async fn change_password(user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}</code></pre>
+<p>A remember-me user gets 403 here; send them to the login form. An
+authenticator that restores remember-me logins without <code>auto_login</code> should
+call <code>User::with_remember_me(true)</code> itself.</p>
 <h2 id="logout-with-remember-me"><a class="header" href="#logout-with-remember-me">Logout with Remember-Me</a></h2>
 <p>Clear the remember-me cookie on logout:</p>
 <pre><code class="language-rust">async fn logout(
@@ -378,6 +390,8 @@ let remember_me = PersistentRememberMeServices::new(
 <tr><td><code>PersistentTokenRepository</code></td><td><code>PersistentTokenRepository</code> trait</td></tr>
 <tr><td><code>.rememberMe().key()</code></td><td><code>.key()</code></td></tr>
 <tr><td><code>.tokenValiditySeconds()</code></td><td><code>.validity_seconds()</code></td></tr>
+<tr><td><code>RememberMeAuthenticationToken</code></td><td><code>User::is_remember_me()</code></td></tr>
+<tr><td><code>isFullyAuthenticated()</code> / <code>isRememberMe()</code></td><td><code>isFullyAuthenticated()</code> / <code>isRememberMe()</code></td></tr>
 </tbody></table>
 </div>
 <h2 id="security-considerations"><a class="header" href="#security-considerations">Security Considerations</a></h2>

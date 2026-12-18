@@ -32,6 +32,7 @@
 - [Overview](./macros/index.md)
 - [@secured](./macros/secured.md)
 - [@pre_authorize](./macros/pre-authorize.md)
+- [@post_authorize](./macros/post-authorize.md)
 - [@permit_all](./macros/permit-all.md)
 - [@deny_all](./macros/deny-all.md)
 - [@roles_allowed](./macros/roles-allowed.md)

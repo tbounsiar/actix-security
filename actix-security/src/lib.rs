@@ -109,6 +109,6 @@ pub mod prelude {
 
     #[cfg(feature = "macros")]
     pub use actix_security_codegen::{
-        deny_all, has_access, permit_all, pre_authorize, roles_allowed, secured,
+        deny_all, has_access, permit_all, post_authorize, pre_authorize, roles_allowed, secured,
     };
 }

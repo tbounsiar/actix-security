@@ -47,6 +47,7 @@ use proc_macro::TokenStream;
 mod access;
 mod helpers;
 mod legacy;
+mod post_authorize;
 mod pre_authorize;
 mod secured;
 mod simple;
@@ -146,6 +147,58 @@ pub fn secured(attrs: TokenStream, input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn pre_authorize(attrs: TokenStream, input: TokenStream) -> TokenStream {
     pre_authorize::pre_authorize_impl(attrs, input)
+}
+
+/// Checks a security expression against the value the handler returned.
+///
+/// # Spring Security Equivalent
+/// `@PostAuthorize("returnObject.owner == authentication.name")`
+///
+/// The handler runs first. Its result is then available as `returnObject`,
+/// whose fields can be compared with `==` / `!=` to `authentication.name`,
+/// `principal.username` or a quoted string. Every built-in function of
+/// `#[pre_authorize]` (`hasRole`, `hasIpAddress`, ...) and custom
+/// authorization functions with literal arguments work too. When the
+/// expression is false the response is replaced by 403 Forbidden.
+///
+/// ```ignore
+/// use actix_security::http::security::AuthenticatedUser;
+/// use actix_security::post_authorize;
+///
+/// #[post_authorize("returnObject.owner == authentication.name or hasRole('ADMIN')")]
+/// #[get("/documents/{id}")]
+/// async fn get_document(id: Path<u64>, user: AuthenticatedUser) -> Json<Document> {
+///     Json(load_document(*id).await)
+/// }
+/// ```
+///
+/// # The handler has already run
+///
+/// As in Spring, the check happens after the handler: anything it did
+/// (database writes, emails, calls to other services) is not undone when the
+/// result is denied. Use `#[post_authorize]` on handlers that only read, and
+/// `#[pre_authorize]` for checks that can be made before.
+///
+/// # Rules
+///
+/// - The handler must be `async` and take an `AuthenticatedUser`.
+/// - If the declared return type is a `Result` (`Result<T, E>`,
+///   `actix_web::Result<T>`), only the `Ok` value is checked; an `Err` is
+///   returned unchanged.
+/// - `returnObject.field` uses Rust field access, so it reaches through
+///   `Json<T>` and other `Deref` wrappers, and is checked by the compiler.
+///   Compared values are converted with `Display`.
+/// - `#param` references are a compile error: the handler has consumed its
+///   parameters by the time the check runs. Check them with
+///   `#[pre_authorize]`, which can be put on the same handler.
+/// - `returnObject` cannot be passed to a function (`hasPermission`, custom
+///   functions).
+/// - With a return type written as `impl Responder`, the handler body's
+///   result type is inferred; `?` in the body may then need a type
+///   annotation.
+#[proc_macro_attribute]
+pub fn post_authorize(attrs: TokenStream, input: TokenStream) -> TokenStream {
+    post_authorize::post_authorize_impl(attrs, input)
 }
 
 /// Marks an endpoint as publicly accessible (no authentication required).

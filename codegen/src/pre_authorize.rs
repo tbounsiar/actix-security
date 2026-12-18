@@ -256,13 +256,43 @@ fn compile_expression(
     user_param: &proc_macro2::Ident,
     core_path: &TokenStream2,
 ) -> Result<ParsedExpression, String> {
+    compile(expr, user_param, core_path, false)
+}
+
+/// Compiles a `#[post_authorize]` expression: `returnObject` is available
+/// (as the variable `__return_object`, a reference to the handler result)
+/// and `#param` references are not, since the handler has consumed its
+/// parameters.
+pub(crate) fn compile_post_expression(
+    expr: &str,
+    user_param: &proc_macro2::Ident,
+    core_path: &TokenStream2,
+) -> Result<TokenStream2, String> {
+    compile(expr, user_param, core_path, true).map(|parsed| parsed.code)
+}
+
+fn compile(
+    expr: &str,
+    user_param: &proc_macro2::Ident,
+    core_path: &TokenStream2,
+    post: bool,
+) -> Result<ParsedExpression, String> {
     let tokens = tokenize_expression(expr)?;
     if tokens.is_empty() {
         return Err("empty expression".to_string());
     }
 
-    let parser = ExpressionParser::new(tokens, core_path.clone());
+    let mut parser = ExpressionParser::new(tokens, core_path.clone());
+    parser.post = post;
     parser.parse(user_param)
+}
+
+/// Error for a `#param` reference in `#[post_authorize]`.
+fn param_in_post_error(param: &str) -> String {
+    format!(
+        "#{} cannot be used in #[post_authorize]: the handler has already consumed its parameters; check them with #[pre_authorize]",
+        param
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -440,6 +470,9 @@ struct ExpressionParser {
     /// Parameter references used as hasPermission targets or in comparisons
     borrowed_param_refs: Vec<String>,
     core_path: TokenStream2,
+    /// Compiling for `#[post_authorize]`: `returnObject` is allowed, `#param`
+    /// is not
+    post: bool,
 }
 
 impl ExpressionParser {
@@ -451,6 +484,7 @@ impl ExpressionParser {
             has_custom_functions: false,
             borrowed_param_refs: Vec::new(),
             core_path,
+            post: false,
         }
     }
 
@@ -576,6 +610,14 @@ impl ExpressionParser {
     fn parse_operand(&mut self, user: &proc_macro2::Ident) -> Result<TokenStream2, String> {
         match self.advance() {
             Some(ExprToken::String(value)) => Ok(quote! { #value }),
+            Some(ExprToken::Ident(first)) if first == "returnObject" => {
+                if !self.post {
+                    return Err("returnObject is only available in #[post_authorize]".to_string());
+                }
+                let fields = self.parse_field_path(Vec::new())?;
+                let fields = fields.iter().map(|f| format_ident!("{}", f));
+                Ok(quote! { __return_object #(.#fields)* })
+            }
             Some(ExprToken::Ident(first)) => {
                 let path = self.parse_field_path(vec![first])?;
                 match path.join(".").as_str() {
@@ -589,6 +631,9 @@ impl ExpressionParser {
                 }
             }
             Some(ExprToken::ParamRef(param)) => {
+                if self.post {
+                    return Err(param_in_post_error(&param));
+                }
                 let fields = self.parse_field_path(Vec::new())?;
                 if !self.borrowed_param_refs.contains(&param) {
                     self.borrowed_param_refs.push(param.clone());
@@ -641,10 +686,22 @@ impl ExpressionParser {
                         args.push(FunctionArg::StringLit(s));
                     }
                     Some(ExprToken::Ident(s)) => {
+                        // Bare words are read as strings by most functions;
+                        // here that would silently pass the text
+                        // "returnObject" instead of the result.
+                        if self.post && s == "returnObject" {
+                            return Err(format!(
+                                "returnObject cannot be passed to '{}'; compare its fields with == or !=",
+                                name
+                            ));
+                        }
                         self.advance();
                         args.push(FunctionArg::Bare(s));
                     }
                     Some(ExprToken::ParamRef(param_name)) => {
+                        if self.post {
+                            return Err(param_in_post_error(&param_name));
+                        }
                         self.advance();
                         args.push(FunctionArg::ParamRef(param_name));
                     }
@@ -1432,6 +1489,12 @@ mod tests {
         assert!(compile("#post. == 'x'").is_err());
         assert!(compile("hasRole('A') == 'x'").is_err());
         assert!(compile_err("hasRole").contains("expected '('"));
+    }
+
+    #[test]
+    fn return_object_is_only_for_post_authorize() {
+        let err = compile_err("returnObject.owner == authentication.name");
+        assert!(err.contains("#[post_authorize]"), "{err}");
     }
 
     #[test]

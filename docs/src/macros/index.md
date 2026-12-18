@@ -8,6 +8,7 @@ Actix Security provides attribute macros for declarative method-level security, 
 |-------|------------------|-------------------|-------------|
 | `#[secured]` | `@Secured` | - | Role-based access |
 | `#[pre_authorize]` | `@PreAuthorize` | - | Expression-based access |
+| `#[post_authorize]` | `@PostAuthorize` | - | Expression checked against the handler's result |
 | `#[permit_all]` | `@PermitAll` | `@PermitAll` | Public access |
 | `#[deny_all]` | `@DenyAll` | `@DenyAll` | Block all access |
 | `#[roles_allowed]` | `@Secured` | `@RolesAllowed` | Java EE style roles |

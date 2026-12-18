@@ -18,7 +18,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 | Security headers (HSTS, CSP, frame options, referrer and permissions policy) | `headers()` | always |
 | Channel security (HTTPS redirect, trusted proxy headers) | `requiresChannel()` | always |
 | Security context | `SecurityContextHolder` | always |
-| Argon2, BCrypt, delegating and no-op encoders | `PasswordEncoder` | `argon2`, `bcrypt` |
+| Argon2, BCrypt, PBKDF2, scrypt, delegating and no-op encoders | `PasswordEncoder` | `argon2`, `bcrypt`, `pbkdf2`, `scrypt` |
 | In-memory users | `InMemoryUserDetailsManager` | always |
 | HTTP Basic | `httpBasic()` | `http-basic` |
 | JWT access and refresh tokens | resource server JWT | `jwt` |
@@ -55,7 +55,6 @@ Where the project stands against Spring Security, and what comes next. The last 
 
 - Concurrent session control.
 - SAML single logout (IdP-initiated and `LogoutResponse`), encrypted assertions.
-- PBKDF2 and scrypt encoders.
 - OAuth2 client credentials for service-to-service calls.
 - One-time token login, passkeys (WebAuthn), multi-factor authentication.
 - Security metrics.

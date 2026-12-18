@@ -56,7 +56,7 @@ pub trait Authorizer<B> {
 
 `Authorizer` implementation: `RequestMatcherAuthorizer`. Rules are anchored regex patterns, evaluated in insertion order, first match wins; `any_request` adds a catch-all.
 
-`PasswordEncoder` (`crypto.rs`) has `Argon2PasswordEncoder`, `BCryptPasswordEncoder`, `DelegatingPasswordEncoder` (`{argon2}`, `{bcrypt}` with the `bcrypt` feature, `{noop}`, and bare `$argon2...` / `$2...` hashes for migration; `{null}` and anything else never match) and `NoOpPasswordEncoder`. Every comparison of a secret goes through `constant_time.rs`.
+`PasswordEncoder` (`crypto.rs`) has `Argon2PasswordEncoder`, `BCryptPasswordEncoder`, `Pbkdf2PasswordEncoder`, `SCryptPasswordEncoder`, `DelegatingPasswordEncoder` (`{argon2}`, `{bcrypt}`, `{pbkdf2}`, `{scrypt}` with their features, `{noop}`, and bare `$argon2...` / `$2...` / `$pbkdf2-...` / `$scrypt$...` hashes for migration; `{null}` and anything else never match) and `NoOpPasswordEncoder`. Every comparison of a secret goes through `constant_time.rs`.
 
 ## Method security
 
@@ -77,7 +77,7 @@ Each optional capability is a Cargo feature, gated with `#[cfg(feature = "...")]
 | `authenticator.rs`, `authorizer.rs`, `web.rs`, `ant_matcher.rs` | always | `InMemoryUserDetailsManager`, `authorizeHttpRequests()` |
 | `expression/` | always | SpEL |
 | `ip_address.rs` | always | `IpAddressMatcher`, `hasIpAddress` |
-| `crypto.rs`, `constant_time.rs` | `argon2`, `bcrypt` for the encoders | `PasswordEncoder` |
+| `crypto.rs`, `constant_time.rs` | `argon2`, `bcrypt`, `pbkdf2`, `scrypt` for the encoders | `PasswordEncoder` |
 | `headers.rs`, `channel.rs` | always | `headers()`, `requiresChannel()` |
 | `http_basic.rs` | `http-basic` | `httpBasic()` |
 | `jwt.rs` | `jwt` | resource server JWT |

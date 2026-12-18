@@ -130,9 +130,9 @@ curl -i -u admin:admin http://127.0.0.1:8080/admin         # 200
 
 ## Getting Help
 
-- [GitHub Issues](https://github.com/your-org/actix-security/issues) - Bug reports and feature requests
+- [GitHub Issues](https://github.com/tbounsiar/actix-security/issues) - Bug reports and feature requests
 - [API Documentation](https://docs.rs/actix-security) - Detailed API reference
 
 ## License
 
-This project is licensed under the MIT License.
+This project is dual-licensed under the MIT License and the Apache License 2.0.

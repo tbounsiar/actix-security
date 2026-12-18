@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["DefaultEncoder"],"struct":["Argon2PasswordEncoder","BCryptPasswordEncoder","DelegatingPasswordEncoder","NoOpPasswordEncoder"],"trait":["PasswordEncoder"]};
+window.SIDEBAR_ITEMS = {"enum":["DefaultEncoder"],"struct":["Argon2PasswordEncoder","BCryptPasswordEncoder","DelegatingPasswordEncoder","InvalidEncoderParams","NoOpPasswordEncoder","Pbkdf2PasswordEncoder","SCryptPasswordEncoder"],"trait":["PasswordEncoder"]};

@@ -181,6 +181,18 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="migration-guide"><a class="header" href="#migration-guide">Migration Guide</a></h1>
+<h2 id="upgrading-from-04-to-05"><a class="header" href="#upgrading-from-04-to-05">Upgrading from 0.4 to 0.5</a></h2>
+<p>0.5 adds role hierarchies, <code>hasPermission</code>, <code>hasIpAddress</code>, <code>isFullyAuthenticated</code>, <code>isRememberMe</code>, principal access in expressions, <code>#[post_authorize]</code>, and the PBKDF2 and scrypt encoders. Most applications only need the version bump. <code>CHANGELOG.md</code> has the full list.</p>
+<pre><code class="language-toml">[dependencies]
+actix-security = "0.5"
+</code></pre>
+<h3 id="expressions"><a class="header" href="#expressions">Expressions</a></h3>
+<p><code>#[pre_authorize]</code> used to ignore anything after a complete expression: <code>"hasRole('USER') denyAll()"</code> compiled as <code>"hasRole('USER')"</code>. Trailing tokens are now a compile error, so an expression that compiled before can fail to build. Fix the expression; the old one did not check what it said.</p>
+<p><code>isAnonymous</code>, <code>isFullyAuthenticated</code>, <code>isRememberMe</code> and <code>hasIpAddress</code> (and their snake_case forms) are now built-in. A custom authorization function with one of these names is no longer called: rename it.</p>
+<p><code>Expression</code>, <code>EvaluationError</code> and <code>SessionUser</code> have new variants or fields. Code that matches them exhaustively or builds <code>SessionUser</code> with a struct literal needs updating.</p>
+<h3 id="password-encoders"><a class="header" href="#password-encoders">Password encoders</a></h3>
+<p><code>DefaultEncoder</code> has two new variants, <code>Pbkdf2</code> and <code>Scrypt</code>. An exhaustive <code>match</code> on it needs new arms.</p>
+<p><code>DelegatingPasswordEncoder::upgrade_encoding</code> now also asks the default encoder when the stored hash already carries its <code>{id}</code>, as Spring does. A <code>{bcrypt}</code> hash with a lower cost than the configured one is now reported for upgrade.</p>
 <h2 id="upgrading-from-03-to-04"><a class="header" href="#upgrading-from-03-to-04">Upgrading from 0.3 to 0.4</a></h2>
 <p>0.4 adds asynchronous authentication and the <code>resource-server</code> feature. Most applications only need the version bump. <code>CHANGELOG.md</code> has the full list.</p>
 <pre><code class="language-toml">[dependencies]
@@ -241,7 +253,7 @@ actix-security = "0.3"
 </code></pre>
 <p><strong>After (Cargo.toml):</strong></p>
 <pre><code class="language-toml">[dependencies]
-actix-security = "0.4"
+actix-security = "0.5"
 </code></pre>
 <h3 id="step-2-update-annotations"><a class="header" href="#step-2-update-annotations">Step 2: Update Annotations</a></h3>
 <p><strong>Before (Java):</strong></p>

@@ -39,7 +39,7 @@
 //! leftmost one is used. A request from a trusted proxy without
 //! `X-Forwarded-For`, or with an entry that is not an IP address (or
 //! `ip:port`), has an unknown client address, and `hasIpAddress` then denies.
-//! The proxy's own address is never used as the client address: a proxy that
+//! The socket peer's address is never used as the client address: a proxy that
 //! forgets the header on one route would otherwise make every client behind it
 //! look like it is on the proxy's network.
 //!

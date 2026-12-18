@@ -63,9 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   address is the socket peer, recorded on every authenticated user by the
   middleware (`User::get_remote_address`, `User::has_ip_address`,
   `User::check_ip_address`). `X-Forwarded-For` is read only when the peer is
-  listed in `SecurityTransform::trusted_proxies`, from right to left. An
-  unknown address refuses the request even under `not`; an invalid network
-  is a compile error in `#[pre_authorize]`.
+  listed in `SecurityTransform::trusted_proxies`, from right to left; a
+  request from a trusted proxy without that header has an unknown address.
+  An unknown address refuses the request even under `not`; an invalid
+  network is a compile error in `#[pre_authorize]`. With `audit`,
+  authentication events carry the resolved address as `client_ip`.
 - Principal access in expressions: `authentication.name` and
   `principal.username` compared with `==` / `!=` to a quoted string or, in
   `#[pre_authorize]`, to a handler parameter or one of its fields

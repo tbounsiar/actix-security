@@ -108,7 +108,9 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
     /// any client can send it. List here only the proxies in front of the
     /// application that append to that header; the header is then read from
     /// right to left, skipping these proxies (see
-    /// [`crate::http::security::ip_address`]).
+    /// [`crate::http::security::ip_address`]). A request from a listed proxy
+    /// without `X-Forwarded-For` (a health check, for example) has an unknown
+    /// client address, so `hasIpAddress` denies it.
     ///
     /// # Spring Security Equivalent
     /// Tomcat's `RemoteIpValve` `internalProxies`, or Spring's
@@ -237,6 +239,7 @@ where
                 let path = req.path().to_string();
                 let method = req.method().to_string();
                 let ip = get_client_ip(&req);
+                let client_ip = remote_address.map_or_else(|| "-".to_string(), |a| a.to_string());
 
                 if let Some(ref u) = user {
                     tracing::info!(
@@ -244,7 +247,7 @@ where
                         event_type = "AUTHENTICATION_SUCCESS",
                         user = ?u.get_username(),
                         ip = %ip,
-                        client_ip = ?remote_address,
+                        client_ip = %client_ip,
                         path = ?path,
                         method = %method,
                         "User authenticated successfully"
@@ -254,7 +257,7 @@ where
                         target: "actix_security::audit",
                         event_type = "AUTHENTICATION_ANONYMOUS",
                         ip = %ip,
-                        client_ip = ?remote_address,
+                        client_ip = %client_ip,
                         path = ?path,
                         method = %method,
                         "Anonymous request (no valid credentials)"

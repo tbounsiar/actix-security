@@ -13,7 +13,7 @@
 //! - `extractor` - Actix Web extractors (AuthenticatedUser, OptionalUser)
 //! - `http_basic` - HTTP Basic Authentication support
 //! - `jwt` - JWT (JSON Web Token) Authentication
-//! - `session` - Session-based Authentication
+//! - `session` - Session-based Authentication, concurrent session control
 //! - `manager` - Factory methods (AuthenticationManager, AuthorizationManager)
 //! - `middleware` - Security middleware (SecurityTransform)
 //! - `user` - User model
@@ -136,8 +136,9 @@ pub use saml::{
 };
 #[cfg(feature = "session")]
 pub use session::{
-    CredentialAuthenticator, SessionAuthenticator, SessionConfig, SessionError,
-    SessionFixationStrategy, SessionLoginService, SessionUser,
+    ConcurrentSessionControl, CredentialAuthenticator, InMemorySessionRegistry,
+    SessionAuthenticator, SessionConfig, SessionError, SessionFixationStrategy, SessionInformation,
+    SessionLimit, SessionLoginService, SessionRegistry, SessionUser,
 };
 pub use user::User;
 #[cfg(feature = "user-details")]

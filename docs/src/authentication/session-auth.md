@@ -78,7 +78,55 @@ let config = SessionConfig::new()
 | `NewSession` | New session id, all attributes dropped |
 | `None` | Nothing; only for tests |
 
-Session timeout is configured on `SessionMiddleware` (`session_lifecycle`), not on `SessionConfig`. The `maximum_sessions`, `timeout` and `expire_oldest_session` setters still exist but are deprecated: they were never enforced, as there is no registry of active sessions.
+Session timeout is configured on `SessionMiddleware` (`session_lifecycle`), not on `SessionConfig`. The `maximum_sessions`, `timeout` and `expire_oldest_session` setters still exist but are deprecated and do nothing; use `concurrent_sessions` below for the limit.
+
+### Concurrent session control
+
+`concurrent_sessions` limits how many sessions one user can hold, like Spring's `sessionManagement().maximumSessions(n)`:
+
+```rust
+use std::sync::Arc;
+use actix_security::http::security::session::{
+    ConcurrentSessionControl, InMemorySessionRegistry, SessionConfig,
+};
+
+let registry = Arc::new(InMemorySessionRegistry::new());
+
+let config = SessionConfig::new().concurrent_sessions(
+    ConcurrentSessionControl::new(registry.clone())
+        // Default: 1
+        .maximum_sessions(1)
+        // false (default): a new login expires the least recently used session.
+        // true: the new login fails with SessionError::MaxSessionsExceeded.
+        .max_sessions_prevents_login(false),
+);
+```
+
+Use the same `SessionConfig` (and so the same registry) for the `SessionAuthenticator` and for the handlers that call `login` and `logout`. `SecurityTransform::config_authenticator` takes a plain `fn`, so keep the registry in a static (`once_cell::sync::Lazy` or `std::sync::LazyLock`).
+
+How it works:
+
+- `login` generates a random session identifier (32 bytes from the OS-seeded CSPRNG), registers it under the username and stores it in the session (key `security_session_id`, see `session_id_key`). Counting the user's sessions and registering the new one happen under one lock, so two logins at the same moment cannot both get past a limit of one.
+- On each request `SessionAuthenticator` looks the identifier up. A session that was expired, removed or never registered is purged and the request continues as anonymous: the authorizer answers 401 with a challenge, or redirects to its login URL, as for any unauthenticated request.
+- `logout` removes the identifier from the registry. `clear_session` does not; the entry then stays until it times out.
+- `FormLoginHandler` goes through `login`, so a refused login redirects to the failure URL.
+
+Unlike Spring, a session the registry does not know is rejected rather than let through. With `InMemorySessionRegistry` this means a restart logs every user out, and several instances need a shared registry: implement the `SessionRegistry` trait over your store. Its `register_new_session` must check the limit and insert atomically.
+
+`InMemorySessionRegistry` bounds its memory:
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `idle_timeout` | 30 minutes | A session with no request for this long is forgotten (and so logged out). Set it to at least the idle timeout of `SessionMiddleware`. |
+| `maximum_entries` | 100,000 | Logins are refused once this many sessions are registered. |
+
+Sessions expired to make room for a new login are removed at once, so repeated logins by one user never hold more than `maximum_sessions` entries.
+
+The registry also serves administration: `get_all_principals`, `get_all_sessions(user, include_expired)` and `expire_session(id)` let you list a user's sessions and end one; its next request is rejected.
+
+With `max_sessions_prevents_login(true)`, a user who closes the browser without logging out cannot log in again until the old session times out in the registry or is expired. A login form submitted twice at once can do the same: the refused request's cookie may reach the browser last and replace the accepted one, leaving the slot taken by a session the browser no longer holds. Disable the submit button after the first click.
+
+`SessionInformation` hides the session identifier from its `Debug` output; do not log `session_id()` yourself, it is a credential.
 
 ## Login/Logout
 

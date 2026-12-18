@@ -24,6 +24,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 | HTTP Basic | `httpBasic()` | `http-basic` |
 | JWT access and refresh tokens | resource server JWT | `jwt` |
 | Session authentication, fixation protection | `sessionManagement()` | `session` |
+| Concurrent session control: per-user limit, refuse or expire the oldest, in-memory or custom registry | `maximumSessions()`, `SessionRegistry` | `session` |
 | Form login and logout | `formLogin()` | `form-login` |
 | Remember-me (HMAC-SHA256 signed) | `rememberMe()` | `remember-me` |
 | CSRF tokens | `csrf()` | `csrf` |
@@ -45,13 +46,11 @@ Where the project stands against Spring Security, and what comes next. The last 
 - SAML and OAuth2 logins are redirect flows and still run in handlers; the middleware authenticates the session they create.
 - The resource server does not read the issuer's discovery document; the JWK Set URI and the introspection URI are configured directly.
 - SAML: no single logout handling beyond building a `LogoutRequest`, and `EncryptedAssertion` is rejected.
-- No concurrent session limit (`maximumSessions`).
 
 ## Next
 
 ### Later
 
-- Concurrent session control.
 - SAML single logout (IdP-initiated and `LogoutResponse`), encrypted assertions.
 - One-time token login, passkeys (WebAuthn), multi-factor authentication.
 - Security metrics.

@@ -84,7 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handler's side effects are not undone, as with Spring's `@PostAuthorize`.
   For a `Result` return type only the `Ok` value is checked. `#param`
   references and `returnObject` as a function argument are compile errors.
-  It can be combined with `#[pre_authorize]` on the same handler.
+  It can be combined with `#[pre_authorize]`, written below it, on the same
+  handler.
 
 ### Changed
 - `Expression` has a new `Comparison` variant (with `Operand` and

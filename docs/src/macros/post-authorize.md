@@ -21,15 +21,15 @@ Use it when the decision depends on data you only have after loading it, such as
 The check happens after the handler returns. Anything the handler did is not undone when the result is denied: rows written, emails sent, calls made to other services. This is the same in Spring. Put `#[post_authorize]` on handlers that only read, and check what you can before with `#[pre_authorize]`:
 
 ```rust
-#[pre_authorize("hasRole('USER')")]
 #[post_authorize("returnObject.owner == authentication.name")]
+#[pre_authorize("hasRole('USER')")]
 #[get("/documents/{id}")]
 async fn get_document(id: Path<u64>, user: AuthenticatedUser) -> Json<Document> {
     Json(load_document(*id).await)
 }
 ```
 
-The two attributes can be written in either order: the `#[pre_authorize]` check always runs before the handler, so a request it refuses never reaches it.
+Write `#[post_authorize]` above `#[pre_authorize]`. The `#[pre_authorize]` check runs before the handler, so a request it refuses never reaches it. In the other order `#[post_authorize]` sees the result wrapped by `#[pre_authorize]`, and a handler returning a `Result` no longer compiles.
 
 ## Expressions
 
@@ -52,7 +52,7 @@ Everything `#[pre_authorize]` accepts works, except `#param` references (see bel
 | `Result<T, E>`, `actix_web::Result<T>` | The `Ok` value; an `Err` is returned unchanged, without a check |
 | `impl Responder` | The concrete value the body returns |
 
-A return type is treated as a `Result` when its last path segment is named `Result`.
+A return type is treated as a `Result` when its last path segment is named `Result`. The `Ok` value is unwrapped only in that case: with a type alias, or a `Result` returned behind `impl Responder`, `returnObject` is the whole `Result` and `returnObject.field` does not compile.
 
 With `impl Responder`, the type of the handler body is inferred, so a `?` inside it may need a type annotation.
 
@@ -60,7 +60,7 @@ With `impl Responder`, the type of the handler body is inferred, so a `?` inside
 
 These are compile errors:
 
-- `#param`: by the time the check runs, the handler has consumed its parameters. Check them with `#[pre_authorize]` on the same handler.
+- `#param`: by the time the check runs, the handler has consumed its parameters. Check them with `#[pre_authorize]` on the same handler, written below `#[post_authorize]`.
 - Passing `returnObject` to a function, such as `hasPermission(returnObject, 'read')` or a custom function. Compare its fields instead.
 - `returnObject` in `#[pre_authorize]`.
 - A handler that is not `async`, or that has no `AuthenticatedUser` parameter.

@@ -8,6 +8,7 @@
 //! | `@PreAuthorize("hasRole('ADMIN')")` | `#[pre_authorize(role = "ADMIN")]` |
 //! | `@PreAuthorize("hasAuthority('read')")` | `#[pre_authorize(authority = "read")]` |
 //! | `@PreAuthorize("isAuthenticated()")` | `#[pre_authorize(authenticated)]` |
+//! | `@PostAuthorize("returnObject.owner == authentication.name")` | `#[post_authorize("returnObject.owner == authentication.name")]` |
 //! | `@PermitAll` | `#[permit_all]` |
 //! | `@DenyAll` | `#[deny_all]` |
 //! | `@RolesAllowed({"ADMIN"})` | `#[roles_allowed("ADMIN")]` |
@@ -184,13 +185,15 @@ pub fn pre_authorize(attrs: TokenStream, input: TokenStream) -> TokenStream {
 /// - The handler must be `async` and take an `AuthenticatedUser`.
 /// - If the declared return type is a `Result` (`Result<T, E>`,
 ///   `actix_web::Result<T>`), only the `Ok` value is checked; an `Err` is
-///   returned unchanged.
+///   returned unchanged. The type must be written as a `Result`: an alias
+///   or `impl Responder` is checked as a whole value.
 /// - `returnObject.field` uses Rust field access, so it reaches through
 ///   `Json<T>` and other `Deref` wrappers, and is checked by the compiler.
 ///   Compared values are converted with `Display`.
 /// - `#param` references are a compile error: the handler has consumed its
 ///   parameters by the time the check runs. Check them with
-///   `#[pre_authorize]`, which can be put on the same handler.
+///   `#[pre_authorize]` on the same handler, written below
+///   `#[post_authorize]`.
 /// - `returnObject` cannot be passed to a function (`hasPermission`, custom
 ///   functions).
 /// - With a return type written as `impl Responder`, the handler body's

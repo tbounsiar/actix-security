@@ -63,15 +63,24 @@ fn load(id: u64) -> Option<Document> {
     })
 }
 
-/// Counts handler runs, to show the handler ran before a denial.
-static RUNS: AtomicUsize = AtomicUsize::new(0);
-
 #[post_authorize("returnObject.owner == authentication.name")]
 #[get("/documents/{id}")]
 async fn document(id: Path<u64>, _user: AuthenticatedUser) -> Json<Document> {
-    RUNS.fetch_add(1, Ordering::SeqCst);
     Json(load(id.into_inner()).unwrap())
 }
+
+/// Runs of `counted`, only called by `handler_runs_before_the_check`.
+static COUNTED_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+#[post_authorize("returnObject.owner == authentication.name")]
+#[get("/counted/{id}")]
+async fn counted(id: Path<u64>, _user: AuthenticatedUser) -> Json<Document> {
+    COUNTED_RUNS.fetch_add(1, Ordering::SeqCst);
+    Json(load(id.into_inner()).unwrap())
+}
+
+/// Runs of `both`, only called by `combined_with_pre_authorize`.
+static BOTH_RUNS: AtomicUsize = AtomicUsize::new(0);
 
 #[post_authorize("returnObject.author.name == principal.username or hasRole('ADMIN')")]
 #[get("/documents/{id}/or-admin")]
@@ -110,11 +119,37 @@ async fn impl_responder(id: Path<u64>, _user: AuthenticatedUser) -> impl Respond
 }
 
 /// Both macros on one handler: parameters before, result after.
-#[pre_authorize("#id != '2'")]
 #[post_authorize("returnObject.owner == authentication.name")]
+#[pre_authorize("#id != '2'")]
 #[get("/both/{id}")]
 async fn both(id: Path<u64>, _user: AuthenticatedUser) -> Json<Document> {
+    BOTH_RUNS.fetch_add(1, Ordering::SeqCst);
     Json(load(id.into_inner()).unwrap())
+}
+
+#[post_authorize("returnObject.owner == authentication.name")]
+#[pre_authorize("#id != '2'")]
+#[get("/both-result/{id}")]
+async fn both_result(
+    id: Path<u64>,
+    _user: AuthenticatedUser,
+) -> Result<Json<Document>, actix_web::Error> {
+    let found = load(id.into_inner()).ok_or_else(|| actix_web::error::ErrorNotFound("none"))?;
+    Ok(Json(found))
+}
+
+/// An unknown client address denies, even negated.
+#[post_authorize("not hasIpAddress('10.0.0.0/8')")]
+#[get("/not-internal")]
+async fn not_internal(_user: AuthenticatedUser) -> HttpResponse {
+    HttpResponse::Ok().body("secret")
+}
+
+/// No permission evaluator is configured: denied, even negated.
+#[post_authorize("not hasPermission('1', 'Document', 'flagged')")]
+#[get("/not-flagged")]
+async fn not_flagged(_user: AuthenticatedUser) -> HttpResponse {
+    HttpResponse::Ok().body("secret")
 }
 
 #[post_authorize("denyAll()")]
@@ -139,6 +174,10 @@ macro_rules! app {
                     .service(consumes_user)
                     .service(impl_responder)
                     .service(both)
+                    .service(both_result)
+                    .service(counted)
+                    .service(not_internal)
+                    .service(not_flagged)
                     .service(never),
             ),
         )
@@ -174,10 +213,9 @@ async fn owner_gets_the_result_other_users_are_denied() {
 #[actix_web::test]
 async fn handler_runs_before_the_check() {
     let app = app!();
-    let before = RUNS.load(Ordering::SeqCst);
-    let res = test::call_service(&app, get("/documents/2", "alice").to_request()).await;
+    let res = test::call_service(&app, get("/counted/2", "alice").to_request()).await;
     assert_eq!(res.status(), FORBIDDEN);
-    assert!(RUNS.load(Ordering::SeqCst) > before);
+    assert_eq!(COUNTED_RUNS.load(Ordering::SeqCst), 1);
 }
 
 #[actix_web::test]
@@ -229,9 +267,33 @@ async fn combined_with_pre_authorize() {
     assert_eq!(res.status(), OK);
     let res = test::call_service(&app, get("/both/1", "bob").to_request()).await;
     assert_eq!(res.status(), FORBIDDEN);
+    assert_eq!(BOTH_RUNS.load(Ordering::SeqCst), 2);
     // Refused by #[pre_authorize] before the handler runs.
     let res = test::call_service(&app, get("/both/2", "bob").to_request()).await;
     assert_eq!(res.status(), FORBIDDEN);
+    assert_eq!(BOTH_RUNS.load(Ordering::SeqCst), 2);
+
+    for (uri, user, status) in [
+        ("/both-result/1", "alice", OK),
+        ("/both-result/1", "bob", FORBIDDEN),
+        ("/both-result/2", "bob", FORBIDDEN),
+        ("/both-result/9", "bob", StatusCode::NOT_FOUND),
+    ] {
+        let res = test::call_service(&app, get(uri, user).to_request()).await;
+        assert_eq!(res.status(), status, "{uri} {user}");
+    }
+}
+
+#[actix_web::test]
+async fn undecidable_checks_deny_even_negated() {
+    let app = app!();
+    for uri in ["/not-internal", "/not-flagged"] {
+        // No socket peer and no permission evaluator.
+        let res = test::call_service(&app, get(uri, "admin").to_request()).await;
+        assert_eq!(res.status(), FORBIDDEN, "{uri}");
+        let body = test::read_body(res).await;
+        assert!(!String::from_utf8_lossy(&body).contains("secret"), "{uri}");
+    }
 }
 
 #[actix_web::test]

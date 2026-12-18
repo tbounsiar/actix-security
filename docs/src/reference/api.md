@@ -45,6 +45,7 @@ Procedural macros are included in `actix-security` when the `macros` feature is 
 |-------|-------------|
 | `#[secured]` | Role-based access |
 | `#[pre_authorize]` | Expression-based access |
+| `#[post_authorize]` | Expression checked against the handler's result |
 | `#[permit_all]` | Public endpoints |
 | `#[deny_all]` | Blocked endpoints |
 | `#[roles_allowed]` | Java EE style |

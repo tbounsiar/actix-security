@@ -58,7 +58,7 @@ pub fn post_authorize_impl(attrs: TokenStream, input: TokenStream) -> TokenStrea
 
     if item_fn.sig.asyncness.is_none() {
         return syn::Error::new_spanned(
-            &item_fn.sig.fn_token,
+            item_fn.sig.fn_token,
             "#[post_authorize] can only be used on async handlers",
         )
         .to_compile_error()

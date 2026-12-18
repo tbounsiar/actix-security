@@ -8,6 +8,7 @@ A comprehensive mapping between Spring Security and Actix Security concepts.
 |-----------------|----------------|-------|
 | `@Secured("ROLE_ADMIN")` | `#[secured("ADMIN")]` | No ROLE_ prefix in Actix |
 | `@PreAuthorize("...")` | `#[pre_authorize("...")]` | Similar expression syntax |
+| `@PostAuthorize("...")` | `#[post_authorize("...")]` | `returnObject` fields, no `#param` |
 | `@PermitAll` | `#[permit_all]` | Identical purpose |
 | `@DenyAll` | `#[deny_all]` | Identical purpose |
 | `@RolesAllowed({"A", "B"})` | `#[roles_allowed("A", "B")]` | Java EE style |

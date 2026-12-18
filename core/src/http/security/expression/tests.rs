@@ -596,3 +596,228 @@ fn test_custom_expression_combined_with_builtin() {
         .unwrap();
     assert!(result);
 }
+
+// =============================================================================
+// hasPermission (evaluate_async)
+// =============================================================================
+
+mod has_permission {
+    use std::any::Any;
+    use std::sync::Arc;
+
+    use futures_util::future::BoxFuture;
+
+    use super::super::*;
+    use crate::http::security::{
+        DenyAllPermissionEvaluator, PermissionError, PermissionEvaluator, User,
+    };
+
+    /// Grants `read` on `Post` 1 and on the literal target `"public"` to
+    /// `alice`; fails on `Post` 500.
+    struct PostEvaluator;
+
+    impl PermissionEvaluator for PostEvaluator {
+        fn has_permission<'a>(
+            &'a self,
+            user: &'a User,
+            target: &'a (dyn Any + Send + Sync),
+            permission: &'a str,
+        ) -> BoxFuture<'a, Result<bool, PermissionError>> {
+            Box::pin(async move {
+                let Some(name) = target.downcast_ref::<String>() else {
+                    return Ok(false);
+                };
+                Ok(name == "public" && permission == "read" && user.get_username() == "alice")
+            })
+        }
+
+        fn has_permission_by_id<'a>(
+            &'a self,
+            user: &'a User,
+            target_id: &'a str,
+            target_type: &'a str,
+            permission: &'a str,
+        ) -> BoxFuture<'a, Result<bool, PermissionError>> {
+            Box::pin(async move {
+                match (target_type, target_id) {
+                    ("Post", "1") => Ok(permission == "read" && user.get_username() == "alice"),
+                    ("Post", "500") => Err(PermissionError::new("storage unavailable")),
+                    _ => Ok(false),
+                }
+            })
+        }
+    }
+
+    fn user(name: &str) -> User {
+        User::new(name.into(), "".into())
+            .roles(&["USER".into()])
+            .with_permission_evaluator(Arc::new(PostEvaluator))
+    }
+
+    async fn eval(expr: &str, user: Option<&User>) -> Result<bool, EvaluationError> {
+        let parsed = SecurityExpression::parse(expr).expect("expression parses");
+        ExpressionEvaluator::new()
+            .evaluate_async(parsed.ast(), user)
+            .await
+    }
+
+    #[test]
+    fn parses_both_forms() {
+        let expr = SecurityExpression::parse("hasPermission('1', 'Post', 'read')").unwrap();
+        assert_eq!(
+            expr.ast(),
+            &Expression::function(
+                "hasPermission",
+                vec!["1".into(), "Post".into(), "read".into()]
+            )
+        );
+        assert!(SecurityExpression::parse("hasPermission('public', 'read')").is_ok());
+    }
+
+    #[actix_web::test]
+    async fn owner_granted_other_user_denied() {
+        let alice = user("alice");
+        let bob = user("bob");
+        assert!(eval("hasPermission('1', 'Post', 'read')", Some(&alice))
+            .await
+            .unwrap());
+        assert!(!eval("hasPermission('1', 'Post', 'read')", Some(&bob))
+            .await
+            .unwrap());
+        assert!(eval("hasPermission('public', 'read')", Some(&alice))
+            .await
+            .unwrap());
+        assert!(!eval("hasPermission('public', 'read')", Some(&bob))
+            .await
+            .unwrap());
+    }
+
+    #[actix_web::test]
+    async fn unknown_target_denied() {
+        let alice = user("alice");
+        assert!(!eval("hasPermission('2', 'Post', 'read')", Some(&alice))
+            .await
+            .unwrap());
+        assert!(!eval("hasPermission('1', 'Comment', 'read')", Some(&alice))
+            .await
+            .unwrap());
+        assert!(!eval("hasPermission('private', 'read')", Some(&alice))
+            .await
+            .unwrap());
+    }
+
+    #[actix_web::test]
+    async fn anonymous_denied_even_when_negated() {
+        for expr in [
+            "hasPermission('1', 'Post', 'read')",
+            "NOT hasPermission('1', 'Post', 'read')",
+            "NOT hasPermission('public', 'read')",
+        ] {
+            assert!(
+                matches!(eval(expr, None).await, Err(EvaluationError::Permission(_))),
+                "{expr}"
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn evaluator_error_fails_even_when_negated() {
+        let alice = user("alice");
+        let err = eval("hasPermission('500', 'Post', 'read')", Some(&alice))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EvaluationError::Permission(_)));
+        assert!(
+            eval("NOT hasPermission('500', 'Post', 'read')", Some(&alice))
+                .await
+                .is_err()
+        );
+        assert!(eval(
+            "hasRole('USER') AND !hasPermission('500', 'Post', 'read')",
+            Some(&alice)
+        )
+        .await
+        .is_err());
+    }
+
+    #[actix_web::test]
+    async fn no_evaluator_fails_even_when_negated() {
+        let plain = User::new("alice".into(), "".into());
+        assert!(matches!(
+            eval("hasPermission('1', 'Post', 'read')", Some(&plain)).await,
+            Err(EvaluationError::Permission(_))
+        ));
+        assert!(eval("NOT hasPermission('1', 'Post', 'read')", Some(&plain))
+            .await
+            .is_err());
+    }
+
+    #[actix_web::test]
+    async fn deny_all_evaluator_is_a_plain_denial() {
+        let alice = User::new("alice".into(), "".into())
+            .with_permission_evaluator(Arc::new(DenyAllPermissionEvaluator));
+        assert!(!eval("hasPermission('1', 'Post', 'read')", Some(&alice))
+            .await
+            .unwrap());
+        assert!(eval("NOT hasPermission('1', 'Post', 'read')", Some(&alice))
+            .await
+            .unwrap());
+    }
+
+    #[actix_web::test]
+    async fn wrong_arity_is_an_error() {
+        let alice = user("alice");
+        for expr in [
+            "hasPermission()",
+            "hasPermission('read')",
+            "hasPermission('1', 'Post', 'read', 'extra')",
+        ] {
+            assert!(
+                matches!(
+                    eval(expr, Some(&alice)).await,
+                    Err(EvaluationError::InvalidArguments(_))
+                ),
+                "{expr}"
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn combines_with_other_functions_and_short_circuits() {
+        let bob = user("bob");
+        // OR short-circuits before the failing check.
+        assert!(eval(
+            "hasRole('USER') OR hasPermission('500', 'Post', 'read')",
+            Some(&bob)
+        )
+        .await
+        .unwrap());
+        // AND short-circuits before the failing check.
+        assert!(!eval(
+            "hasRole('ADMIN') AND hasPermission('500', 'Post', 'read')",
+            Some(&bob)
+        )
+        .await
+        .unwrap());
+        assert!(!eval(
+            "hasRole('USER') AND hasPermission('1', 'Post', 'read')",
+            Some(&bob)
+        )
+        .await
+        .unwrap());
+    }
+
+    #[test]
+    fn sync_evaluate_refuses_has_permission() {
+        let alice = user("alice");
+        let parsed = SecurityExpression::parse("hasPermission('1', 'Post', 'read')").unwrap();
+        assert!(matches!(
+            ExpressionEvaluator::new().evaluate(parsed.ast(), Some(&alice)),
+            Err(EvaluationError::RequiresAsync(_))
+        ));
+        let parsed = SecurityExpression::parse("NOT hasPermission('1', 'Post', 'read')").unwrap();
+        assert!(ExpressionEvaluator::new()
+            .evaluate(parsed.ast(), Some(&alice))
+            .is_err());
+    }
+}

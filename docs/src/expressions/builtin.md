@@ -165,6 +165,23 @@ async fn disabled(_user: AuthenticatedUser) -> impl Responder {
 
 > **Note:** Consider using `#[deny_all]` macro instead for cleaner syntax.
 
+## Permission Functions
+
+### hasPermission
+
+Asks the `PermissionEvaluator` configured on the middleware whether the user holds a permission on a domain object. Two forms, as in Spring:
+
+```rust
+#[pre_authorize("hasPermission(#post, 'edit')")]          // the object itself
+#[pre_authorize("hasPermission(#id, 'Post', 'edit')")]    // an id and a type
+```
+
+**Parameters:** a target (`#param` naming a `Path`, `Query`, `Json` or `Form` handler parameter, or a quoted literal), an optional quoted target type, and a quoted permission.
+
+**Returns:** what the evaluator answers. When the call is evaluated with no evaluator configured, or the evaluator returns an error, the request is refused with 403, even under `not`. `and` / `or` still short-circuit: in `hasRole('ADMIN') or hasPermission(...)` an admin gets in without the evaluator being asked.
+
+See [Domain Object Permissions](../authorization/permissions.md) for the evaluator.
+
 ## Function Reference Table
 
 | Function | Parameters | Returns | Description |
@@ -176,6 +193,8 @@ async fn disabled(_user: AuthenticatedUser) -> impl Responder {
 | `isAuthenticated()` | none | bool | User is authenticated |
 | `permitAll()` | none | bool | Always true |
 | `denyAll()` | none | bool | Always false |
+| `hasPermission(target, perm)` | `#param` or string, string | bool | Evaluator grants `perm` on the object |
+| `hasPermission(id, type, perm)` | `#param` or string, 2 strings | bool | Evaluator grants `perm` on the object `type` / `id` |
 
 ## Combining Functions
 

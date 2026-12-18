@@ -17,6 +17,7 @@
 //! - `manager` - Factory methods (AuthenticationManager, AuthorizationManager)
 //! - `middleware` - Security middleware (SecurityTransform)
 //! - `user` - User model
+//! - `permission` - Domain object permissions (`hasPermission`, PermissionEvaluator)
 //! - `role_hierarchy` - Role hierarchy (`ADMIN > STAFF > USER`) applied by every role check
 //! - `web` - Re-exports for backward compatibility
 //! - `expression` - Security Expression Language (SpEL-like)
@@ -100,6 +101,7 @@ pub use ldap::{
 pub use manager::{AuthenticationManager, AuthorizationManager};
 #[cfg(feature = "oauth2")]
 pub use oauth2::{OAuth2Client, OAuth2Config, OAuth2Provider, OAuth2User, OidcUser};
+pub use permission::{DenyAllPermissionEvaluator, PermissionError, PermissionEvaluator};
 #[cfg(feature = "rate-limit")]
 pub use rate_limit::{
     KeyExtractor, RateLimitAlgorithm, RateLimitConfig, RateLimitInfo, RateLimiter, RateLimiterState,
@@ -173,6 +175,7 @@ pub mod manager;
 pub mod middleware;
 #[cfg(feature = "oauth2")]
 pub mod oauth2;
+pub mod permission;
 #[cfg(feature = "rate-limit")]
 pub mod rate_limit;
 #[cfg(feature = "remember-me")]

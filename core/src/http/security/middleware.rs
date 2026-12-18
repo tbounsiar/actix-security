@@ -4,6 +4,7 @@
 //! `SecurityFilterChain` / `FilterChainProxy`
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use actix_service::{Service, Transform};
 use actix_web::body::EitherBody;
@@ -13,6 +14,7 @@ use futures_util::future::{ok, LocalBoxFuture, Ready};
 
 use crate::http::security::config::{AsyncAuthenticator, Authorizer};
 use crate::http::security::firewall::check_path;
+use crate::http::security::permission::PermissionEvaluator;
 use crate::http::security::role_hierarchy::RoleHierarchy;
 
 /// IP address recorded in audit events: the socket peer, or `-` if unknown.
@@ -43,6 +45,7 @@ pub struct SecurityTransform<Auth, Autho> {
     authenticator: Option<fn() -> Auth>,
     authorizer: Option<fn() -> Autho>,
     role_hierarchy: Option<RoleHierarchy>,
+    permission_evaluator: Option<Arc<dyn PermissionEvaluator>>,
 }
 
 impl<Auth, Autho> SecurityTransform<Auth, Autho> {
@@ -51,6 +54,7 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
             authorizer: None,
             authenticator: None,
             role_hierarchy: None,
+            permission_evaluator: None,
         }
     }
 
@@ -74,6 +78,19 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
     /// A `RoleHierarchy` bean
     pub fn role_hierarchy(mut self, hierarchy: RoleHierarchy) -> Self {
         self.role_hierarchy = Some(hierarchy);
+        self
+    }
+
+    /// Sets the evaluator that answers `hasPermission(...)` for every
+    /// authenticated user, in `#[pre_authorize]` expressions and through
+    /// `User::has_permission` / `User::has_permission_by_id`.
+    ///
+    /// Without one, every `hasPermission` check is denied.
+    ///
+    /// # Spring Security Equivalent
+    /// `DefaultMethodSecurityExpressionHandler.setPermissionEvaluator(...)`
+    pub fn permission_evaluator<E: PermissionEvaluator + 'static>(mut self, evaluator: E) -> Self {
+        self.permission_evaluator = Some(Arc::new(evaluator));
         self
     }
 }
@@ -106,6 +123,7 @@ where
             authenticator: authenticator.map(Rc::new),
             authorizer: authorizer.map(Rc::new),
             role_hierarchy: self.role_hierarchy.clone(),
+            permission_evaluator: self.permission_evaluator.clone(),
             service: Rc::new(service),
         })
     }
@@ -119,6 +137,7 @@ pub struct SecurityService<Auth, Autho, S> {
     authenticator: Option<Rc<Auth>>,
     authorizer: Option<Rc<Autho>>,
     role_hierarchy: Option<RoleHierarchy>,
+    permission_evaluator: Option<Arc<dyn PermissionEvaluator>>,
     service: Rc<S>,
 }
 
@@ -155,6 +174,7 @@ where
             .map(|auth| auth.authenticate_request(&req));
         let authorizer = self.authorizer.clone();
         let role_hierarchy = self.role_hierarchy.clone();
+        let permission_evaluator = self.permission_evaluator.clone();
 
         Box::pin(async move {
             let user = match authentication {
@@ -166,6 +186,10 @@ where
             // all see the same user.
             let user = match (user, &role_hierarchy) {
                 (Some(u), Some(h)) => Some(u.with_role_hierarchy(h)),
+                (user, _) => user,
+            };
+            let user = match (user, &permission_evaluator) {
+                (Some(u), Some(e)) => Some(u.with_permission_evaluator(Arc::clone(e))),
                 (user, _) => user,
             };
 

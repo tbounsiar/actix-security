@@ -19,6 +19,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   affected. `User::get_roles` still returns the granted roles;
   `User::get_reachable_roles` adds the implied ones. Without a hierarchy,
   role checks are unchanged.
+- `hasPermission` in `#[pre_authorize]` expressions, backed by a
+  `PermissionEvaluator` trait: `hasPermission(#post, 'edit')` passes the
+  value of a handler parameter, `hasPermission(#id, 'Post', 'edit')` passes
+  its `Display` form as the target id. Evaluation is asynchronous and
+  returns `Result<bool, PermissionError>`. Configured with
+  `SecurityTransform::permission_evaluator`, the evaluator is attached to
+  every authenticated user (`User::has_permission`,
+  `User::has_permission_by_id`, `User::check_permission`,
+  `User::check_permission_by_id`). An evaluator error or a missing
+  evaluator refuses the request even under `not`;
+  `DenyAllPermissionEvaluator` answers `false` to every check. A wrong
+  number of arguments, a bare identifier as target or an unquoted
+  permission is a compile error. `hasPermission` and `has_permission` are
+  now built-in names: a custom authorization function called
+  `has_permission` is no longer called by `#[pre_authorize]`; rename it.
+- `ExpressionEvaluator::evaluate_async` evaluates runtime expressions that
+  call `hasPermission`. `EvaluationError` (with the new `InvalidArguments`,
+  `RequiresAsync` and `Permission` variants) and `ExpressionError` are now
+  exported from `expression`; the synchronous `evaluate` returns
+  `RequiresAsync` for `hasPermission`. Without a user, `evaluate_async`
+  returns an error for `hasPermission`, so its negation cannot grant.
 
 ## [0.4.0] - 2026-12-17
 

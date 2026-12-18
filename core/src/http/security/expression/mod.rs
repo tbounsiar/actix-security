@@ -17,6 +17,9 @@
 //! - `isAuthenticated()` - Check if user is authenticated
 //! - `permitAll()` - Always returns true
 //! - `denyAll()` - Always returns false
+//! - `hasPermission('target', 'perm')` / `hasPermission('id', 'Type', 'perm')` -
+//!   Asks the user's [`PermissionEvaluator`](super::PermissionEvaluator); only
+//!   with [`ExpressionEvaluator::evaluate_async`] (see [`super::permission`])
 //!
 //! ## Operators
 //! - `AND` / `and` / `&&` - Logical AND
@@ -63,7 +66,7 @@ mod parser;
 mod root;
 
 pub use ast::{BinaryOp, Expression, UnaryOp};
-pub use evaluator::ExpressionEvaluator;
+pub use evaluator::{EvaluationError, ExpressionError, ExpressionEvaluator};
 pub use parser::{ParseError, SecurityExpression};
 pub use root::{DefaultExpressionRoot, ExpressionRoot};
 

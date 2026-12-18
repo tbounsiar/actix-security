@@ -12,7 +12,8 @@ Where the project stands against Spring Security, and what comes next. The last 
 | URL rules (anchored regex), first match wins | `authorizeHttpRequests()` | always |
 | Method security macros: `#[secured]`, `#[pre_authorize]`, `#[permit_all]`, `#[deny_all]`, `#[roles_allowed]` | `@Secured`, `@PreAuthorize`, JSR-250 | always |
 | Role hierarchy (`ADMIN > STAFF > USER`) applied to URL rules, macros and expressions | `RoleHierarchy`, `RoleHierarchyImpl` | always |
-| Expression language (`hasRole`, `hasAnyRole`, `hasAuthority`, `hasAnyAuthority`, `isAuthenticated`, `isAnonymous`, `permitAll`, `denyAll`, custom functions) | SpEL in `@PreAuthorize` | always |
+| Expression language (`hasRole`, `hasAnyRole`, `hasAuthority`, `hasAnyAuthority`, `isAuthenticated`, `isAnonymous`, `permitAll`, `denyAll`, `hasPermission`, custom functions) | SpEL in `@PreAuthorize` | always |
+| Domain object permissions: `hasPermission(#obj, 'perm')` and `hasPermission(#id, 'Type', 'perm')` answered by an async `PermissionEvaluator` | `PermissionEvaluator`, `DenyAllPermissionEvaluator` | always |
 | Security headers (HSTS, CSP, frame options, referrer and permissions policy) | `headers()` | always |
 | Channel security (HTTPS redirect, trusted proxy headers) | `requiresChannel()` | always |
 | Security context | `SecurityContextHolder` | always |
@@ -47,7 +48,6 @@ Where the project stands against Spring Security, and what comes next. The last 
 
 ### 0.5.0: authorization
 
-- `hasPermission` with a `PermissionEvaluator` trait.
 - More expression functions: `hasIpAddress`, `isFullyAuthenticated`, `isRememberMe`, access to the principal.
 - `#[post_authorize]` on handler results.
 

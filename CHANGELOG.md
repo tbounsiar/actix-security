@@ -113,7 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   treated as absent, and a stored key whose value is blank never
   authenticates. An `ApiKey` built from an empty string (an unset
   environment variable, for instance) used to match an empty `X-API-Key`
-  header.
+  header. A repository that looks keys up by digest has to return the key
+  it was given, as the examples of `ApiKeyRepository` do, not
+  `ApiKey::new("")`.
 - OAuth2: `OAuth2Config::provider(GitHub | Facebook)` silently turned PKCE
   off, even after an explicit `.use_pkce(true)`.
 - Channel security: `allow_http` downgraded HTTPS requests to plain HTTP

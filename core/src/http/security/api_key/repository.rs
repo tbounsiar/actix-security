@@ -52,6 +52,12 @@ pub trait ApiKeyRepository: Send + Sync {
     /// Finds an API key by its value.
     ///
     /// Returns `Some(ApiKey)` if found, `None` otherwise.
+    ///
+    /// The authenticator never passes a blank `key`: a blank header or
+    /// parameter is treated as absent. The key returned must have a value
+    /// too, normally `key` itself as in the example above. One whose value
+    /// is blank is refused, whatever it was matched on, so a repository that
+    /// looks keys up by digest must not return `ApiKey::new("")`.
     fn find_by_key(&self, key: &str) -> Option<ApiKey>;
 }
 
@@ -89,6 +95,9 @@ pub trait ApiKeyRepository: Send + Sync {
 /// ```
 pub trait AsyncApiKeyRepository {
     /// Finds an API key by its value.
+    ///
+    /// As for [`ApiKeyRepository::find_by_key`], `key` is never blank and
+    /// the key returned must have a value.
     fn find_by_key(&self, key: &str) -> impl Future<Output = Option<ApiKey>>;
 }
 

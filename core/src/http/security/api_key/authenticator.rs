@@ -559,6 +559,69 @@ mod async_tests {
         }
     }
 
+    /// Answers every lookup with the same key, as a repository that matches
+    /// on something other than the value (a digest, a loose collation) does.
+    struct AnswersWith(ApiKey, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl AsyncApiKeyRepository for AnswersWith {
+        async fn find_by_key(&self, _key: &str) -> Option<ApiKey> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(self.0.clone())
+        }
+    }
+
+    fn header_request(value: &str) -> ServiceRequest {
+        actix_web::test::TestRequest::default()
+            .insert_header(("X-API-Key", value))
+            .to_srv_request()
+    }
+
+    #[tokio::test]
+    async fn blank_key_never_authenticates() {
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = || lookups.load(std::sync::atomic::Ordering::SeqCst);
+        let auth = AsyncApiKeyAuthenticator::new(AnswersWith(
+            ApiKey::new("")
+                .name("unset-key")
+                .roles(vec!["ADMIN".into()]),
+            lookups.clone(),
+        ))
+        .config(ApiKeyConfig::header("X-API-Key"));
+
+        // A blank header is not a credential: nothing is looked up.
+        for value in ["", " ", "   "] {
+            assert!(
+                auth.authenticate_request(&header_request(value))
+                    .await
+                    .is_none(),
+                "header {value:?} accepted"
+            );
+        }
+        assert_eq!(count(), 0);
+
+        // A stored key without a value is refused, whatever matched it.
+        assert!(auth
+            .authenticate_request(&header_request("anything"))
+            .await
+            .is_none());
+        assert!(matches!(
+            auth.validate_key("anything").await,
+            Err(ApiKeyError::Invalid)
+        ));
+        assert_eq!(count(), 2);
+
+        let with_value = AsyncApiKeyAuthenticator::new(AnswersWith(
+            ApiKey::new("stored-value").name("set-key"),
+            lookups.clone(),
+        ))
+        .config(ApiKeyConfig::header("X-API-Key"));
+        let user = with_value
+            .authenticate_request(&header_request("anything"))
+            .await
+            .expect("a key with a value authenticates");
+        assert_eq!(user.get_username(), "set-key");
+    }
+
     #[tokio::test]
     async fn validate_key_reports_why_a_key_was_refused() {
         let auth = authenticator();

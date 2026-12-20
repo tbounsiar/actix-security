@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the struct with a literal instead of `SamlConfig::new()` has to set it.
 - The `saml` feature requires `roxmltree` 0.21.3 (0.20 before).
 
+### Deprecated
+- `WebSocketUser::extract` and `WebSocketUser::try_extract`: they return the
+  user without checking the `Origin` header. Use
+  `WebSocketUser::extract_with_origin`, with `OriginValidator::allow_any()`
+  where every origin is meant to be accepted.
+
 ### Security
 - SAML: the work done on a response before its signature is checked is
   bounded (see Changed). The size of a response was not limited, and both
@@ -114,9 +120,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a redirect (see Changed).
 - WebSocket: `WebSocketUser::extract_with_origin` validates the `Origin`
   header before returning the user. `WebSocketUser::extract` does not check
-  the origin and is now documented as such; the guide used it as the
-  one-line way to secure a handshake, which left cookie-authenticated
-  sockets open to cross-site WebSocket hijacking.
+  the origin and is deprecated; the guide used it as the one-line way to
+  secure a handshake, which left cookie-authenticated sockets open to
+  cross-site WebSocket hijacking.
 
 ## [0.5.0] - 2026-12-18
 

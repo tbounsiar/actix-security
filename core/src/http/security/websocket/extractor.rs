@@ -60,7 +60,7 @@ impl WebSocketUser {
         // Origin first, so a cross-site handshake is refused the same way
         // whether or not the victim is logged in.
         origins.validate(req)?;
-        Self::extract(req)
+        Self::from_extensions(req).ok_or(WebSocketSecurityError::Unauthorized)
     }
 
     /// Extracts the authenticated user from the request.
@@ -71,27 +71,33 @@ impl WebSocketUser {
     /// authentication, any site can open the socket as the logged-in user
     /// (cross-site WebSocket hijacking). Use
     /// [`extract_with_origin`](Self::extract_with_origin) or
-    /// [`WebSocketSecurityConfig::validate_upgrade`](super::WebSocketSecurityConfig::validate_upgrade)
-    /// unless the origin was already validated or the credentials cannot be
-    /// sent cross-site (an `Authorization` header set by a non-browser
-    /// client).
+    /// [`WebSocketSecurityConfig::validate_upgrade`](super::WebSocketSecurityConfig::validate_upgrade).
+    /// Where every origin is meant to be accepted (credentials that cannot
+    /// be sent cross-site, such as an `Authorization` header set by a
+    /// non-browser client), say so with
+    /// [`OriginValidator::allow_any`].
     ///
     /// # Errors
     /// Returns `WebSocketSecurityError::Unauthorized` if no user is present.
+    #[deprecated(
+        note = "does not check the Origin header; use extract_with_origin, with OriginValidator::allow_any() where every origin is meant to be accepted"
+    )]
     pub fn extract(req: &HttpRequest) -> Result<Self, WebSocketSecurityError> {
-        use actix_web::HttpMessage;
-
-        req.extensions()
-            .get::<User>()
-            .cloned()
-            .map(WebSocketUser)
-            .ok_or(WebSocketSecurityError::Unauthorized)
+        Self::from_extensions(req).ok_or(WebSocketSecurityError::Unauthorized)
     }
 
     /// Extracts the user if present, otherwise returns None.
     ///
     /// Like [`extract`](Self::extract), this does not validate the origin.
+    #[deprecated(
+        note = "does not check the Origin header; use extract_with_origin(..).ok(), with OriginValidator::allow_any() where every origin is meant to be accepted"
+    )]
     pub fn try_extract(req: &HttpRequest) -> Option<Self> {
+        Self::from_extensions(req)
+    }
+
+    /// The user the security middleware stored on the request, if any.
+    fn from_extensions(req: &HttpRequest) -> Option<Self> {
         use actix_web::HttpMessage;
 
         req.extensions().get::<User>().cloned().map(WebSocketUser)
@@ -281,6 +287,7 @@ mod tests {
     use actix_web::{test::TestRequest, HttpMessage};
 
     #[test]
+    #[allow(deprecated)]
     fn test_websocket_user_extract_success() {
         let user = User::new("testuser".into(), "password".into());
         let req = TestRequest::default().to_http_request();
@@ -291,6 +298,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_websocket_user_extract_unauthorized() {
         let req = TestRequest::default().to_http_request();
 
@@ -350,6 +358,23 @@ mod tests {
     }
 
     #[test]
+    fn extract_with_origin_and_allow_any_only_requires_a_user() {
+        let any = OriginValidator::allow_any();
+
+        for origin in [None, Some("https://evil.example"), Some("null")] {
+            let ws_user = WebSocketUser::extract_with_origin(&logged_in_request(origin), &any)
+                .unwrap_or_else(|_| panic!("origin {origin:?} refused"));
+            assert_eq!(ws_user.get_username(), "testuser");
+        }
+
+        let anonymous = TestRequest::default().to_http_request();
+        assert!(matches!(
+            WebSocketUser::extract_with_origin(&anonymous, &any),
+            Err(WebSocketSecurityError::Unauthorized)
+        ));
+    }
+
+    #[test]
     fn extract_with_origin_denies_everything_with_an_empty_allowlist() {
         let req = logged_in_request(Some("https://myapp.com"));
         assert!(WebSocketUser::extract_with_origin(&req, &OriginValidator::deny_all()).is_err());
@@ -369,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_websocket_user_try_extract() {
         let req = TestRequest::default().to_http_request();
         assert!(WebSocketUser::try_extract(&req).is_none());
@@ -384,7 +410,8 @@ mod tests {
         let req = TestRequest::default().to_http_request();
         req.extensions_mut().insert(user);
 
-        let ws_user = WebSocketUser::extract(&req).unwrap();
+        let ws_user =
+            WebSocketUser::extract_with_origin(&req, &OriginValidator::allow_any()).unwrap();
 
         // Should succeed
         assert!(ws_user.clone().require_role("ADMIN").is_ok());
@@ -402,7 +429,8 @@ mod tests {
         let req = TestRequest::default().to_http_request();
         req.extensions_mut().insert(user);
 
-        let ws_user = WebSocketUser::extract(&req).unwrap();
+        let ws_user =
+            WebSocketUser::extract_with_origin(&req, &OriginValidator::allow_any()).unwrap();
 
         // Should succeed
         assert!(ws_user.clone().require_authority("ws:connect").is_ok());

@@ -251,7 +251,11 @@ async fn ws_handler(
 }
 ```
 
-`WebSocketUser::extract(&req)` returns the user without looking at the `Origin` header. A browser sends the session cookie with a WebSocket handshake started from any site, so with cookie-based authentication use `extract_with_origin` or `validate_upgrade`. Keep `extract` for handlers where the origin was already validated or where the credentials cannot be sent cross-site.
+`WebSocketUser::extract(&req)` and `try_extract(&req)` return the user without looking at the `Origin` header. Both are deprecated. A browser sends the session cookie with a WebSocket handshake started from any site, so with cookie-based authentication use `extract_with_origin` or `validate_upgrade`. A handler whose credentials cannot be sent cross-site (a bearer token set by a non-browser client) says so with `OriginValidator::allow_any()`:
+
+```rust
+let user = WebSocketUser::extract_with_origin(&req, &OriginValidator::allow_any())?;
+```
 
 ## Client-Side Usage
 

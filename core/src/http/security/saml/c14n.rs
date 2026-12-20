@@ -325,9 +325,10 @@ fn element_qname<'input>(doc: &Document<'input>, node: Node<'_, 'input>) -> &'in
 
 /// The attribute's qualified name as written in the document.
 ///
-/// Read from the text up to the `=`: `Attribute::range_qname` keeps the
-/// length of the name in 16 bits, so on a longer name its range stops
-/// inside the name, and inside a character when the name is not ASCII.
+/// Read from the text up to the `=` rather than with
+/// `Attribute::range_qname`, which depends on how many bits the parser
+/// keeps for the length of the name: 16 before roxmltree 0.21.3, where the
+/// range of a longer name stopped inside it, possibly inside a character.
 fn attribute_qname<'input>(doc: &Document<'input>, attr: Attribute<'_, 'input>) -> &'input str {
     let rest = &doc.input_text()[attr.range().start..];
     let end = rest

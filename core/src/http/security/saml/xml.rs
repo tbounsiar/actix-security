@@ -49,8 +49,8 @@ const MAX_NAMESPACE_URI_LENGTH: usize = 512;
 
 /// Namespace bookkeeping accepted per byte of input. An element that
 /// declares a namespace is charged the square of the declarations in scope,
-/// the number of comparisons the parser and the canonicalizer may spend on
-/// it. Real responses stay below 1 per byte.
+/// the number of comparisons the canonicalizer may spend on it. Real
+/// responses stay below 1 per byte.
 const NAMESPACE_WORK_PER_BYTE: usize = 32;
 
 /// Maximum number of DOM nodes (elements, text, comments and PIs) in a
@@ -61,17 +61,17 @@ const MAX_NODES: u32 = 100_000;
 /// nodes and the structural limits of this module.
 pub(super) fn parse_document(xml: &str) -> Result<Document<'_>, SamlError> {
     // The limits are checked on the raw text because the parser is the
-    // first thing to protect. Its tokenizer recurses once per element
-    // level, it compares each attribute of an element with the previous
-    // ones, namespace URI first, and it copies the namespaces in scope into
-    // every element that declares one, comparing as it goes. Without the
-    // limits a body of a few dozen kilobytes, sent by anyone and long
-    // before a signature is looked at, overflows the stack or keeps a
-    // worker busy for seconds. The canonicalizer relies on them too.
+    // first thing to protect: it compares each attribute of an element
+    // with the previous ones and copies the namespaces in scope into every
+    // element that declares one, so its work is not linear in the size of
+    // a body that anyone can send, long before a signature is looked at.
+    // The canonicalizer relies on the limits too, and recurses once per
+    // element level.
     prescan(xml.as_bytes(), MAX_ELEMENT_DEPTH)?;
     let options = ParsingOptions {
         allow_dtd: false,
         nodes_limit: MAX_NODES,
+        entity_resolver: None,
     };
     let doc = Document::parse_with_options(xml, options)
         .map_err(|_| SamlError::XmlParsingError("response is not well-formed XML".into()))?;
@@ -290,7 +290,7 @@ impl<'a, 'input> ParsedResponse<'a, 'input> {
         let status = child(response, NS_PROTOCOL, "Status");
         let status_code = status
             .and_then(|s| child(s, NS_PROTOCOL, "StatusCode"))
-            .and_then(|c| c.attribute("Value"))
+            .and_then(|c| unqualified_attribute(c, "Value"))
             .map(SamlStatusCode::from_urn)
             .unwrap_or(SamlStatusCode::Unknown(String::new()));
         let status_message = status
@@ -309,9 +309,9 @@ impl<'a, 'input> ParsedResponse<'a, 'input> {
             assertion_signature,
             data: SamlResponse {
                 id,
-                in_response_to: response.attribute("InResponseTo").map(String::from),
+                in_response_to: unqualified_attribute(response, "InResponseTo").map(String::from),
                 issue_instant,
-                destination: response.attribute("Destination").map(String::from),
+                destination: unqualified_attribute(response, "Destination").map(String::from),
                 issuer,
                 status_code,
                 status_message,
@@ -323,8 +323,7 @@ impl<'a, 'input> ParsedResponse<'a, 'input> {
 
 fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
     let id = required_attribute(node, "ID", "Assertion ID")?;
-    let issue_instant = node
-        .attribute("IssueInstant")
+    let issue_instant = unqualified_attribute(node, "IssueInstant")
         .unwrap_or_default()
         .to_string();
     let issuer = child(node, NS_ASSERTION, "Issuer")
@@ -346,7 +345,7 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
         return Err(SamlError::XmlParsingError("Missing Subject/NameID".into()));
     }
     let name_id_format = name_id_node
-        .and_then(|n| n.attribute("Format"))
+        .and_then(|n| unqualified_attribute(n, "Format"))
         .map(NameIdFormat::from_urn)
         .unwrap_or_default();
 
@@ -355,9 +354,12 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
             children(s, NS_ASSERTION, "SubjectConfirmation")
                 .map(|sc| {
                     let data = child(sc, NS_ASSERTION, "SubjectConfirmationData");
-                    let attr = |name: &str| data.and_then(|d| d.attribute(name)).map(String::from);
+                    let attr = |name: &str| {
+                        data.and_then(|d| unqualified_attribute(d, name))
+                            .map(String::from)
+                    };
                     SubjectConfirmationData {
-                        method: sc.attribute("Method").map(String::from),
+                        method: unqualified_attribute(sc, "Method").map(String::from),
                         recipient: attr("Recipient"),
                         not_before: attr("NotBefore"),
                         not_on_or_after: attr("NotOnOrAfter"),
@@ -370,10 +372,10 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
 
     let conditions = child(node, NS_ASSERTION, "Conditions");
     let not_before = conditions
-        .and_then(|c| c.attribute("NotBefore"))
+        .and_then(|c| unqualified_attribute(c, "NotBefore"))
         .map(String::from);
     let not_on_or_after = conditions
-        .and_then(|c| c.attribute("NotOnOrAfter"))
+        .and_then(|c| unqualified_attribute(c, "NotOnOrAfter"))
         .map(String::from);
     let audiences = conditions
         .map(|c| {
@@ -386,10 +388,10 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
 
     let authn_statement = child(node, NS_ASSERTION, "AuthnStatement");
     let session_index = authn_statement
-        .and_then(|s| s.attribute("SessionIndex"))
+        .and_then(|s| unqualified_attribute(s, "SessionIndex"))
         .map(String::from);
     let session_not_on_or_after = authn_statement
-        .and_then(|s| s.attribute("SessionNotOnOrAfter"))
+        .and_then(|s| unqualified_attribute(s, "SessionNotOnOrAfter"))
         .map(String::from);
     let authn_context_class = authn_statement
         .and_then(|s| child(s, NS_ASSERTION, "AuthnContext"))
@@ -399,7 +401,7 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
     let mut attributes: HashMap<String, Vec<String>> = HashMap::new();
     for statement in children(node, NS_ASSERTION, "AttributeStatement") {
         for attribute in children(statement, NS_ASSERTION, "Attribute") {
-            let Some(name) = attribute.attribute("Name") else {
+            let Some(name) = unqualified_attribute(attribute, "Name") else {
                 continue;
             };
             let values: Vec<String> = children(attribute, NS_ASSERTION, "AttributeValue")
@@ -445,8 +447,19 @@ fn single_signature<'a, 'input>(
     Ok(first)
 }
 
+/// Value of the attribute `name` of `node` that is in no namespace.
+///
+/// The attributes of SAML and XML-DSig are unqualified. `Node::attribute`
+/// given a bare name matches on the local name alone, so it would read
+/// `x:Destination` as `Destination`.
+pub(super) fn unqualified_attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| attribute.namespace().is_none() && attribute.name() == name)
+        .map(|attribute| attribute.value())
+}
+
 fn required_attribute(node: Node<'_, '_>, name: &str, label: &str) -> Result<String, SamlError> {
-    node.attribute(name)
+    unqualified_attribute(node, name)
         .filter(|v| !v.is_empty())
         .map(String::from)
         .ok_or_else(|| SamlError::XmlParsingError(format!("Missing {}", label)))
@@ -575,8 +588,9 @@ mod tests {
 
     #[test]
     fn namespace_work_is_bounded_by_the_input_size() {
-        // Every child makes the parser copy the 63 namespaces of the root
-        // and compare them with each other: 64 x 64 steps for 16 bytes.
+        // Every child gets a copy of the 63 namespaces of the root, which
+        // canonicalization then compares with each other: 64 x 64 steps
+        // for 16 bytes.
         let copying = r#"<a xmlns:x="u"/>"#.repeat(2_000);
         assert!(rejected(
             &scoped(MAX_NAMESPACES_IN_SCOPE - 1, &copying),
@@ -625,10 +639,51 @@ mod tests {
     }
 
     #[test]
+    fn truncated_documents_are_rejected() {
+        // `prescan` stops at the first construct that is not terminated and
+        // leaves the rejection to the parser.
+        let xml = concat!(
+            r#"<?xml version="1.0"?><!-- c --><?pi x?>"#,
+            r#"<r a="1" xmlns:p="urn:p"><![CDATA[x]]><p:c b='2'/>text<!-- c --><d></d></r>"#
+        );
+        assert!(parse_document(xml).is_ok());
+        for cut in 0..xml.len() {
+            assert!(
+                parse_document(&xml[..cut]).is_err(),
+                "accepted when cut at {cut}: {}",
+                &xml[..cut]
+            );
+        }
+    }
+
+    #[test]
+    fn document_type_declarations_are_rejected() {
+        for xml in [
+            "<!DOCTYPE r><r/>",
+            "<!DOCTYPE r [<!ENTITY e 'x'>]><r>&e;</r>",
+            "<r><!DOCTYPE r></r>",
+            "<r><!ELEMENT r ANY></r>",
+            "<r/><!DOCTYPE r>",
+        ] {
+            assert!(parse_document(xml).is_err(), "{xml}");
+        }
+    }
+
+    #[test]
     fn quoted_values_and_text_are_not_counted_as_markup() {
         let noise = " xmlns:a='b' c='d'".repeat(1_000);
         let xml = format!(r#"<r a="{noise}">{noise}<![CDATA[<x{noise}>]]></r>"#);
         assert!(parse_document(&xml).is_ok());
+    }
+
+    #[test]
+    fn attributes_are_read_only_when_unqualified() {
+        let xml = r#"<r xmlns:x="urn:x" x:ID="qualified" ID="plain" x:Only="qualified"/>"#;
+        let doc = Document::parse(xml).unwrap();
+        let root = doc.root_element();
+        assert_eq!(unqualified_attribute(root, "ID"), Some("plain"));
+        assert_eq!(unqualified_attribute(root, "Only"), None);
+        assert_eq!(unqualified_attribute(root, "Missing"), None);
     }
 
     #[test]

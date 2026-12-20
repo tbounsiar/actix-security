@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SamlResponse::from_base64` and `from_xml` refuse input over 256 KiB.
 - `SamlConfig` has a new public field, `max_response_size`. Code that builds
   the struct with a literal instead of `SamlConfig::new()` has to set it.
+- The `saml` feature requires `roxmltree` 0.21.3 (0.20 before).
 
 ### Security
 - SAML: the work done on a response before its signature is checked is
@@ -72,8 +73,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the XML parser and the canonicalizer took time growing with the cube of
   that size on documents with many namespace declarations or attributes: a
   33 KB response posted to the ACS URL by anyone took about a second of
-  CPU, a 138 KB one more than a minute. The worst response we know how to
-  build now takes about 35 ms at the largest default size.
+  CPU, a 138 KB one more than a minute. The parser is upgraded to
+  `roxmltree` 0.21.3, which fixes its share of these costs and the
+  quadratic merging of text split by CDATA sections. The worst response we
+  know how to build now takes about 35 ms at the largest default size.
 - SAML: an attribute name of 64 KiB or more in a signed element was cut
   short by the canonicalizer, which panicked when the cut fell inside a
   multi-byte character. The name is now read whole, and such a response

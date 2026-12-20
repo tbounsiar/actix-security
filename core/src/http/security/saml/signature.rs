@@ -29,7 +29,7 @@ use x509_cert::der::{Decode, Encode};
 use x509_cert::Certificate;
 
 use super::c14n::{self, Method};
-use super::xml::{children, text_content, NS_DSIG};
+use super::xml::{children, text_content, unqualified_attribute, NS_DSIG};
 use super::SamlError;
 use crate::http::security::constant_time::constant_time_eq;
 
@@ -159,8 +159,7 @@ pub(super) fn verify_enveloped_signature(
         ));
     }
 
-    let signed_id = signed
-        .attribute("ID")
+    let signed_id = unqualified_attribute(signed, "ID")
         .filter(|id| !id.is_empty())
         .ok_or_else(|| fail("signed element has no ID attribute"))?;
 
@@ -170,7 +169,7 @@ pub(super) fn verify_enveloped_signature(
     let signed_info_c14n = parse_c14n_method(c14n_method)?;
 
     let signature_method = single_child(signed_info, "SignatureMethod")?;
-    let signature_algorithm = match signature_method.attribute("Algorithm") {
+    let signature_algorithm = match unqualified_attribute(signature_method, "Algorithm") {
         Some(ALG_RSA_SHA256) => HashAlgorithm::Sha256,
         Some(ALG_RSA_SHA1) if allow_sha1 => HashAlgorithm::Sha1,
         _ => return Err(fail("unsupported SignatureMethod")),
@@ -185,7 +184,7 @@ pub(super) fn verify_enveloped_signature(
     }
 
     let expected_uri = format!("#{}", signed_id);
-    if reference.attribute("URI") != Some(expected_uri.as_str()) {
+    if unqualified_attribute(reference, "URI") != Some(expected_uri.as_str()) {
         return Err(fail("Reference URI does not point at the signed element"));
     }
 
@@ -196,13 +195,13 @@ pub(super) fn verify_enveloped_signature(
             "Reference must have exactly the enveloped-signature and canonicalization transforms",
         ));
     };
-    if enveloped.attribute("Algorithm") != Some(ALG_ENVELOPED) {
+    if unqualified_attribute(*enveloped, "Algorithm") != Some(ALG_ENVELOPED) {
         return Err(fail("first Transform is not enveloped-signature"));
     }
     let reference_c14n = parse_c14n_method(*canonical)?;
 
     let digest_method = single_child(reference, "DigestMethod")?;
-    let digest_algorithm = match digest_method.attribute("Algorithm") {
+    let digest_algorithm = match unqualified_attribute(digest_method, "Algorithm") {
         Some(ALG_SHA256) => HashAlgorithm::Sha256,
         Some(ALG_SHA1) if allow_sha1 => HashAlgorithm::Sha1,
         _ => return Err(fail("unsupported DigestMethod")),
@@ -236,13 +235,13 @@ pub(super) fn verify_enveloped_signature(
 /// Reads the algorithm of a `CanonicalizationMethod` or `Transform` element,
 /// with its `InclusiveNamespaces/@PrefixList` for exclusive C14N.
 fn parse_c14n_method(node: Node<'_, '_>) -> Result<Method, SamlError> {
-    match node.attribute("Algorithm") {
+    match unqualified_attribute(node, "Algorithm") {
         Some(ALG_EXC_C14N) => {
             let prefix_list: Vec<String> = node
                 .children()
                 .filter(|c| c.is_element() && c.tag_name().name() == "InclusiveNamespaces")
                 .filter(|c| c.tag_name().namespace() == Some(ALG_EXC_C14N))
-                .filter_map(|c| c.attribute("PrefixList"))
+                .filter_map(|c| unqualified_attribute(c, "PrefixList"))
                 .flat_map(|list| list.split_whitespace().map(String::from))
                 .collect();
             Ok(Method::exclusive(&prefix_list))
@@ -329,7 +328,7 @@ pub(super) mod test_signer {
         let doc = Document::parse(xml).unwrap();
         let element = doc
             .descendants()
-            .find(|n| n.is_element() && n.attribute("ID") == Some(element_id))
+            .find(|n| n.is_element() && unqualified_attribute(*n, "ID") == Some(element_id))
             .unwrap();
 
         let (hash, digest_alg, sig_alg) = if options.sha1 {
@@ -397,7 +396,7 @@ pub(super) mod test_signer {
                     && n.tag_name().name() == "SignedInfo"
                     && n.parent()
                         .and_then(|s| s.parent())
-                        .map(|e| e.attribute("ID"))
+                        .map(|e| unqualified_attribute(e, "ID"))
                         == Some(Some(element_id))
             })
             .unwrap();

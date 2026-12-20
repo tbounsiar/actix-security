@@ -3079,13 +3079,13 @@ mod tests {
         let floods = [
             // Hundreds of namespaces in scope of every element.
             format!("<x{}>{}</x>", declarations(250), "<y/>".repeat(400)),
-            // Children that each make the parser copy the scope.
+            // Children that each get a copy of the scope.
             format!(
                 "<x{}>{}</x>",
                 declarations(60),
                 r#"<y xmlns:a="b"/>"#.repeat(2_000)
             ),
-            // Attributes compared with each other, namespace URI first.
+            // Attributes compared with each other, in a long namespace.
             format!(
                 r#"<x xmlns:p="{}"><y{}/></x>"#,
                 "u".repeat(60_000),
@@ -3158,6 +3158,26 @@ mod tests {
         assert!(authenticator
             .process_response(&ResponseBuilder::signed(&request_id).encoded())
             .is_ok());
+    }
+
+    #[test]
+    fn test_qualified_attribute_is_not_read_as_a_saml_attribute() {
+        // The response element is not signed here, so it can be edited:
+        // `x:Destination` must not count as its `Destination`.
+        let xml = ResponseBuilder::signed("_request1").signed_xml();
+        assert!(process_xml(signed_config(), &xml).is_ok());
+        let qualified = xml.replacen(
+            r#" Destination=""#,
+            r#" xmlns:x="urn:x" x:Destination=""#,
+            1,
+        );
+        assert_ne!(qualified, xml);
+        let result = process_xml(signed_config(), &qualified);
+        assert!(
+            matches!(result, Err(SamlError::InvalidResponse(ref reason)) if reason == "Destination is missing"),
+            "{:?}",
+            result.map(|r| r.name_id)
+        );
     }
 
     #[test]

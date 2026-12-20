@@ -233,12 +233,16 @@ async fn ws_handler(
 For simpler extraction with role/authority checks:
 
 ```rust
-use actix_security::http::security::websocket::WebSocketUser;
+use actix_security::http::security::websocket::{OriginValidator, WebSocketUser};
 
 #[get("/ws")]
-async fn ws_handler(req: HttpRequest, stream: web::Payload) -> Result<HttpResponse, Error> {
-    // Extract and validate in one line
-    let user = WebSocketUser::extract(&req)?
+async fn ws_handler(
+    req: HttpRequest,
+    stream: web::Payload,
+    origins: web::Data<OriginValidator>,
+) -> Result<HttpResponse, Error> {
+    // Check the Origin header, then the user, role and authority
+    let user = WebSocketUser::extract_with_origin(&req, &origins)?
         .require_role("USER")?       // Check role
         .require_authority("ws:connect")?  // Check authority
         .into_inner();
@@ -246,6 +250,8 @@ async fn ws_handler(req: HttpRequest, stream: web::Payload) -> Result<HttpRespon
     // ... upgrade to WebSocket with user
 }
 ```
+
+`WebSocketUser::extract(&req)` returns the user without looking at the `Origin` header. A browser sends the session cookie with a WebSocket handshake started from any site, so with cookie-based authentication use `extract_with_origin` or `validate_upgrade`. Keep `extract` for handlers where the origin was already validated or where the credentials cannot be sent cross-site.
 
 ## Client-Side Usage
 

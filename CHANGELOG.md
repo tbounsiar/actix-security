@@ -64,6 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   off, even after an explicit `.use_pkce(true)`.
 - Channel security: `allow_http` downgraded HTTPS requests to plain HTTP
   with a redirect (see Changed).
+- WebSocket: `WebSocketUser::extract_with_origin` validates the `Origin`
+  header before returning the user. `WebSocketUser::extract` does not check
+  the origin and is now documented as such; the guide used it as the
+  one-line way to secure a handshake, which left cookie-authenticated
+  sockets open to cross-site WebSocket hijacking.
 
 ## [0.5.0] - 2026-12-18
 

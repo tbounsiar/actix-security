@@ -8,6 +8,7 @@ use actix_web::HttpRequest;
 use crate::http::security::User;
 
 use super::error::WebSocketSecurityError;
+use super::origin::OriginValidator;
 
 /// Wrapper for extracting an authenticated user during WebSocket upgrade.
 ///
@@ -21,15 +22,16 @@ use super::error::WebSocketSecurityError;
 ///
 /// ```ignore
 /// use actix_web::{get, web, HttpRequest, HttpResponse};
-/// use actix_security::http::security::websocket::WebSocketUser;
+/// use actix_security::http::security::websocket::{OriginValidator, WebSocketUser};
 ///
 /// #[get("/ws")]
 /// async fn ws_handler(
 ///     req: HttpRequest,
 ///     stream: web::Payload,
+///     origins: web::Data<OriginValidator>,
 /// ) -> Result<HttpResponse, actix_web::Error> {
-///     // Extract user - returns error if not authenticated
-///     let user = WebSocketUser::extract(&req)?;
+///     // Checks the Origin header, then extracts the user
+///     let user = WebSocketUser::extract_with_origin(&req, &origins)?;
 ///
 ///     // Pass user to WebSocket actor
 ///     let resp = actix_ws::start(MyActor::new(user.into_inner()), &req, stream)?;
@@ -40,7 +42,39 @@ use super::error::WebSocketSecurityError;
 pub struct WebSocketUser(User);
 
 impl WebSocketUser {
+    /// Validates the `Origin` header, then extracts the authenticated user.
+    ///
+    /// This is the extraction to use for a handshake authenticated by a
+    /// cookie (session, remember-me): a browser sends that cookie with a
+    /// WebSocket handshake started from any site, so the origin is what
+    /// tells the application's own pages from a hostile one.
+    ///
+    /// # Errors
+    /// - `WebSocketSecurityError::MissingOrigin` / `InvalidOrigin` if the
+    ///   origin is not accepted by `origins`
+    /// - `WebSocketSecurityError::Unauthorized` if no user is present
+    pub fn extract_with_origin(
+        req: &HttpRequest,
+        origins: &OriginValidator,
+    ) -> Result<Self, WebSocketSecurityError> {
+        // Origin first, so a cross-site handshake is refused the same way
+        // whether or not the victim is logged in.
+        origins.validate(req)?;
+        Self::extract(req)
+    }
+
     /// Extracts the authenticated user from the request.
+    ///
+    /// # Security
+    ///
+    /// This does not look at the `Origin` header. With cookie-based
+    /// authentication, any site can open the socket as the logged-in user
+    /// (cross-site WebSocket hijacking). Use
+    /// [`extract_with_origin`](Self::extract_with_origin) or
+    /// [`WebSocketSecurityConfig::validate_upgrade`](super::WebSocketSecurityConfig::validate_upgrade)
+    /// unless the origin was already validated or the credentials cannot be
+    /// sent cross-site (an `Authorization` header set by a non-browser
+    /// client).
     ///
     /// # Errors
     /// Returns `WebSocketSecurityError::Unauthorized` if no user is present.
@@ -55,6 +89,8 @@ impl WebSocketUser {
     }
 
     /// Extracts the user if present, otherwise returns None.
+    ///
+    /// Like [`extract`](Self::extract), this does not validate the origin.
     pub fn try_extract(req: &HttpRequest) -> Option<Self> {
         use actix_web::HttpMessage;
 
@@ -260,6 +296,76 @@ mod tests {
 
         let result = WebSocketUser::extract(&req);
         assert!(matches!(result, Err(WebSocketSecurityError::Unauthorized)));
+    }
+
+    fn logged_in_request(origin: Option<&str>) -> HttpRequest {
+        let mut builder = TestRequest::default();
+        if let Some(origin) = origin {
+            builder = builder.insert_header(("Origin", origin));
+        }
+        let req = builder.to_http_request();
+        req.extensions_mut()
+            .insert(User::new("testuser".into(), "password".into()));
+        req
+    }
+
+    #[test]
+    fn extract_with_origin_accepts_an_allowed_origin() {
+        let origins = OriginValidator::new(&["https://myapp.com"]);
+        let req = logged_in_request(Some("https://myapp.com"));
+
+        let ws_user = WebSocketUser::extract_with_origin(&req, &origins).unwrap();
+        assert_eq!(ws_user.get_username(), "testuser");
+    }
+
+    #[test]
+    fn extract_with_origin_rejects_a_cross_site_handshake() {
+        let origins = OriginValidator::new(&["https://myapp.com"]);
+
+        for origin in [
+            "https://evil.example",
+            "https://myapp.com.evil.example",
+            "null",
+        ] {
+            let req = logged_in_request(Some(origin));
+            assert!(
+                matches!(
+                    WebSocketUser::extract_with_origin(&req, &origins),
+                    Err(WebSocketSecurityError::InvalidOrigin { .. })
+                ),
+                "origin {origin} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_with_origin_rejects_a_missing_origin() {
+        let origins = OriginValidator::new(&["https://myapp.com"]);
+        let req = logged_in_request(None);
+
+        assert!(matches!(
+            WebSocketUser::extract_with_origin(&req, &origins),
+            Err(WebSocketSecurityError::MissingOrigin)
+        ));
+    }
+
+    #[test]
+    fn extract_with_origin_denies_everything_with_an_empty_allowlist() {
+        let req = logged_in_request(Some("https://myapp.com"));
+        assert!(WebSocketUser::extract_with_origin(&req, &OriginValidator::deny_all()).is_err());
+    }
+
+    #[test]
+    fn extract_with_origin_still_requires_a_user() {
+        let origins = OriginValidator::new(&["https://myapp.com"]);
+        let req = TestRequest::default()
+            .insert_header(("Origin", "https://myapp.com"))
+            .to_http_request();
+
+        assert!(matches!(
+            WebSocketUser::extract_with_origin(&req, &origins),
+            Err(WebSocketSecurityError::Unauthorized)
+        ));
     }
 
     #[test]

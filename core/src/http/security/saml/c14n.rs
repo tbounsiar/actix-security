@@ -419,9 +419,9 @@ mod tests {
 
     #[test]
     fn attribute_names_of_64_kib_and_more_are_rendered_whole() {
-        // The parser keeps the length of an attribute name in 16 bits. Each
-        // of these characters takes two bytes, so byte 65 535 of the name
-        // is the second half of one.
+        // Before roxmltree 0.21.3 the parser kept the length of an attribute
+        // name in 16 bits. Each of these characters takes two bytes, so byte
+        // 65 535 of the name is the second half of one.
         let long = "\u{e9}".repeat(40_000);
         let xml = format!(r#"<r z="1" {long}="2" xml:lang="en"><c/></r>"#);
         assert_eq!(
@@ -532,6 +532,48 @@ mod tests {
             exc_with_prefix_list(xml, &["#default"]),
             r#"<p:a xmlns="urn:d" xmlns:p="urn:p"><p:b xmlns=""><p:c></p:c></p:b></p:a>"#
         );
+    }
+
+    #[test]
+    fn exclusive_prefix_that_is_used_and_listed_is_rendered_once() {
+        // `p` is found twice on `p:a`, as the prefix of the element and as an
+        // entry of the list; so is the default namespace on `a`.
+        let xml = r#"<p:a xmlns:p="urn:p" xmlns:q="urn:q"><p:b q:c="1"/></p:a>"#;
+        assert_eq!(
+            exc_with_prefix_list(xml, &["p", "q"]),
+            r#"<p:a xmlns:p="urn:p" xmlns:q="urn:q"><p:b q:c="1"></p:b></p:a>"#
+        );
+
+        let xml = r#"<a xmlns="urn:d"><b/></a>"#;
+        assert_eq!(
+            exc_with_prefix_list(xml, &["#default"]),
+            r#"<a xmlns="urn:d"><b></b></a>"#
+        );
+    }
+
+    #[test]
+    fn only_an_element_that_declares_nothing_has_its_parent_scope() {
+        // Canonicalization skips the namespace work for these elements. If
+        // a parser upgrade stops sharing the scope of the parent, that
+        // shortcut is lost without any change in the output.
+        let xml = concat!(
+            r#"<r xmlns:a="urn:a"><plain><deeper/></plain>"#,
+            r#"<declares xmlns:b="urn:b"><inside/></declares>"#,
+            r#"<rebinds xmlns:a="urn:other"/><undeclares xmlns=""/></r>"#
+        );
+        let doc = Document::parse(xml).unwrap();
+        let element = |name: &str| {
+            doc.descendants()
+                .find(|n| n.has_tag_name(name))
+                .unwrap_or_else(|| panic!("no element {name}"))
+        };
+
+        for name in ["plain", "deeper", "inside"] {
+            assert!(has_parent_scope(element(name)), "{name}");
+        }
+        for name in ["r", "declares", "rebinds"] {
+            assert!(!has_parent_scope(element(name)), "{name}");
+        }
     }
 
     #[test]

@@ -239,7 +239,7 @@ Elements that declare a namespace are also charged against the size of the respo
 
 Only `max_response_size` can be changed. `SamlResponse::from_base64` and `SamlResponse::from_xml`, which verify nothing, apply the same limits with the default size.
 
-With these limits, the most expensive response we know how to build at the largest default size takes about 35 ms of CPU in a release build on a desktop machine, and an ordinary one of that size about 2 ms. Nothing here limits how many responses are posted: see [Security Considerations](#security-considerations).
+With these limits, the most expensive response we know how to build at the largest default size takes about 35 ms of CPU in a release build on a desktop machine, and an ordinary one of that size about 2 ms. That cost grows in proportion to `max_response_size`: about 70 ms at 512 KiB, 140 ms at 1 MiB and 290 ms at 2 MiB. Nothing here limits how many responses are posted: see [Security Considerations](#security-considerations).
 
 ## Signature verification
 

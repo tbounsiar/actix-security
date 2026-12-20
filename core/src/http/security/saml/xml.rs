@@ -705,6 +705,23 @@ mod tests {
     }
 
     #[test]
+    fn repeated_namespace_declarations_are_rejected() {
+        // The canonical form is written from the namespace scope the parser
+        // keeps. Before roxmltree 0.21.3 a second `xmlns` on one element was
+        // accepted: the element took the first URI and its scope kept both,
+        // so inclusive C14N wrote the two declarations, in the same order
+        // whichever came first in the document.
+        for xml in [
+            r#"<r xmlns="urn:a" xmlns="urn:b"/>"#,
+            r#"<r xmlns="urn:a" xmlns="urn:a"/>"#,
+            r#"<r xmlns:p="urn:a" xmlns:p="urn:b"/>"#,
+            r#"<r xmlns="urn:a"><e xmlns="urn:a" xmlns="urn:b"><c/></e></r>"#,
+        ] {
+            assert!(parse_document(xml).is_err(), "{xml}");
+        }
+    }
+
+    #[test]
     fn document_type_declarations_are_rejected() {
         for xml in [
             "<!DOCTYPE r><r/>",

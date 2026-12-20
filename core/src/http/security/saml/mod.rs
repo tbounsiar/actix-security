@@ -544,8 +544,9 @@ impl SamlConfig {
     /// [`SamlError::InvalidResponse`] before it is decoded.
     ///
     /// Anyone can post to the ACS URL, and a response has to be parsed
-    /// before its signature can be checked. That work is bounded by this
-    /// size, so raise it only as far as the IdP needs.
+    /// before its signature can be checked. That work grows with this size,
+    /// in proportion for the most expensive responses we know how to
+    /// build, so raise it only as far as the IdP needs.
     pub fn max_response_size(mut self, bytes: usize) -> Self {
         self.max_response_size = bytes;
         self
@@ -3141,7 +3142,38 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(SamlError::SignatureVerificationFailed(ref reason)) if reason.contains("too large")
+                Err(SamlError::SignatureVerificationFailed(ref reason))
+                    if reason == "canonical form of the signed element is too large"
+            ),
+            "{result:?}"
+        );
+
+        // The pending request survived the attempt.
+        assert!(authenticator
+            .process_response(&ResponseBuilder::signed(&request_id).encoded())
+            .is_ok());
+    }
+
+    #[test]
+    fn test_oversized_signed_info_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let signed = ResponseBuilder::signed(&request_id).signed_xml();
+        // The digest does not cover the signature, so `SignedInfo` can be
+        // padded while the digest of the assertion still matches: the
+        // canonical form that grows is the one of `SignedInfo`.
+        let expanding = format!(
+            r#"<w xmlns:p="{}">{}</w>"#,
+            "u".repeat(400),
+            "<p:b/>".repeat(1_000)
+        );
+        assert_eq!(signed.matches("</ds:SignedInfo>").count(), 1);
+        let xml = signed.replace("</ds:SignedInfo>", &format!("{expanding}</ds:SignedInfo>"));
+        let result = authenticator.process_response(&STANDARD.encode(&xml));
+        assert!(
+            matches!(
+                result,
+                Err(SamlError::SignatureVerificationFailed(ref reason))
+                    if reason == "canonical form of SignedInfo is too large"
             ),
             "{result:?}"
         );
@@ -3156,8 +3188,8 @@ mod tests {
     fn test_oversized_attribute_name_rejected_without_crashing() {
         let (authenticator, request_id) = authenticator_with_request(signed_config());
         let signed = ResponseBuilder::signed(&request_id).signed_xml();
-        // Two-byte characters: the 16-bit length the parser keeps for an
-        // attribute name ends inside one of them.
+        // Two-byte characters: the 16-bit length that the parser kept for an
+        // attribute name before roxmltree 0.21.3 ends inside one of them.
         let name = "\u{e9}".repeat(40_000);
         let xml = signed.replace(
             "</saml:Assertion>",

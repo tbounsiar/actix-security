@@ -442,7 +442,8 @@ pub trait ChannelSecurityExt {
     /// Require HTTPS for this path pattern
     fn requires_secure(self) -> Self;
 
-    /// Allow HTTP for this path pattern
+    /// Require plain HTTP for this path pattern: an HTTPS request is
+    /// redirected to `http://`
     fn requires_insecure(self) -> Self;
 }
 

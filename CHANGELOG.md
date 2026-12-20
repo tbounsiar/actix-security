@@ -127,7 +127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OAuth2: `OAuth2Config::provider(GitHub | Facebook)` silently turned PKCE
   off, even after an explicit `.use_pkce(true)`.
 - Channel security: `allow_http` downgraded HTTPS requests to plain HTTP
-  with a redirect (see Changed).
+  with a redirect (see Changed). The guide page described methods that do
+  not exist, `require_insecure` for health checks among them, and said that
+  `SecurityHeaders::default()` sends HSTS. It now documents the actual API.
 - WebSocket: `WebSocketUser::extract_with_origin` validates the `Origin`
   header before returning the user. `WebSocketUser::extract` does not check
   the origin and is deprecated; the guide used it as the one-line way to

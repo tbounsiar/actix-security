@@ -1,6 +1,8 @@
 # Channel Security
 
-Channel security ensures that certain URLs are only accessible over secure (HTTPS) connections, automatically redirecting HTTP requests to HTTPS when needed.
+`ChannelSecurity` is a middleware that redirects a request to the scheme its path requires, usually plain HTTP to HTTPS.
+
+The redirect is sent after the request arrived. Whatever that request carried in clear (a cookie not marked `Secure`, a form body) was already exposed. The middleware brings browsers to HTTPS; HSTS is what makes them stop using HTTP (see [Combining with Security Headers](#combining-with-security-headers)).
 
 ## Basic Usage
 
@@ -12,11 +14,11 @@ use actix_web::{App, HttpServer};
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    // HTTPS for every path; the health check is also served over plain HTTP
     let channel_security = ChannelSecurity::new(
-        ChannelSecurityConfig::new()
-            .require_secure("/login")
-            .require_secure("/admin/**")
-            .require_secure("/api/payments/**")
+        ChannelSecurityConfig::require_https_everywhere()
+            .allow_http(&["/health"])
+            .canonical_host("app.example.com"),
     );
 
     HttpServer::new(move || {
@@ -30,102 +32,83 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-## Configuration Options
+`ChannelSecurity::https_everywhere()` builds the same middleware without exceptions.
+
+## Rules
+
+A rule gives the requirement for a list of Ant-style patterns: `?` is one character, `*` any characters within a path segment, `**` any number of segments (`/admin/**` covers `/admin` too).
+
+| Method | Requirement | Plain HTTP request | HTTPS request |
+|--------|-------------|--------------------|---------------|
+| `require_https(&[..])` | `ChannelRequirement::Secure` | Redirected to `https://` | Served |
+| `allow_http(&[..])`, `allow_any(&[..])` | `ChannelRequirement::Any` | Served | Served |
+| `require_http(&[..])` | `ChannelRequirement::Insecure` | Served | Redirected to `http://` |
+
+Rules are checked in the order they were added and the first pattern that matches decides, so add an exception before the wider rule it belongs to. A path that matches no rule gets the default requirement: `Any` with `ChannelSecurityConfig::new()`, `Secure` with `ChannelSecurityConfig::require_https_everywhere()`, or the one set with `default_requirement(..)`.
 
 ```rust
-ChannelSecurityConfig::new()
-    // Require HTTPS for specific paths (supports ant-style patterns)
-    .require_secure("/login")
-    .require_secure("/admin/**")
-    .require_secure("/api/*/sensitive")
-
-    // Require HTTP for specific paths (optional, for debugging)
-    .require_insecure("/health")
-    .require_insecure("/metrics")
-
-    // Allow both HTTP and HTTPS
-    .any_channel("/public/**")
-
-    // Configure port mapping for redirects
-    .port_mapper(PortMapper::new()
-        .map(80, 443)
-        .map(8080, 8443))
-
-    // Redirect status code (default: 302)
-    .redirect_status(StatusCode::MOVED_PERMANENTLY)  // 301
-```
-
-## Channel Requirements
-
-Three types of channel requirements:
-
-```rust
-use actix_security::http::security::ChannelRequirement;
-
-// Require HTTPS
-ChannelRequirement::Secure
-
-// Require HTTP (rarely used)
-ChannelRequirement::Insecure
-
-// Allow both
-ChannelRequirement::Any
-```
-
-## HTTPS for All Routes
-
-To require HTTPS for the entire application:
-
-```rust
-let channel_security = ChannelSecurity::new(
-    ChannelSecurityConfig::new()
-        .require_secure("/**")
-        .except("/health")  // Except health checks
-);
-```
-
-## Port Mapping
-
-Configure port mapping for proper redirects:
-
-```rust
-use actix_security::http::security::PortMapper;
-
-// Standard ports
-let mapper = PortMapper::default();  // 80 -> 443
-
-// Custom ports (e.g., development)
-let mapper = PortMapper::new()
-    .map(8080, 8443)
-    .map(3000, 3443);
+use actix_security::http::security::{ChannelRequirement, ChannelSecurityConfig};
 
 ChannelSecurityConfig::new()
-    .port_mapper(mapper)
+    .require_https(&["/login", "/admin/**", "/api/*/sensitive"])
+    .allow_http(&["/public/**"])
+    .default_requirement(ChannelRequirement::Any)
+```
+
+Prefer `require_https_everywhere()` with a few `allow_http` exceptions to a list of paths to protect: a path that was forgotten is then redirected to HTTPS instead of being served in clear.
+
+`require_http` redirects HTTPS requests to plain HTTP (Spring's `requiresInsecure()`). The client repeats the request without TLS, cookies not marked `Secure` included. To exempt a health check or an ACME challenge from HTTPS, use `allow_http`, which never redirects away from HTTPS.
+
+Patterns are matched against the percent-decoded path. A path that is not in normal form (`//`, `/../`, `%2F` and the like) is answered with `400 Bad Request` before any rule is looked at.
+
+## Redirects
+
+The redirect keeps the path and the query string:
+
+- Request: `http://example.com/login?next=/dashboard`
+- Response: `301 Moved Permanently`, `Location: https://example.com/login?next=/dashboard`
+
+The status is 301 by default. After a 301 or a 302, browsers repeat a `POST` as a `GET`; 307 and 308 keep the method and the body.
+
+```rust
+use actix_web::http::StatusCode;
+
+ChannelSecurityConfig::new().temporary_redirect();                 // 302
+ChannelSecurityConfig::new().permanent_redirect_preserve_method(); // 308
+ChannelSecurityConfig::new().redirect_status(StatusCode::TEMPORARY_REDIRECT); // 307
+```
+
+### Ports
+
+Redirects go to the standard ports by default (443 for HTTPS, 80 for HTTP), which are left out of the URL. Set the pair your server listens on when it differs:
+
+```rust
+// http://localhost:8080/login -> https://localhost:8443/login
+ChannelSecurityConfig::new()
+    .require_https(&["/login"])
+    .port_mapper(8080, 8443)
+```
+
+### Host
+
+The host of the redirect comes from the `Host` header of the request. Set `canonical_host` to always redirect to your own host name:
+
+```rust
+ChannelSecurityConfig::require_https_everywhere()
+    .canonical_host("app.example.com")
 ```
 
 ## Behind a Reverse Proxy
 
-When behind a reverse proxy (nginx, load balancer), use the `X-Forwarded-Proto` header:
+When TLS ends at a proxy or a load balancer, the application only sees plain HTTP. `trust_proxy_headers(true)` makes the middleware read the scheme and the host from `Forwarded`, `X-Forwarded-Proto` and `X-Forwarded-Host`:
 
 ```rust
-ChannelSecurityConfig::new()
-    .trust_proxy_headers(true)  // Trust X-Forwarded-Proto
-    .require_secure("/api/**")
+ChannelSecurityConfig::require_https_everywhere()
+    .trust_proxy_headers(true)
+    .canonical_host("app.example.com")
 ```
 
-This checks the `X-Forwarded-Proto` header instead of the actual connection protocol.
-
-## Redirect Behavior
-
-When an HTTP request is made to a secure-only path:
-
-1. The middleware intercepts the request
-2. Constructs an HTTPS URL with the same path and query string
-3. Returns a redirect response (302 by default)
-
-Example:
-- Request: `http://example.com/login?next=/dashboard`
-- Redirect: `https://example.com/login?next=/dashboard`
+These headers are ignored by default, because a client can send them itself: `X-Forwarded-Proto: https` would skip the HTTPS requirement, and `X-Forwarded-Host` would make the redirect point to another host. Enable the option only when every request goes through a proxy that overwrites them, and keep `canonical_host` set so that the redirect host never comes from a header.
 
 ## Conditional Channel Security
 
@@ -133,81 +116,55 @@ Apply channel security based on environment:
 
 ```rust
 let config = if std::env::var("PRODUCTION").is_ok() {
-    ChannelSecurityConfig::new()
-        .require_secure("/**")
+    ChannelSecurityConfig::require_https_everywhere()
 } else {
     // Development: no HTTPS requirement
     ChannelSecurityConfig::new()
-        .any_channel("/**")
 };
 ```
 
 ## Combining with Security Headers
 
-Often used together with HSTS:
+HSTS tells a browser to use HTTPS for every later request, so only its first visit goes through the redirect. `SecurityHeaders` does not send it by default:
 
 ```rust
 use actix_security::http::security::{ChannelSecurity, SecurityHeaders};
 
 App::new()
-    .wrap(channel_security)
-    .wrap(SecurityHeaders::default())  // Includes HSTS
+    .wrap(ChannelSecurity::https_everywhere())
+    .wrap(SecurityHeaders::new().hsts(true, 31_536_000))
 ```
 
-## Error Responses
-
-When redirect is not possible (e.g., POST request):
-
-```rust
-ChannelSecurityConfig::new()
-    .require_secure("/api/**")
-    .on_insecure_request(|req| {
-        // Return 403 instead of redirect for API calls
-        HttpResponse::Forbidden()
-            .body("HTTPS required for API access")
-    })
-```
+`SecurityHeaders::strict()` enables it too, with `includeSubDomains`. See [Security Headers](./security-headers.md).
 
 ## Spring Security Comparison
 
 | Spring Security | Actix Security |
 |-----------------|----------------|
 | `requiresChannel()` | `ChannelSecurityConfig` |
-| `.requiresSecure()` | `.require_secure()` |
-| `.requiresInsecure()` | `.require_insecure()` |
-| `.anyRequest().requiresSecure()` | `.require_secure("/**")` |
-| `PortMapper` | `PortMapper` |
+| `.requiresSecure()` | `.require_https(&[..])` |
+| `.requiresInsecure()` | `.require_http(&[..])` |
+| `.requires("ANY_CHANNEL")` | `.allow_http(&[..])`, `.allow_any(&[..])` |
+| `.anyRequest().requiresSecure()` | `ChannelSecurityConfig::require_https_everywhere()` |
+| `PortMapper` | `.port_mapper(http_port, https_port)` |
 | `ChannelDecisionManager` | `ChannelSecurity` middleware |
 
 ## Example: E-Commerce Security
 
 ```rust
 ChannelSecurityConfig::new()
-    // All authentication must be secure
-    .require_secure("/login")
-    .require_secure("/register")
-    .require_secure("/forgot-password")
-
-    // All account pages must be secure
-    .require_secure("/account/**")
-
-    // All payment processing must be secure
-    .require_secure("/checkout/**")
-    .require_secure("/api/payments/**")
-
-    // Admin area must be secure
-    .require_secure("/admin/**")
-
-    // Public pages can use either
-    .any_channel("/products/**")
-    .any_channel("/search")
+    // Authentication
+    .require_https(&["/login", "/register", "/forgot-password"])
+    // Account, payment and administration
+    .require_https(&["/account/**", "/checkout/**", "/api/payments/**", "/admin/**"])
+    // Catalogue pages are served on either scheme
+    .allow_any(&["/products/**", "/search"])
 ```
 
 ## Best Practices
 
-1. **Production**: Require HTTPS for all routes (`/**`)
-2. **Sensitive Data**: Always require HTTPS for login, payments, personal data
-3. **HSTS**: Combine with HSTS header for additional security
-4. **Monitoring**: Exclude health check endpoints from HTTPS requirement
-5. **API**: Return 403 instead of redirect for API endpoints
-6. **Development**: Use self-signed certificates or disable in development only
+1. Require HTTPS for every path in production and list the exceptions.
+2. Use `allow_http` for exceptions such as health checks. `require_http` downgrades HTTPS requests.
+3. Send HSTS and mark session cookies `Secure`: a redirect does not protect the request that triggered it.
+4. Set `canonical_host`, and enable `trust_proxy_headers` only behind a proxy that overwrites the forwarded headers.
+5. Give API clients `https://` URLs. A client that follows the redirect has already sent its credentials in clear.

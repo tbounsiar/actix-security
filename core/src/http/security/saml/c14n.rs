@@ -16,7 +16,7 @@
 //! module is the equivalent of its `ALGO_ID_C14N_EXCL_OMIT_COMMENTS` and
 //! `ALGO_ID_C14N_OMIT_COMMENTS` implementations.
 
-use roxmltree::{Document, Node, NodeId, NodeType};
+use roxmltree::{Attribute, Document, Node, NodeId, NodeType};
 
 /// Namespace of the reserved `xml` prefix, never rendered as a declaration.
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
@@ -173,11 +173,10 @@ fn write_element(
     let attributes: Vec<(&str, &str, &str, &str)> = node
         .attributes()
         .map(|attr| {
-            let qname = &doc.input_text()[attr.range_qname()];
             (
                 attr.namespace().unwrap_or(""),
                 attr.name(),
-                qname,
+                attribute_qname(doc, attr),
                 attr.value(),
             )
         })
@@ -256,8 +255,12 @@ fn write_element(
                     .iter()
                     .any(|(ns, name, _, _)| *ns == XML_NAMESPACE && *name == attr.name());
                 if !already {
-                    let qname = &doc.input_text()[attr.range_qname()];
-                    sorted_attributes.push((XML_NAMESPACE, attr.name(), qname, attr.value()));
+                    sorted_attributes.push((
+                        XML_NAMESPACE,
+                        attr.name(),
+                        attribute_qname(doc, attr),
+                        attr.value(),
+                    ));
                 }
             }
         }
@@ -316,6 +319,19 @@ fn element_qname<'input>(doc: &Document<'input>, node: Node<'_, 'input>) -> &'in
     let rest = &text[start..];
     let end = rest
         .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The attribute's qualified name as written in the document.
+///
+/// Read from the text up to the `=`: `Attribute::range_qname` keeps the
+/// length of the name in 16 bits, so on a longer name its range stops
+/// inside the name, and inside a character when the name is not ASCII.
+fn attribute_qname<'input>(doc: &Document<'input>, attr: Attribute<'_, 'input>) -> &'input str {
+    let rest = &doc.input_text()[attr.range().start..];
+    let end = rest
+        .find(|c: char| c == '=' || c.is_ascii_whitespace())
         .unwrap_or(rest.len());
     &rest[..end]
 }
@@ -392,6 +408,34 @@ mod tests {
     fn attributes_are_sorted_and_normalized() {
         let xml = r#"<a   z='1'  b="2" xmlns:n="urn:n" n:a="3" >t</a >"#;
         assert_eq!(exc(xml), r#"<a xmlns:n="urn:n" b="2" z="1" n:a="3">t</a>"#);
+    }
+
+    #[test]
+    fn attribute_names_of_64_kib_and_more_are_rendered_whole() {
+        // The parser keeps the length of an attribute name in 16 bits. Each
+        // of these characters takes two bytes, so byte 65 535 of the name
+        // is the second half of one.
+        let long = "\u{e9}".repeat(40_000);
+        let xml = format!(r#"<r z="1" {long}="2" xml:lang="en"><c/></r>"#);
+        assert_eq!(
+            exc(&xml),
+            format!(r#"<r z="1" {long}="2" xml:lang="en"><c></c></r>"#)
+        );
+
+        // Inclusive C14N also copies the inherited `xml:*` attributes.
+        let xml = format!(r#"<r xml:{long}="1"><c/></r>"#);
+        let doc = Document::parse(&xml).unwrap();
+        let c = doc.root_element().first_element_child().unwrap();
+        assert_eq!(
+            canonical(&doc, c, &Method::inclusive(), None),
+            format!(r#"<c xml:{long}="1"></c>"#)
+        );
+    }
+
+    #[test]
+    fn attribute_names_end_before_the_equals_sign_and_its_whitespace() {
+        let xml = "<r a = \"1\" p:b\n=\t'2' xmlns:p=\"urn:p\"\r\n c='3'/>";
+        assert_eq!(exc(xml), r#"<r xmlns:p="urn:p" a="1" c="3" p:b="2"></r>"#);
     }
 
     #[test]

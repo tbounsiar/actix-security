@@ -3142,6 +3142,25 @@ mod tests {
     }
 
     #[test]
+    fn test_oversized_attribute_name_rejected_without_crashing() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let signed = ResponseBuilder::signed(&request_id).signed_xml();
+        // Two-byte characters: the 16-bit length the parser keeps for an
+        // attribute name ends inside one of them.
+        let name = "\u{e9}".repeat(40_000);
+        let xml = signed.replace(
+            "</saml:Assertion>",
+            &format!(r#"<x {name}="1"/></saml:Assertion>"#),
+        );
+        assert_signature_failure(authenticator.process_response(&STANDARD.encode(&xml)));
+
+        // The pending request survived the attempt.
+        assert!(authenticator
+            .process_response(&ResponseBuilder::signed(&request_id).encoded())
+            .is_ok());
+    }
+
+    #[test]
     fn test_unsigned_response_does_not_consume_pending_request() {
         let (authenticator, request_id) = authenticator_with_request(signed_config());
 

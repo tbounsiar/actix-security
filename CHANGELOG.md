@@ -74,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   33 KB response posted to the ACS URL by anyone took about a second of
   CPU, a 138 KB one more than a minute. The worst response we know how to
   build now takes about 35 ms at the largest default size.
+- SAML: an attribute name of 64 KiB or more in a signed element was cut
+  short by the canonicalizer, which panicked when the cut fell inside a
+  multi-byte character. The name is now read whole, and such a response
+  fails signature verification like any other altered one.
 - URL rules: `Access` evaluated its criteria as alternatives.
   `Access::new().roles(..).authorities(..)`, documented as "role AND
   authority", let through a user holding only the role or only the

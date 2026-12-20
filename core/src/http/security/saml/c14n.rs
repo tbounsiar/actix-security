@@ -200,11 +200,14 @@ fn write_element(
         if !inherited_scope && !method.inclusive_prefixes.is_empty() {
             // The listed prefixes are found by walking the scope, which is
             // bounded, rather than the list, which is as long as its author
-            // wanted.
+            // wanted. Their URI is taken from the same walk: looking each
+            // prefix up again would be one more pass over the scope per
+            // prefix.
             for ns in node.namespaces() {
-                let prefix = ns.name().unwrap_or("");
-                if method.lists(prefix) {
-                    utilized.push(prefix);
+                if let Some(prefix) = ns.name() {
+                    if method.lists(prefix) && needs_rendering(rendered, prefix, ns.uri()) {
+                        namespaces.push((prefix.to_string(), ns.uri().to_string()));
+                    }
                 }
             }
             if method.lists("") {
@@ -225,6 +228,9 @@ fn write_element(
                 }
             }
         }
+        // A prefix that is both used and listed was added twice.
+        namespaces.sort();
+        namespaces.dedup();
     } else if !inherited_scope {
         for ns in node.namespaces() {
             let prefix = ns.name().unwrap_or("");

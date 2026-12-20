@@ -60,8 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SAML: a response is rejected when its base64 form is larger than
   `SamlConfig::max_response_size` (256 KiB by default), when an element has
   more than 64 namespace declarations in scope or more than 64 attributes,
-  when a namespace URI is longer than 512 bytes, or when the canonical form
-  of a signed element is more than 16 times the size of the response.
+  when a namespace URI is longer than 512 bytes or a namespace prefix
+  longer than 64, or when the canonical form of a signed element is more
+  than 16 times the size of the response.
   `SamlResponse::from_base64` and `from_xml` refuse input over 256 KiB.
 - `SamlConfig` has a new public field, `max_response_size`. Code that builds
   the struct with a literal instead of `SamlConfig::new()` has to set it.

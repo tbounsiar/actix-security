@@ -45,9 +45,9 @@
 //! bounded by [`SamlConfig::max_response_size`] (256 KiB of base64 by
 //! default) and by fixed limits on the XML: 64 levels of nesting, 64
 //! namespace declarations in scope, 64 attributes on an element, 512 bytes
-//! for a namespace URI. The canonical form of a signed element may reach 16
-//! times the size of the response. Limiting the rate of requests is left to
-//! the application.
+//! for a namespace URI and 64 for a namespace prefix. The canonical form of
+//! a signed element may reach 16 times the size of the response. Limiting
+//! the rate of requests is left to the application.
 //!
 //! # Example
 //!
@@ -3098,6 +3098,15 @@ mod tests {
                 (0..2_000)
                     .map(|i| format!(r#" a{i}="""#))
                     .collect::<String>()
+            ),
+            // Long prefixes that differ at their end, compared with each
+            // other on every child.
+            format!(
+                "<x{}>{}</x>",
+                (0..18)
+                    .map(|i| format!(r#" xmlns:{}{i:02}="urn:n{i}""#, "p".repeat(2_000)))
+                    .collect::<String>(),
+                r#"<y xmlns:a="b"/>"#.repeat(2_000)
             ),
         ];
         for flood in floods {

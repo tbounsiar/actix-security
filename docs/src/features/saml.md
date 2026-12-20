@@ -231,6 +231,7 @@ Anyone can post to the ACS URL, and a response has to be decoded and parsed befo
 | Namespace declarations in scope on an element (its own and its ancestors') | 64 | `XmlParsingError` |
 | Attributes on an element, namespace declarations included | 64 | `XmlParsingError` |
 | Namespace URI | 512 bytes | `XmlParsingError` |
+| Namespace prefix | 64 bytes | `XmlParsingError` |
 | Nodes (elements, text, comments, processing instructions) | 100,000 | `XmlParsingError` |
 | Canonical form of a signed element | 16 times the size of the response | `SignatureVerificationFailed` |
 

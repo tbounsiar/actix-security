@@ -47,6 +47,10 @@ const MAX_ATTRIBUTES_PER_ELEMENT: usize = 64;
 /// Maximum length in bytes of a namespace URI. Real ones stay below 100.
 const MAX_NAMESPACE_URI_LENGTH: usize = 512;
 
+/// Maximum length in bytes of a declared namespace prefix. Real ones stay
+/// below 10.
+const MAX_NAMESPACE_PREFIX_LENGTH: usize = 64;
+
 /// Namespace bookkeeping accepted per byte of input. An element that
 /// declares a namespace is charged the square of the declarations in scope,
 /// the number of comparisons the canonicalizer may spend on it. Real
@@ -100,7 +104,8 @@ fn namespace_error() -> SamlError {
 /// which stops there, on a document checked up to that point.
 ///
 /// Attributes are counted by their `=` and namespace declarations by the
-/// `xmlns` they start with, outside quoted values. A name that merely
+/// `xmlns` they start with, outside quoted values, and a declared prefix
+/// is measured from there to the end of the name. A name that merely
 /// contains `xmlns` is counted as a declaration too: counting too many
 /// only rejects a document no IdP produces, counting too few would let the
 /// work through.
@@ -191,6 +196,17 @@ fn prescan(xml: &[u8], max_depth: usize) -> Result<(), SamlError> {
                             if inherited + declarations > MAX_NAMESPACES_IN_SCOPE {
                                 return Err(namespace_error());
                             }
+                            // A prefix is written once and then compared
+                            // with the others in scope on every element
+                            // below, so its length multiplies that work.
+                            let longest = "xmlns:".len() + MAX_NAMESPACE_PREFIX_LENGTH;
+                            let name = &xml[j..];
+                            if name.len() > longest && !name[..=longest].iter().any(ends_name) {
+                                return Err(SamlError::XmlParsingError(
+                                    "response declares an XML namespace with an oversized prefix"
+                                        .into(),
+                                ));
+                            }
                         }
                         _ => {}
                     },
@@ -214,6 +230,11 @@ fn prescan(xml: &[u8], max_depth: usize) -> Result<(), SamlError> {
         }
     }
     Ok(())
+}
+
+/// Whether `byte` cannot be part of an attribute name.
+fn ends_name(byte: &u8) -> bool {
+    matches!(byte, b'=' | b'>' | b'/' | b'"' | b'\'') || byte.is_ascii_whitespace()
 }
 
 /// Deepest element nesting in `doc` (the root element is depth 1),
@@ -636,6 +657,33 @@ mod tests {
         // The limit is on namespace URIs, not on other attribute values.
         let long = "v".repeat(100 * MAX_NAMESPACE_URI_LENGTH);
         assert!(parse_document(&format!(r#"<r xmlns:p="urn:p" a="{long}"/>"#)).is_ok());
+    }
+
+    #[test]
+    fn namespace_prefixes_are_limited_in_length() {
+        let prefix = "p".repeat(MAX_NAMESPACE_PREFIX_LENGTH);
+        assert!(parse_document(&format!(r#"<r xmlns:{prefix}="urn:p"/>"#)).is_ok());
+        assert!(parse_document(&format!(r#"<r xmlns:{prefix} = "urn:p"/>"#)).is_ok());
+        assert!(rejected(
+            &format!(r#"<r xmlns:{prefix}p="urn:p"/>"#),
+            "oversized prefix"
+        ));
+        assert!(rejected(
+            &format!(r#"<r><c xmlns:{prefix}p = 'urn:p'/></r>"#),
+            "oversized prefix"
+        ));
+
+        // The limit is in bytes.
+        let two_bytes_each = "\u{e9}".repeat(MAX_NAMESPACE_PREFIX_LENGTH / 2);
+        assert!(parse_document(&format!(r#"<r xmlns:{two_bytes_each}="urn:p"/>"#)).is_ok());
+        assert!(rejected(
+            &format!(r#"<r xmlns:{two_bytes_each}p="urn:p"/>"#),
+            "oversized prefix"
+        ));
+
+        // It is on declared prefixes, not on other names or on values.
+        let long = "n".repeat(100 * MAX_NAMESPACE_PREFIX_LENGTH);
+        assert!(parse_document(&format!(r#"<{long} {long}="{long}" xmlns="urn:d"/>"#)).is_ok());
     }
 
     #[test]

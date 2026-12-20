@@ -38,7 +38,7 @@
 //! ```java
 //! http.requiresChannel()
 //!     .requestMatchers("/login", "/api/**").requiresSecure()
-//!     .requestMatchers("/public/**").requiresInsecure();
+//!     .requestMatchers("/health", "/public/**").requires("ANY_CHANNEL");
 //! ```
 
 use std::future::{ready, Ready};
@@ -159,8 +159,27 @@ impl ChannelSecurityConfig {
         self
     }
 
-    /// Add paths that allow HTTP
-    pub fn allow_http(mut self, patterns: &[&str]) -> Self {
+    /// Add paths that are served over HTTP as well as HTTPS.
+    ///
+    /// The request is served on whichever channel it arrived on, so this is
+    /// the way to exempt a path (a health check, an ACME challenge) from a
+    /// stricter default. An HTTPS request is never redirected to HTTP; use
+    /// [`require_http`](Self::require_http) for that.
+    pub fn allow_http(self, patterns: &[&str]) -> Self {
+        // Not `Insecure`: that requirement redirects HTTPS requests to
+        // plain HTTP, which would downgrade a client that asked for TLS.
+        self.allow_any(patterns)
+    }
+
+    /// Add paths that must be served over plain HTTP: an HTTPS request to
+    /// them is redirected to `http://` (Spring's `requiresInsecure()`).
+    ///
+    /// # Security
+    ///
+    /// The redirect makes the client repeat the request without TLS,
+    /// cookies not marked `Secure` included. Prefer
+    /// [`allow_http`](Self::allow_http) unless the downgrade is intended.
+    pub fn require_http(mut self, patterns: &[&str]) -> Self {
         for pattern in patterns {
             self.rules.push(ChannelRule {
                 matcher: AntMatcher::new(pattern),
@@ -479,18 +498,26 @@ mod tests {
             .default_requirement(ChannelRequirement::Secure)
             .allow_http(&["/health", "/public/**"]);
 
-        assert_eq!(
-            config.get_requirement("/health"),
-            ChannelRequirement::Insecure
-        );
+        assert_eq!(config.get_requirement("/health"), ChannelRequirement::Any);
         assert_eq!(
             config.get_requirement("/public/images/logo.png"),
-            ChannelRequirement::Insecure
+            ChannelRequirement::Any
         );
         assert_eq!(
             config.get_requirement("/api/users"),
             ChannelRequirement::Secure
         );
+    }
+
+    #[test]
+    fn test_config_require_http() {
+        let config = ChannelSecurityConfig::new().require_http(&["/legacy/**"]);
+
+        assert_eq!(
+            config.get_requirement("/legacy/feed"),
+            ChannelRequirement::Insecure
+        );
+        assert_eq!(config.get_requirement("/other"), ChannelRequirement::Any);
     }
 
     #[test]
@@ -538,10 +565,7 @@ mod tests {
             config.get_requirement("/public/css/style.css"),
             ChannelRequirement::Any
         );
-        assert_eq!(
-            config.get_requirement("/health"),
-            ChannelRequirement::Insecure
-        );
+        assert_eq!(config.get_requirement("/health"), ChannelRequirement::Any);
     }
 
     mod middleware {
@@ -570,6 +594,54 @@ mod tests {
 
         fn require_https() -> ChannelSecurityConfig {
             ChannelSecurityConfig::new().require_https(&["/admin"])
+        }
+
+        fn https_everywhere_except_public() -> ChannelSecurityConfig {
+            ChannelSecurityConfig::new()
+                .default_requirement(ChannelRequirement::Secure)
+                .allow_http(&["/public"])
+                .trust_proxy_headers(true)
+        }
+
+        #[actix_web::test]
+        async fn allow_http_never_downgrades_an_https_request() {
+            let req = test::TestRequest::get()
+                .uri("/public")
+                .insert_header((header::HOST, "example.com"))
+                .insert_header(("X-Forwarded-Proto", "https"));
+            let (status, location) = call(https_everywhere_except_public(), req).await;
+            assert_eq!(status, 200);
+            assert_eq!(location, None);
+        }
+
+        #[actix_web::test]
+        async fn allow_http_serves_plain_http_and_keeps_the_default_elsewhere() {
+            let req = test::TestRequest::get()
+                .uri("/public")
+                .insert_header((header::HOST, "example.com"));
+            let (status, _) = call(https_everywhere_except_public(), req).await;
+            assert_eq!(status, 200);
+
+            let req = test::TestRequest::get()
+                .uri("/admin")
+                .insert_header((header::HOST, "example.com"));
+            let (status, location) = call(https_everywhere_except_public(), req).await;
+            assert_eq!(status, 301);
+            assert_eq!(location.as_deref(), Some("https://example.com/admin"));
+        }
+
+        #[actix_web::test]
+        async fn require_http_redirects_https_to_http() {
+            let config = ChannelSecurityConfig::new()
+                .require_http(&["/legacy"])
+                .trust_proxy_headers(true);
+            let req = test::TestRequest::get()
+                .uri("/legacy")
+                .insert_header((header::HOST, "example.com"))
+                .insert_header(("X-Forwarded-Proto", "https"));
+            let (status, location) = call(config, req).await;
+            assert_eq!(status, 301);
+            assert_eq!(location.as_deref(), Some("http://example.com/legacy"));
         }
 
         #[actix_web::test]

@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `OAuth2Error` implements `PartialEq` and `Eq`.
+- `ChannelSecurityConfig::allow_http` now serves the matched paths on
+  whichever channel the request arrived on. It used to redirect HTTPS
+  requests to `http://`. The new `require_http` keeps that behaviour
+  (Spring's `requiresInsecure()`) for applications that want it.
 - `OAuth2Config::provider` no longer changes `use_pkce`: PKCE stays enabled
   for GitHub and Facebook as for the other providers. Call
   `.use_pkce(false)` for a provider that rejects the `code_challenge`
@@ -58,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   header.
 - OAuth2: `OAuth2Config::provider(GitHub | Facebook)` silently turned PKCE
   off, even after an explicit `.use_pkce(true)`.
+- Channel security: `allow_http` downgraded HTTPS requests to plain HTTP
+  with a redirect (see Changed).
 
 ## [0.5.0] - 2026-12-18
 

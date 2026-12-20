@@ -47,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compared when present, so a token signed with the same key but carrying
   neither claim passed the restriction. Applies to access and refresh
   tokens.
+- API key: a blank header, query parameter or `Authorization` value is
+  treated as absent, and a stored key whose value is blank never
+  authenticates. An `ApiKey` built from an empty string (an unset
+  environment variable, for instance) used to match an empty `X-API-Key`
+  header.
 
 ## [0.5.0] - 2026-12-18
 

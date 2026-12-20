@@ -144,10 +144,13 @@ impl<R: AsyncApiKeyRepository> Clone for AsyncApiKeyAuthenticator<R> {
 
 /// Extracts the API key from the request based on configured locations.
 fn extract_key(config: &ApiKeyConfig, req: &ServiceRequest) -> Option<String> {
-    config
-        .get_locations()
-        .iter()
-        .find_map(|location| extract_from_location(req, location))
+    config.get_locations().iter().find_map(|location| {
+        // A header or parameter that is present but blank is not a
+        // credential. Passing it on would authenticate against a key that
+        // was configured empty by mistake (an unset environment variable,
+        // for instance).
+        extract_from_location(req, location).filter(|key| !key.trim().is_empty())
+    })
 }
 
 /// Extracts the API key from a specific location.
@@ -184,6 +187,12 @@ fn extract_from_location(req: &ServiceRequest, location: &ApiKeyLocation) -> Opt
 /// Checks a key returned by the repository and builds the user for it.
 fn check_key(config: &ApiKeyConfig, api_key: Option<ApiKey>) -> Result<User, ApiKeyError> {
     let api_key = api_key.ok_or(ApiKeyError::Invalid)?;
+
+    // Fail closed on a stored key with a blank secret, whatever the
+    // repository matched it against: it can never be a valid credential.
+    if api_key.get_key().trim().is_empty() {
+        return Err(ApiKeyError::Invalid);
+    }
 
     // Check if key is enabled
     if config.should_validate_enabled() && !api_key.is_enabled() {
@@ -328,6 +337,57 @@ mod tests {
 
         let user = auth.get_user(&req);
         assert!(user.is_none());
+    }
+
+    #[test]
+    fn blank_key_never_authenticates() {
+        // A key left empty by a configuration mistake must not turn a blank
+        // header into a credential.
+        let repo = InMemoryApiKeyRepository::new()
+            .with_key(
+                ApiKey::new("")
+                    .name("unset-key")
+                    .roles(vec!["ADMIN".into()]),
+            )
+            .with_key(ApiKey::new("   ").name("blank-key"));
+        let auth = ApiKeyAuthenticator::new(repo).config(
+            ApiKeyConfig::header("X-API-Key")
+                .add_location(ApiKeyLocation::query("api_key"))
+                .add_location(ApiKeyLocation::authorization("ApiKey")),
+        );
+
+        for value in ["", " ", "   "] {
+            let req = TestRequest::default()
+                .insert_header(("X-API-Key", value))
+                .to_srv_request();
+            assert!(auth.get_user(&req).is_none(), "header {value:?} accepted");
+        }
+
+        let req = TestRequest::default().uri("/?api_key=").to_srv_request();
+        assert!(auth.get_user(&req).is_none());
+
+        let req = TestRequest::default()
+            .insert_header(("Authorization", "ApiKey "))
+            .to_srv_request();
+        assert!(auth.get_user(&req).is_none());
+
+        assert!(matches!(auth.validate_key(""), Err(ApiKeyError::Invalid)));
+        assert!(matches!(
+            auth.validate_key("   "),
+            Err(ApiKeyError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn blank_location_is_treated_as_absent() {
+        let auth = ApiKeyAuthenticator::new(create_test_repository()).config(
+            ApiKeyConfig::header("X-API-Key").add_location(ApiKeyLocation::query("api_key")),
+        );
+        let req = TestRequest::default()
+            .uri("/?api_key=valid_key")
+            .insert_header(("X-API-Key", ""))
+            .to_srv_request();
+        assert_eq!(auth.get_user(&req).unwrap().get_username(), "Test Key");
     }
 
     #[test]

@@ -5,9 +5,14 @@
 //! gets a random session identifier, stored in the session and registered in
 //! a [`SessionRegistry`] under the user's name. On each request the session
 //! authenticator checks the identifier against the registry: a session that
-//! was expired, removed or never registered is purged and the request is
+//! was expired, removed or never registered is emptied and the request is
 //! treated as anonymous, so the authorizer answers 401 or redirects to its
 //! login URL. Logout removes the identifier from the registry.
+//!
+//! [`SessionAuthenticator::get_session_user`](super::SessionAuthenticator::get_session_user)
+//! and [`SessionAuthenticator::is_authenticated`](super::SessionAuthenticator::is_authenticated)
+//! make the same check, for an application that reads the session in its
+//! handlers instead of going through the middleware.
 //!
 //! When a login would exceed the limit, the registry either refuses it
 //! (`max_sessions_prevents_login(true)`) or expires the least recently used
@@ -36,7 +41,7 @@
 //! | `maxSessionsPreventsLogin(true)` | `ConcurrentSessionControl::max_sessions_prevents_login(true)` |
 //! | `SessionRegistry`, `SessionRegistryImpl` | [`SessionRegistry`], [`InMemorySessionRegistry`] |
 //! | `SessionInformation` | [`SessionInformation`] |
-//! | `ConcurrentSessionFilter` | the check in `SessionAuthenticator::get_user` |
+//! | `ConcurrentSessionFilter` | the check in `SessionAuthenticator::get_user`, `get_session_user` and `is_authenticated` |
 //!
 //! Differences: an unregistered session is rejected (Spring lets it through),
 //! there is no `expiredUrl` (an expired session follows the normal

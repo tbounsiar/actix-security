@@ -107,7 +107,9 @@ Use the same `SessionConfig` (and so the same registry) for the `SessionAuthenti
 How it works:
 
 - `login` generates a random session identifier (32 bytes from the OS-seeded CSPRNG), registers it under the username and stores it in the session (key `security_session_id`, see `session_id_key`). Counting the user's sessions and registering the new one happen under one lock, so two logins at the same moment cannot both get past a limit of one.
-- On each request `SessionAuthenticator` looks the identifier up. A session that was expired, removed or never registered is purged and the request continues as anonymous: the authorizer answers 401 with a challenge, or redirects to its login URL, as for any unauthenticated request.
+- On each request `SessionAuthenticator` looks the identifier up. A session that was expired, removed or never registered is emptied and the request continues as anonymous: the authorizer answers 401 with a challenge, or redirects to its login URL, as for any unauthenticated request. The browser receives the cookie of a new, empty session, so a login form posted with the old cookie logs in normally.
+- The token of `CsrfProtection` is stored in the session and goes with it. A form that still shows the old token gets 403 if the session was emptied before the token was checked; loading the form again gives a valid one.
+- `get_session_user` and `is_authenticated` make the same check. A handler that reads the session itself, without `SecurityTransform`, gets no user from a session the registry has ended.
 - `logout` removes the identifier from the registry. `clear_session` does not; the entry then stays until it times out.
 - `FormLoginHandler` goes through `login`, so a refused login redirects to the failure URL.
 
@@ -204,6 +206,8 @@ async fn auth_status(session: Session, config: web::Data<SessionConfig>) -> impl
     }
 }
 ```
+
+With [concurrent session control](#concurrent-session-control), both calls check the session against the registry and count as a request made with it. Behind `SecurityTransform` that check has already run: take the `AuthenticatedUser` extractor instead.
 
 ## Complete Example
 

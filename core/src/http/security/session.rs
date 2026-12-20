@@ -391,6 +391,10 @@ impl SessionAuthenticator {
     /// 3. Stores user data in the session
     /// 4. Sets the authenticated flag
     ///
+    /// Fails with [`SessionError::InsertError`] on a session that was purged
+    /// earlier in the same request (after `logout`, for instance):
+    /// actix-session would not store the user.
+    ///
     /// # Spring Equivalent
     /// Similar to `SecurityContextHolder.getContext().setAuthentication(...)`
     /// combined with session fixation protection.
@@ -416,6 +420,16 @@ impl SessionAuthenticator {
         user: &User,
         config: &SessionConfig,
     ) -> Result<(), SessionError> {
+        // actix-session ignores every write to a purged session. Reporting
+        // success would leave the caller without a user in the session, and
+        // with concurrent session control a registration nobody holds, which
+        // counts against the user's limit until it times out.
+        if session.status() == actix_session::SessionStatus::Purged {
+            return Err(SessionError::InsertError(
+                "the session was purged earlier in this request".to_string(),
+            ));
+        }
+
         // A login in a session that is already registered (logging in again,
         // or as another user) replaces that registration.
         let previous_id = config
@@ -492,7 +506,10 @@ impl SessionAuthenticator {
     /// Returns `true` when concurrent session control is off, or when the
     /// session's identifier is registered, not expired and belongs to
     /// `username`; the request is then recorded in the registry. Otherwise
-    /// the session is purged and `false` is returned.
+    /// the session is emptied and renewed (its state is dropped and
+    /// actix-session issues a new session in its place), and `false` is
+    /// returned. Unless it was purged before, the session stays writable: a
+    /// login later in the same request is stored in the new one.
     ///
     /// # Spring Equivalent
     /// `ConcurrentSessionFilter`
@@ -523,7 +540,12 @@ impl SessionAuthenticator {
                         registry.remove_session_information(&id);
                     }
                 }
-                session.purge();
+                // Not purge(): actix-session ignores every write to a purged
+                // session, so a login later in this request (a login form
+                // posted with a stale cookie) would store nothing while its
+                // registration stayed behind.
+                session.clear();
+                session.renew();
                 false
             }
         }
@@ -587,7 +609,39 @@ impl SessionAuthenticator {
     }
 
     /// Check if session is authenticated.
+    ///
+    /// With concurrent session control, the session also has to pass
+    /// [`SessionAuthenticator::check_concurrent_session`], as in
+    /// [`SessionAuthenticator::get_session_user`].
     pub fn is_authenticated(session: &actix_session::Session, config: &SessionConfig) -> bool {
+        if !Self::authenticated_flag(session, config) {
+            return false;
+        }
+        config.concurrency.is_none() || Self::get_session_user(session, config).is_some()
+    }
+
+    /// Get user from session.
+    ///
+    /// With concurrent session control, the session is checked against the
+    /// registry first ([`SessionAuthenticator::check_concurrent_session`]): a
+    /// session that was expired, logged out or replaced by a newer login has
+    /// no user and is emptied, and the call counts as a request made with the
+    /// session. Emptying writes to the session: do not hold the guard
+    /// returned by `Session::entries` across this call. A handler behind
+    /// `SecurityTransform` can take the `AuthenticatedUser` extractor
+    /// instead, which the same check has already filled.
+    pub fn get_session_user(
+        session: &actix_session::Session,
+        config: &SessionConfig,
+    ) -> Option<User> {
+        let user = Self::stored_user(session, config)?;
+        // Without this an application that reads the user here, and not
+        // through the middleware, would keep serving a session the registry
+        // has ended.
+        Self::check_concurrent_session(session, user.get_username(), config).then_some(user)
+    }
+
+    fn authenticated_flag(session: &actix_session::Session, config: &SessionConfig) -> bool {
         session
             .get::<bool>(&config.authenticated_key)
             .ok()
@@ -595,11 +649,7 @@ impl SessionAuthenticator {
             .unwrap_or(false)
     }
 
-    /// Get user from session.
-    pub fn get_session_user(
-        session: &actix_session::Session,
-        config: &SessionConfig,
-    ) -> Option<User> {
+    fn stored_user(session: &actix_session::Session, config: &SessionConfig) -> Option<User> {
         session
             .get::<SessionUser>(&config.user_key)
             .ok()
@@ -656,17 +706,12 @@ impl Authenticator for SessionAuthenticator {
         let session = req.get_session();
 
         // Check if authenticated
-        if !Self::is_authenticated(&session, &self.config) {
+        if !Self::authenticated_flag(&session, &self.config) {
             return None;
         }
 
-        // Get user from session
-        let user = Self::get_session_user(&session, &self.config)?;
-
-        if !Self::check_concurrent_session(&session, user.get_username(), &self.config) {
-            return None;
-        }
-        Some(user)
+        // Get user from session, checked against the session registry
+        Self::get_session_user(&session, &self.config)
     }
 }
 
@@ -1035,6 +1080,26 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         }
 
+        #[actix_web::test]
+        async fn user_without_the_authenticated_flag_is_not_authenticated() {
+            let config = SessionConfig::new();
+            let authenticator = SessionAuthenticator::new(config.clone());
+            let req = TestRequest::default().to_srv_request();
+            let session = req.get_session();
+            assert!(!SessionAuthenticator::is_authenticated(&session, &config));
+            assert!(authenticator.get_user(&req).is_none());
+
+            session
+                .insert("security_user", SessionUser::from_user(&user()))
+                .unwrap();
+            assert!(!SessionAuthenticator::is_authenticated(&session, &config));
+            assert!(authenticator.get_user(&req).is_none());
+
+            session.insert("security_authenticated", true).unwrap();
+            assert!(SessionAuthenticator::is_authenticated(&session, &config));
+            assert!(authenticator.get_user(&req).is_some());
+        }
+
         mod concurrent {
             use super::*;
             use std::sync::Arc;
@@ -1064,6 +1129,40 @@ mod tests {
                 }
             }
 
+            async fn user_only(session: Session, config: web::Data<SessionConfig>) -> HttpResponse {
+                match SessionAuthenticator::get_session_user(&session, &config) {
+                    Some(u) => HttpResponse::Ok().body(u.get_username().to_string()),
+                    None => HttpResponse::Unauthorized().finish(),
+                }
+            }
+
+            async fn flag_only(session: Session, config: web::Data<SessionConfig>) -> HttpResponse {
+                if SessionAuthenticator::is_authenticated(&session, &config) {
+                    HttpResponse::Ok().finish()
+                } else {
+                    HttpResponse::Unauthorized().finish()
+                }
+            }
+
+            /// What a login page does: look for a user first, then log in.
+            async fn relogin(session: Session, config: web::Data<SessionConfig>) -> HttpResponse {
+                if SessionAuthenticator::get_session_user(&session, &config).is_some() {
+                    return HttpResponse::Conflict().finish();
+                }
+                login(session, config).await
+            }
+
+            async fn purge_then_login(
+                session: Session,
+                config: web::Data<SessionConfig>,
+            ) -> HttpResponse {
+                session.purge();
+                login(session, config).await
+            }
+
+            /// The two accessors, each on a route of its own.
+            const ACCESSORS: [&str; 2] = ["/user", "/flag"];
+
             macro_rules! concurrent_app {
                 ($config:expr) => {
                     init_service(
@@ -1078,11 +1177,278 @@ mod tests {
                             )
                             .app_data(web::Data::new($config))
                             .route("/login", web::post().to(login))
+                            .route("/relogin", web::post().to(relogin))
+                            .route("/purge-login", web::post().to(purge_then_login))
                             .route("/check", web::get().to(check))
+                            .route("/user", web::get().to(user_only))
+                            .route("/flag", web::get().to(flag_only))
                             .route("/logout", web::post().to(logout)),
                     )
                     .await
                 };
+            }
+
+            macro_rules! status {
+                ($app:expr, $uri:expr, $cookie:expr) => {
+                    call_service(
+                        &$app,
+                        TestRequest::get()
+                            .uri($uri)
+                            .cookie($cookie.clone())
+                            .to_request(),
+                    )
+                    .await
+                    .status()
+                };
+            }
+
+            macro_rules! log_in {
+                ($app:expr) => {{
+                    let resp =
+                        call_service(&$app, TestRequest::post().uri("/login").to_request()).await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    session_cookie(&resp).expect("login cookie")
+                }};
+            }
+
+            fn only_session_id(registry: &InMemorySessionRegistry) -> String {
+                let sessions = registry.get_all_sessions("alice", true);
+                assert_eq!(sessions.len(), 1);
+                sessions[0].session_id().to_string()
+            }
+
+            /// Registry that counts the requests recorded for its sessions.
+            #[derive(Default)]
+            struct Counting {
+                inner: InMemorySessionRegistry,
+                refreshed: std::sync::atomic::AtomicUsize,
+            }
+
+            impl Counting {
+                fn refreshed(&self) -> usize {
+                    self.refreshed.load(std::sync::atomic::Ordering::SeqCst)
+                }
+            }
+
+            impl SessionRegistry for Counting {
+                fn register_new_session(
+                    &self,
+                    session_id: &str,
+                    principal: &str,
+                    limit: SessionLimit,
+                ) -> Result<(), SessionError> {
+                    self.inner
+                        .register_new_session(session_id, principal, limit)
+                }
+
+                fn get_session_information(&self, session_id: &str) -> Option<SessionInformation> {
+                    self.inner.get_session_information(session_id)
+                }
+
+                fn get_all_sessions(
+                    &self,
+                    principal: &str,
+                    include_expired: bool,
+                ) -> Vec<SessionInformation> {
+                    self.inner.get_all_sessions(principal, include_expired)
+                }
+
+                fn get_all_principals(&self) -> Vec<String> {
+                    self.inner.get_all_principals()
+                }
+
+                fn refresh_last_request(&self, session_id: &str) {
+                    self.refreshed
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.inner.refresh_last_request(session_id);
+                }
+
+                fn expire_session(&self, session_id: &str) {
+                    self.inner.expire_session(session_id);
+                }
+
+                fn remove_session_information(&self, session_id: &str) {
+                    self.inner.remove_session_information(session_id);
+                }
+            }
+
+            #[actix_web::test]
+            async fn accessors_reject_a_session_evicted_by_a_newer_login() {
+                for uri in ACCESSORS {
+                    let registry = Arc::new(InMemorySessionRegistry::new());
+                    let app = concurrent_app!(config(&registry, false));
+
+                    let first = log_in!(app);
+                    assert_eq!(status!(app, uri, first), StatusCode::OK, "{uri}");
+                    let second = log_in!(app);
+
+                    assert_eq!(status!(app, uri, first), StatusCode::UNAUTHORIZED, "{uri}");
+                    assert_eq!(status!(app, uri, second), StatusCode::OK, "{uri}");
+                    assert_eq!(registry.len(), 1, "{uri}");
+                }
+            }
+
+            #[actix_web::test]
+            async fn accessors_reject_a_session_expired_in_the_registry() {
+                for uri in ACCESSORS {
+                    let registry = Arc::new(InMemorySessionRegistry::new());
+                    let app = concurrent_app!(config(&registry, false));
+
+                    let cookie = log_in!(app);
+                    registry.expire_session(&only_session_id(&registry));
+
+                    assert_eq!(status!(app, uri, cookie), StatusCode::UNAUTHORIZED, "{uri}");
+                    assert!(registry.is_empty(), "{uri}");
+                }
+            }
+
+            #[actix_web::test]
+            async fn accessors_reject_a_cookie_replayed_after_logout() {
+                for uri in ACCESSORS {
+                    let registry = Arc::new(InMemorySessionRegistry::new());
+                    let app = concurrent_app!(config(&registry, false));
+
+                    let cookie = log_in!(app);
+                    let req = TestRequest::post()
+                        .uri("/logout")
+                        .cookie(cookie.clone())
+                        .to_request();
+                    call_service(&app, req).await;
+
+                    // The cookie store keeps no state: the copy still decrypts,
+                    // and only the registry knows the session is over.
+                    assert_eq!(status!(app, uri, cookie), StatusCode::UNAUTHORIZED, "{uri}");
+                }
+            }
+
+            #[actix_web::test]
+            async fn accessors_reject_a_session_without_identifier() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let config = config(&registry, false);
+                let req = TestRequest::default().to_http_request();
+                let session = actix_session::SessionExt::get_session(&req);
+                session
+                    .insert("security_user", SessionUser::from_user(&user()))
+                    .unwrap();
+                session.insert("security_authenticated", true).unwrap();
+
+                assert!(SessionAuthenticator::is_authenticated(
+                    &session,
+                    &SessionConfig::new()
+                ));
+                assert!(
+                    SessionAuthenticator::get_session_user(&session, &SessionConfig::new())
+                        .is_some()
+                );
+
+                session.insert("cart", "kept until now").unwrap();
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_none());
+                assert!(session.entries().is_empty());
+
+                session
+                    .insert("security_user", SessionUser::from_user(&user()))
+                    .unwrap();
+                session.insert("security_authenticated", true).unwrap();
+                assert!(!SessionAuthenticator::is_authenticated(&session, &config));
+                assert!(session.entries().is_empty());
+            }
+
+            #[actix_web::test]
+            async fn registered_session_without_the_flag_is_not_authenticated() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let config = config(&registry, false);
+                let req = TestRequest::default().to_srv_request();
+                let session = req.get_session();
+                SessionAuthenticator::login(&session, &user(), &config).unwrap();
+                assert!(SessionAuthenticator::is_authenticated(&session, &config));
+                session.remove("security_authenticated");
+
+                assert!(!SessionAuthenticator::is_authenticated(&session, &config));
+                assert!(SessionAuthenticator::new(config).get_user(&req).is_none());
+            }
+
+            #[actix_web::test]
+            async fn accessors_record_the_request() {
+                let registry = Arc::new(Counting::default());
+                let config = SessionConfig::new()
+                    .concurrent_sessions(ConcurrentSessionControl::new(registry.clone()));
+                let app = concurrent_app!(config);
+
+                let cookie = log_in!(app);
+                assert_eq!(registry.refreshed(), 0);
+                assert_eq!(status!(app, "/user", cookie), StatusCode::OK);
+                assert_eq!(registry.refreshed(), 1);
+                assert_eq!(status!(app, "/flag", cookie), StatusCode::OK);
+                assert_eq!(registry.refreshed(), 2);
+            }
+
+            #[actix_web::test]
+            async fn authenticator_checks_the_registry_once_per_request() {
+                let registry = Arc::new(Counting::default());
+                let config = SessionConfig::new()
+                    .concurrent_sessions(ConcurrentSessionControl::new(registry.clone()));
+                let req = TestRequest::default().to_srv_request();
+                let session = req.get_session();
+                SessionAuthenticator::login(&session, &user(), &config).unwrap();
+
+                let authenticator = SessionAuthenticator::new(config);
+                let found = authenticator.get_user(&req).expect("registered session");
+                assert_eq!(found.get_username(), "alice");
+                assert_eq!(registry.refreshed(), 1);
+
+                registry.expire_session(
+                    &registry.get_all_sessions("alice", true)[0]
+                        .session_id()
+                        .to_string(),
+                );
+                assert!(authenticator.get_user(&req).is_none());
+                assert!(authenticator.get_user(&req).is_none());
+            }
+
+            #[actix_web::test]
+            async fn stale_session_can_log_in_again_in_the_same_request() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let app = concurrent_app!(config(&registry, true));
+
+                let stale = log_in!(app);
+                // The registry forgot the session: idle timeout, or a restart.
+                registry.remove_session_information(&only_session_id(&registry));
+
+                let req = TestRequest::post()
+                    .uri("/relogin")
+                    .cookie(stale.clone())
+                    .to_request();
+                let resp = call_service(&app, req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let fresh = session_cookie(&resp).expect("login cookie");
+                assert_ne!(fresh.value(), "");
+                assert_ne!(fresh.value(), stale.value());
+
+                // The entry in the registry is the one of the new session, not
+                // an orphan that would block the user from logging in.
+                for uri in ACCESSORS {
+                    assert_eq!(status!(app, uri, fresh), StatusCode::OK, "{uri}");
+                    assert_eq!(status!(app, uri, stale), StatusCode::UNAUTHORIZED, "{uri}");
+                }
+                assert_eq!(registry.len(), 1);
+            }
+
+            #[actix_web::test]
+            async fn login_in_a_purged_session_fails_and_registers_nothing() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let app = concurrent_app!(config(&registry, false));
+
+                let resp =
+                    call_service(&app, TestRequest::post().uri("/purge-login").to_request()).await;
+                assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(registry.is_empty());
+
+                // Without concurrent session control the login is refused too:
+                // actix-session would drop the user without a word.
+                let app = concurrent_app!(SessionConfig::new());
+                let resp =
+                    call_service(&app, TestRequest::post().uri("/purge-login").to_request()).await;
+                assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
             }
 
             #[actix_web::test]
@@ -1145,7 +1511,7 @@ mod tests {
             }
 
             #[actix_web::test]
-            async fn expired_or_unknown_session_is_purged() {
+            async fn expired_or_unknown_session_is_emptied_and_renewed() {
                 let registry = Arc::new(InMemorySessionRegistry::new());
                 let app = concurrent_app!(config(&registry, false));
 
@@ -1162,8 +1528,11 @@ mod tests {
                     .to_request();
                 let resp = call_service(&app, req).await;
                 assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-                let cleared = session_cookie(&resp).expect("clearing cookie");
-                assert_eq!(cleared.value(), "");
+                // The cookie is replaced by the one of an empty session.
+                let replaced = session_cookie(&resp).expect("replacement cookie");
+                assert_ne!(replaced.value(), "");
+                assert_ne!(replaced.value(), cookie.value());
+                assert_eq!(status!(app, "/check", replaced), StatusCode::UNAUTHORIZED);
                 assert!(registry.is_empty());
 
                 // A registry that lost the session (restart) rejects it too.
@@ -1197,6 +1566,10 @@ mod tests {
                     "alice",
                     &config(&registry, false)
                 ));
+                // Nothing of the rejected session is kept, and it is renewed
+                // so that a store on the server drops the old state.
+                assert!(session.entries().is_empty());
+                assert_eq!(session.status(), actix_session::SessionStatus::Renewed);
                 assert!(SessionAuthenticator::check_concurrent_session(
                     &session,
                     "alice",
@@ -1225,6 +1598,142 @@ mod tests {
                     &session, "alice", &config
                 ));
                 assert!(registry.get_session_information("bob-session").is_some());
+            }
+
+            #[cfg(feature = "csrf")]
+            mod with_csrf {
+                use super::*;
+                use crate::http::security::csrf::{CsrfConfig, CsrfProtection, CsrfToken};
+                use actix_web::{HttpMessage, HttpRequest};
+
+                /// A login page: answers with the token its form sends back,
+                /// and 409 to a user who is already logged in.
+                async fn login_page(
+                    req: HttpRequest,
+                    session: Session,
+                    config: web::Data<SessionConfig>,
+                ) -> HttpResponse {
+                    let logged_in =
+                        SessionAuthenticator::get_session_user(&session, &config).is_some();
+                    let token = req
+                        .extensions()
+                        .get::<CsrfToken>()
+                        .map(|token| token.value().to_string())
+                        .unwrap_or_default();
+                    if logged_in {
+                        HttpResponse::Conflict().body(token)
+                    } else {
+                        HttpResponse::Ok().body(token)
+                    }
+                }
+
+                macro_rules! csrf_app {
+                    ($config:expr) => {
+                        init_service(
+                            App::new()
+                                .wrap(CsrfProtection::new(CsrfConfig::new()))
+                                .wrap(
+                                    SessionMiddleware::builder(
+                                        CookieSessionStore::default(),
+                                        Key::generate(),
+                                    )
+                                    .cookie_secure(false)
+                                    .build(),
+                                )
+                                .app_data(web::Data::new($config))
+                                .route("/login", web::get().to(login_page))
+                                .route("/login", web::post().to(relogin))
+                                .route("/user", web::get().to(user_only)),
+                        )
+                        .await
+                    };
+                }
+
+                /// Loads the login page: status, token, and the session
+                /// cookie when the response sets one.
+                macro_rules! page {
+                    ($app:expr, $cookie:expr) => {{
+                        let mut req = TestRequest::get().uri("/login");
+                        if let Some(cookie) = $cookie {
+                            req = req.cookie(cookie);
+                        }
+                        let resp = call_service(&$app, req.to_request()).await;
+                        let status = resp.status();
+                        let cookie = session_cookie(&resp);
+                        let token = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
+                        (status, token, cookie)
+                    }};
+                }
+
+                macro_rules! submit {
+                    ($app:expr, $cookie:expr, $token:expr) => {
+                        call_service(
+                            &$app,
+                            TestRequest::post()
+                                .uri("/login")
+                                .cookie($cookie.clone())
+                                .insert_header(("X-CSRF-TOKEN", $token.as_str()))
+                                .to_request(),
+                        )
+                        .await
+                    };
+                }
+
+                /// Logs alice in; returns her session cookie and the token of
+                /// that session.
+                macro_rules! logged_in {
+                    ($app:expr) => {{
+                        let (status, token, cookie) = page!($app, None::<Cookie<'static>>);
+                        assert_eq!(status, StatusCode::OK);
+                        let resp = submit!($app, cookie.expect("anonymous session"), token);
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        (session_cookie(&resp).expect("login cookie"), token)
+                    }};
+                }
+
+                #[actix_web::test]
+                async fn form_opened_before_the_session_ended_logs_in() {
+                    let registry = Arc::new(InMemorySessionRegistry::new());
+                    let app = csrf_app!(config(&registry, true));
+                    let (stale, token) = logged_in!(app);
+                    registry.remove_session_information(&only_session_id(&registry));
+
+                    // The token is checked before the handler ends the session.
+                    let resp = submit!(app, stale, token);
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let fresh = session_cookie(&resp).expect("cookie of the new session");
+                    assert_eq!(registry.len(), 1);
+                    assert_eq!(status!(app, "/user", fresh), StatusCode::OK);
+                    assert_eq!(status!(app, "/user", stale), StatusCode::UNAUTHORIZED);
+                }
+
+                #[actix_web::test]
+                async fn token_of_an_ended_session_goes_with_it() {
+                    let registry = Arc::new(InMemorySessionRegistry::new());
+                    let app = csrf_app!(config(&registry, false));
+                    let (stale, token) = logged_in!(app);
+                    registry.remove_session_information(&only_session_id(&registry));
+
+                    // The page that ends the session was given the old token
+                    // before the handler ran, and still shows it.
+                    let (status, shown, emptied) = page!(app, Some(stale));
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(shown, token);
+                    let emptied = emptied.expect("cookie of the emptied session");
+
+                    let resp = submit!(app, emptied, shown);
+                    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+                    assert!(registry.is_empty());
+
+                    // Loading the page again gives a token that works.
+                    let emptied = session_cookie(&resp).unwrap_or(emptied);
+                    let (status, renewed, cookie) = page!(app, Some(emptied.clone()));
+                    assert_eq!(status, StatusCode::OK);
+                    assert_ne!(renewed, token);
+                    let resp = submit!(app, cookie.unwrap_or(emptied), renewed);
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(registry.len(), 1);
+                }
             }
         }
 

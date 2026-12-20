@@ -15,11 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_sessions_prevents_login(bool)`. `login` registers a random session
   identifier in a `SessionRegistry`; a login over the limit either fails
   with `SessionError::MaxSessionsExceeded` or expires the user's least
-  recently used sessions. `SessionAuthenticator` rejects and purges a
+  recently used sessions. `SessionAuthenticator` rejects and empties a
   session that is expired, removed or not registered, so the request is
-  answered as unauthenticated (401 or redirect to the login URL), and
-  `logout` removes it from the registry. The check and the registration are
-  atomic, so simultaneous logins cannot exceed the limit.
+  answered as unauthenticated (401 or redirect to the login URL);
+  `get_session_user` and `is_authenticated` make the same check for
+  handlers that read the session themselves. `logout` removes the session
+  from the registry. The check and the registration are atomic, so
+  simultaneous logins cannot exceed the limit.
 - `SessionRegistry` trait and `InMemorySessionRegistry`, bounded by an idle
   timeout (30 minutes by default) and a maximum number of entries (100,000
   by default); `SessionInformation`, `SessionLimit`,
@@ -91,6 +93,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.any_request(Access::new().deny_all())` denied `/health` to everyone.
   The catch-all now applies only to a path that matches no pattern; the
   pattern matching the other form still has to be satisfied.
+- `SessionAuthenticator::login` returns `SessionError::InsertError` on a
+  session that was purged earlier in the same request. It returned `Ok(())`
+  although actix-session stores nothing in a purged session.
 
 ### Security
 - SAML: the work done on a response before its signature is checked is

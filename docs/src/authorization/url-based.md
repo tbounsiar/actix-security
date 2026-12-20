@@ -143,6 +143,14 @@ AuthorizationManager::request_matcher()
 Use `Access::new().deny_all()` as the catch-all to deny everything that is not
 explicitly allowed.
 
+A request also has to satisfy the pattern that matches its path with the
+trailing slash added or removed, because `NormalizePath` can route both
+spellings to the same handler: a rule for `/api/admin` protects `/api/admin/`
+too. A pattern without a wildcard still covers one spelling only. With
+`add_matcher("/health", ..)` and a catch-all, `/health/` matches no pattern, so
+it gets the catch-all as well as the rule of `/health`. Write `/health/?` to
+allow both spellings.
+
 ## Unauthenticated Requests
 
 By default an unauthenticated request is redirected to the login URL.

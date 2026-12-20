@@ -211,6 +211,49 @@ async fn trailing_slash_does_not_escape_an_exact_rule() {
     }
 }
 
+#[get("/health")]
+async fn health() -> impl Responder {
+    HttpResponse::Ok().body("ok")
+}
+
+#[actix_web::test]
+async fn exact_rule_is_not_held_to_a_stricter_catch_all() {
+    let app = test::init_service(
+        App::new().service(
+            web::scope("")
+                .wrap(NormalizePath::trim())
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(test_authenticator)
+                        .config_authorizer(|| {
+                            AuthorizationManager::request_matcher()
+                                .http_basic()
+                                .add_matcher("/health", Access::new().authenticated())
+                                .add_matcher("/api/admin", Access::new().roles(vec!["ADMIN"]))
+                                .any_request(Access::new().deny_all())
+                        }),
+                )
+                .service(health)
+                .service(api_admin_exact)
+                .service(open),
+        ),
+    )
+    .await;
+
+    // The rule written for the path decides for it.
+    assert_eq!(status_as(&app, "guest", "/health").await, 200);
+    assert_eq!(status_as(&app, "user", "/api/admin").await, 403);
+    assert_eq!(status_as(&app, "admin", "/api/admin").await, 200);
+
+    // The other spelling matches no pattern and falls to the catch-all, even
+    // though `NormalizePath` routes it to the same handler.
+    for user in ["guest", "admin"] {
+        assert_eq!(status_as(&app, user, "/health/").await, 403, "{user}");
+        assert_eq!(status_as(&app, user, "/api/admin/").await, 403, "{user}");
+        assert_eq!(status_as(&app, user, "/open").await, 403, "{user}");
+    }
+}
+
 fn combined_rules() -> RequestMatcherAuthorizer {
     AuthorizationManager::request_matcher()
         .http_basic()

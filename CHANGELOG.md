@@ -84,6 +84,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WebSocketUser::extract_with_origin`, with `OriginValidator::allow_any()`
   where every origin is meant to be accepted.
 
+### Fixed
+- URL rules: with an `any_request` rule, a path that has its own rule was
+  also held to the catch-all, on behalf of its other trailing-slash form.
+  `.add_matcher("/health", Access::new().authenticated())` followed by
+  `.any_request(Access::new().deny_all())` denied `/health` to everyone.
+  The catch-all now applies only to a path that matches no pattern; the
+  pattern matching the other form still has to be satisfied.
+
 ### Security
 - SAML: the work done on a response before its signature is checked is
   bounded (see Changed). The size of a response was not limited, and both

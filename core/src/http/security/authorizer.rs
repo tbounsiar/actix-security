@@ -66,8 +66,10 @@ impl RequestMatcherAuthorizer {
     /// slash toggled (`/api/admin/` is checked against the rules for both
     /// `/api/admin/` and `/api/admin`, and the other way round), because
     /// `NormalizePath` may send both forms to the same handler. Where the two
-    /// rules differ, the stricter one wins. `.` in a pattern matches any
-    /// character, newlines included.
+    /// rules differ, the stricter one wins. Only patterns count for the other
+    /// form: a path with its own rule is not held to the
+    /// [`any_request`](Self::any_request) rule because its other form falls
+    /// to it. `.` in a pattern matches any character, newlines included.
     ///
     /// # Panics
     /// Panics when the pattern is not a valid regex: a rule that cannot be
@@ -94,6 +96,10 @@ impl RequestMatcherAuthorizer {
     /// macros such as `#[secured]` can still protect them). With it, the
     /// catch-all applies: `Access::new().authenticated()` requires only a login,
     /// `Access::new()` denies everyone.
+    ///
+    /// A pattern without a wildcard covers one spelling: with
+    /// `add_matcher("/health", ..)`, `/health/` matches no pattern and gets
+    /// this rule as well as the one of `/health`. Write `/health/?` for both.
     ///
     /// # Spring Security Equivalent
     /// `anyRequest().authenticated()` / `anyRequest().denyAll()`
@@ -150,15 +156,19 @@ impl RequestMatcherAuthorizer {
     /// Returns the access rule for a decoded path: the first matching pattern
     /// in insertion order, else the `any_request` rule if configured.
     pub fn matches(&self, path: &str) -> Option<&Access> {
+        self.pattern_rule(path).or(self.any_request.as_ref())
+    }
+
+    /// The rule of the first pattern matching `path`, in insertion order.
+    fn pattern_rule(&self, path: &str) -> Option<&Access> {
         self.matchers
             .iter()
             .find(|(regex, _)| regex.is_match(path))
             .map(|(_, access)| access)
-            .or(self.any_request.as_ref())
     }
 
-    /// Rules a request must satisfy: the one for `path` and the one for `path`
-    /// with its trailing slash toggled.
+    /// Rules a request must satisfy: the one for `path`, and the one of the
+    /// pattern matching `path` with its trailing slash toggled, if any.
     fn required_access(&self, path: &str) -> Vec<&Access> {
         // `NormalizePath` inside the security middleware routes `/x` and `/x/`
         // to the same handler, so the stricter of the two rules has to hold.
@@ -175,7 +185,10 @@ impl RequestMatcherAuthorizer {
             Some(format!("{path}/"))
         };
         let mut rules: Vec<&Access> = self.matches(path).into_iter().collect();
-        if let Some(other) = toggled.as_deref().and_then(|p| self.matches(p)) {
+        // Only a pattern counts for the other form. The `any_request` rule
+        // stands for paths that match no pattern: taking it here would hold
+        // `/health`, which has its own rule, to what `/health/` falls to.
+        if let Some(other) = toggled.as_deref().and_then(|p| self.pattern_rule(p)) {
             rules.push(other);
         }
         rules
@@ -559,6 +572,73 @@ mod tests {
             required_roles(&authorizer, "/api/admin"),
             vec![vec!["ADMIN".to_string()]]
         );
+    }
+
+    #[test]
+    fn catch_all_does_not_apply_to_a_path_with_its_own_rule() {
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher("/health", Access::new().authenticated())
+            .any_request(Access::new().deny_all());
+        let someone = user(&["USER"], &[]);
+
+        let rules = authorizer.required_access("/health");
+        assert_eq!(rules.len(), 1);
+        assert!(authorizer.check_access(&someone, rules[0]));
+
+        // `/health/` matches no pattern: the catch-all applies, together with
+        // the rule of `/health`.
+        let rules = authorizer.required_access("/health/");
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|a| !authorizer.check_access(&someone, a)));
+    }
+
+    #[test]
+    fn trailing_slash_does_not_escape_an_exact_rule_under_a_catch_all() {
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher("/api/admin", Access::new().roles(vec!["ADMIN"]))
+            .any_request(Access::new().authenticated());
+        let bob = user(&["USER"], &[]);
+        let root = user(&["ADMIN"], &[]);
+
+        for path in ["/api/admin", "/api/admin/", "/api/admin//"] {
+            let rules = authorizer.required_access(path);
+            assert!(
+                rules.iter().any(|a| !authorizer.check_access(&bob, a)),
+                "{path} open to a user without the role"
+            );
+            assert!(
+                rules.iter().all(|a| authorizer.check_access(&root, a)),
+                "{path}"
+            );
+        }
+
+        for path in ["/other", "/other/", "/"] {
+            let rules = authorizer.required_access(path);
+            assert_eq!(rules.len(), 1, "{path}");
+            assert!(authorizer.check_access(&bob, rules[0]), "{path}");
+        }
+    }
+
+    #[test]
+    fn catch_all_and_the_rule_of_the_other_form_both_apply() {
+        // The request path has no pattern, its other form has one.
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher("/reports/", Access::new().authorities(vec!["reports:read"]))
+            .any_request(Access::new().roles(vec!["STAFF"]));
+
+        let rules = authorizer.required_access("/reports");
+        assert_eq!(rules.len(), 2);
+        for (who, allowed) in [
+            (user(&["STAFF"], &[]), false),
+            (user(&[], &["reports:read"]), false),
+            (user(&["STAFF"], &["reports:read"]), true),
+        ] {
+            assert_eq!(
+                rules.iter().all(|a| authorizer.check_access(&who, a)),
+                allowed,
+                "{who:?}"
+            );
+        }
     }
 
     #[test]

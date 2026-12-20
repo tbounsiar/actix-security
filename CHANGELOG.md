@@ -41,6 +41,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `OAuth2Error` implements `PartialEq` and `Eq`.
 
+### Security
+- JWT: a token without the `iss` or `aud` claim is rejected when
+  `JwtConfig::issuer` or `JwtConfig::audience` is set. The claims were only
+  compared when present, so a token signed with the same key but carrying
+  neither claim passed the restriction. Applies to access and refresh
+  tokens.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

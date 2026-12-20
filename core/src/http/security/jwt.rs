@@ -390,11 +390,18 @@ impl JwtConfig {
         validation.validate_exp = self.validate_exp;
         validation.validate_nbf = true;
 
+        // jsonwebtoken compares `iss` and `aud` only when the token carries
+        // them. A configured issuer or audience must therefore also be a
+        // required claim: otherwise a token signed with the same key but
+        // without the claim (another service, another audience) would pass
+        // the restriction.
         if let Some(ref issuer) = self.issuer {
             validation.set_issuer(&[issuer]);
+            validation.required_spec_claims.insert("iss".to_string());
         }
         if let Some(ref audience) = self.audience {
             validation.set_audience(&[audience]);
+            validation.required_spec_claims.insert("aud".to_string());
         }
         validation
     }
@@ -1089,6 +1096,111 @@ mod tests {
         assert_eq!(config.expiration_duration(), Duration::from_secs(u64::MAX));
         let claims = Claims::new("testuser", u64::MAX);
         assert_eq!(claims.exp, u64::MAX);
+    }
+
+    const RESTRICTED_SECRET: &str = "super-secret-key-that-is-long-enough";
+
+    fn restricted_config() -> JwtConfig {
+        JwtConfig::new(RESTRICTED_SECRET)
+            .issuer("https://billing.example")
+            .audience("billing-api")
+    }
+
+    /// A token signed with the shared key, as another service would mint it.
+    fn foreign_token(iss: Option<&str>, aud: Option<&str>, token_type: &str) -> String {
+        let mut claims = serde_json::json!({
+            "sub": "mallory",
+            "exp": now_secs() + 60,
+            "iat": now_secs(),
+            "roles": ["ADMIN"],
+            "token_type": token_type
+        });
+        if let Some(iss) = iss {
+            claims["iss"] = iss.into();
+        }
+        if let Some(aud) = aud {
+            claims["aud"] = aud.into();
+        }
+        encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(RESTRICTED_SECRET.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn token_without_issuer_or_audience_is_rejected_when_they_are_configured() {
+        let authenticator = JwtAuthenticator::new(restricted_config());
+
+        for (iss, aud) in [
+            (None, None),
+            (Some("https://billing.example"), None),
+            (None, Some("billing-api")),
+        ] {
+            let token = foreign_token(iss, aud, TOKEN_TYPE_ACCESS);
+            assert!(
+                authenticator.validate_token(&token).is_err(),
+                "accepted a token with iss={iss:?} aud={aud:?}"
+            );
+
+            let req = TestRequest::default()
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .to_srv_request();
+            assert!(authenticator.get_user(&req).is_none());
+        }
+    }
+
+    #[test]
+    fn token_with_another_issuer_or_audience_is_rejected() {
+        let authenticator = JwtAuthenticator::new(restricted_config());
+
+        let other_issuer = foreign_token(
+            Some("https://other.example"),
+            Some("billing-api"),
+            TOKEN_TYPE_ACCESS,
+        );
+        assert!(authenticator.validate_token(&other_issuer).is_err());
+
+        let other_audience = foreign_token(
+            Some("https://billing.example"),
+            Some("other-api"),
+            TOKEN_TYPE_ACCESS,
+        );
+        assert!(authenticator.validate_token(&other_audience).is_err());
+    }
+
+    #[test]
+    fn token_with_configured_issuer_and_audience_is_accepted() {
+        let authenticator = JwtAuthenticator::new(restricted_config());
+
+        let foreign = foreign_token(
+            Some("https://billing.example"),
+            Some("billing-api"),
+            TOKEN_TYPE_ACCESS,
+        );
+        assert_eq!(
+            authenticator.validate_token(&foreign).unwrap().claims.sub,
+            "mallory"
+        );
+
+        // Tokens minted by the authenticator carry both claims.
+        let own = authenticator.generate_token(&test_user()).unwrap();
+        assert!(authenticator.validate_token(&own).is_ok());
+    }
+
+    #[test]
+    fn refresh_token_without_issuer_or_audience_is_rejected_when_they_are_configured() {
+        let service = JwtTokenService::new(restricted_config());
+        let token = foreign_token(None, None, TOKEN_TYPE_REFRESH);
+
+        assert!(service.validate_refresh_token(&token).is_err());
+        assert!(service.refresh_tokens(&token).is_err());
+
+        // A pair minted by the service still refreshes.
+        let pair = service.generate_token_pair(&test_user()).unwrap();
+        let refresh = pair.refresh_token.expect("pair has a refresh token");
+        assert!(service.refresh_tokens(&refresh).is_ok());
     }
 
     #[test]

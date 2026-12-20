@@ -53,6 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whichever channel the request arrived on. It used to redirect HTTPS
   requests to `http://`. The new `require_http` keeps that behaviour
   (Spring's `requiresInsecure()`) for applications that want it.
+- `JwtAuthenticator::generate_token_with_claims` adds the issuer and the
+  audience set on `JwtConfig` to claims that have none. It used to sign the
+  claims as given, and such a token is now refused by `validate_token`,
+  which requires the configured issuer and audience (see Security). An
+  `iss` or `aud` set on the claims is kept.
 - `OAuth2Config::provider` no longer changes `use_pkce`: PKCE stays enabled
   for GitHub and Facebook as for the other providers. Call
   `.use_pkce(false)` for a provider that rejects the `code_challenge`

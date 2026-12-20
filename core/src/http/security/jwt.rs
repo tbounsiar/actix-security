@@ -335,13 +335,14 @@ impl JwtConfig {
         Duration::from_secs(self.expiration_secs)
     }
 
-    /// Stamps the configured issuer and audience on `claims`.
+    /// Sets the configured issuer and audience on `claims` where it has
+    /// none.
     fn apply_to(&self, mut claims: Claims) -> Claims {
-        if let Some(ref issuer) = self.issuer {
-            claims = claims.issuer(issuer);
+        if claims.iss.is_none() {
+            claims.iss = self.issuer.clone();
         }
-        if let Some(ref audience) = self.audience {
-            claims = claims.audience(audience);
+        if claims.aud.is_none() {
+            claims.aud = self.audience.clone();
         }
         claims
     }
@@ -457,21 +458,23 @@ impl JwtAuthenticator {
     /// // Returns: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
     /// ```
     pub fn generate_token(&self, user: &User) -> Result<String, JwtError> {
-        let claims = self
-            .config
-            .apply_to(Claims::from_user(user, self.config.expiration_secs));
-        self.generate_token_with_claims(&claims)
+        self.generate_token_with_claims(&Claims::from_user(user, self.config.expiration_secs))
     }
 
     /// Generate a token with custom claims.
     ///
-    /// The claims are signed as given: set `token_type` yourself if the token
-    /// is not an access token.
+    /// Claims without an issuer or an audience get the configured one:
+    /// [`validate_token`](Self::validate_token) requires both when they are
+    /// configured, so the token would otherwise be refused by this same
+    /// configuration. An `iss` or `aud` set on the claims is kept. The rest is
+    /// signed as given: set `token_type` yourself if the token is not an
+    /// access token.
     pub fn generate_token_with_claims(&self, claims: &Claims) -> Result<String, JwtError> {
         let header = Header::new(self.config.algorithm);
         let key = self.config.encoding_key()?;
+        let claims = self.config.apply_to(claims.clone());
 
-        encode(&header, claims, &key).map_err(JwtError::Encoding)
+        encode(&header, &claims, &key).map_err(JwtError::Encoding)
     }
 
     /// Validate an access token and return the claims.
@@ -614,10 +617,8 @@ impl JwtTokenService {
     /// without a user store lookup. It is rejected by
     /// [`JwtAuthenticator::validate_token`] and by the middleware.
     pub fn generate_refresh_token(&self, user: &User) -> Result<String, JwtError> {
-        let claims = self
-            .config
-            .apply_to(Claims::from_user(user, self.refresh_expiration_secs))
-            .token_type(TOKEN_TYPE_REFRESH);
+        let claims =
+            Claims::from_user(user, self.refresh_expiration_secs).token_type(TOKEN_TYPE_REFRESH);
         let authenticator = JwtAuthenticator::new(self.config.clone());
         authenticator.generate_token_with_claims(&claims)
     }
@@ -1187,6 +1188,61 @@ mod tests {
         // Tokens minted by the authenticator carry both claims.
         let own = authenticator.generate_token(&test_user()).unwrap();
         assert!(authenticator.validate_token(&own).is_ok());
+    }
+
+    #[test]
+    fn custom_claims_get_the_configured_issuer_and_audience() {
+        let authenticator = JwtAuthenticator::new(restricted_config());
+        let claims = Claims::from_user(&test_user(), 3600)
+            .custom(serde_json::json!({ "tenant_id": "acme" }));
+
+        let token = authenticator.generate_token_with_claims(&claims).unwrap();
+        let validated = authenticator.validate_token(&token).unwrap().claims;
+
+        assert_eq!(validated.iss.as_deref(), Some("https://billing.example"));
+        assert_eq!(validated.aud.as_deref(), Some("billing-api"));
+        assert_eq!(
+            validated.custom.as_ref().and_then(|c| c.get("tenant_id")),
+            Some(&serde_json::json!("acme"))
+        );
+    }
+
+    #[test]
+    fn custom_claims_keep_an_issuer_or_audience_set_explicitly() {
+        let authenticator = JwtAuthenticator::new(restricted_config());
+        let other_issuer = JwtAuthenticator::new(
+            JwtConfig::new(RESTRICTED_SECRET)
+                .issuer("https://other.example")
+                .audience("billing-api"),
+        );
+        let other_audience = JwtAuthenticator::new(
+            JwtConfig::new(RESTRICTED_SECRET)
+                .issuer("https://billing.example")
+                .audience("other-api"),
+        );
+
+        let claims = Claims::new("testuser", 3600).issuer("https://other.example");
+        let token = authenticator.generate_token_with_claims(&claims).unwrap();
+        assert!(authenticator.validate_token(&token).is_err());
+        assert!(other_issuer.validate_token(&token).is_ok());
+
+        let claims = Claims::new("testuser", 3600).audience("other-api");
+        let token = authenticator.generate_token_with_claims(&claims).unwrap();
+        assert!(authenticator.validate_token(&token).is_err());
+        assert!(other_audience.validate_token(&token).is_ok());
+    }
+
+    #[test]
+    fn custom_claims_get_no_issuer_or_audience_when_none_is_configured() {
+        let authenticator = JwtAuthenticator::new(JwtConfig::new(RESTRICTED_SECRET));
+
+        let token = authenticator
+            .generate_token_with_claims(&Claims::new("testuser", 3600))
+            .unwrap();
+        let validated = authenticator.validate_token(&token).unwrap().claims;
+
+        assert_eq!(validated.iss, None);
+        assert_eq!(validated.aud, None);
     }
 
     #[test]

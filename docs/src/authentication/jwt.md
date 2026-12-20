@@ -124,6 +124,8 @@ let claims = Claims::new("john", 3600)
 let token = authenticator.generate_token_with_claims(&claims)?;
 ```
 
+Claims without an issuer or an audience get the one set on `JwtConfig`, if any. A configured issuer or audience is required when the token is validated, so leave them unset unless the token is meant for another service.
+
 ## Token Validation
 
 ```rust

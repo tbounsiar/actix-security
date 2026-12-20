@@ -50,12 +50,29 @@ Access::new().authorities(vec!["users:read", "users:write"])
 
 ### Combined Rules
 
+Everything set on one `Access` has to hold: one of the listed roles **and**
+one of the listed authorities.
+
 ```rust
-// Require role AND authority
+// Require the USER role AND the premium:access authority
 Access::new()
     .roles(vec!["USER"])
     .authorities(vec!["premium:access"])
 ```
+
+For a rule that accepts one requirement **or** another, list the alternatives
+with `Access::any_of`:
+
+```rust
+// Require the ADMIN role OR the users:write authority
+Access::any_of(vec![
+    Access::new().roles(vec!["ADMIN"]),
+    Access::new().authorities(vec!["users:write"]),
+])
+```
+
+An empty list grants nothing. Roles or authorities chained after `any_of`
+apply on top of the alternatives.
 
 ### Authentication Only
 
@@ -64,12 +81,19 @@ Access::new()
 Access::new().authenticated()
 ```
 
+`authenticated()` never widens a rule: `Access::new().roles(vec!["ADMIN"]).authenticated()`
+still requires the ADMIN role.
+
 ### Deny All
 
 ```rust
 // Block all access (useful for deprecated endpoints)
 Access::new().deny_all()
 ```
+
+`deny_all()` is final. Roles, authorities or alternatives set before or after
+it on the same rule do not reopen it. A rule with nothing set
+(`Access::new()`) denies everyone as well.
 
 ## Pattern Semantics
 

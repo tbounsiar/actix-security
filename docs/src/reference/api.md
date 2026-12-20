@@ -194,12 +194,21 @@ AuthorizationManager::request_matcher()
 ### Access Configuration
 
 ```rust
-Access::new()
-    .roles(vec!["ROLE1", "ROLE2"])
-    .authorities(vec!["auth1", "auth2"])
-    .authenticated()
-    .deny_all()
+Access::new().roles(vec!["ROLE1", "ROLE2"])        // one of the roles
+Access::new().authorities(vec!["auth1", "auth2"])  // one of the authorities
+Access::new()                                      // a role AND an authority
+    .roles(vec!["ROLE1"])
+    .authorities(vec!["auth1"])
+Access::any_of(vec![                               // one rule OR the other
+    Access::new().roles(vec!["ROLE1"]),
+    Access::new().authorities(vec!["auth1"]),
+])
+Access::new().authenticated()                      // any authenticated user
+Access::new().deny_all()                           // nobody
 ```
+
+Criteria set on the same `Access` must all hold, `deny_all()` always wins and
+an `Access` with nothing set denies everyone.
 
 ### Security Headers
 

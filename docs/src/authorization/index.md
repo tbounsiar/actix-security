@@ -103,6 +103,7 @@ Method security
 | `hasRole("ADMIN")` | `.roles(vec!["ADMIN"])` |
 | `hasAuthority("read")` | `.authorities(vec!["read"])` |
 | `authenticated()` | `.authenticated()` |
+| `AuthorizationManagers.anyOf(...)` | `Access::any_of(vec![...])` |
 | `permitAll()` | No matcher (default allow) |
 | `denyAll()` | `Access::new().deny_all()` |
 | `@PreAuthorize` | `#[pre_authorize]` |

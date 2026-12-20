@@ -1,6 +1,6 @@
 //! Deny-path tests for the request matcher authorizer and the path firewall:
 //! encoded paths, non-canonical paths, encoded control characters, trailing
-//! slashes and overlapping rules.
+//! slashes, overlapping rules and rules combining several criteria.
 
 mod common;
 
@@ -208,5 +208,98 @@ async fn trailing_slash_does_not_escape_an_exact_rule() {
     for uri in ["/api/admin", "/api/admin/"] {
         assert_eq!(status_as(&app, "user", uri).await, 403, "{uri}");
         assert_eq!(status_as(&app, "admin", uri).await, 200, "{uri}");
+    }
+}
+
+fn combined_rules() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        .http_basic()
+        .add_matcher(
+            "/premium/.*",
+            Access::new()
+                .roles(vec!["USER"])
+                .authorities(vec!["premium:access"]),
+        )
+        .add_matcher(
+            "/staff/.*",
+            Access::new().roles(vec!["ADMIN"]).authenticated(),
+        )
+        .add_matcher("/members/.*", Access::new().authenticated())
+        .add_matcher("/legacy/.*", Access::new().deny_all().roles(vec!["ADMIN"]))
+        .add_matcher("/retired/.*", Access::new().roles(vec!["ADMIN"]).deny_all())
+        .add_matcher(
+            "/either/.*",
+            Access::any_of(vec![
+                Access::new().roles(vec!["ADMIN"]),
+                Access::new().authorities(vec!["premium:access"]),
+            ]),
+        )
+        .add_matcher("/nobody/.*", Access::new())
+}
+
+macro_rules! combined_app {
+    () => {
+        test::init_service(
+            App::new()
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(test_authenticator)
+                        .config_authorizer(combined_rules),
+                )
+                .default_service(web::to(HttpResponse::Ok)),
+        )
+        .await
+    };
+}
+
+#[actix_web::test]
+async fn role_and_authority_on_one_rule_are_both_required() {
+    let app = combined_app!();
+
+    // `user` holds the USER role but not premium:access.
+    assert_eq!(status_as(&app, "user", "/premium/report").await, 403);
+    assert_eq!(status_as(&app, "guest", "/premium/report").await, 403);
+    assert_eq!(status_as(&app, "premium", "/premium/report").await, 200);
+}
+
+#[actix_web::test]
+async fn authenticated_does_not_open_a_role_rule() {
+    let app = combined_app!();
+
+    assert_eq!(status_as(&app, "user", "/staff/list").await, 403);
+    assert_eq!(status_as(&app, "guest", "/staff/list").await, 403);
+    assert_eq!(status_as(&app, "admin", "/staff/list").await, 200);
+
+    // Alone, `authenticated()` still grants every logged-in user.
+    assert_eq!(status_as(&app, "guest", "/members/home").await, 200);
+}
+
+#[actix_web::test]
+async fn deny_all_is_final_whatever_the_call_order() {
+    let app = combined_app!();
+
+    for uri in ["/legacy/x", "/retired/x", "/nobody/x"] {
+        assert_eq!(status_as(&app, "admin", uri).await, 403, "{uri}");
+        assert_eq!(status_as(&app, "user", uri).await, 403, "{uri}");
+    }
+}
+
+#[actix_web::test]
+async fn any_of_accepts_either_alternative_and_nothing_else() {
+    let app = combined_app!();
+
+    assert_eq!(status_as(&app, "admin", "/either/x").await, 200);
+    assert_eq!(status_as(&app, "premium", "/either/x").await, 200);
+    assert_eq!(status_as(&app, "user", "/either/x").await, 403);
+    assert_eq!(status_as(&app, "guest", "/either/x").await, 403);
+}
+
+#[actix_web::test]
+async fn combined_rules_still_challenge_anonymous_requests() {
+    let app = combined_app!();
+
+    for uri in ["/premium/report", "/staff/list", "/legacy/x", "/either/x"] {
+        let res = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+        assert_eq!(res.status().as_u16(), 401, "{uri}");
     }
 }

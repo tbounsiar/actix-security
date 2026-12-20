@@ -186,9 +186,10 @@ async fn publish_post() -> impl Responder { /* ... */ }
 async fn delete_post() -> impl Responder { /* ... */ }
 ```
 
-## OR Logic
+## OR and AND Logic
 
-Both roles and authorities use **OR logic** - user needs **at least one** matching role OR authority:
+A list of roles or a list of authorities uses **OR logic**: the user needs
+**at least one** entry of the list.
 
 ```rust
 // User needs ADMIN OR MANAGER (not both)
@@ -198,7 +199,27 @@ Access::new().roles(vec!["ADMIN", "MANAGER"])
 Access::new().authorities(vec!["users:read", "users:write"])
 ```
 
-For **AND logic**, use expressions:
+Roles and authorities set on the same `Access` are combined with **AND
+logic**: the user needs one of the roles and one of the authorities.
+
+```rust
+// User needs USER AND premium:access
+Access::new()
+    .roles(vec!["USER"])
+    .authorities(vec!["premium:access"])
+```
+
+To accept a role **or** an authority, list the alternatives:
+
+```rust
+// User needs ADMIN OR users:write
+Access::any_of(vec![
+    Access::new().roles(vec!["ADMIN"]),
+    Access::new().authorities(vec!["users:write"]),
+])
+```
+
+On handlers, expressions cover both cases:
 
 ```rust
 #[pre_authorize("hasRole('USER') AND hasAuthority('premium')")]

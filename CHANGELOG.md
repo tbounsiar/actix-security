@@ -37,9 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   followed, responses are capped in size and time, only `Bearer` tokens are
   accepted, and the secret, the token and the endpoint's error description
   stay out of errors and `Debug` output.
+- `Access::any_of(rules)`: a URL rule that grants access when at least one
+  of the given rules does, for instance a role or an authority.
 
 ### Changed
 - `OAuth2Error` implements `PartialEq` and `Eq`.
+- `Access`: everything set on one rule has to hold. A rule that lists roles
+  and authorities requires one of each; it used to accept either. Rewrite a
+  rule that relied on the old behaviour with `Access::any_of`. `deny_all()`
+  is final whatever is chained before or after it.
 - `ChannelSecurityConfig::allow_http` now serves the matched paths on
   whichever channel the request arrived on. It used to redirect HTTPS
   requests to `http://`. The new `require_http` keeps that behaviour
@@ -50,6 +56,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameter.
 
 ### Security
+- URL rules: `Access` evaluated its criteria as alternatives.
+  `Access::new().roles(..).authorities(..)`, documented as "role AND
+  authority", let through a user holding only the role or only the
+  authority; `.roles(..).authenticated()` let every authenticated user
+  through; and `deny_all()` followed by `.roles(..)` reopened the rule (see
+  Changed).
 - JWT: a token without the `iss` or `aud` claim is rejected when
   `JwtConfig::issuer` or `JwtConfig::audience` is set. The claims were only
   compared when present, so a token signed with the same key but carrying

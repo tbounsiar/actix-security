@@ -182,9 +182,7 @@ impl RequestMatcherAuthorizer {
     }
 
     fn check_access(&self, user: &User, access: &Access) -> bool {
-        access.authenticated
-            || user.has_authorities(&access.authorities)
-            || user.has_roles(&access.roles)
+        access.permits(user)
     }
 }
 
@@ -261,6 +259,7 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                             path = ?path,
                             required_roles = ?access.roles,
                             required_authorities = ?access.authorities,
+                            rule = ?access,
                             "Access denied: insufficient permissions"
                         );
                         return Box::pin(async move {
@@ -347,6 +346,15 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
 
 /// Access configuration for URL patterns.
 ///
+/// Every criterion set on a rule has to hold: the user needs one of the
+/// [`roles`](Self::roles) when some are listed, **and** one of the
+/// [`authorities`](Self::authorities) when some are listed, **and** has to
+/// satisfy one of the [`any_of`](Self::any_of) alternatives when they are
+/// given. [`authenticated`](Self::authenticated) adds no condition of its
+/// own: rules are only evaluated for authenticated users, so alone it grants
+/// any of them. [`deny_all`](Self::deny_all) refuses everyone, whatever else
+/// the rule holds. A rule without any criterion denies.
+///
 /// # Spring Security Equivalent
 /// `AuthorizeHttpRequestsConfigurer`
 ///
@@ -363,6 +371,17 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
 /// // Require ADMIN or MANAGER role
 /// let management_access = Access::new().roles(vec!["ADMIN", "MANAGER"]);
 ///
+/// // Require the USER role and the premium:access authority
+/// let premium_access = Access::new()
+///     .roles(vec!["USER"])
+///     .authorities(vec!["premium:access"]);
+///
+/// // Require the ADMIN role or the users:write authority
+/// let write_access = Access::any_of(vec![
+///     Access::new().roles(vec!["ADMIN"]),
+///     Access::new().authorities(vec!["users:write"]),
+/// ]);
+///
 /// // Any authenticated user
 /// let user_access = Access::new().authenticated();
 /// ```
@@ -371,6 +390,9 @@ pub struct Access {
     pub(crate) roles: Vec<String>,
     pub(crate) authorities: Vec<String>,
     pub(crate) authenticated: bool,
+    deny_all: bool,
+    /// Alternatives given to [`Access::any_of`]; an empty list matches nobody.
+    any_of: Option<Vec<Access>>,
 }
 
 impl Access {
@@ -381,10 +403,39 @@ impl Access {
             roles: Vec::new(),
             authorities: Vec::new(),
             authenticated: false,
+            deny_all: false,
+            any_of: None,
         }
     }
 
-    /// Grants access to any authenticated user, whatever their roles.
+    /// Grants access when at least one of `rules` does.
+    ///
+    /// Criteria set on a single rule must all hold, so this is how a rule
+    /// accepts a role *or* an authority. An empty list grants nothing.
+    /// Criteria chained after it still apply on top of the alternatives.
+    ///
+    /// # Spring Security Equivalent
+    /// `AuthorizationManagers.anyOf(...)`
+    ///
+    /// # Example
+    /// ```ignore
+    /// let access = Access::any_of(vec![
+    ///     Access::new().roles(vec!["ADMIN"]),
+    ///     Access::new().authorities(vec!["users:write"]),
+    /// ]);
+    /// ```
+    pub fn any_of(rules: Vec<Access>) -> Self {
+        Access {
+            any_of: Some(rules),
+            ..Access::new()
+        }
+    }
+
+    /// Requires an authenticated user.
+    ///
+    /// Alone, this grants any logged-in user, whatever their roles. On a
+    /// rule that also lists roles, authorities or alternatives, those still
+    /// have to match: it never widens a rule.
     ///
     /// # Spring Security Equivalent
     /// `authenticated()`
@@ -395,10 +446,36 @@ impl Access {
 
     /// Denies every request, authenticated or not.
     ///
+    /// The refusal is final: roles, authorities or alternatives set before
+    /// or after this call do not reopen the rule.
+    ///
     /// # Spring Security Equivalent
     /// `denyAll()`
-    pub fn deny_all(self) -> Self {
-        Access::new()
+    pub fn deny_all(mut self) -> Self {
+        self.deny_all = true;
+        self
+    }
+
+    /// Whether `user` satisfies the rule.
+    pub(crate) fn permits(&self, user: &User) -> bool {
+        if self.deny_all {
+            return false;
+        }
+        // Fail closed: a rule nobody filled in must not mean "everyone".
+        let has_criterion = self.authenticated
+            || !self.roles.is_empty()
+            || !self.authorities.is_empty()
+            || self.any_of.is_some();
+        // Each criterion narrows the rule. Evaluating them as alternatives
+        // would let a user holding only the role through a rule that also
+        // asks for an authority.
+        has_criterion
+            && (self.roles.is_empty() || user.has_roles(&self.roles))
+            && (self.authorities.is_empty() || user.has_authorities(&self.authorities))
+            && self
+                .any_of
+                .as_ref()
+                .is_none_or(|rules| rules.iter().any(|rule| rule.permits(user)))
     }
 
     /// Requires any of the specified roles.
@@ -496,6 +573,130 @@ mod tests {
         assert!(rules.iter().any(|a| !authorizer.check_access(&user, a)));
         let admin = User::new("root".to_string(), String::new()).roles(&["ADMIN".into()]);
         assert!(rules.iter().all(|a| authorizer.check_access(&admin, a)));
+    }
+
+    fn user(roles: &[&str], authorities: &[&str]) -> User {
+        let roles: Vec<String> = roles.iter().map(|r| r.to_string()).collect();
+        let authorities: Vec<String> = authorities.iter().map(|a| a.to_string()).collect();
+        User::new("someone".to_string(), String::new())
+            .roles(&roles)
+            .authorities(&authorities)
+    }
+
+    #[test]
+    fn roles_and_authorities_must_both_match() {
+        let access = Access::new()
+            .roles(vec!["USER"])
+            .authorities(vec!["premium:access"]);
+
+        assert!(access.permits(&user(&["USER"], &["premium:access"])));
+        assert!(!access.permits(&user(&["USER"], &[])));
+        assert!(!access.permits(&user(&["USER"], &["users:read"])));
+        assert!(!access.permits(&user(&[], &["premium:access"])));
+        assert!(!access.permits(&user(&["GUEST"], &["premium:access"])));
+        assert!(!access.permits(&user(&[], &[])));
+    }
+
+    #[test]
+    fn one_listed_role_and_one_listed_authority_are_enough() {
+        let access = Access::new()
+            .roles(vec!["ADMIN", "MANAGER"])
+            .authorities(vec!["users:read", "users:write"]);
+
+        assert!(access.permits(&user(&["MANAGER"], &["users:write"])));
+        assert!(!access.permits(&user(&["MANAGER"], &["reports:view"])));
+    }
+
+    #[test]
+    fn authenticated_never_widens_a_rule() {
+        for access in [
+            Access::new().roles(vec!["ADMIN"]).authenticated(),
+            Access::new().authenticated().roles(vec!["ADMIN"]),
+        ] {
+            assert!(access.permits(&user(&["ADMIN"], &[])));
+            assert!(!access.permits(&user(&["USER"], &[])));
+            assert!(!access.permits(&user(&[], &[])));
+        }
+
+        for access in [
+            Access::new()
+                .authorities(vec!["users:write"])
+                .authenticated(),
+            Access::new()
+                .authenticated()
+                .authorities(vec!["users:write"]),
+        ] {
+            assert!(access.permits(&user(&[], &["users:write"])));
+            assert!(!access.permits(&user(&["ADMIN"], &["users:read"])));
+        }
+    }
+
+    #[test]
+    fn authenticated_alone_grants_any_user() {
+        let access = Access::new().authenticated();
+        assert!(access.permits(&user(&[], &[])));
+        assert!(access.permits(&user(&["GUEST"], &[])));
+    }
+
+    #[test]
+    fn empty_rule_denies_everyone() {
+        for access in [Access::new(), Access::default()] {
+            assert!(!access.permits(&user(&["ADMIN"], &["users:write"])));
+            assert!(!access.permits(&user(&[], &[])));
+        }
+    }
+
+    #[test]
+    fn deny_all_wins_whatever_the_call_order() {
+        let admin = user(&["ADMIN"], &["users:write"]);
+        for access in [
+            Access::new().deny_all(),
+            Access::new().deny_all().roles(vec!["ADMIN"]),
+            Access::new().roles(vec!["ADMIN"]).deny_all(),
+            Access::new().deny_all().authorities(vec!["users:write"]),
+            Access::new().deny_all().authenticated(),
+            Access::new().authenticated().deny_all(),
+            Access::any_of(vec![Access::new().authenticated()]).deny_all(),
+        ] {
+            assert!(!access.permits(&admin), "{access:?}");
+        }
+    }
+
+    #[test]
+    fn any_of_grants_when_one_alternative_matches() {
+        let access = Access::any_of(vec![
+            Access::new().roles(vec!["ADMIN"]),
+            Access::new().authorities(vec!["users:write"]),
+        ]);
+
+        assert!(access.permits(&user(&["ADMIN"], &[])));
+        assert!(access.permits(&user(&[], &["users:write"])));
+        assert!(!access.permits(&user(&["USER"], &["users:read"])));
+        assert!(!access.permits(&user(&[], &[])));
+    }
+
+    #[test]
+    fn any_of_without_a_matching_alternative_denies() {
+        let admin = user(&["ADMIN"], &["users:write"]);
+
+        assert!(!Access::any_of(Vec::new()).permits(&admin));
+        // An empty list stays a refusal even next to another criterion.
+        assert!(!Access::any_of(Vec::new()).authenticated().permits(&admin));
+        assert!(!Access::any_of(vec![Access::new()]).permits(&admin));
+        assert!(!Access::any_of(vec![Access::new().authenticated().deny_all()]).permits(&admin));
+    }
+
+    #[test]
+    fn criteria_chained_after_any_of_still_apply() {
+        let access = Access::any_of(vec![
+            Access::new().authorities(vec!["reports:view"]),
+            Access::new().authorities(vec!["reports:export"]),
+        ])
+        .roles(vec!["STAFF"]);
+
+        assert!(access.permits(&user(&["STAFF"], &["reports:export"])));
+        assert!(!access.permits(&user(&["STAFF"], &[])));
+        assert!(!access.permits(&user(&["GUEST"], &["reports:view"])));
     }
 
     #[test]

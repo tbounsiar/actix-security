@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stay out of errors and `Debug` output.
 - `Access::any_of(rules)`: a URL rule that grants access when at least one
   of the given rules does, for instance a role or an authority.
+- `SamlConfig::max_response_size` (`saml` feature): the largest
+  base64-encoded `SAMLResponse` that `process_response` accepts, 256 KiB by
+  default.
 
 ### Changed
 - `OAuth2Error` implements `PartialEq` and `Eq`.
@@ -54,8 +57,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for GitHub and Facebook as for the other providers. Call
   `.use_pkce(false)` for a provider that rejects the `code_challenge`
   parameter.
+- SAML: a response is rejected when its base64 form is larger than
+  `SamlConfig::max_response_size` (256 KiB by default), when an element has
+  more than 64 namespace declarations in scope or more than 64 attributes,
+  when a namespace URI is longer than 512 bytes, or when the canonical form
+  of a signed element is more than 16 times the size of the response.
+  `SamlResponse::from_base64` and `from_xml` refuse input over 256 KiB.
+- `SamlConfig` has a new public field, `max_response_size`. Code that builds
+  the struct with a literal instead of `SamlConfig::new()` has to set it.
 
 ### Security
+- SAML: the work done on a response before its signature is checked is
+  bounded (see Changed). The size of a response was not limited, and both
+  the XML parser and the canonicalizer took time growing with the cube of
+  that size on documents with many namespace declarations or attributes: a
+  33 KB response posted to the ACS URL by anyone took about a second of
+  CPU, a 138 KB one more than a minute. The worst response we know how to
+  build now takes about 35 ms at the largest default size.
 - URL rules: `Access` evaluated its criteria as alternatives.
   `Access::new().roles(..).authorities(..)`, documented as "role AND
   authority", let through a user holding only the role or only the

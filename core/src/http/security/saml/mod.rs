@@ -38,6 +38,17 @@
 //! [`SamlConfig::want_response_signed`] accepts a response-level signature
 //! alone. Disabling both is an explicit, insecure opt-out for development.
 //!
+//! # Limits
+//!
+//! A response is decoded and parsed before its signature can be checked, so
+//! whoever posts to the ACS URL decides how much work that is. It is
+//! bounded by [`SamlConfig::max_response_size`] (256 KiB of base64 by
+//! default) and by fixed limits on the XML: 64 levels of nesting, 64
+//! namespace declarations in scope, 64 attributes on an element, 512 bytes
+//! for a namespace URI. The canonical form of a signed element may reach 16
+//! times the size of the response. Limiting the rate of requests is left to
+//! the application.
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -93,6 +104,9 @@ const PENDING_REQUEST_TTL: Duration = Duration::from_secs(600);
 /// detection; when it is reached, responses are rejected until entries
 /// expire.
 const CONSUMED_ID_CAPACITY: usize = 100_000;
+
+/// Default of [`SamlConfig::max_response_size`], in bytes.
+const DEFAULT_MAX_RESPONSE_SIZE: usize = 256 * 1024;
 
 /// `SubjectConfirmation/@Method` of the Web Browser SSO profile.
 const BEARER_METHOD: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
@@ -313,6 +327,9 @@ pub struct SamlConfig {
     pub want_assertions_encrypted: bool,
     /// Maximum allowed clock skew
     pub max_clock_skew: Duration,
+    /// Largest base64-encoded `SAMLResponse` accepted, in bytes (default
+    /// 262 144). See [`SamlConfig::max_response_size`].
+    pub max_response_size: usize,
     /// Attribute mapping (SAML attribute name -> User field)
     pub attribute_mapping: HashMap<String, String>,
     /// Role attribute name
@@ -350,6 +367,7 @@ impl SamlConfig {
             allow_sha1: false,
             want_assertions_encrypted: false,
             max_clock_skew: Duration::from_secs(120),
+            max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
             attribute_mapping: HashMap::new(),
             role_attribute: None,
             authority_attribute: None,
@@ -515,6 +533,21 @@ impl SamlConfig {
     /// Set maximum clock skew tolerance
     pub fn max_clock_skew(mut self, skew: Duration) -> Self {
         self.max_clock_skew = skew;
+        self
+    }
+
+    /// Set the largest base64-encoded `SAMLResponse`, in bytes, that
+    /// [`SamlAuthenticator::process_response`] accepts.
+    ///
+    /// Default 262 144 (256 KiB), enough for an assertion with hundreds of
+    /// attribute values. A larger value is rejected with
+    /// [`SamlError::InvalidResponse`] before it is decoded.
+    ///
+    /// Anyone can post to the ACS URL, and a response has to be parsed
+    /// before its signature can be checked. That work is bounded by this
+    /// size, so raise it only as far as the IdP needs.
+    pub fn max_response_size(mut self, bytes: usize) -> Self {
+        self.max_response_size = bytes;
         self
     }
 
@@ -1097,7 +1130,9 @@ impl SamlResponse {
     ///
     /// Parsing verifies no signature; use
     /// [`SamlAuthenticator::process_response`] to authenticate a response.
+    /// Input larger than 262 144 bytes is rejected.
     pub fn from_base64(encoded: &str) -> Result<Self, SamlError> {
+        check_response_size(encoded, DEFAULT_MAX_RESPONSE_SIZE)?;
         let xml = decode_base64_xml(encoded)?;
         Self::from_xml(&xml)
     }
@@ -1106,8 +1141,10 @@ impl SamlResponse {
     ///
     /// Parsing verifies no signature but enforces the document structure
     /// described in the module documentation (single assertion, direct
-    /// child of the response, no `EncryptedAssertion`).
+    /// child of the response, no `EncryptedAssertion`). Input larger than
+    /// 262 144 bytes is rejected.
     pub fn from_xml(xml: &str) -> Result<Self, SamlError> {
+        check_response_size(xml, DEFAULT_MAX_RESPONSE_SIZE)?;
         let doc = xml::parse_document(xml)?;
         Ok(xml::ParsedResponse::from_document(&doc)?.data)
     }
@@ -1293,6 +1330,7 @@ impl SamlAuthenticator {
     ///
     /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
     pub fn process_response(&self, encoded_response: &str) -> Result<SamlAuthResult, SamlError> {
+        check_response_size(encoded_response, self.config.max_response_size)?;
         let xml_text = decode_base64_xml(encoded_response)?;
         let doc = xml::parse_document(&xml_text)?;
         let parsed = xml::ParsedResponse::from_document(&doc)?;
@@ -1713,6 +1751,17 @@ fn escape_xml(value: &str) -> String {
         }
     }
     out
+}
+
+/// Refuses a response of more than `limit` bytes.
+///
+/// Every later step, decoding included, costs time and memory in proportion
+/// to the size of a body that is not authenticated yet.
+fn check_response_size(response: &str, limit: usize) -> Result<(), SamlError> {
+    if response.len() > limit {
+        return Err(SamlError::InvalidResponse("response is too large".into()));
+    }
+    Ok(())
 }
 
 /// Decodes the base64 `SAMLResponse` form field, ignoring embedded
@@ -2139,6 +2188,8 @@ mod tests {
         assert_eq!(config.name_id_format, NameIdFormat::EmailAddress);
         assert!(config.want_response_signed);
         assert!(config.allow_sha1);
+        assert_eq!(config.max_response_size, 256 * 1024);
+        assert_eq!(config.max_response_size(4096).max_response_size, 4096);
     }
 
     #[test]
@@ -2960,7 +3011,9 @@ mod tests {
 
     #[test]
     fn test_deeply_nested_response_rejected_without_crashing() {
-        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        // The size limit is raised so that the nesting limit is what answers.
+        let (authenticator, request_id) =
+            authenticator_with_request(signed_config().max_response_size(1 << 20));
         let signed = ResponseBuilder::signed(&request_id).signed_xml();
         let depth = 10_000;
         let nested = format!("{}{}", "<x>".repeat(depth), "</x>".repeat(depth));
@@ -2986,6 +3039,103 @@ mod tests {
         );
 
         // The pending request survived both attempts.
+        assert!(authenticator
+            .process_response(&ResponseBuilder::signed(&request_id).encoded())
+            .is_ok());
+    }
+
+    #[test]
+    fn test_response_size_limit() {
+        let too_large = |result: Result<(), SamlError>| matches!(result, Err(SamlError::InvalidResponse(reason)) if reason == "response is too large");
+
+        // The limit is on the encoded value and is checked first: this one
+        // is neither valid base64 padding-wise nor XML.
+        let authenticator = SamlAuthenticator::new(signed_config()).unwrap();
+        let oversized = "A".repeat(DEFAULT_MAX_RESPONSE_SIZE + 1);
+        assert!(too_large(
+            authenticator.process_response(&oversized).map(|_| ())
+        ));
+        assert!(too_large(SamlResponse::from_base64(&oversized).map(|_| ())));
+        assert!(too_large(SamlResponse::from_xml(&oversized).map(|_| ())));
+
+        let xml = ResponseBuilder::signed("_request1").signed_xml();
+        let size = STANDARD.encode(&xml).len();
+        assert!(process_xml(signed_config().max_response_size(size), &xml).is_ok());
+        assert!(too_large(
+            process_xml(signed_config().max_response_size(size - 1), &xml).map(|_| ())
+        ));
+    }
+
+    #[test]
+    fn test_namespace_and_attribute_floods_rejected_by_the_parser_limits() {
+        // No request is pending: a document that got past the XML limits
+        // would be refused as unsolicited instead.
+        let authenticator = SamlAuthenticator::new(signed_config()).unwrap();
+        let declarations = |count: usize| -> String {
+            (0..count)
+                .map(|i| format!(r#" xmlns:n{i}="urn:n{i}""#))
+                .collect()
+        };
+        let floods = [
+            // Hundreds of namespaces in scope of every element.
+            format!("<x{}>{}</x>", declarations(250), "<y/>".repeat(400)),
+            // Children that each make the parser copy the scope.
+            format!(
+                "<x{}>{}</x>",
+                declarations(60),
+                r#"<y xmlns:a="b"/>"#.repeat(2_000)
+            ),
+            // Attributes compared with each other, namespace URI first.
+            format!(
+                r#"<x xmlns:p="{}"><y{}/></x>"#,
+                "u".repeat(60_000),
+                (0..60)
+                    .map(|i| format!(r#" p:a{i}="""#))
+                    .collect::<String>()
+            ),
+            format!(
+                "<x{}/>",
+                (0..2_000)
+                    .map(|i| format!(r#" a{i}="""#))
+                    .collect::<String>()
+            ),
+        ];
+        for flood in floods {
+            let mut builder = ResponseBuilder::new(Some("_request1"));
+            builder.extra_assertion_content = flood;
+            let result = authenticator.process_response(&builder.encoded());
+            assert!(
+                matches!(result, Err(SamlError::XmlParsingError(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_oversized_canonical_form_rejected() {
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let signed = ResponseBuilder::signed(&request_id).signed_xml();
+        // `w` declares `p` without using it, so exclusive C14N writes the
+        // declaration on each of its children.
+        let expanding = format!(
+            r#"<w xmlns:p="{}">{}</w>"#,
+            "u".repeat(400),
+            "<p:b/>".repeat(1_000)
+        );
+        let xml = signed.replace(
+            "</saml:Assertion>",
+            &format!("{expanding}</saml:Assertion>"),
+        );
+        let result = authenticator.process_response(&STANDARD.encode(&xml));
+        assert!(
+            matches!(
+                result,
+                Err(SamlError::SignatureVerificationFailed(ref reason)) if reason.contains("too large")
+            ),
+            "{result:?}"
+        );
+
+        // The pending request survived the attempt.
         assert!(authenticator
             .process_response(&ResponseBuilder::signed(&request_id).encoded())
             .is_ok());

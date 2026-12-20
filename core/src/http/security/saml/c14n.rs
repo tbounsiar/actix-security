@@ -8,7 +8,7 @@
 //!
 //! ```ignore
 //! let doc = roxmltree::Document::parse(xml)?;
-//! let canonical = canonicalize(&doc, doc.root_element(), &Method::exclusive(vec![]), None);
+//! let canonical = canonicalize(&doc, doc.root_element(), &Method::exclusive(&[]), None)?;
 //! ```
 //!
 //! # Spring Security Comparison
@@ -21,6 +21,32 @@ use roxmltree::{Document, Node, NodeId, NodeType};
 /// Namespace of the reserved `xml` prefix, never rendered as a declaration.
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 
+/// How many times the size of the document a canonical form may reach.
+///
+/// Exclusive C14N writes a namespace declaration on every element that uses
+/// a prefix its parent did not render, so a document made of such elements
+/// grows by one declaration per element. Real responses stay below 2.
+const MAX_EXPANSION: usize = 16;
+
+/// The canonical form went past [`MAX_EXPANSION`] times the document.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TooLarge;
+
+/// Canonical text under construction.
+struct Output {
+    text: String,
+    limit: usize,
+}
+
+impl Output {
+    fn check(&self) -> Result<(), TooLarge> {
+        if self.text.len() > self.limit {
+            return Err(TooLarge);
+        }
+        Ok(())
+    }
+}
+
 /// Canonicalization algorithm selected by a `ds:CanonicalizationMethod` or
 /// `ds:Transform` element.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,14 +54,15 @@ pub(super) struct Method {
     /// `true` for exclusive C14N, `false` for inclusive C14N 1.0.
     exclusive: bool,
     /// Prefixes from `InclusiveNamespaces/@PrefixList`, `#default` mapped to
-    /// the empty prefix. Only meaningful for exclusive C14N.
+    /// the empty prefix, sorted and without duplicates. Only meaningful for
+    /// exclusive C14N.
     inclusive_prefixes: Vec<String>,
 }
 
 impl Method {
     /// Exclusive C14N with the given `PrefixList` entries.
     pub(super) fn exclusive(prefix_list: &[String]) -> Self {
-        let inclusive_prefixes = prefix_list
+        let mut inclusive_prefixes: Vec<String> = prefix_list
             .iter()
             .map(|p| {
                 if p == "#default" {
@@ -45,10 +72,19 @@ impl Method {
                 }
             })
             .collect();
+        inclusive_prefixes.sort_unstable();
+        inclusive_prefixes.dedup();
         Self {
             exclusive: true,
             inclusive_prefixes,
         }
+    }
+
+    /// Whether `prefix` is in the `PrefixList`.
+    fn lists(&self, prefix: &str) -> bool {
+        self.inclusive_prefixes
+            .binary_search_by(|listed| listed.as_str().cmp(prefix))
+            .is_ok()
     }
 
     /// Inclusive C14N 1.0.
@@ -62,16 +98,23 @@ impl Method {
 
 /// Canonical form of the subtree rooted at `root`, skipping the subtree
 /// rooted at `exclude` (the enveloped signature) and all comments.
+///
+/// The work is linear in the size of the document as long as the document
+/// went through [`parse_document`](super::xml::parse_document), whose
+/// limits on namespaces and attributes this function relies on.
 pub(super) fn canonicalize(
     doc: &Document<'_>,
     root: Node<'_, '_>,
     method: &Method,
     exclude: Option<NodeId>,
-) -> Vec<u8> {
-    let mut out = String::new();
+) -> Result<Vec<u8>, TooLarge> {
+    let mut out = Output {
+        text: String::new(),
+        limit: doc.input_text().len().saturating_mul(MAX_EXPANSION),
+    };
     let mut rendered: Vec<(String, String)> = Vec::new();
-    write_node(doc, root, method, exclude, true, &mut rendered, &mut out);
-    out.into_bytes()
+    write_node(doc, root, method, exclude, true, &mut rendered, &mut out)?;
+    Ok(out.text.into_bytes())
 }
 
 fn write_node(
@@ -81,27 +124,38 @@ fn write_node(
     exclude: Option<NodeId>,
     apex: bool,
     rendered: &mut Vec<(String, String)>,
-    out: &mut String,
-) {
+    out: &mut Output,
+) -> Result<(), TooLarge> {
     if Some(node.id()) == exclude {
-        return;
+        return Ok(());
     }
     match node.node_type() {
-        NodeType::Element => write_element(doc, node, method, exclude, apex, rendered, out),
-        NodeType::Text => escape_text(node.text().unwrap_or_default(), out),
+        NodeType::Element => write_element(doc, node, method, exclude, apex, rendered, out)?,
+        NodeType::Text => escape_text(node.text().unwrap_or_default(), &mut out.text),
         NodeType::PI => {
             if let Some(pi) = node.pi() {
-                out.push_str("<?");
-                out.push_str(pi.target);
+                out.text.push_str("<?");
+                out.text.push_str(pi.target);
                 if let Some(value) = pi.value {
-                    out.push(' ');
-                    out.push_str(value);
+                    out.text.push(' ');
+                    out.text.push_str(value);
                 }
-                out.push_str("?>");
+                out.text.push_str("?>");
             }
         }
         NodeType::Comment | NodeType::Root => {}
     }
+    out.check()
+}
+
+/// Whether `node` has exactly the namespaces of its parent element in scope,
+/// which is the case of every element that declares none.
+fn has_parent_scope(node: Node<'_, '_>) -> bool {
+    let Some(parent) = node.parent_element() else {
+        return false;
+    };
+    let (own, inherited) = (node.namespaces(), parent.namespaces());
+    own.len() == inherited.len() && own.zip(inherited).all(|(a, b)| std::ptr::eq(a, b))
 }
 
 fn write_element(
@@ -111,8 +165,8 @@ fn write_element(
     exclude: Option<NodeId>,
     apex: bool,
     rendered: &mut Vec<(String, String)>,
-    out: &mut String,
-) {
+    out: &mut Output,
+) -> Result<(), TooLarge> {
     let qname = element_qname(doc, node);
     let (elem_prefix, _) = split_qname(qname);
 
@@ -129,6 +183,12 @@ fn write_element(
         })
         .collect();
 
+    // An element with the scope of its parent has nothing to render beyond
+    // the prefixes it uses itself: its parent already dealt with every
+    // other binding. Looking at all of them again on each element would
+    // make the work grow with the product of elements and namespaces.
+    let inherited_scope = !apex && has_parent_scope(node);
+
     let mut namespaces: Vec<(String, String)> = Vec::new();
     if method.exclusive {
         let mut utilized: Vec<&str> = vec![elem_prefix];
@@ -138,7 +198,20 @@ fn write_element(
                 utilized.push(prefix);
             }
         }
-        utilized.extend(method.inclusive_prefixes.iter().map(String::as_str));
+        if !inherited_scope && !method.inclusive_prefixes.is_empty() {
+            // The listed prefixes are found by walking the scope, which is
+            // bounded, rather than the list, which is as long as its author
+            // wanted.
+            for ns in node.namespaces() {
+                let prefix = ns.name().unwrap_or("");
+                if method.lists(prefix) {
+                    utilized.push(prefix);
+                }
+            }
+            if method.lists("") {
+                utilized.push("");
+            }
+        }
         utilized.sort_unstable();
         utilized.dedup();
         for prefix in utilized {
@@ -153,7 +226,7 @@ fn write_element(
                 }
             }
         }
-    } else {
+    } else if !inherited_scope {
         for ns in node.namespaces() {
             let prefix = ns.name().unwrap_or("");
             if prefix == "xml" {
@@ -191,37 +264,40 @@ fn write_element(
     }
     sorted_attributes.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
 
-    out.push('<');
-    out.push_str(qname);
+    let text = &mut out.text;
+    text.push('<');
+    text.push_str(qname);
     for (prefix, uri) in &namespaces {
-        out.push_str(" xmlns");
+        text.push_str(" xmlns");
         if !prefix.is_empty() {
-            out.push(':');
-            out.push_str(prefix);
+            text.push(':');
+            text.push_str(prefix);
         }
-        out.push_str("=\"");
-        escape_attribute(uri, out);
-        out.push('"');
+        text.push_str("=\"");
+        escape_attribute(uri, text);
+        text.push('"');
     }
     for (_, _, attr_qname, value) in &sorted_attributes {
-        out.push(' ');
-        out.push_str(attr_qname);
-        out.push_str("=\"");
-        escape_attribute(value, out);
-        out.push('"');
+        text.push(' ');
+        text.push_str(attr_qname);
+        text.push_str("=\"");
+        escape_attribute(value, text);
+        text.push('"');
     }
-    out.push('>');
+    text.push('>');
+    out.check()?;
 
     let pushed = namespaces.len();
     rendered.extend(namespaces);
     for child in node.children() {
-        write_node(doc, child, method, exclude, false, rendered, out);
+        write_node(doc, child, method, exclude, false, rendered, out)?;
     }
     rendered.truncate(rendered.len() - pushed);
 
-    out.push_str("</");
-    out.push_str(qname);
-    out.push('>');
+    out.text.push_str("</");
+    out.text.push_str(qname);
+    out.text.push('>');
+    Ok(())
 }
 
 /// Whether `prefix` bound to `uri` differs from what the nearest output
@@ -282,26 +358,34 @@ fn escape_attribute(value: &str, out: &mut String) {
 mod tests {
     use super::*;
 
+    fn canonical(
+        doc: &Document<'_>,
+        root: Node<'_, '_>,
+        method: &Method,
+        exclude: Option<NodeId>,
+    ) -> String {
+        String::from_utf8(canonicalize(doc, root, method, exclude).unwrap()).unwrap()
+    }
+
     fn exc(xml: &str) -> String {
         let doc = Document::parse(xml).unwrap();
-        String::from_utf8(canonicalize(
+        canonical(&doc, doc.root_element(), &Method::exclusive(&[]), None)
+    }
+
+    fn exc_with_prefix_list(xml: &str, prefix_list: &[&str]) -> String {
+        let doc = Document::parse(xml).unwrap();
+        let prefix_list: Vec<String> = prefix_list.iter().map(|p| p.to_string()).collect();
+        canonical(
             &doc,
             doc.root_element(),
-            &Method::exclusive(&[]),
+            &Method::exclusive(&prefix_list),
             None,
-        ))
-        .unwrap()
+        )
     }
 
     fn inc(xml: &str) -> String {
         let doc = Document::parse(xml).unwrap();
-        String::from_utf8(canonicalize(
-            &doc,
-            doc.root_element(),
-            &Method::inclusive(),
-            None,
-        ))
-        .unwrap()
+        canonical(&doc, doc.root_element(), &Method::inclusive(), None)
     }
 
     #[test]
@@ -345,9 +429,8 @@ mod tests {
         let xml = r#"<p:a xmlns:p="urn:p" xmlns:s="urn:s"><s:b><s:c p:x="1"/></s:b></p:a>"#;
         let doc = Document::parse(xml).unwrap();
         let b = doc.root_element().first_element_child().unwrap();
-        let out = canonicalize(&doc, b, &Method::exclusive(&[]), None);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            canonical(&doc, b, &Method::exclusive(&[]), None),
             r#"<s:b xmlns:s="urn:s"><s:c xmlns:p="urn:p" p:x="1"></s:c></s:b>"#
         );
     }
@@ -365,17 +448,49 @@ mod tests {
     fn exclusive_inclusive_namespaces_prefix_list() {
         let xml =
             r#"<a xmlns:xs="urn:xs" xmlns:u="urn:u"><b xmlns:xs="urn:xs" t="xs:string"/></a>"#;
-        let doc = Document::parse(xml).unwrap();
-        let method = Method::exclusive(&["xs".to_string(), "missing".to_string()]);
-        let out = String::from_utf8(canonicalize(&doc, doc.root_element(), &method, None)).unwrap();
-        assert_eq!(out, r#"<a xmlns:xs="urn:xs"><b t="xs:string"></b></a>"#);
-
-        let method = Method::exclusive(&["#default".to_string()]);
-        let doc = Document::parse(r#"<p:a xmlns:p="urn:p" xmlns="urn:d"><p:b/></p:a>"#).unwrap();
-        let out = String::from_utf8(canonicalize(&doc, doc.root_element(), &method, None)).unwrap();
         assert_eq!(
-            out,
+            exc_with_prefix_list(xml, &["xs", "missing"]),
+            r#"<a xmlns:xs="urn:xs"><b t="xs:string"></b></a>"#
+        );
+
+        let xml = r#"<p:a xmlns:p="urn:p" xmlns="urn:d"><p:b/></p:a>"#;
+        assert_eq!(
+            exc_with_prefix_list(xml, &["#default"]),
             r#"<p:a xmlns="urn:d" xmlns:p="urn:p"><p:b></p:b></p:a>"#
+        );
+    }
+
+    #[test]
+    fn exclusive_prefix_list_follows_redeclarations() {
+        // `xs` is listed: it is rendered on the apex, which does not use it,
+        // and again on `c`, which rebinds it. `b`, `d` and `e` change
+        // nothing; `u` is neither listed nor used.
+        let xml = concat!(
+            r#"<a xmlns:xs="urn:xs" xmlns:u="urn:u"><b>"#,
+            r#"<c xmlns:xs="urn:xs2" xmlns:u="urn:u2"><d/></c>"#,
+            r#"</b><e xmlns:xs="urn:xs"/></a>"#
+        );
+        assert_eq!(
+            exc_with_prefix_list(xml, &["xs", "xs", "missing"]),
+            r#"<a xmlns:xs="urn:xs"><b><c xmlns:xs="urn:xs2"><d></d></c></b><e></e></a>"#
+        );
+
+        // A listed default namespace is undeclared where it goes away.
+        let xml = r#"<p:a xmlns:p="urn:p" xmlns="urn:d"><p:b xmlns=""><p:c/></p:b></p:a>"#;
+        assert_eq!(
+            exc_with_prefix_list(xml, &["#default"]),
+            r#"<p:a xmlns="urn:d" xmlns:p="urn:p"><p:b xmlns=""><p:c></p:c></p:b></p:a>"#
+        );
+    }
+
+    #[test]
+    fn exclusive_prefix_list_of_any_length_only_adds_bound_prefixes() {
+        let xml = r#"<p:a xmlns:p="urn:p" xmlns:q="urn:q"><p:b xmlns:r="urn:r"/></p:a>"#;
+        let unbound: Vec<String> = (0..50_000).map(|i| format!("n{i}")).collect();
+        let listed: Vec<&str> = unbound.iter().map(String::as_str).chain(["r"]).collect();
+        assert_eq!(
+            exc_with_prefix_list(xml, &listed),
+            r#"<p:a xmlns:p="urn:p"><p:b xmlns:r="urn:r"></p:b></p:a>"#
         );
     }
 
@@ -389,13 +504,32 @@ mod tests {
     }
 
     #[test]
+    fn inclusive_renders_namespaces_where_they_change() {
+        // `b`, `d` and `f` declare nothing, `e` repeats the binding in
+        // force: none of them renders a declaration. `c` rebinds `p` and
+        // `g` undeclares the default namespace.
+        let xml = concat!(
+            r#"<a xmlns="urn:d" xmlns:p="urn:p"><b>"#,
+            r#"<c xmlns:p="urn:p2"><d><p:e xmlns:p="urn:p2"><f/></p:e></d></c>"#,
+            r#"</b><g xmlns=""><h/></g></a>"#
+        );
+        assert_eq!(
+            inc(xml),
+            concat!(
+                r#"<a xmlns="urn:d" xmlns:p="urn:p"><b>"#,
+                r#"<c xmlns:p="urn:p2"><d><p:e><f></f></p:e></d></c>"#,
+                r#"</b><g xmlns=""><h></h></g></a>"#
+            )
+        );
+    }
+
+    #[test]
     fn inclusive_subtree_inherits_namespaces_and_xml_attributes() {
         let xml = r#"<a xmlns:p="urn:p" xml:lang="en"><b xml:space="preserve"><p:c/></b></a>"#;
         let doc = Document::parse(xml).unwrap();
         let b = doc.root_element().first_element_child().unwrap();
-        let out = canonicalize(&doc, b, &Method::inclusive(), None);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            canonical(&doc, b, &Method::inclusive(), None),
             r#"<b xmlns:p="urn:p" xml:lang="en" xml:space="preserve"><p:c></p:c></b>"#
         );
     }
@@ -405,8 +539,29 @@ mod tests {
         let xml = "<a><sig>drop</sig><b/></a>";
         let doc = Document::parse(xml).unwrap();
         let sig = doc.root_element().first_element_child().unwrap().id();
-        let out = canonicalize(&doc, doc.root_element(), &Method::exclusive(&[]), Some(sig));
-        assert_eq!(String::from_utf8(out).unwrap(), "<a><b></b></a>");
+        assert_eq!(
+            canonical(&doc, doc.root_element(), &Method::exclusive(&[]), Some(sig)),
+            "<a><b></b></a>"
+        );
+    }
+
+    #[test]
+    fn canonical_form_is_capped_in_size() {
+        // Exclusive C14N writes the declaration of `p` on each child, since
+        // their parent does not use the prefix: 400 bytes for 6 of input.
+        let xml = format!(
+            r#"<a xmlns:p="{}">{}</a>"#,
+            "u".repeat(400),
+            "<p:b/>".repeat(1_000)
+        );
+        let doc = Document::parse(&xml).unwrap();
+        let root = doc.root_element();
+        assert_eq!(
+            canonicalize(&doc, root, &Method::exclusive(&[]), None),
+            Err(TooLarge)
+        );
+        // Inclusive C14N renders it once, on the apex.
+        assert!(canonicalize(&doc, root, &Method::inclusive(), None).is_ok());
     }
 
     #[test]

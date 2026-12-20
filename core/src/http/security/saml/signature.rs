@@ -210,7 +210,9 @@ pub(super) fn verify_enveloped_signature(
     let digest_value = decode_base64_text(single_child(reference, "DigestValue")?)
         .ok_or_else(|| fail("DigestValue is not valid base64"))?;
 
-    let canonical_signed = c14n::canonicalize(doc, signed, &reference_c14n, Some(signature.id()));
+    let canonical_signed =
+        c14n::canonicalize(doc, signed, &reference_c14n, Some(signature.id()))
+            .map_err(|_| fail("canonical form of the signed element is too large"))?;
     let computed = digest_algorithm.digest(&canonical_signed);
     if !constant_time_eq(&computed, &digest_value) {
         return Err(fail("digest of the signed element does not match"));
@@ -218,7 +220,8 @@ pub(super) fn verify_enveloped_signature(
 
     let signature_value = decode_base64_text(single_child(signature, "SignatureValue")?)
         .ok_or_else(|| fail("SignatureValue is not valid base64"))?;
-    let canonical_signed_info = c14n::canonicalize(doc, signed_info, &signed_info_c14n, None);
+    let canonical_signed_info = c14n::canonicalize(doc, signed_info, &signed_info_c14n, None)
+        .map_err(|_| fail("canonical form of SignedInfo is too large"))?;
     if !key.verify(
         signature_algorithm,
         &canonical_signed_info,
@@ -344,7 +347,7 @@ pub(super) mod test_signer {
             (Method::exclusive(&prefix_list), ALG_EXC_C14N)
         };
 
-        let canonical = c14n::canonicalize(&doc, element, &method, None);
+        let canonical = c14n::canonicalize(&doc, element, &method, None).unwrap();
         let digest = STANDARD.encode(hash.digest(&canonical));
 
         let p = if options.ds_prefix.is_empty() {
@@ -398,7 +401,8 @@ pub(super) mod test_signer {
                         == Some(Some(element_id))
             })
             .unwrap();
-        let canonical_signed_info = c14n::canonicalize(&signed_doc, signed_info, &method, None);
+        let canonical_signed_info =
+            c14n::canonicalize(&signed_doc, signed_info, &method, None).unwrap();
         let signature_value = key
             .sign(hash.pkcs1v15(), &hash.digest(&canonical_signed_info))
             .unwrap();

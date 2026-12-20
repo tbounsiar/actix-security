@@ -113,6 +113,7 @@ SamlConfig::new()
     .want_assertions_signed(true)           // Default: the assertion must carry a valid signature
     .want_response_signed(false)            // Default: a response signature is verified when present
     .allow_sha1(false)                      // Default: only rsa-sha256 / sha256
+    .max_response_size(256 * 1024)          // Default: largest base64 SAMLResponse accepted, in bytes
 
     // Attribute mapping
     .role_attribute("groups")               // Attribute containing roles
@@ -177,6 +178,18 @@ App::new()
     .route("/saml/acs", web::post().to(saml_acs))
 ```
 
+`web::Form` rejects a body over 32 KiB by default, before `process_response` sees it. A response with a certificate and a long list of groups can be larger. Raise the limit on the ACS route only, and no further than your IdP needs:
+
+```rust
+App::new().service(
+    web::resource("/saml/acs")
+        .app_data(web::FormConfig::default().limit(128 * 1024))
+        .route(web::post().to(saml_acs)),
+)
+```
+
+`process_response` has its own limit, `max_response_size`, on the `SAMLResponse` value: see [Limits on a response](#limits-on-a-response).
+
 ## SP Metadata Generation
 
 Generate SAML metadata for your IdP:
@@ -205,7 +218,27 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 - **Subject confirmation**: at least one `SubjectConfirmation` must use the `bearer` method, with `SubjectConfirmationData` whose `Recipient` equals `acs_url` and whose `NotOnOrAfter` (required) and `NotBefore` hold at the current time. Other confirmations are ignored. Any `InResponseTo` on a confirmation must equal the response's.
 - **Replay**: the response ID and the assertion ID are remembered until the assertion's `NotOnOrAfter` plus `max_clock_skew`, and a second response reusing either is rejected. Unexpired IDs are never evicted: when the cache (100,000 entries) is full, responses are rejected. The cache lives in the `SamlAuthenticator`, so it is per process; several instances behind a load balancer need sticky sessions or a shared replay store.
 
-The parser is namespace-aware (`roxmltree`, DTDs and entity expansion disabled, at most 64 levels of element nesting and 100,000 nodes) and matches elements by namespace URI, so the `samlp:`/`saml:` prefixes of ADFS and Keycloak, the `saml2p:`/`saml2:` prefixes of Okta and Azure AD, and default namespaces all work. Element text is the full text content, comments ignored: `alice<!-- -->@example.com` is `alice@example.com`, not `alice`. A `NameID` with child elements is rejected.
+The parser is namespace-aware (`roxmltree`, DTDs and entity expansion disabled, with the [limits](#limits-on-a-response) below) and matches elements by namespace URI, so the `samlp:`/`saml:` prefixes of ADFS and Keycloak, the `saml2p:`/`saml2:` prefixes of Okta and Azure AD, and default namespaces all work. Element text is the full text content, comments ignored: `alice<!-- -->@example.com` is `alice@example.com`, not `alice`. A `NameID` with child elements is rejected.
+
+## Limits on a response
+
+Anyone can post to the ACS URL, and a response has to be decoded and parsed before its signature can be checked. These limits bound that work. A response over one of them is rejected:
+
+| Limit | Value | Error |
+|-------|-------|-------|
+| Base64 `SAMLResponse` value | `max_response_size`, 256 KiB by default | `InvalidResponse` |
+| Element nesting | 64 levels | `XmlParsingError` |
+| Namespace declarations in scope on an element (its own and its ancestors') | 64 | `XmlParsingError` |
+| Attributes on an element, namespace declarations included | 64 | `XmlParsingError` |
+| Namespace URI | 512 bytes | `XmlParsingError` |
+| Nodes (elements, text, comments, processing instructions) | 100,000 | `XmlParsingError` |
+| Canonical form of a signed element | 16 times the size of the response | `SignatureVerificationFailed` |
+
+Elements that declare a namespace are also charged against the size of the response: each one costs the square of the number of declarations in scope on it, and the total may not exceed 32 per byte of XML. A response made of small elements that each declare a namespace passes with 20 declarations in scope and not with 60.
+
+Only `max_response_size` can be changed. `SamlResponse::from_base64` and `SamlResponse::from_xml`, which verify nothing, apply the same limits with the default size.
+
+With these limits, the most expensive response we know how to build at the largest default size takes about 35 ms of CPU in a release build on a desktop machine, and an ordinary one of that size about 2 ms. Nothing here limits how many responses are posted: see [Security Considerations](#security-considerations).
 
 ## Signature verification
 
@@ -228,8 +261,8 @@ match result {
     Err(SamlError::Configuration(msg)) => {}               // invalid SamlConfig
     Err(SamlError::SignatureVerificationFailed(msg)) => {} // missing, invalid or unsupported signature
     Err(SamlError::DecryptionFailed(msg)) => {}            // EncryptedAssertion (not supported)
-    Err(SamlError::InvalidResponse(msg)) => {}             // InResponseTo, Destination, issuer, replay
-    Err(SamlError::XmlParsingError(msg)) => {}             // required element or attribute missing
+    Err(SamlError::InvalidResponse(msg)) => {}             // size, InResponseTo, Destination, issuer, replay
+    Err(SamlError::XmlParsingError(msg)) => {}             // malformed XML, a limit exceeded, required element missing
     Err(SamlError::InvalidTimestamp(attribute)) => {}      // NotBefore/NotOnOrAfter not an xs:dateTime
     Err(SamlError::TimeConditionNotMet(msg)) => {}         // assertion expired or not yet valid
     Err(SamlError::AudienceRestrictionNotMet(msg)) => {}   // entity_id not an audience
@@ -291,3 +324,4 @@ async fn saml_logout(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 5. **Certificate Management**: Keep IdP certificates up to date; an IdP key rollover means updating `idp_certificate`
 6. **Clock Synchronization**: Ensure servers have synchronized time
 7. **Secure Storage**: Protect SP private keys if using signed requests
+8. **Rate-limit the ACS URL**: it accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.

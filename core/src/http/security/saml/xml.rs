@@ -35,20 +35,40 @@ pub(super) const NS_DSIG: &str = "http://www.w3.org/2000/09/xmldsig#";
 /// stay below 15.
 pub(super) const MAX_ELEMENT_DEPTH: usize = 64;
 
+/// Maximum number of namespace declarations in scope on an element: its own
+/// and those of its ancestors, a prefix declared again counting again. Real
+/// responses stay below 20.
+const MAX_NAMESPACES_IN_SCOPE: usize = 64;
+
+/// Maximum number of attributes on one element, namespace declarations
+/// included. Real responses stay below 20.
+const MAX_ATTRIBUTES_PER_ELEMENT: usize = 64;
+
+/// Maximum length in bytes of a namespace URI. Real ones stay below 100.
+const MAX_NAMESPACE_URI_LENGTH: usize = 512;
+
+/// Namespace bookkeeping accepted per byte of input. An element that
+/// declares a namespace is charged the square of the declarations in scope,
+/// the number of comparisons the parser and the canonicalizer may spend on
+/// it. Real responses stay below 1 per byte.
+const NAMESPACE_WORK_PER_BYTE: usize = 32;
+
 /// Maximum number of DOM nodes (elements, text, comments and PIs) in a
 /// response.
 const MAX_NODES: u32 = 100_000;
 
-/// Parses `xml` with DTDs and entity expansion disabled, at most
-/// [`MAX_ELEMENT_DEPTH`] levels of elements and at most `MAX_NODES` nodes.
+/// Parses `xml` with DTDs and entity expansion disabled, at most `MAX_NODES`
+/// nodes and the structural limits of this module.
 pub(super) fn parse_document(xml: &str) -> Result<Document<'_>, SamlError> {
-    // roxmltree's tokenizer recurses once per element level and c14n
-    // recurses over the tree, so the depth must be bounded before parsing:
-    // a deeply nested unauthenticated body would otherwise overflow the
-    // stack and abort the process.
-    if prescan_depth_exceeds(xml.as_bytes(), MAX_ELEMENT_DEPTH) {
-        return Err(depth_error());
-    }
+    // The limits are checked on the raw text because the parser is the
+    // first thing to protect. Its tokenizer recurses once per element
+    // level, it compares each attribute of an element with the previous
+    // ones, namespace URI first, and it copies the namespaces in scope into
+    // every element that declares one, comparing as it goes. Without the
+    // limits a body of a few dozen kilobytes, sent by anyone and long
+    // before a signature is looked at, overflows the stack or keeps a
+    // worker busy for seconds. The canonicalizer relies on them too.
+    prescan(xml.as_bytes(), MAX_ELEMENT_DEPTH)?;
     let options = ParsingOptions {
         allow_dtd: false,
         nodes_limit: MAX_NODES,
@@ -65,17 +85,30 @@ fn depth_error() -> SamlError {
     SamlError::XmlParsingError("response nests elements too deeply".into())
 }
 
-/// Whether the element nesting of `xml` goes past `limit`, judged by a
-/// tag scanner that never recurses.
+fn namespace_error() -> SamlError {
+    SamlError::XmlParsingError("response declares too many XML namespaces".into())
+}
+
+/// Checks the structural limits of this module on the raw text, with a tag
+/// scanner that never recurses: nesting no deeper than `max_depth`, and the
+/// namespace and attribute limits.
 ///
 /// It follows the same constructs as the tokenizer (comments, CDATA, PIs,
 /// quoted attribute values, empty-element tags) so it cannot be fooled
 /// into under-counting by `>` or `/>` inside those. Anything it cannot
 /// classify (`<!DOCTYPE`, unterminated constructs) is left to the parser,
-/// which rejects it without descending further than the depth counted so
-/// far.
-fn prescan_depth_exceeds(xml: &[u8], limit: usize) -> bool {
-    let mut depth = 0usize;
+/// which stops there, on a document checked up to that point.
+///
+/// Attributes are counted by their `=` and namespace declarations by the
+/// `xmlns` they start with, outside quoted values. A name that merely
+/// contains `xmlns` is counted as a declaration too: counting too many
+/// only rejects a document no IdP produces, counting too few would let the
+/// work through.
+fn prescan(xml: &[u8], max_depth: usize) -> Result<(), SamlError> {
+    let namespace_budget = xml.len().saturating_mul(NAMESPACE_WORK_PER_BYTE);
+    let mut namespace_work = 0usize;
+    // Namespace declarations in scope for each open element.
+    let mut scopes: Vec<usize> = Vec::new();
     let mut i = 0usize;
     let find = |from: usize, needle: &[u8]| -> Option<usize> {
         xml.get(from..)?
@@ -92,54 +125,95 @@ fn prescan_depth_exceeds(xml: &[u8], limit: usize) -> bool {
         if rest.starts_with(b"<!--") {
             match find(start + 4, b"-->") {
                 Some(end) => i = end + 3,
-                None => return false,
+                None => return Ok(()),
             }
         } else if rest.starts_with(b"<![CDATA[") {
             match find(start + 9, b"]]>") {
                 Some(end) => i = end + 3,
-                None => return false,
+                None => return Ok(()),
             }
         } else if rest.starts_with(b"<?") {
             match find(start + 2, b"?>") {
                 Some(end) => i = end + 2,
-                None => return false,
+                None => return Ok(()),
             }
         } else if rest.starts_with(b"<!") {
             // DOCTYPE and other declarations: the parser rejects them.
-            return false;
+            return Ok(());
         } else if rest.starts_with(b"</") {
-            depth = depth.saturating_sub(1);
+            scopes.pop();
             match find(start + 2, b">") {
                 Some(end) => i = end + 1,
-                None => return false,
+                None => return Ok(()),
             }
         } else {
+            let inherited = scopes.last().copied().unwrap_or(0);
+            let mut declarations = 0usize;
+            let mut attributes = 0usize;
+            // Start of the quoted value being read, and whether it is the
+            // value of a namespace declaration.
+            let mut quote: Option<(u8, usize)> = None;
+            let mut value_is_namespace = false;
             let mut j = start + 1;
-            let mut quote: Option<u8> = None;
             let empty = loop {
                 let Some(&b) = xml.get(j) else {
                     // Unterminated start tag: still count it, then stop.
-                    return depth + 1 > limit;
+                    if scopes.len() >= max_depth {
+                        return Err(depth_error());
+                    }
+                    return Ok(());
                 };
                 match quote {
-                    Some(q) if b == q => quote = None,
+                    Some((q, value_start)) if b == q => {
+                        if value_is_namespace && j - value_start > MAX_NAMESPACE_URI_LENGTH {
+                            return Err(SamlError::XmlParsingError(
+                                "response declares an XML namespace with an oversized URI".into(),
+                            ));
+                        }
+                        value_is_namespace = false;
+                        quote = None;
+                    }
                     Some(_) => {}
-                    None if b == b'"' || b == b'\'' => quote = Some(b),
-                    None if b == b'>' => break j > start + 1 && xml[j - 1] == b'/',
-                    None => {}
+                    None => match b {
+                        b'"' | b'\'' => quote = Some((b, j + 1)),
+                        b'>' => break j > start + 1 && xml[j - 1] == b'/',
+                        b'=' => {
+                            attributes += 1;
+                            if attributes > MAX_ATTRIBUTES_PER_ELEMENT {
+                                return Err(SamlError::XmlParsingError(
+                                    "response has an element with too many attributes".into(),
+                                ));
+                            }
+                        }
+                        b'x' if xml[j..].starts_with(b"xmlns") => {
+                            declarations += 1;
+                            value_is_namespace = true;
+                            if inherited + declarations > MAX_NAMESPACES_IN_SCOPE {
+                                return Err(namespace_error());
+                            }
+                        }
+                        _ => {}
+                    },
                 }
                 j += 1;
             };
-            if !empty {
-                depth += 1;
-                if depth > limit {
-                    return true;
+            let scope = inherited + declarations;
+            if declarations > 0 {
+                namespace_work = namespace_work.saturating_add(scope * scope);
+                if namespace_work > namespace_budget {
+                    return Err(namespace_error());
                 }
+            }
+            if !empty {
+                if scopes.len() >= max_depth {
+                    return Err(depth_error());
+                }
+                scopes.push(scope);
             }
             i = j + 1;
         }
     }
-    false
+    Ok(())
 }
 
 /// Deepest element nesting in `doc` (the root element is depth 1),
@@ -440,12 +514,12 @@ mod tests {
     fn test_prescan_follows_quotes_comments_cdata_and_empty_tags() {
         // Empty-element tags and closed siblings do not add depth.
         let wide = format!(r#"<r>{}</r>"#, "<a/><b></b>".repeat(10_000));
-        assert!(!prescan_depth_exceeds(wide.as_bytes(), 2));
+        assert!(prescan(wide.as_bytes(), 2).is_ok());
 
         for open in [r#"<a x="/>">"#, "<a x='/>'>", "<a><!-- /> --></a><a>"] {
             let xml = nested(MAX_ELEMENT_DEPTH + 1, open);
             assert!(
-                prescan_depth_exceeds(xml.as_bytes(), MAX_ELEMENT_DEPTH),
+                prescan(xml.as_bytes(), MAX_ELEMENT_DEPTH).is_err(),
                 "{open}"
             );
         }
@@ -455,8 +529,106 @@ mod tests {
             "<r><!--{0}--><![CDATA[{0}]]><?pi {0}?></r>",
             "<a>".repeat(1_000)
         );
-        assert!(!prescan_depth_exceeds(hidden.as_bytes(), 2));
+        assert!(prescan(hidden.as_bytes(), 2).is_ok());
         assert!(parse_document(&hidden).is_ok());
+    }
+
+    /// `<r>` declaring `count` namespaces around `children`.
+    fn scoped(count: usize, children: &str) -> String {
+        let declarations: String = (0..count)
+            .map(|i| format!(r#" xmlns:n{i}="urn:n{i}""#))
+            .collect();
+        format!("<r{declarations}>{children}</r>")
+    }
+
+    fn rejected(xml: &str, reason: &str) -> bool {
+        matches!(
+            parse_document(xml),
+            Err(SamlError::XmlParsingError(message)) if message.contains(reason)
+        )
+    }
+
+    #[test]
+    fn namespaces_in_scope_are_limited() {
+        assert!(parse_document(&scoped(MAX_NAMESPACES_IN_SCOPE, "<a/>")).is_ok());
+        assert!(rejected(
+            &scoped(MAX_NAMESPACES_IN_SCOPE + 1, "<a/>"),
+            "too many XML namespaces"
+        ));
+
+        // Declarations add up along the ancestors, not across siblings.
+        let nested = r#"<a xmlns:x="urn:x"><b xmlns:y="urn:y"/></a>"#;
+        assert!(parse_document(&scoped(MAX_NAMESPACES_IN_SCOPE - 2, nested)).is_ok());
+        assert!(rejected(
+            &scoped(MAX_NAMESPACES_IN_SCOPE - 1, nested),
+            "too many XML namespaces"
+        ));
+        let siblings = r#"<a xmlns:x="urn:x"/><b xmlns:y="urn:y"/>"#;
+        assert!(parse_document(&scoped(MAX_NAMESPACES_IN_SCOPE - 1, siblings)).is_ok());
+
+        // The parser reads the declarations of a tag before it finds out
+        // that the tag never ends.
+        let unterminated = scoped(MAX_NAMESPACES_IN_SCOPE + 1, "");
+        let unterminated = unterminated.split('>').next().unwrap();
+        assert!(rejected(unterminated, "too many XML namespaces"));
+    }
+
+    #[test]
+    fn namespace_work_is_bounded_by_the_input_size() {
+        // Every child makes the parser copy the 63 namespaces of the root
+        // and compare them with each other: 64 x 64 steps for 16 bytes.
+        let copying = r#"<a xmlns:x="u"/>"#.repeat(2_000);
+        assert!(rejected(
+            &scoped(MAX_NAMESPACES_IN_SCOPE - 1, &copying),
+            "too many XML namespaces"
+        ));
+        // The same children cost nothing when they declare nothing.
+        let plain = "<a/>".repeat(2_000);
+        assert!(parse_document(&scoped(MAX_NAMESPACES_IN_SCOPE - 1, &plain)).is_ok());
+
+        // What IdPs send: many values that each declare `xs` and `xsi`
+        // under a handful of namespaces.
+        let value = concat!(
+            r#"<v xmlns:xs="http://www.w3.org/2001/XMLSchema" "#,
+            r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+            r#"xsi:type="xs:string">group</v>"#
+        );
+        assert!(parse_document(&scoped(8, &value.repeat(2_000))).is_ok());
+    }
+
+    #[test]
+    fn attributes_per_element_are_limited() {
+        let element = |count: usize| {
+            let attributes: String = (0..count).map(|i| format!(r#" a{i}="""#)).collect();
+            format!("<r{attributes}/>")
+        };
+        assert!(parse_document(&element(MAX_ATTRIBUTES_PER_ELEMENT)).is_ok());
+        assert!(rejected(
+            &element(MAX_ATTRIBUTES_PER_ELEMENT + 1),
+            "too many attributes"
+        ));
+    }
+
+    #[test]
+    fn namespace_uris_are_limited_in_length() {
+        let uri = "u".repeat(MAX_NAMESPACE_URI_LENGTH);
+        assert!(parse_document(&format!(r#"<r xmlns:p="{uri}"/>"#)).is_ok());
+        assert!(rejected(
+            &format!(r#"<r xmlns:p="{uri}u"/>"#),
+            "oversized URI"
+        ));
+        assert!(rejected(&format!("<r xmlns='{uri}u'/>"), "oversized URI"));
+
+        // The limit is on namespace URIs, not on other attribute values.
+        let long = "v".repeat(100 * MAX_NAMESPACE_URI_LENGTH);
+        assert!(parse_document(&format!(r#"<r xmlns:p="urn:p" a="{long}"/>"#)).is_ok());
+    }
+
+    #[test]
+    fn quoted_values_and_text_are_not_counted_as_markup() {
+        let noise = " xmlns:a='b' c='d'".repeat(1_000);
+        let xml = format!(r#"<r a="{noise}">{noise}<![CDATA[<x{noise}>]]></r>"#);
+        assert!(parse_document(&xml).is_ok());
     }
 
     #[test]

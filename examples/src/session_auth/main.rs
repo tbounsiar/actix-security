@@ -153,7 +153,6 @@ async fn main() -> std::io::Result<()> {
     println!();
     println!("Session features:");
     println!("  - Session fixation protection (MigrateSession)");
-    println!("  - 30-minute session timeout");
     println!("  - Secure cookie-based sessions");
     println!();
     println!("Test users: admin:admin, user:user");

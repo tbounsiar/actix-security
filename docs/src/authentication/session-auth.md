@@ -78,7 +78,7 @@ let config = SessionConfig::new()
 | `NewSession` | New session id, all attributes dropped |
 | `None` | Nothing; only for tests |
 
-Session timeout is configured on `SessionMiddleware` (`session_lifecycle`), not on `SessionConfig`. The `maximum_sessions`, `timeout` and `expire_oldest_session` setters still exist but are deprecated and do nothing; use `concurrent_sessions` below for the limit.
+Session timeout is configured on `SessionMiddleware` (`session_lifecycle`), not on `SessionConfig`. A store that keeps the state on the server expires it. `CookieSessionStore` does not: the lifetime is then only the one the browser applies to its cookie, and a copy of the cookie has none. The `maximum_sessions`, `timeout` and `expire_oldest_session` setters still exist but are deprecated and do nothing; use `concurrent_sessions` below for the limit.
 
 ### Concurrent session control
 
@@ -184,7 +184,7 @@ async fn logout(session: Session, config: web::Data<SessionConfig>) -> impl Resp
 }
 ```
 
-With `CookieSessionStore` the state lives inside the cookie, so a copy of the old cookie stays valid until it expires; a server-side store (Redis) drops the state immediately.
+With `CookieSessionStore` the state lives inside the cookie and nothing expires it on the server: a copy of the old cookie keeps authenticating for as long as the cookie key stays the same. A server-side store (Redis) drops the state immediately. [Concurrent session control](#concurrent-session-control) rejects the copy with either store, since `logout` removes the session from the registry.
 
 ## Session Utilities
 

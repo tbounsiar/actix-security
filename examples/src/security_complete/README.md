@@ -202,7 +202,6 @@ App::new()
 | Rate Limit | 5 requests/minute |
 | Account Lock | 3 attempts, 15 min lockout |
 | Password Hash | Argon2 |
-| Session Timeout | 30 minutes |
 | HSTS Max Age | 1 year |
 
 ## Spring Security Equivalent

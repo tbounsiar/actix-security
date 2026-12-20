@@ -578,9 +578,15 @@ impl SessionAuthenticator {
     /// Invalidate the session (logout).
     ///
     /// The whole session is purged: the server-side state is deleted and the
-    /// cookie is removed from the client, so a captured session cookie is
-    /// useless afterwards. Removing only the user keys would leave the
-    /// session id valid.
+    /// cookie is removed from the client. Removing only the user keys would
+    /// leave the session id valid.
+    ///
+    /// A copy of the cookie made before the logout is useless afterwards
+    /// when the store keeps the state on the server. With
+    /// `CookieSessionStore` the cookie is the state and the store enforces
+    /// no lifetime: the copy authenticates for as long as the cookie key
+    /// stays the same, unless concurrent session control
+    /// ([`SessionConfig::concurrent_sessions`]) is on.
     ///
     /// # Spring Equivalent
     /// `logout().invalidateHttpSession(true)` (the default).

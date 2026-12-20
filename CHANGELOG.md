@@ -57,6 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for GitHub and Facebook as for the other providers. Call
   `.use_pkce(false)` for a provider that rejects the `code_challenge`
   parameter.
+- `OAuth2Client::exchange_code` returns `OAuth2Error::TokenExchange`, before
+  calling the provider, when PKCE is enabled and no verifier is passed. Pass
+  the verifier returned by `authorization_url`. Code written for GitHub or
+  Facebook when PKCE was forced off for them, and passing `None`, has to do
+  so too.
 - SAML: a response is rejected when its base64 form is larger than
   `SamlConfig::max_response_size` (256 KiB by default), when an element has
   more than 64 namespace declarations in scope or more than 64 attributes,

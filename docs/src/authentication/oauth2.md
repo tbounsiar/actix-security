@@ -89,6 +89,8 @@ let legacy = OAuth2Config::new(id, secret, redirect)
 assert!(!legacy.use_pkce);
 ```
 
+While PKCE is enabled, `exchange_code` needs the verifier that `authorization_url` returned for the login: keep it in the session next to the state and pass it back, as the callback below does. A call without it returns `OAuth2Error::TokenExchange` and sends nothing to the provider.
+
 ### Registration ID
 
 The `registration_id` identifies the provider in URLs and callbacks:
@@ -128,7 +130,7 @@ let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
     .scopes(vec!["openid", "email", "profile"])
     .add_scope("custom_scope")
 
-    // PKCE (enabled by default for supported providers)
+    // PKCE (enabled by default, for every provider)
     .use_pkce(true)
 
     // Username attribute extraction

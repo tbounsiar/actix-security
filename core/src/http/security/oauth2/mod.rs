@@ -290,7 +290,8 @@ pub struct OAuth2Config {
     pub jwk_set_uri: Option<String>,
     /// OAuth2 scopes
     pub scopes: Vec<String>,
-    /// Use PKCE (Proof Key for Code Exchange)
+    /// Use PKCE (Proof Key for Code Exchange). Enabled by default for every
+    /// provider.
     pub use_pkce: bool,
     /// Custom parameters for authorization request
     pub authorization_params: HashMap<String, String>,
@@ -391,11 +392,12 @@ impl OAuth2Config {
                 .collect();
         }
 
-        // GitHub doesn't support PKCE
-        if matches!(provider, OAuth2Provider::GitHub | OAuth2Provider::Facebook) {
-            self.use_pkce = false;
-        }
-
+        // `use_pkce` is deliberately left alone: PKCE stays on for every
+        // provider unless the application turns it off. An authorization
+        // server must ignore parameters it does not recognize (RFC 6749,
+        // section 3.1), while dropping PKCE here would silently remove the
+        // protection against authorization code injection, including after
+        // an explicit `use_pkce(true)`.
         self
     }
 
@@ -454,7 +456,11 @@ impl OAuth2Config {
         self
     }
 
-    /// Enable or disable PKCE
+    /// Enable or disable PKCE.
+    ///
+    /// PKCE is enabled by default and selecting a provider never changes it.
+    /// Disable it only for a provider that rejects the `code_challenge`
+    /// parameter.
     pub fn use_pkce(mut self, use_pkce: bool) -> Self {
         self.use_pkce = use_pkce;
         self
@@ -1191,6 +1197,59 @@ mod tests {
         assert!(config.scopes.contains(&"email".to_string()));
         assert!(config.scopes.contains(&"custom_scope".to_string()));
         assert!(config.use_pkce);
+    }
+
+    #[test]
+    fn pkce_stays_enabled_for_every_provider() {
+        for provider in [
+            OAuth2Provider::Google,
+            OAuth2Provider::GitHub,
+            OAuth2Provider::Microsoft,
+            OAuth2Provider::Facebook,
+            OAuth2Provider::Apple,
+            OAuth2Provider::Okta,
+            OAuth2Provider::Auth0,
+            OAuth2Provider::Keycloak,
+            OAuth2Provider::Custom,
+        ] {
+            let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+                .provider(provider.clone());
+            assert!(config.use_pkce, "PKCE disabled for {provider:?}");
+        }
+    }
+
+    #[test]
+    fn provider_does_not_override_an_explicit_pkce_setting() {
+        let enabled_first = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .use_pkce(true)
+            .provider(OAuth2Provider::GitHub);
+        assert!(enabled_first.use_pkce);
+
+        let disabled_first = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .use_pkce(false)
+            .provider(OAuth2Provider::Google);
+        assert!(!disabled_first.use_pkce);
+
+        let disabled_last = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::GitHub)
+            .use_pkce(false);
+        assert!(!disabled_last.use_pkce);
+    }
+
+    #[test]
+    fn github_authorization_url_carries_a_pkce_challenge() {
+        let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::GitHub);
+        let client = OAuth2Client::new_basic(config).unwrap();
+
+        let (url, _state, verifier, _nonce) = client.authorization_url();
+        assert!(verifier.is_some());
+        let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert!(query.contains_key("code_challenge"));
+        assert_eq!(
+            query.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
     }
 
     #[test]

@@ -63,31 +63,30 @@ let client = OAuth2Client::new_basic(config)?;
 
 ## Supported Providers
 
-| Provider | OIDC Support | PKCE Support | Default Scopes |
+| Provider | OIDC Support | PKCE by default | Default Scopes |
 |----------|--------------|--------------|----------------|
 | Google | Yes | Yes | `openid`, `email`, `profile` |
-| GitHub | No | No | `read:user`, `user:email` |
+| GitHub | No | Yes | `read:user`, `user:email` |
 | Microsoft | Yes | Yes | `openid`, `email`, `profile` |
-| Facebook | No | No | `email`, `public_profile` |
+| Facebook | No | Yes | `email`, `public_profile` |
 | Apple | Yes | Yes | `openid`, `email`, `name` |
 | Okta | Yes | Yes | `openid`, `email`, `profile` |
 | Auth0 | Yes | Yes | `openid`, `email`, `profile` |
 | Keycloak | Yes | Yes | `openid`, `email`, `profile` |
 
-### Automatic PKCE Handling
+### PKCE
 
-PKCE (Proof Key for Code Exchange) is automatically configured based on the provider:
+PKCE (Proof Key for Code Exchange) with the `S256` method is enabled by default for every provider, and selecting a provider never changes the setting. An authorization server has to ignore request parameters it does not recognize (RFC 6749, section 3.1), so a provider without PKCE support is not affected. Turn it off only for a provider that rejects the `code_challenge` parameter:
 
 ```rust
-// Google: PKCE is enabled by default (use_pkce = true)
-let google = OAuth2Config::new(id, secret, redirect)
-    .provider(OAuth2Provider::Google);
-assert!(google.use_pkce);  // true
-
-// GitHub: PKCE is automatically disabled (not supported)
 let github = OAuth2Config::new(id, secret, redirect)
     .provider(OAuth2Provider::GitHub);
-assert!(!github.use_pkce);  // false
+assert!(github.use_pkce);  // true
+
+let legacy = OAuth2Config::new(id, secret, redirect)
+    .provider(OAuth2Provider::Custom)
+    .use_pkce(false);
+assert!(!legacy.use_pkce);
 ```
 
 ### Registration ID

@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `OAuth2Error` implements `PartialEq` and `Eq`.
+- `OAuth2Config::provider` no longer changes `use_pkce`: PKCE stays enabled
+  for GitHub and Facebook as for the other providers. Call
+  `.use_pkce(false)` for a provider that rejects the `code_challenge`
+  parameter.
 
 ### Security
 - JWT: a token without the `iss` or `aud` claim is rejected when
@@ -52,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   authenticates. An `ApiKey` built from an empty string (an unset
   environment variable, for instance) used to match an empty `X-API-Key`
   header.
+- OAuth2: `OAuth2Config::provider(GitHub | Facebook)` silently turned PKCE
+  off, even after an explicit `.use_pkce(true)`.
 
 ## [0.5.0] - 2026-12-18
 

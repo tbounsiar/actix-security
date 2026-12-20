@@ -267,8 +267,7 @@ async fn test_multiple_oauth2_providers() {
 // =============================================================================
 
 #[actix_web::test]
-async fn test_oauth2_github_no_pkce() {
-    // GitHub doesn't support PKCE, so setting it as provider should disable PKCE
+async fn test_oauth2_github_keeps_pkce() {
     let config = OAuth2Config::new(
         "test-client-id",
         "test-client-secret",
@@ -276,8 +275,11 @@ async fn test_oauth2_github_no_pkce() {
     )
     .provider(OAuth2Provider::GitHub);
 
-    // GitHub provider should have PKCE disabled
-    assert!(!config.use_pkce);
+    // Selecting a provider never turns PKCE off
+    assert!(config.use_pkce);
+
+    // The application can still opt out
+    assert!(!config.use_pkce(false).use_pkce);
 }
 
 // =============================================================================

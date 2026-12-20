@@ -178,7 +178,7 @@ App::new()
     .route("/saml/acs", web::post().to(saml_acs))
 ```
 
-`web::Form` rejects a body over 32 KiB by default, before `process_response` sees it. A response with a certificate and a long list of groups can be larger. Raise the limit on the ACS route only, and no further than your IdP needs:
+`web::Form` rejects a body over its own limit before `process_response` sees it: 32 KiB by default in current Actix Web 4 releases, 16 KiB in older ones. A response with a certificate and a long list of groups can be larger. Raise the limit on the ACS route only, and no further than your IdP needs:
 
 ```rust
 App::new().service(

@@ -115,6 +115,7 @@ let saml_config = SamlConfig::new()
 | `want_assertions_signed` | Require a valid signature on the assertion (default `true`) | `false` only with `want_response_signed(true)` or on a development machine |
 | `want_response_signed` | Require a valid signature on the response (default `false`) | `true` for an IdP that signs only the response |
 | `allow_sha1` | Accept `rsa-sha1` / `sha1` (default `false`) | `true` only for an IdP stuck on SHA-1 |
+| `max_response_size` | Largest base64 `SAMLResponse` accepted, in bytes (default 262 144) | Raise only as far as the IdP's responses need |
 
 ## Testing with Keycloak
 

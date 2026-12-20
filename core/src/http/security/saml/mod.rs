@@ -1303,10 +1303,12 @@ impl SamlAuthenticator {
 
     /// Process a SAML Response posted to the ACS URL and extract the user.
     ///
-    /// Checks, in order: base64 and XML parsing (structure rules included),
-    /// `InResponseTo` against the pending requests (looked up, not yet
-    /// removed), status, presence of an assertion, the signatures required
-    /// by [`SamlConfig::want_assertions_signed`] and
+    /// Checks, in order: the size of the encoded response
+    /// ([`SamlConfig::max_response_size`]), base64 and XML parsing (limits
+    /// and structure rules included), `InResponseTo` against the pending
+    /// requests (looked up, not yet removed), status, presence of an
+    /// assertion, the signatures required by
+    /// [`SamlConfig::want_assertions_signed`] and
     /// [`SamlConfig::want_response_signed`] (every signature present is
     /// verified). Once the signatures verify, the pending request is removed
     /// whatever the outcome of the remaining checks: `Destination`, issuer,

@@ -57,6 +57,7 @@ App::new()
 ## Configuration
 
 ```rust
+use std::time::Duration;
 use actix_security::http::security::session::{SessionConfig, SessionFixationStrategy};
 
 let config = SessionConfig::new()
@@ -65,7 +66,11 @@ let config = SessionConfig::new()
     // Custom session key for auth flag (default: "security_authenticated")
     .authenticated_key("my_auth")
     // Session fixation protection applied by `login` (default: MigrateSession)
-    .fixation_strategy(SessionFixationStrategy::MigrateSession);
+    .fixation_strategy(SessionFixationStrategy::MigrateSession)
+    // A session not used for this long is ended (default: 30 minutes)
+    .idle_timeout(Duration::from_secs(15 * 60))
+    // A session is ended this long after its login (default: 12 hours)
+    .max_lifetime(Duration::from_secs(8 * 60 * 60));
 ```
 
 ### Session fixation
@@ -78,7 +83,35 @@ let config = SessionConfig::new()
 | `NewSession` | New session id, all attributes dropped |
 | `None` | Nothing; only for tests |
 
-Session timeout is configured on `SessionMiddleware` (`session_lifecycle`), not on `SessionConfig`. A store that keeps the state on the server expires it. `CookieSessionStore` does not: the lifetime is then only the one the browser applies to its cookie, and a copy of the cookie has none. The `maximum_sessions`, `timeout` and `expire_oldest_session` setters still exist but are deprecated and do nothing; use `concurrent_sessions` below for the limit.
+### Timeouts
+
+`login` writes the time into the session (key `security_timestamps`, see `timestamps_key`). Every read of the session user checks it: by `SessionAuthenticator` in `SecurityTransform`, and by `get_session_user` and `is_authenticated`.
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `idle_timeout(d)` | 30 minutes | A session with no request for this long is ended. `no_idle_timeout()` removes the limit. |
+| `max_lifetime(d)` | 12 hours | A session is ended this long after its login, used or not. `no_max_lifetime()` removes the limit. |
+
+An ended session is emptied and the request continues as anonymous: the authorizer answers 401 with a challenge, or redirects to its login URL, and the browser receives the cookie of a new, empty session. Anything else the application kept in the session goes with it. `login` makes the same check on a session that already holds a user, so a login over an ended session starts from an empty one.
+
+The limits do not depend on the session store. `CookieSessionStore` keeps the state in the cookie and expires nothing on the server: with it, `session_lifecycle` on `SessionMiddleware` only sets the lifetime the browser gives its cookie, which a copy of the cookie ignores.
+
+A store that keeps the state on the server applies its TTL as well. actix-session restarts that TTL every time the session changes, and recording a request is a change. For a session in use, the TTL of the store is therefore an idle limit, even in an application whose handlers only read the session; such a session used to end one TTL after the login. Set `max_lifetime` to the age at which a session has to end.
+
+What to know:
+
+- The time of the last request is written back at most once a minute (every tenth of the idle timeout when that is shorter), not on every request. A session can end that much earlier than the idle timeout after its last request. Each write is a change of the session: actix-session saves the state and sends the cookie again, and a store on the server counts its TTL from that save.
+- A request still running while the user logs out can be the one that writes the time. actix-session then saves the session again and its cookie may reach the browser after the removal cookie, as for any write to a session that races with a logout. Do not send requests in parallel with the logout. Concurrent session control rejects such a session whatever cookie the browser holds.
+- A session that holds a user but no times is not authenticated while a limit is set. Sessions created by 0.5.0 or earlier are in that case, so users log in again once after the upgrade. So are sessions written by hand: go through `login`.
+- An application that writes the user into the session itself and reads it back without `SessionAuthenticator` gets none of this: its sessions have no limit.
+- With `CookieSessionStore` the time of the last request travels in the cookie. A client has to send back the cookie it last received: one that keeps sending the cookie of the login (`curl -b` with a fixed file, an API client that ignores `Set-Cookie`) is ended one idle timeout after the login, however often it calls.
+- The token of `CsrfProtection` is stored in the session and goes with it. A page that was given the token before its handler ended the session, a login page that checks whether the visitor is already logged in for instance, shows a token that no longer works: the form gets 403 and has to be loaded again.
+- Logging in again in the same session starts both limits again.
+- Servers that share the sessions need clocks that agree. A session whose times are more than a minute ahead of the clock is ended.
+- With `CookieSessionStore`, the maximum lifetime is what bounds a stolen cookie: whoever uses the copy keeps it from idling, and neither `logout` nor a new login of the user reaches it. [Concurrent session control](#concurrent-session-control) or a store on the server ends it earlier.
+- With concurrent session control, a session that reaches a limit leaves the registry. With `CookieSessionStore` this holds for a copy too: an old copy of the cookie presented after the idle timeout ends the login, and the session in use is rejected at its next request.
+
+The `maximum_sessions` and `expire_oldest_session` setters still exist but are deprecated and do nothing; use `concurrent_sessions` below for the limit. `timeout` is deprecated too: it now sets the idle timeout.
 
 ### Concurrent session control
 
@@ -119,7 +152,7 @@ Unlike Spring, a session the registry does not know is rejected rather than let 
 
 | Setting | Default | Effect |
 |---------|---------|--------|
-| `idle_timeout` | 30 minutes | A session with no request for this long is forgotten (and so logged out). Set it to at least the idle timeout of `SessionMiddleware`. |
+| `idle_timeout` | 30 minutes | A session with no request for this long is forgotten (and so logged out). Set it to at least the `idle_timeout` of `SessionConfig`. |
 | `maximum_entries` | 100,000 | Logins are refused once this many sessions are registered. |
 
 Sessions expired to make room for a new login are removed at once, so repeated logins by one user never hold more than `maximum_sessions` entries.
@@ -184,7 +217,7 @@ async fn logout(session: Session, config: web::Data<SessionConfig>) -> impl Resp
 }
 ```
 
-With `CookieSessionStore` the state lives inside the cookie and nothing expires it on the server: a copy of the old cookie keeps authenticating for as long as the cookie key stays the same. A server-side store (Redis) drops the state immediately. [Concurrent session control](#concurrent-session-control) rejects the copy with either store, since `logout` removes the session from the registry.
+With `CookieSessionStore` the state lives inside the cookie: a copy of the old cookie keeps authenticating until the [idle timeout or the maximum lifetime](#timeouts) of the session ends it. A server-side store (Redis) drops the state immediately. [Concurrent session control](#concurrent-session-control) rejects the copy with either store, since `logout` removes the session from the registry.
 
 ## Session Utilities
 
@@ -207,7 +240,7 @@ async fn auth_status(session: Session, config: web::Data<SessionConfig>) -> impl
 }
 ```
 
-With [concurrent session control](#concurrent-session-control), both calls check the session against the registry and count as a request made with it. Behind `SecurityTransform` that check has already run: take the `AuthenticatedUser` extractor instead.
+Both calls check the session against its [timeouts](#timeouts) and, with [concurrent session control](#concurrent-session-control), against the registry. They count as a request made with the session and may write to it. Behind `SecurityTransform` those checks have already run: take the `AuthenticatedUser` extractor instead.
 
 ## Complete Example
 
@@ -351,11 +384,11 @@ SessionMiddleware::new(redis_store, secret_key)
 
 1. **Use secure cookies** - Set `cookie_secure(true)` in production
 2. **Use HTTP-only cookies** - Prevents JavaScript access
-3. **Set appropriate expiration** - Balance security and UX
+3. **Set the timeouts for your application** - `idle_timeout` and `max_lifetime` default to 30 minutes and 12 hours
 4. **Regenerate session on login** - `login` does it with `MigrateSession` or `NewSession`
 5. **Use HTTPS** - Always use HTTPS in production
 6. **Implement CSRF protection** - For form submissions, see [CSRF Protection](../features/csrf-protection.md)
-7. **Prefer a server-side store** - With `CookieSessionStore`, logout cannot invalidate a copied cookie
+7. **Prefer a server-side store** - With `CookieSessionStore`, logout cannot invalidate a copied cookie; it lasts until a timeout ends it, unless concurrent session control is on
 
 ## Spring Security Comparison
 

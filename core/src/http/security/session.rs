@@ -7,11 +7,19 @@
 //! - Store user in session after login
 //! - Session fixation protection (migrate, new session, or none)
 //! - Session invalidation on logout
+//! - Idle timeout and maximum lifetime, enforced whatever the session store
 //! - Concurrent session control (Spring's `maximumSessions`), see [`concurrency`]
 //! - Integration with actix-session
 //!
-//! Session timeout is configured on `SessionMiddleware` (`session_lifecycle`),
-//! not here.
+//! # Timeouts
+//!
+//! `login` writes the time into the session, and every read of the session
+//! user checks it: a session not used for [`SessionConfig::idle_timeout`]
+//! (30 minutes by default) or older than [`SessionConfig::max_lifetime`]
+//! (12 hours by default) is emptied and the request is anonymous. The check
+//! does not depend on the store. `CookieSessionStore` keeps the state in the
+//! cookie and expires nothing itself: without these limits a copy of a
+//! session cookie would authenticate for as long as the cookie key is in use.
 //!
 //! # Example
 //! ```rust,ignore
@@ -52,7 +60,14 @@ use crate::http::security::User;
 use actix_session::SessionExt;
 use actix_web::dev::ServiceRequest;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How far in the future a stored time may be. Servers that share the
+/// sessions do not have the same clock to the second.
+const MAX_CLOCK_SKEW: Duration = Duration::from_secs(60);
+
+/// The time of the last request is written back at most this often.
+const MAX_ACTIVITY_RESOLUTION: Duration = Duration::from_secs(60);
 
 // =============================================================================
 // Session Fixation Strategy
@@ -145,6 +160,27 @@ impl From<SessionUser> for User {
     }
 }
 
+/// When `login` created the session and when a request was last recorded for
+/// it, in milliseconds since the Unix epoch.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct SessionTimestamps {
+    created: u64,
+    last_request: u64,
+}
+
+/// `None` for a clock set before 1970.
+fn millis_since_epoch(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH).ok().map(as_millis)
+}
+
+fn now_millis() -> Option<u64> {
+    millis_since_epoch(SystemTime::now())
+}
+
+fn as_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 // =============================================================================
 // Session Configuration
 // =============================================================================
@@ -158,7 +194,9 @@ impl From<SessionUser> for User {
 /// ```rust,ignore
 /// let config = SessionConfig::new()
 ///     .user_key("user")
-///     .fixation_strategy(SessionFixationStrategy::MigrateSession);
+///     .fixation_strategy(SessionFixationStrategy::MigrateSession)
+///     .idle_timeout(Duration::from_secs(15 * 60))
+///     .max_lifetime(Duration::from_secs(8 * 60 * 60));
 /// ```
 #[derive(Clone)]
 pub struct SessionConfig {
@@ -170,14 +208,18 @@ pub struct SessionConfig {
     saved_request_key: String,
     /// Session key for the identifier registered with concurrent session control
     session_id_key: String,
+    /// Session key for the login time and the time of the last request
+    timestamps_key: String,
     /// Session fixation protection strategy
     fixation_strategy: SessionFixationStrategy,
     /// Concurrent session control, off when `None`
     concurrency: Option<ConcurrentSessionControl>,
+    /// A session not used for this long is ended; no limit when `None`
+    idle_timeout: Option<Duration>,
+    /// A session is ended this long after its login; no limit when `None`
+    max_lifetime: Option<Duration>,
     /// Deprecated, never enforced
     maximum_sessions: Option<usize>,
-    /// Deprecated, never enforced
-    timeout: Option<Duration>,
     /// Deprecated, never enforced
     expire_oldest_session: bool,
 }
@@ -189,17 +231,26 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
-    /// Create a new session configuration with default keys.
+    /// Default of [`SessionConfig::idle_timeout`]: 30 minutes.
+    pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+    /// Default of [`SessionConfig::max_lifetime`]: 12 hours.
+    pub const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
+
+    /// Create a new session configuration with default keys, an idle timeout
+    /// of 30 minutes and a maximum lifetime of 12 hours.
     pub fn new() -> Self {
         Self {
             user_key: "security_user".to_string(),
             authenticated_key: "security_authenticated".to_string(),
             saved_request_key: "security_saved_request".to_string(),
             session_id_key: "security_session_id".to_string(),
+            timestamps_key: "security_timestamps".to_string(),
             fixation_strategy: SessionFixationStrategy::MigrateSession,
             concurrency: None,
+            idle_timeout: Some(Self::DEFAULT_IDLE_TIMEOUT),
+            max_lifetime: Some(Self::DEFAULT_MAX_LIFETIME),
             maximum_sessions: None,
-            timeout: None,
             expire_oldest_session: false,
         }
     }
@@ -238,6 +289,87 @@ impl SessionConfig {
         self
     }
 
+    /// Set the session key for the login time and the time of the last
+    /// request.
+    pub fn timestamps_key(mut self, key: &str) -> Self {
+        self.timestamps_key = key.to_string();
+        self
+    }
+
+    /// End a session that was not used for `timeout` (30 minutes by default).
+    ///
+    /// "Used" means that the session user was read: by `SessionAuthenticator`
+    /// in `SecurityTransform`, or by
+    /// [`SessionAuthenticator::get_session_user`] and
+    /// [`SessionAuthenticator::is_authenticated`]. The time of the last
+    /// request is kept in the session and written back at most once a minute
+    /// (every tenth of the timeout when that is shorter), so a session can
+    /// end that much earlier than `timeout` after its last request. Each
+    /// write is a change of the session: actix-session saves the state and
+    /// sends the session cookie again.
+    ///
+    /// The session of a user who stays active is not ended by this limit;
+    /// [`SessionConfig::max_lifetime`] is the one that ends it. With
+    /// `CookieSessionStore` the time of the last request travels in the
+    /// cookie, so this holds for a client that sends back the cookie it
+    /// last received: one that keeps sending the cookie of the login is
+    /// ended `timeout` after it.
+    ///
+    /// # Spring Equivalent
+    /// `server.servlet.session.timeout`
+    ///
+    /// # Panics
+    /// If `timeout` is zero. Use [`SessionConfig::no_idle_timeout`] to remove
+    /// the limit.
+    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
+        assert!(
+            !timeout.is_zero(),
+            "idle_timeout must not be zero; call no_idle_timeout() to remove the limit"
+        );
+        self.idle_timeout = Some(timeout);
+        self
+    }
+
+    /// Never end a session for being unused.
+    ///
+    /// With a store that expires nothing itself (`CookieSessionStore`), a
+    /// copy of a session cookie then works until the maximum lifetime of the
+    /// session, however long nobody used it.
+    pub fn no_idle_timeout(mut self) -> Self {
+        self.idle_timeout = None;
+        self
+    }
+
+    /// End a session `lifetime` after its login, used or not (12 hours by
+    /// default). The user has to log in again.
+    ///
+    /// This is the limit that holds against a stolen session cookie: whoever
+    /// uses the copy keeps it from idling, and with `CookieSessionStore`
+    /// neither a logout nor a new login of the user ends it (see
+    /// [`SessionConfig::concurrent_sessions`] for that).
+    ///
+    /// # Panics
+    /// If `lifetime` is zero. Use [`SessionConfig::no_max_lifetime`] to
+    /// remove the limit.
+    pub fn max_lifetime(mut self, lifetime: Duration) -> Self {
+        assert!(
+            !lifetime.is_zero(),
+            "max_lifetime must not be zero; call no_max_lifetime() to remove the limit"
+        );
+        self.max_lifetime = Some(lifetime);
+        self
+    }
+
+    /// Never end a session for its age.
+    ///
+    /// With a store that expires nothing itself (`CookieSessionStore`), a
+    /// copy of a session cookie that is used often enough then works for as
+    /// long as the cookie key is in use.
+    pub fn no_max_lifetime(mut self) -> Self {
+        self.max_lifetime = None;
+        self
+    }
+
     /// Enable concurrent session control.
     ///
     /// Every login is registered in the control's [`SessionRegistry`], logins
@@ -261,14 +393,15 @@ impl SessionConfig {
         self
     }
 
-    /// Store a session timeout duration.
+    /// Set the idle timeout. Same as [`SessionConfig::idle_timeout`].
     ///
-    /// Not enforced: configure the timeout on `SessionMiddleware` with
-    /// `session_lifecycle(...)`.
-    #[deprecated(note = "not enforced; configure the timeout on actix-session's SessionMiddleware")]
-    pub fn timeout(mut self, duration: Duration) -> Self {
-        self.timeout = Some(duration);
-        self
+    /// Until 0.5.0 the value was stored and never enforced.
+    ///
+    /// # Panics
+    /// If `duration` is zero.
+    #[deprecated(note = "renamed to idle_timeout; the value is now enforced")]
+    pub fn timeout(self, duration: Duration) -> Self {
+        self.idle_timeout(duration)
     }
 
     /// Store whether to expire the oldest session when the maximum is exceeded.
@@ -306,6 +439,23 @@ impl SessionConfig {
         &self.session_id_key
     }
 
+    /// Get the key of the login time and the time of the last request.
+    pub fn get_timestamps_key(&self) -> &str {
+        &self.timestamps_key
+    }
+
+    /// Get the idle timeout, `None` when sessions are never ended for being
+    /// unused.
+    pub fn get_idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
+    }
+
+    /// Get the maximum lifetime, `None` when sessions are never ended for
+    /// their age.
+    pub fn get_max_lifetime(&self) -> Option<Duration> {
+        self.max_lifetime
+    }
+
     /// Get the concurrent session control, if enabled.
     pub fn get_concurrent_sessions(&self) -> Option<&ConcurrentSessionControl> {
         self.concurrency.as_ref()
@@ -317,10 +467,10 @@ impl SessionConfig {
         self.maximum_sessions
     }
 
-    /// Get timeout (informational, not enforced).
-    #[deprecated(note = "not enforced")]
+    /// Get the idle timeout. Same as [`SessionConfig::get_idle_timeout`].
+    #[deprecated(note = "renamed to get_idle_timeout")]
     pub fn get_timeout(&self) -> Option<Duration> {
-        self.timeout
+        self.idle_timeout
     }
 
     /// Check if oldest session should be expired (informational, not enforced).
@@ -344,7 +494,9 @@ impl SessionConfig {
 ///
 /// # Requirements
 /// - `SessionMiddleware` must be configured in your application
-/// - User must be logged in via `SessionAuthenticator::login()`
+/// - User must be logged in via `SessionAuthenticator::login()`: a session
+///   that holds a user but not the times `login` writes is not authenticated
+///   while an idle timeout or a maximum lifetime is set, which is the default
 ///
 /// # Example
 /// ```rust,ignore
@@ -384,12 +536,18 @@ impl SessionAuthenticator {
     /// Store user in session (login) with session fixation protection.
     ///
     /// This method:
-    /// 1. Applies session fixation protection based on configuration
-    /// 2. With concurrent session control, registers a new session identifier
+    /// 1. Checks a session that already holds a user, as
+    ///    [`get_session_user`](Self::get_session_user) does: one that has
+    ///    ended is emptied, so nothing of it is carried into the new login
+    /// 2. Applies session fixation protection based on configuration
+    /// 3. With concurrent session control, registers a new session identifier
     ///    (refused with [`SessionError::MaxSessionsExceeded`] when the limit is
     ///    reached and `max_sessions_prevents_login` is set)
-    /// 3. Stores user data in the session
-    /// 4. Sets the authenticated flag
+    /// 4. Stores user data in the session
+    /// 5. Sets the authenticated flag
+    /// 6. Writes the time, from which [`SessionConfig::idle_timeout`] and
+    ///    [`SessionConfig::max_lifetime`] are counted; logging in again in the
+    ///    same session starts both again
     ///
     /// Fails with [`SessionError::InsertError`] on a session that was purged
     /// earlier in the same request (after `logout`, for instance):
@@ -429,6 +587,13 @@ impl SessionAuthenticator {
                 "the session was purged earlier in this request".to_string(),
             ));
         }
+
+        // A session that already holds a user is checked as a read of that
+        // user checks it. A login route is often outside the middleware, so
+        // nothing else may have looked at it: without this, a login over a
+        // session that has ended would keep whatever the application had put
+        // in it.
+        let _ = Self::get_session_user(session, config);
 
         // A login in a session that is already registered (logging in again,
         // or as another user) replaces that registration.
@@ -492,6 +657,21 @@ impl SessionAuthenticator {
         session
             .insert(&config.authenticated_key, true)
             .map_err(insert_error)?;
+        // Written whatever the limits are, so that a limit set later applies
+        // to the sessions that already exist. Without a clock the session
+        // gets the oldest time there is: no read accepts it meanwhile (see
+        // `check_lifetime`), and it is past every limit once the clock is
+        // back.
+        let now = now_millis().unwrap_or(0);
+        session
+            .insert(
+                &config.timestamps_key,
+                SessionTimestamps {
+                    created: now,
+                    last_request: now,
+                },
+            )
+            .map_err(insert_error)?;
         Ok(())
     }
 
@@ -499,6 +679,81 @@ impl SessionAuthenticator {
         session.remove(&config.user_key);
         session.remove(&config.authenticated_key);
         session.remove(&config.session_id_key);
+        session.remove(&config.timestamps_key);
+    }
+
+    /// Whether the session is within its idle timeout and its maximum
+    /// lifetime. Records the request when it is.
+    fn check_lifetime(session: &actix_session::Session, config: &SessionConfig) -> bool {
+        if config.idle_timeout.is_none() && config.max_lifetime.is_none() {
+            return true;
+        }
+        // A session without times is refused rather than given the current
+        // time: when the store keeps the state in the cookie, the same cookie
+        // could be presented again and again and would be new every time.
+        let Some(times) = session
+            .get::<SessionTimestamps>(&config.timestamps_key)
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        // Taken for 0, a clock that cannot be read would end nothing.
+        let Some(now) = now_millis() else {
+            return false;
+        };
+        // A time that far ahead of the clock was not written by a server that
+        // agrees with this one: counting from it would lengthen the session.
+        let latest = now.saturating_add(as_millis(MAX_CLOCK_SKEW));
+        if times.created > latest || times.last_request > latest {
+            return false;
+        }
+        if let Some(lifetime) = config.max_lifetime {
+            if now.saturating_sub(times.created) >= as_millis(lifetime).max(1) {
+                return false;
+            }
+        }
+        if let Some(timeout) = config.idle_timeout {
+            let timeout = as_millis(timeout).max(1);
+            let unused = now.saturating_sub(times.last_request);
+            if unused >= timeout {
+                return false;
+            }
+            // Not on every request: each write makes actix-session save the
+            // state and send the cookie again, which with the cookie store
+            // is the whole state.
+            if unused >= (timeout / 10).min(as_millis(MAX_ACTIVITY_RESOLUTION)) {
+                let recorded = SessionTimestamps {
+                    last_request: now,
+                    ..times
+                };
+                // On failure the session only keeps the older time.
+                let _ = session.insert(&config.timestamps_key, recorded);
+            }
+        }
+        true
+    }
+
+    /// Empty a session that failed a check and drop its registration.
+    fn end_session(session: &actix_session::Session, username: &str, config: &SessionConfig) {
+        if let Some(control) = &config.concurrency {
+            let registry = control.registry();
+            if let Some(id) = session.get::<String>(&config.session_id_key).ok().flatten() {
+                // Only drop the entry this session owns: a session claiming
+                // another user's identifier must not log that user out.
+                let owned = registry
+                    .get_session_information(&id)
+                    .is_some_and(|info| info.principal() == username);
+                if owned {
+                    registry.remove_session_information(&id);
+                }
+            }
+        }
+        // Not purge(): actix-session ignores every write to a purged session,
+        // so a login later in this request (a login form posted with a stale
+        // cookie) would store nothing while its registration stayed behind.
+        session.clear();
+        session.renew();
     }
 
     /// Check the session against the concurrent session registry.
@@ -532,20 +787,8 @@ impl SessionAuthenticator {
                 registry.refresh_last_request(&id);
                 true
             }
-            (id, info) => {
-                if let (Some(id), Some(info)) = (id, info) {
-                    // Only drop the entry this session owns: a session claiming
-                    // another user's identifier must not log that user out.
-                    if info.principal() == username {
-                        registry.remove_session_information(&id);
-                    }
-                }
-                // Not purge(): actix-session ignores every write to a purged
-                // session, so a login later in this request (a login form
-                // posted with a stale cookie) would store nothing while its
-                // registration stayed behind.
-                session.clear();
-                session.renew();
+            _ => {
+                Self::end_session(session, username, config);
                 false
             }
         }
@@ -583,10 +826,11 @@ impl SessionAuthenticator {
     ///
     /// A copy of the cookie made before the logout is useless afterwards
     /// when the store keeps the state on the server. With
-    /// `CookieSessionStore` the cookie is the state and the store enforces
-    /// no lifetime: the copy authenticates for as long as the cookie key
-    /// stays the same, unless concurrent session control
-    /// ([`SessionConfig::concurrent_sessions`]) is on.
+    /// `CookieSessionStore` the cookie is the state: the copy authenticates
+    /// until [`SessionConfig::idle_timeout`] or
+    /// [`SessionConfig::max_lifetime`] ends it, unless concurrent session
+    /// control ([`SessionConfig::concurrent_sessions`]) is on, which rejects
+    /// it at once.
     ///
     /// # Spring Equivalent
     /// `logout().invalidateHttpSession(true)` (the default).
@@ -616,23 +860,30 @@ impl SessionAuthenticator {
 
     /// Check if session is authenticated.
     ///
-    /// With concurrent session control, the session also has to pass
-    /// [`SessionAuthenticator::check_concurrent_session`], as in
-    /// [`SessionAuthenticator::get_session_user`].
+    /// The flag is not enough: the session also has to hold a user and to
+    /// pass the checks of [`SessionAuthenticator::get_session_user`], idle
+    /// timeout, maximum lifetime and, with concurrent session control, the
+    /// registry.
     pub fn is_authenticated(session: &actix_session::Session, config: &SessionConfig) -> bool {
-        if !Self::authenticated_flag(session, config) {
-            return false;
-        }
-        config.concurrency.is_none() || Self::get_session_user(session, config).is_some()
+        Self::authenticated_flag(session, config)
+            && Self::get_session_user(session, config).is_some()
     }
 
     /// Get user from session.
     ///
-    /// With concurrent session control, the session is checked against the
-    /// registry first ([`SessionAuthenticator::check_concurrent_session`]): a
-    /// session that was expired, logged out or replaced by a newer login has
-    /// no user and is emptied, and the call counts as a request made with the
-    /// session. Emptying writes to the session: do not hold the guard
+    /// The session is checked first, and the call counts as a request made
+    /// with it:
+    ///
+    /// - against [`SessionConfig::idle_timeout`] and
+    ///   [`SessionConfig::max_lifetime`], from the times `login` wrote. A
+    ///   session that holds a user without them (written by a version up to
+    ///   0.5.0, or by hand) fails while either limit is set;
+    /// - with concurrent session control, against the registry
+    ///   ([`SessionAuthenticator::check_concurrent_session`]): a session that
+    ///   was expired, logged out or replaced by a newer login fails.
+    ///
+    /// A session that fails has no user and is emptied. Emptying writes to
+    /// the session, and so does recording the request: do not hold the guard
     /// returned by `Session::entries` across this call. A handler behind
     /// `SecurityTransform` can take the `AuthenticatedUser` extractor
     /// instead, which the same check has already filled.
@@ -641,6 +892,10 @@ impl SessionAuthenticator {
         config: &SessionConfig,
     ) -> Option<User> {
         let user = Self::stored_user(session, config)?;
+        if !Self::check_lifetime(session, config) {
+            Self::end_session(session, user.get_username(), config);
+            return None;
+        }
         // Without this an application that reads the user here, and not
         // through the middleware, would keep serving a session the registry
         // has ended.
@@ -958,7 +1213,66 @@ mod tests {
         );
         assert_eq!(config.get_maximum_sessions(), Some(1));
         assert_eq!(config.get_timeout(), Some(Duration::from_secs(3600)));
+        assert_eq!(config.get_idle_timeout(), Some(Duration::from_secs(3600)));
         assert!(config.should_expire_oldest());
+    }
+
+    #[test]
+    fn session_limits_have_defaults_and_can_be_removed() {
+        let config = SessionConfig::new();
+        assert_eq!(
+            config.get_idle_timeout(),
+            Some(Duration::from_secs(30 * 60))
+        );
+        assert_eq!(
+            config.get_max_lifetime(),
+            Some(Duration::from_secs(12 * 60 * 60))
+        );
+        assert_eq!(config.get_timestamps_key(), "security_timestamps");
+
+        let config = config
+            .idle_timeout(Duration::from_secs(600))
+            .max_lifetime(Duration::from_secs(7200))
+            .timestamps_key("times");
+        assert_eq!(config.get_idle_timeout(), Some(Duration::from_secs(600)));
+        assert_eq!(config.get_max_lifetime(), Some(Duration::from_secs(7200)));
+        assert_eq!(config.get_timestamps_key(), "times");
+
+        let config = config.no_idle_timeout();
+        assert_eq!(config.get_idle_timeout(), None);
+        assert_eq!(config.get_max_lifetime(), Some(Duration::from_secs(7200)));
+        assert_eq!(config.no_max_lifetime().get_max_lifetime(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "idle_timeout must not be zero")]
+    fn zero_idle_timeout_is_refused() {
+        let _ = SessionConfig::new().idle_timeout(Duration::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_lifetime must not be zero")]
+    fn zero_max_lifetime_is_refused() {
+        let _ = SessionConfig::new().max_lifetime(Duration::ZERO);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    #[should_panic(expected = "idle_timeout must not be zero")]
+    fn zero_timeout_is_refused_by_the_deprecated_setter_too() {
+        let _ = SessionConfig::new().timeout(Duration::ZERO);
+    }
+
+    #[test]
+    fn clock_set_before_1970_gives_no_time() {
+        assert_eq!(
+            millis_since_epoch(UNIX_EPOCH + Duration::from_millis(1500)),
+            Some(1500)
+        );
+        assert_eq!(
+            millis_since_epoch(UNIX_EPOCH - Duration::from_secs(1)),
+            None
+        );
     }
 
     mod integration {
@@ -973,6 +1287,37 @@ mod tests {
 
         fn user() -> User {
             User::new("alice".to_string(), String::new()).roles(&["USER".into()])
+        }
+
+        fn now() -> u64 {
+            now_millis().expect("clock set after 1970")
+        }
+
+        /// What `login` writes besides the user, the flag and the identifier.
+        fn write_times(session: &Session, config: &SessionConfig) {
+            let now = now();
+            let times = SessionTimestamps {
+                created: now,
+                last_request: now,
+            };
+            session.insert(config.get_timestamps_key(), times).unwrap();
+        }
+
+        fn times(session: &Session, config: &SessionConfig) -> SessionTimestamps {
+            session
+                .get::<SessionTimestamps>(config.get_timestamps_key())
+                .unwrap()
+                .expect("times written by login")
+        }
+
+        /// Let `elapsed` pass for the session: its times move back by as much.
+        fn pass(session: &Session, config: &SessionConfig, elapsed: Duration) {
+            let stored = times(session, config);
+            let aged = SessionTimestamps {
+                created: stored.created - as_millis(elapsed),
+                last_request: stored.last_request - as_millis(elapsed),
+            };
+            session.insert(config.get_timestamps_key(), aged).unwrap();
         }
 
         async fn seed(session: Session) -> HttpResponse {
@@ -1102,8 +1447,515 @@ mod tests {
             assert!(authenticator.get_user(&req).is_none());
 
             session.insert("security_authenticated", true).unwrap();
+            // The limits are on by default: without the times `login` writes
+            // the session is still not authenticated (see `lifetime`).
+            assert!(!SessionAuthenticator::is_authenticated(&session, &config));
+            session
+                .insert("security_user", SessionUser::from_user(&user()))
+                .unwrap();
+            session.insert("security_authenticated", true).unwrap();
+            write_times(&session, &config);
             assert!(SessionAuthenticator::is_authenticated(&session, &config));
             assert!(authenticator.get_user(&req).is_some());
+        }
+
+        /// Up to 0.5.0 the flag alone was enough.
+        #[actix_web::test]
+        async fn flag_without_a_user_is_not_authenticated() {
+            let configs = [
+                SessionConfig::new(),
+                SessionConfig::new().no_idle_timeout().no_max_lifetime(),
+            ];
+            for config in &configs {
+                let req = TestRequest::default().to_srv_request();
+                let session = req.get_session();
+                session
+                    .insert(config.get_authenticated_key(), true)
+                    .unwrap();
+                write_times(&session, config);
+
+                assert!(!SessionAuthenticator::is_authenticated(&session, config));
+                assert!(SessionAuthenticator::new(config.clone())
+                    .get_user(&req)
+                    .is_none());
+            }
+        }
+
+        mod lifetime {
+            use super::*;
+            use std::sync::Arc;
+
+            const SECOND: Duration = Duration::from_secs(1);
+            const MINUTE: Duration = Duration::from_secs(60);
+            const HOUR: Duration = Duration::from_secs(3600);
+
+            type Reader = fn(&ServiceRequest, &Session, &SessionConfig) -> bool;
+
+            /// The three ways the session user is read.
+            const READERS: [(&str, Reader); 3] = [
+                ("get_session_user", |_, session, config| {
+                    SessionAuthenticator::get_session_user(session, config).is_some()
+                }),
+                ("is_authenticated", |_, session, config| {
+                    SessionAuthenticator::is_authenticated(session, config)
+                }),
+                ("Authenticator::get_user", |req, _, config| {
+                    SessionAuthenticator::new(config.clone())
+                        .get_user(req)
+                        .is_some()
+                }),
+            ];
+
+            fn logged_in(config: &SessionConfig) -> (ServiceRequest, Session) {
+                let req = TestRequest::default().to_srv_request();
+                let session = req.get_session();
+                SessionAuthenticator::login(&session, &user(), config).unwrap();
+                (req, session)
+            }
+
+            /// `prepare` runs on a session just logged in. No reader may then
+            /// find a user, and nothing of the session may be left.
+            fn assert_ended(config: &SessionConfig, prepare: impl Fn(&Session)) {
+                // Without fixation protection `login` does not renew the
+                // session itself: a renewed session was renewed by the check.
+                let config = config
+                    .clone()
+                    .fixation_strategy(SessionFixationStrategy::None);
+                for (name, read) in READERS {
+                    let (req, session) = logged_in(&config);
+                    session.insert("cart", "kept until now").unwrap();
+                    prepare(&session);
+
+                    assert!(!read(&req, &session, &config), "{name}");
+                    assert!(session.entries().is_empty(), "{name}");
+                    assert_eq!(
+                        session.status(),
+                        actix_session::SessionStatus::Renewed,
+                        "{name}"
+                    );
+                }
+            }
+
+            fn assert_current(config: &SessionConfig, prepare: impl Fn(&Session)) {
+                for (name, read) in READERS {
+                    let (req, session) = logged_in(config);
+                    prepare(&session);
+                    assert!(read(&req, &session, config), "{name}");
+                }
+            }
+
+            fn write(session: &Session, config: &SessionConfig, created: u64, last_request: u64) {
+                let times = SessionTimestamps {
+                    created,
+                    last_request,
+                };
+                session.insert(config.get_timestamps_key(), times).unwrap();
+            }
+
+            /// The session another request with the same cookie would see.
+            fn copy_of(session: &Session) -> (ServiceRequest, Session) {
+                let req = TestRequest::default().to_srv_request();
+                let copy = req.get_session();
+                for (key, value) in session.entries().iter() {
+                    let value: serde_json::Value = serde_json::from_str(value).unwrap();
+                    copy.insert(key, value).unwrap();
+                }
+                (req, copy)
+            }
+
+            #[actix_web::test]
+            async fn idle_session_is_ended() {
+                let config = SessionConfig::new();
+                assert_current(&config, |s| pass(s, &config, 30 * MINUTE - 5 * SECOND));
+                assert_ended(&config, |s| pass(s, &config, 30 * MINUTE));
+
+                let config = SessionConfig::new()
+                    .idle_timeout(10 * MINUTE)
+                    .no_max_lifetime();
+                assert_current(&config, |s| pass(s, &config, 10 * MINUTE - 5 * SECOND));
+                assert_ended(&config, |s| pass(s, &config, 10 * MINUTE));
+            }
+
+            #[actix_web::test]
+            async fn session_past_its_maximum_lifetime_is_ended_however_recently_used() {
+                let used_now = |config: &SessionConfig, session: &Session, age: Duration| {
+                    let now = now();
+                    write(session, config, now - as_millis(age), now);
+                };
+
+                let config = SessionConfig::new();
+                assert_current(&config, |s| used_now(&config, s, 12 * HOUR - 5 * SECOND));
+                assert_ended(&config, |s| used_now(&config, s, 12 * HOUR));
+
+                let config = SessionConfig::new().max_lifetime(HOUR).no_idle_timeout();
+                assert_current(&config, |s| used_now(&config, s, HOUR - 5 * SECOND));
+                assert_ended(&config, |s| used_now(&config, s, HOUR));
+            }
+
+            #[actix_web::test]
+            async fn used_session_lasts_until_its_maximum_lifetime() {
+                let config = SessionConfig::new();
+                let (_req, session) = logged_in(&config);
+
+                // Used every 20 minutes, so never idle for 30: 35 times makes
+                // 11 hours 40 minutes.
+                for used in 1..=35 {
+                    pass(&session, &config, 20 * MINUTE);
+                    assert!(
+                        SessionAuthenticator::get_session_user(&session, &config).is_some(),
+                        "use {used}"
+                    );
+                }
+                pass(&session, &config, 20 * MINUTE);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_none());
+            }
+
+            #[actix_web::test]
+            async fn removed_limit_ends_nothing() {
+                let config = SessionConfig::new().no_max_lifetime();
+                let (_req, session) = logged_in(&config);
+                for _ in 0..3 * 24 * 3 {
+                    pass(&session, &config, 20 * MINUTE);
+                    assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+                }
+                pass(&session, &config, 30 * MINUTE);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_none());
+
+                let config = SessionConfig::new().no_idle_timeout();
+                let (_req, session) = logged_in(&config);
+                pass(&session, &config, 11 * HOUR);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+                pass(&session, &config, HOUR);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_none());
+
+                let config = SessionConfig::new().no_idle_timeout().no_max_lifetime();
+                let (_req, session) = logged_in(&config);
+                pass(&session, &config, 30 * 24 * HOUR);
+                let before = times(&session, &config).last_request;
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+                assert_eq!(times(&session, &config).last_request, before);
+            }
+
+            #[actix_web::test]
+            async fn session_without_times_is_not_authenticated() {
+                let limited = [
+                    SessionConfig::new(),
+                    SessionConfig::new().no_max_lifetime(),
+                    SessionConfig::new().no_idle_timeout(),
+                ];
+                for config in &limited {
+                    assert_ended(config, |s| {
+                        s.remove(config.get_timestamps_key());
+                    });
+                }
+
+                // Up to 0.5.0 nothing but the user and the flag was needed.
+                // That still holds once both limits are removed.
+                let unlimited = SessionConfig::new().no_idle_timeout().no_max_lifetime();
+                assert_current(&unlimited, |s| {
+                    s.remove(unlimited.get_timestamps_key());
+                });
+            }
+
+            #[actix_web::test]
+            async fn unreadable_times_are_refused() {
+                let config = SessionConfig::new();
+                assert_ended(&config, |s| {
+                    s.insert(config.get_timestamps_key(), "yesterday").unwrap();
+                });
+            }
+
+            #[actix_web::test]
+            async fn times_ahead_of_the_clock_are_refused() {
+                let config = SessionConfig::new();
+                let ahead = |session: &Session, created: Duration, last_request: Duration| {
+                    let now = now();
+                    write(
+                        session,
+                        &config,
+                        now + as_millis(created),
+                        now + as_millis(last_request),
+                    );
+                };
+
+                // Clocks of two servers are allowed to disagree by a minute.
+                assert_current(&config, |s| ahead(s, 30 * SECOND, 30 * SECOND));
+                assert_ended(&config, |s| ahead(s, 2 * MINUTE, 2 * MINUTE));
+                assert_ended(&config, |s| ahead(s, Duration::ZERO, 2 * MINUTE));
+                assert_ended(&config, |s| ahead(s, 2 * MINUTE, Duration::ZERO));
+            }
+
+            #[actix_web::test]
+            async fn request_is_recorded_at_most_once_a_minute() {
+                let config = SessionConfig::new();
+                let (_req, session) = logged_in(&config);
+
+                pass(&session, &config, 50 * SECOND);
+                let before = times(&session, &config);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+                assert_eq!(times(&session, &config).last_request, before.last_request);
+
+                pass(&session, &config, 15 * SECOND);
+                let before = times(&session, &config);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+                let after = times(&session, &config);
+                assert!(after.last_request >= before.last_request + as_millis(MINUTE));
+                assert_eq!(after.created, before.created);
+            }
+
+            #[actix_web::test]
+            async fn short_timeout_records_the_request_more_often() {
+                let config = SessionConfig::new().idle_timeout(100 * SECOND);
+                let (_req, session) = logged_in(&config);
+
+                pass(&session, &config, 5 * SECOND);
+                let before = times(&session, &config).last_request;
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+                assert_eq!(times(&session, &config).last_request, before);
+
+                pass(&session, &config, 8 * SECOND);
+                let before = times(&session, &config).last_request;
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+                assert!(times(&session, &config).last_request > before);
+            }
+
+            #[actix_web::test]
+            async fn logging_in_again_starts_the_times_again() {
+                let config = SessionConfig::new();
+                let (_req, session) = logged_in(&config);
+                pass(&session, &config, 11 * HOUR + 50 * MINUTE);
+
+                SessionAuthenticator::login(&session, &user(), &config).unwrap();
+                pass(&session, &config, 20 * MINUTE);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+            }
+
+            #[actix_web::test]
+            async fn ended_session_can_log_in_again_in_the_same_request() {
+                let config = SessionConfig::new();
+                let (_req, session) = logged_in(&config);
+                pass(&session, &config, HOUR);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_none());
+
+                SessionAuthenticator::login(&session, &user(), &config).unwrap();
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+            }
+
+            #[actix_web::test]
+            async fn login_over_an_ended_session_keeps_nothing_of_it() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let config = SessionConfig::new()
+                    .concurrent_sessions(ConcurrentSessionControl::new(registry.clone()));
+                let (_req, session) = logged_in(&config);
+                session.insert("cart", "of the ended session").unwrap();
+                pass(&session, &config, 30 * MINUTE);
+
+                SessionAuthenticator::login(&session, &user(), &config).unwrap();
+                assert!(session.get::<String>("cart").unwrap().is_none());
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+                assert_eq!(registry.len(), 1);
+
+                // Within its limits a session keeps what it holds through a
+                // login: that is what the default fixation strategy says.
+                session.insert("cart", "of the current session").unwrap();
+                SessionAuthenticator::login(&session, &user(), &config).unwrap();
+                assert_eq!(
+                    session.get::<String>("cart").unwrap().as_deref(),
+                    Some("of the current session")
+                );
+                assert_eq!(registry.len(), 1);
+
+                // A session an earlier version created has no times: it has
+                // ended as well.
+                session.remove(config.get_timestamps_key());
+                SessionAuthenticator::login(&session, &user(), &config).unwrap();
+                assert!(session.get::<String>("cart").unwrap().is_none());
+                assert_eq!(registry.len(), 1);
+            }
+
+            #[actix_web::test]
+            async fn limits_at_the_ends_of_the_range() {
+                // Shorter than the millisecond the times are kept in: counts
+                // as one.
+                let config = SessionConfig::new().idle_timeout(Duration::from_nanos(1));
+                assert_ended(&config, |s| pass(s, &config, Duration::from_millis(1)));
+                let config = SessionConfig::new().max_lifetime(Duration::from_nanos(1));
+                assert_ended(&config, |s| pass(s, &config, Duration::from_millis(1)));
+
+                // Longer than the clock counts: never reached, even by a
+                // session dated 1970.
+                let config = SessionConfig::new()
+                    .idle_timeout(Duration::MAX)
+                    .max_lifetime(Duration::MAX);
+                assert_current(&config, |s| write(s, &config, 0, 0));
+            }
+
+            /// With the cookie store each copy of a cookie carries its own
+            /// time of last use, while the registry holds one entry for the
+            /// login. The guide says what follows; this pins it.
+            #[actix_web::test]
+            async fn copy_that_reaches_a_limit_ends_the_login_in_the_registry() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let config = SessionConfig::new()
+                    .concurrent_sessions(ConcurrentSessionControl::new(registry.clone()));
+                let (_req, in_use) = logged_in(&config);
+                let (_copy_req, copy) = copy_of(&in_use);
+                assert!(SessionAuthenticator::get_session_user(&copy, &config).is_some());
+
+                pass(&copy, &config, 30 * MINUTE);
+                assert!(SessionAuthenticator::get_session_user(&copy, &config).is_none());
+                assert!(registry.is_empty());
+                assert!(SessionAuthenticator::get_session_user(&in_use, &config).is_none());
+            }
+
+            #[actix_web::test]
+            async fn times_are_kept_under_the_configured_key() {
+                let config = SessionConfig::new().timestamps_key("times");
+                let (_req, session) = logged_in(&config);
+                assert!(session
+                    .get::<String>("security_timestamps")
+                    .is_ok_and(|v| v.is_none()));
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_some());
+
+                pass(&session, &config, 30 * MINUTE);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_none());
+            }
+
+            #[actix_web::test]
+            async fn session_ended_by_a_limit_leaves_the_registry() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let config = SessionConfig::new()
+                    .concurrent_sessions(ConcurrentSessionControl::new(registry.clone()));
+                let (_req, session) = logged_in(&config);
+                assert_eq!(registry.len(), 1);
+
+                pass(&session, &config, 30 * MINUTE);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_none());
+                assert!(registry.is_empty());
+            }
+
+            #[actix_web::test]
+            async fn ended_session_does_not_log_out_the_owner_of_a_borrowed_identifier() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let control = ConcurrentSessionControl::new(registry.clone());
+                registry
+                    .register_new_session("bob-session", "bob", control.limit())
+                    .unwrap();
+                let config = SessionConfig::new().concurrent_sessions(control);
+                let (_req, session) = logged_in(&config);
+                session
+                    .insert(config.get_session_id_key(), "bob-session")
+                    .unwrap();
+
+                pass(&session, &config, 30 * MINUTE);
+                assert!(SessionAuthenticator::get_session_user(&session, &config).is_none());
+                assert!(registry.get_session_information("bob-session").is_some());
+            }
+
+            #[actix_web::test]
+            async fn refused_login_leaves_no_times() {
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let control = ConcurrentSessionControl::new(registry.clone())
+                    .max_sessions_prevents_login(true);
+                registry
+                    .register_new_session("bob-session", "bob", control.limit())
+                    .unwrap();
+                let config = SessionConfig::new().concurrent_sessions(control);
+                let (_req, session) = logged_in(&config);
+
+                let bob = User::new("bob".to_string(), String::new());
+                assert!(matches!(
+                    SessionAuthenticator::login(&session, &bob, &config),
+                    Err(SessionError::MaxSessionsExceeded)
+                ));
+                assert!(session.entries().is_empty());
+            }
+
+            async fn wait(
+                session: Session,
+                config: web::Data<SessionConfig>,
+                seconds: web::Path<u64>,
+            ) -> HttpResponse {
+                pass(&session, &config, Duration::from_secs(*seconds));
+                HttpResponse::Ok().finish()
+            }
+
+            macro_rules! get {
+                ($app:expr, $uri:expr, $cookie:expr) => {
+                    call_service(
+                        &$app,
+                        TestRequest::get()
+                            .uri($uri)
+                            .cookie($cookie.clone())
+                            .to_request(),
+                    )
+                    .await
+                };
+            }
+
+            macro_rules! lifetime_app {
+                () => {
+                    init_service(
+                        App::new()
+                            .wrap(
+                                SessionMiddleware::builder(
+                                    CookieSessionStore::default(),
+                                    Key::generate(),
+                                )
+                                .cookie_secure(false)
+                                .build(),
+                            )
+                            .app_data(web::Data::new(SessionConfig::new()))
+                            .route("/login", web::post().to(login))
+                            .route("/me", web::get().to(me))
+                            .route("/wait/{seconds}", web::get().to(wait)),
+                    )
+                    .await
+                };
+            }
+
+            #[actix_web::test]
+            async fn expired_cookie_is_replaced_by_the_cookie_of_an_empty_session() {
+                let app = lifetime_app!();
+                let resp = call_service(&app, TestRequest::post().uri("/login").to_request()).await;
+                let cookie = session_cookie(&resp).expect("login cookie");
+                let expired = session_cookie(&get!(app, "/wait/1800", cookie)).expect("cookie");
+
+                let resp = get!(app, "/me", expired);
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                let replaced = session_cookie(&resp).expect("replacement cookie");
+                assert_ne!(replaced.value(), "");
+                assert_eq!(
+                    get!(app, "/me", replaced).status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+
+            #[actix_web::test]
+            async fn copy_of_a_cookie_ends_while_the_session_in_use_goes_on() {
+                let app = lifetime_app!();
+                let resp = call_service(&app, TestRequest::post().uri("/login").to_request()).await;
+                let cookie = session_cookie(&resp).expect("login cookie");
+
+                // Nothing to record yet: the session is unchanged and no
+                // cookie is sent.
+                let resp = get!(app, "/me", cookie);
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert!(session_cookie(&resp).is_none());
+
+                // Two minutes later a request is recorded: the cookie the
+                // browser receives holds the new time, a copy made before
+                // does not.
+                let copy = session_cookie(&get!(app, "/wait/120", cookie)).expect("cookie");
+                let resp = get!(app, "/me", copy);
+                assert_eq!(resp.status(), StatusCode::OK);
+                let in_use = session_cookie(&resp).expect("cookie with the recorded request");
+
+                let copy = session_cookie(&get!(app, "/wait/1740", copy)).expect("cookie");
+                let in_use = session_cookie(&get!(app, "/wait/1740", in_use)).expect("cookie");
+                assert_eq!(get!(app, "/me", copy).status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(get!(app, "/me", in_use).status(), StatusCode::OK);
+            }
         }
 
         mod concurrent {
@@ -1337,6 +2189,8 @@ mod tests {
                     .insert("security_user", SessionUser::from_user(&user()))
                     .unwrap();
                 session.insert("security_authenticated", true).unwrap();
+                // Within its limits, so that only the registry can refuse it.
+                write_times(&session, &config);
 
                 assert!(SessionAuthenticator::is_authenticated(
                     &session,
@@ -1355,6 +2209,7 @@ mod tests {
                     .insert("security_user", SessionUser::from_user(&user()))
                     .unwrap();
                 session.insert("security_authenticated", true).unwrap();
+                write_times(&session, &config);
                 assert!(!SessionAuthenticator::is_authenticated(&session, &config));
                 assert!(session.entries().is_empty());
             }
@@ -1402,11 +2257,7 @@ mod tests {
                 assert_eq!(found.get_username(), "alice");
                 assert_eq!(registry.refreshed(), 1);
 
-                registry.expire_session(
-                    &registry.get_all_sessions("alice", true)[0]
-                        .session_id()
-                        .to_string(),
-                );
+                registry.expire_session(registry.get_all_sessions("alice", true)[0].session_id());
                 assert!(authenticator.get_user(&req).is_none());
                 assert!(authenticator.get_user(&req).is_none());
             }

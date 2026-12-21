@@ -316,8 +316,9 @@ impl Inner {
 /// - at most `maximum_entries` sessions (100,000 by default) are held; past
 ///   that, logins are refused.
 ///
-/// The idle timeout acts as a session timeout: set it to at least the idle
-/// timeout of `SessionMiddleware`, or users are logged out earlier.
+/// The idle timeout acts as a session timeout: set it to at least
+/// [`SessionConfig::idle_timeout`](super::SessionConfig::idle_timeout), or
+/// users are logged out earlier.
 ///
 /// The registry lives in the process. After a restart, or across several
 /// instances, sessions it does not know are rejected and their users must

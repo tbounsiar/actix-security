@@ -55,8 +55,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one the router dispatches on and `RequestMatcherAuthorizer` matches its
   rules against. A custom `Authorizer` has to read the path there, not with
   `req.path()`.
+- Session timeouts (`session` feature): `SessionConfig::idle_timeout` and
+  `SessionConfig::max_lifetime` end a session that was not used for a
+  while, or that is older than a given age, whatever the session store (see
+  Security). `no_idle_timeout` and `no_max_lifetime` remove a limit;
+  `get_idle_timeout`, `get_max_lifetime`, `timestamps_key` and
+  `get_timestamps_key` complete the configuration. The defaults are
+  `SessionConfig::DEFAULT_IDLE_TIMEOUT` and
+  `SessionConfig::DEFAULT_MAX_LIFETIME`.
 
 ### Changed
+- Sessions end after 30 minutes without a request and 12 hours after the
+  login, by default (see Security). This follows for an application that
+  upgrades:
+  - a session created by an earlier version carries no times and is no
+    longer authenticated, so users log in again once;
+  - a session written by hand (the user and the flag inserted without
+    `SessionAuthenticator::login`) is not authenticated either;
+  - reading the session user may write to the session, at most once a
+    minute, and actix-session then sends the session cookie again. Code
+    that holds the guard returned by `Session::entries` across
+    `get_session_user` or `is_authenticated` panics when that write
+    happens: drop the guard first;
+  - with a session store that keeps the state on the server, each of these
+    writes restarts the TTL of the store. Where handlers only read the
+    session, that TTL ended a session a fixed time after the login; it now
+    ends one that is not used. Set `max_lifetime` to the age at which a
+    session has to end, when it is shorter than 12 hours;
+  - with `CookieSessionStore`, a client has to send back the cookie it last
+    received. One that keeps sending the cookie of the login is ended 30
+    minutes after it.
+
+  `SessionConfig::new().no_idle_timeout().no_max_lifetime()` restores the
+  earlier behaviour.
+- `SessionAuthenticator::login` on a session that holds a user checks that
+  session first, as a read of the user does. A session that has ended is
+  emptied before the login, so nothing the application kept in it is
+  carried into the new one. A login in a session within its limits still
+  keeps the attributes, as `MigrateSession` says.
+- `SessionAuthenticator::is_authenticated` requires the session to hold a
+  user and to pass the checks of `get_session_user`. It went by the flag
+  alone.
+- `SessionConfig::timeout` sets the idle timeout and panics on a zero
+  duration. It stored a value that was never enforced. It stays deprecated
+  in favour of `idle_timeout`; `get_timeout` returns the idle timeout.
 - `OAuth2Error` implements `PartialEq` and `Eq`.
 - `Access`: everything set on one rule has to hold. A rule that lists roles
   and authorities requires one of each; it used to accept either. Rewrite a
@@ -121,6 +163,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   although actix-session stores nothing in a purged session.
 
 ### Security
+- Sessions: nothing ended a session held in a `CookieSessionStore`. The
+  store keeps the state in the cookie and applies no lifetime, so a copy of
+  a session cookie authenticated for as long as the cookie key was in use,
+  logout included, and the timeout the examples announced was not set
+  anywhere. `SessionAuthenticator::login` now writes the time into the
+  session, and every read of the session user (`SecurityTransform`,
+  `get_session_user`, `is_authenticated`) ends a session that was not used
+  for `idle_timeout` or is older than `max_lifetime`, whatever the store.
+  Logout still cannot reach a copy of a cookie with that store before
+  these limits do: use concurrent session control or a store that keeps the
+  state on the server for that. An application that writes the user into
+  the session itself and never goes through `SessionAuthenticator` is not
+  covered.
 - SAML: a response was not tied to the browser that started the login.
   Pending requests are one table for all browsers and `process_response`
   took the response alone, so someone with an account at the IdP could

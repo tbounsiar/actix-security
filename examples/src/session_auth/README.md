@@ -151,8 +151,10 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
 | `user_key` | Key for storing user in session | "security_user" |
 | `authenticated_key` | Key for the authenticated flag | "security_authenticated" |
 | `fixation_strategy` | Session fixation protection | MigrateSession |
+| `idle_timeout` | A session with no request for this long is ended | 30 minutes |
+| `max_lifetime` | A session is ended this long after its login | 12 hours |
 
-Session timeout is configured on `SessionMiddleware` (`session_lifecycle`), not on `SessionConfig`.
+The two limits are enforced by `SessionAuthenticator` whatever the session store. This example keeps their defaults.
 
 ## Related Examples
 

@@ -26,6 +26,21 @@ Patterns use **regex** syntax:
 | `/user/[^/]+/profile` | `/user/john/profile`, `/user/123/profile` |
 | `.*\\.json` | Any URL ending in `.json` |
 
+### Coming From Ant Patterns
+
+`add_matcher` does not take the Ant-style patterns of Spring Security. `/admin/**` happens to be a valid regular expression, one that matches `/admin` and `/admin/` and nothing below. Accepted, the rule would protect no handler, so `add_matcher` panics on `**` and on a `*` that follows a `/`. Write the regular expression:
+
+| Ant pattern | `add_matcher` pattern |
+|-------------|-----------------------|
+| `/admin/**` | `/admin(/.*)?` |
+| `/api/*` | `/api/[^/]+` |
+| `/users/*/profile` | `/users/[^/]+/profile` |
+| `/users/{id}` | `/users/[^/]+` |
+| `/*.css` | `/[^/]*\\.css` |
+| `/**` | no pattern: `.any_request(..)`, see [Unmatched Paths](#unmatched-paths) |
+
+[Channel security](../features/channel-security.md) and the paths excluded from [rate limiting](../features/rate-limiting.md) do take Ant patterns.
+
 ## Access Rules
 
 ### Role-Based Access
@@ -104,7 +119,8 @@ path, after percent-decoding. The library anchors it as `^(?:pattern)$`, so:
 - `/%61dmin/users` is decoded to `/admin/users` before matching, exactly as
   the router decodes it, so encoding a path cannot escape a rule;
 - an invalid pattern panics when the authorizer is built, never silently
-  disappears.
+  disappears. So does a pattern with an Ant-style wildcard
+  ([Coming From Ant Patterns](#coming-from-ant-patterns)).
 
 Paths that the router and the rules could read differently are rejected with
 `400 Bad Request` before authentication: encoded slashes (`%2F`), encoded dots
@@ -291,3 +307,4 @@ AuthorizationManager::request_matcher()
 2. **Use method security for complex rules** - URL patterns are best for simple role checks
 3. **Don't over-complicate patterns** - Keep regex simple and readable
 4. **Document your security rules** - Complex patterns can be hard to maintain
+5. **Test the refusals** - For each rule, send a request that must be refused. A pattern that matches no route fails no other test.

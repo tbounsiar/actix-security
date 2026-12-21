@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and authorities requires one of each; it used to accept either. Rewrite a
   rule that relied on the old behaviour with `Access::any_of`. `deny_all()`
   is final whatever is chained before or after it.
+- `RequestMatcherAuthorizer::add_matcher` panics on a pattern that contains
+  `**`, or a `*` right after a `/`. Patterns are regexes, and these are the
+  wildcards of Ant-style patterns (see Security). A regex that repeats a
+  slash on purpose can say `/?`: the path firewall never lets `//` through.
+  A `*` that is escaped or inside a character class is still accepted.
 - `ChannelSecurityConfig::allow_http` now serves the matched paths on
   whichever channel the request arrived on. It used to redirect HTTPS
   requests to `http://`. The new `require_http` keeps that behaviour
@@ -108,6 +113,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `authorize` method and an `AuthorizationResult` type that do not exist.
   The page now documents `Authorizer::process` and `request_path`, and its
   examples are compiled and tested (`test/tests/custom_authorizer_tests.rs`).
+- URL rules: `add_matcher` accepted Ant-style patterns such as
+  `/admin/**` or `/users/*/profile`. They are valid regexes that match
+  `/admin` and `/admin/`, or `/users/profile`, and nothing else, so the
+  rule was registered and applied to no handler: every authenticated user
+  reached `/admin/users`. Such a pattern now panics when the authorizer is
+  built, with the regex to write instead, and the error for a `{name}`
+  path variable says so too. The README imported `AntMatcher` next to
+  `add_matcher`; it no longer does.
 - SAML: the work done on a response before its signature is checked is
   bounded (see Changed). The size of a response was not limited, and both
   the XML parser and the canonicalizer took time growing with the cube of

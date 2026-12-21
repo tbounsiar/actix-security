@@ -44,7 +44,7 @@ Actix Security brings the power and familiarity of Spring Security to Rust, prov
 - **Delegating Encoder** - Automatic encoder detection from hash prefix
 
 ### Utilities
-- **AntMatcher** - Spring-style URL pattern matching (`/api/**`, `/users/*/profile`)
+- **AntMatcher** - Ant-style path patterns (`/api/**`, `/users/*/profile`), used by channel security and rate-limit exclusions
 - **UserDetailsService** - Async trait for loading users from any source
 - **Security Context** - Access current user from anywhere
 
@@ -179,8 +179,10 @@ curl -i -u admin:admin http://127.0.0.1:8080/admin         # 200
 ## URL-Based Authorization
 
 ```rust
-use actix_security::http::security::{AuthorizationManager, Access, AntMatcher};
+use actix_security::http::security::{AuthorizationManager, Access};
 
+// Patterns are regular expressions matched against the whole path.
+// Ant-style patterns such as "/admin/**" are refused.
 AuthorizationManager::request_matcher()
     .login_url("/login")
     .http_basic()

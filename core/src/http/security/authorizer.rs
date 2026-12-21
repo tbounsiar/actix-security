@@ -92,17 +92,42 @@ impl RequestMatcherAuthorizer {
     /// Panics when the pattern is not a valid regex: a rule that cannot be
     /// compiled must not silently disappear.
     ///
+    /// Panics too on `**` and on `*` right after a `/`, the wildcards of
+    /// Ant-style patterns such as `/admin/**` or `/users/*/profile`. Both are
+    /// valid regexes, in which `*` only repeats the character before it:
+    /// `/admin/**` matches `/admin` and `/admin/`, never `/admin/users`, so
+    /// the rule would be accepted and protect nothing. Write `/admin/.*`, or
+    /// `/admin(/.*)?` to cover `/admin` as well, and `[^/]+` for one path
+    /// segment. A `*` that is escaped or inside a character class is a
+    /// literal and is accepted.
+    ///
     /// # Arguments
     /// * `url_regex` - A regex pattern to match URLs
     /// * `access` - The access requirements for matching URLs
     pub fn add_matcher(mut self, url_regex: &'static str, access: Access) -> Self {
+        if let Some(wildcard) = ant_wildcard(url_regex) {
+            panic!(
+                "authorization pattern {url_regex:?} uses the Ant-style wildcard `{wildcard}`. \
+                 add_matcher takes a regex, in which it only repeats the character before it: \
+                 the rule would not cover the paths it was written for. Write `/.*` for \
+                 everything under a prefix (`/admin(/.*)?` covers `/admin` too) and `[^/]+` \
+                 for one path segment; write `/?` for an optional slash"
+            );
+        }
         let anchored = format!("^(?:{url_regex})$");
         // `.` must match `\n` too: a rule like `/admin/.*` must not stop
         // short of a decoded newline in the path.
         let regex = RegexBuilder::new(&anchored)
             .dot_matches_new_line(true)
             .build()
-            .unwrap_or_else(|e| panic!("invalid authorization pattern {url_regex:?}: {e}"));
+            .unwrap_or_else(|e| {
+                let hint = if url_regex.contains('{') {
+                    "\nIf `{name}` stands for a path variable, write `[^/]+`: patterns are regexes"
+                } else {
+                    ""
+                };
+                panic!("invalid authorization pattern {url_regex:?}: {e}{hint}")
+            });
         self.matchers.push((regex, access));
         self
     }
@@ -220,6 +245,46 @@ impl Default for RequestMatcherAuthorizer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The Ant-style wildcard that `pattern` contains, if any: `**`, or a `*`
+/// that follows a `/`. Escaped characters and character classes are skipped,
+/// `*` being a literal there.
+fn ant_wildcard(pattern: &str) -> Option<&'static str> {
+    let mut chars = pattern.chars().peekable();
+    let mut class_depth = 0usize;
+    let mut previous = None;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+                previous = None;
+            }
+            '[' => {
+                class_depth += 1;
+                // A `]` that comes first in a class, negated or not, is a
+                // literal and does not close it.
+                chars.next_if_eq(&'^');
+                chars.next_if_eq(&']');
+                previous = None;
+            }
+            ']' if class_depth > 0 => {
+                class_depth -= 1;
+                previous = None;
+            }
+            _ if class_depth > 0 => {}
+            '*' if previous == Some('*') => return Some("**"),
+            '*' if previous == Some('/') => {
+                return Some(if chars.peek() == Some(&'*') {
+                    "**"
+                } else {
+                    "/*"
+                });
+            }
+            _ => previous = Some(c),
+        }
+    }
+    None
 }
 
 impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
@@ -554,6 +619,141 @@ mod tests {
 
         let req = actix_web::test::TestRequest::with_uri("/admin/users").to_srv_request();
         assert_eq!(request_path(&req), "/admin/users");
+    }
+
+    #[test]
+    fn ant_wildcards_are_recognised() {
+        for (pattern, wildcard) in [
+            ("/admin/**", "**"),
+            ("/**", "**"),
+            ("/api/**/public", "**"),
+            ("/admin**", "**"),
+            ("/api/*", "/*"),
+            ("/users/*/profile", "/*"),
+            ("/*.css", "/*"),
+            ("/api/*?", "/*"),
+            ("/a/[0-9]/*", "/*"),
+            (r"/a\[/*", "/*"),
+        ] {
+            assert_eq!(ant_wildcard(pattern), Some(wildcard), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn regex_stars_are_not_taken_for_ant_wildcards() {
+        for pattern in [
+            "/admin/.*",
+            "/admin(/.*)?",
+            "/files/[^/]*",
+            "/health/?",
+            "/a+b*",
+            r"/files/\*\*",
+            r"/files/\**",
+            r"/\*",
+            r"\/*x",
+            "(/)*x",
+            "/a/[/*]x",
+            "/[]/*]x",
+            "/[^]/*]x",
+            "/[a[/*]]x",
+            "/[[:alpha:]/*]+",
+            r"/[\]/*]x",
+        ] {
+            assert_eq!(ant_wildcard(pattern), None, "{pattern}");
+            // Each of them is a regex the authorizer accepts.
+            let _ = RequestMatcherAuthorizer::new().add_matcher(pattern, Access::new());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "uses the Ant-style wildcard `**`")]
+    fn ant_double_wildcard_is_refused() {
+        let _ = RequestMatcherAuthorizer::new()
+            .add_matcher("/admin/**", Access::new().roles(vec!["ADMIN"]));
+    }
+
+    #[test]
+    #[should_panic(expected = "uses the Ant-style wildcard `/*`")]
+    fn ant_single_wildcard_is_refused() {
+        let _ = RequestMatcherAuthorizer::new()
+            .add_matcher("/users/*/profile", Access::new().roles(vec!["ADMIN"]));
+    }
+
+    #[test]
+    #[should_panic(expected = "stands for a path variable")]
+    fn path_variable_is_refused_with_a_hint() {
+        let _ = RequestMatcherAuthorizer::new()
+            .add_matcher("/users/{id}", Access::new().roles(vec!["ADMIN"]));
+    }
+
+    #[test]
+    fn regex_spelling_of_an_ant_pattern_covers_the_same_paths() {
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher("/admin(/.*)?", Access::new().roles(vec!["ADMIN"]))
+            .add_matcher("/users/[^/]+/profile", Access::new().roles(vec!["USER"]));
+        for path in ["/admin", "/admin/", "/admin/users", "/admin/users/1/edit"] {
+            assert_eq!(
+                roles_of(authorizer.matches(path)),
+                Some(vec!["ADMIN".to_string()]),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            roles_of(authorizer.matches("/users/42/profile")),
+            Some(vec!["USER".to_string()])
+        );
+        for path in ["/administrators", "/users/profile", "/users/42/x/profile"] {
+            assert!(authorizer.matches(path).is_none(), "{path}");
+        }
+    }
+
+    /// The table of the guide ("Coming From Ant Patterns"): each regex covers
+    /// the paths its Ant pattern does.
+    #[test]
+    fn documented_regex_spellings_agree_with_the_ant_patterns() {
+        use crate::http::security::ant_matcher::AntMatcher;
+
+        let paths = [
+            "/",
+            "/admin",
+            "/admin/",
+            "/admin/users",
+            "/admin/users/1/",
+            "/administrators",
+            "/api",
+            "/api/",
+            "/api/x",
+            "/api/x/",
+            "/api/x/y",
+            "/users",
+            "/users/1",
+            "/users/1/",
+            "/users/profile",
+            "/users/1/profile",
+            "/users/1/profile/",
+            "/users/1/2/profile",
+            "/a.css",
+            "/.css",
+            "/css",
+            "/a/b.css",
+        ];
+        for (ant, regex) in [
+            ("/admin/**", "/admin(/.*)?"),
+            ("/api/*", "/api/[^/]+"),
+            ("/users/*/profile", "/users/[^/]+/profile"),
+            ("/users/{id}", "/users/[^/]+"),
+            ("/*.css", r"/[^/]*\.css"),
+        ] {
+            let ant_matcher = AntMatcher::new(ant);
+            let authorizer = RequestMatcherAuthorizer::new().add_matcher(regex, Access::new());
+            for path in paths {
+                assert_eq!(
+                    !authorizer.required_access(path).is_empty(),
+                    ant_matcher.matches(path),
+                    "{ant} and {regex} disagree on {path}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -165,6 +165,38 @@ async fn invalid_pattern_panics_at_configuration() {
     let _ = RequestMatcherAuthorizer::new().add_matcher("/admin/(", Access::new());
 }
 
+/// `/admin/**` is a valid regex that matches `/admin` and `/admin/` only.
+/// Accepted, the rule would leave `/admin/secret` to every authenticated
+/// user.
+#[actix_web::test]
+#[should_panic(expected = "Ant-style wildcard")]
+async fn ant_style_pattern_panics_at_configuration() {
+    let _ = RequestMatcherAuthorizer::new()
+        .add_matcher("/admin/**", Access::new().roles(vec!["ADMIN"]));
+}
+
+fn prefix_authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        .http_basic()
+        .add_matcher("/admin(/.*)?", Access::new().roles(vec!["ADMIN"]))
+}
+
+#[actix_web::test]
+async fn regex_spelling_of_an_ant_pattern_protects_what_is_under_the_prefix() {
+    let app = app!(prefix_authorizer);
+
+    for uri in [
+        "/admin/secret",
+        "/admin/42",
+        "/admin/secret/",
+        "/%61dmin/secret",
+    ] {
+        assert_eq!(status_as(&app, "user", uri).await, 403, "{uri}");
+    }
+    assert_eq!(status_as(&app, "admin", "/admin/secret").await, 200);
+    assert_eq!(status_as(&app, "user", "/open").await, 200);
+}
+
 #[actix_web::test]
 async fn encoded_control_characters_are_rejected_with_400() {
     let app = app!(authorizer);

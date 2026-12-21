@@ -53,7 +53,7 @@ The `actix-security` crate provides:
 
 **Core Features:**
 - Security middleware (`SecurityTransform`)
-- Authentication (`MemoryAuthenticator`, `Authenticator` trait)
+- Authentication (`MemoryAuthenticator`, `Authenticator` and `AsyncAuthenticator` traits)
 - Authorization (`RequestMatcherAuthorizer`, `Authorizer` trait)
 - Password encoding (`Argon2PasswordEncoder`, `DelegatingPasswordEncoder`)
 - User model (`User`, `AuthenticatedUser`)

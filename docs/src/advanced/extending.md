@@ -22,7 +22,8 @@ Implement `Authenticator` when the user can be built from the request alone (a s
 ```rust
 use actix_security::http::security::http_basic::basic_credentials;
 use actix_security::http::security::{
-    Argon2PasswordEncoder, AsyncAuthenticator, PasswordCheckLimit, PasswordEncoder, User,
+    Argon2PasswordEncoder, AsyncAuthenticator, AuthenticationUnavailable, PasswordCheckError,
+    PasswordCheckLimit, PasswordEncoder, User,
 };
 use actix_web::dev::ServiceRequest;
 use futures_util::future::LocalBoxFuture;
@@ -36,8 +37,9 @@ pub struct DatabaseAuthenticator {
 
 impl AsyncAuthenticator for DatabaseAuthenticator {
     fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>> {
-        // 1. Extract credentials before building the future: it is 'static
+        // 1. Take what the future needs before building it: it is 'static
         let credentials = basic_credentials(req);
+        let unavailable = AuthenticationUnavailable::of(req);
         let this = self.clone();
 
         Box::pin(async move {
@@ -49,12 +51,19 @@ impl AsyncAuthenticator for DatabaseAuthenticator {
             // 3. Verify password: off the worker thread, a bounded number at a time
             let encoder = Arc::clone(&this.encoder);
             let hash = user_record.password_hash.clone();
-            let matched = PasswordCheckLimit::shared()
+            let checked = PasswordCheckLimit::shared()
                 .run(move || encoder.matches(&password, &hash))
-                .await
-                .unwrap_or(false); // not checked: not accepted
-            if !matched {
-                return None;
+                .await;
+            match checked {
+                Ok(true) => {}
+                Ok(false) => return None,
+                // Not checked, the password may be right: answered 503
+                Err(PasswordCheckError::Overloaded) => {
+                    unavailable.report();
+                    return None;
+                }
+                // The check did not finish: nothing is accepted
+                Err(_) => return None,
             }
 
             // 4. Build and return User

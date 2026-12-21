@@ -12,13 +12,13 @@ use futures_util::future::LocalBoxFuture;
 use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
 
-use crate::http::security::config::AsyncAuthenticator;
+use crate::http::security::config::{AsyncAuthenticator, AuthenticationUnavailable};
 #[cfg(feature = "argon2")]
 use crate::http::security::crypto::DelegatingPasswordEncoder;
 #[cfg(not(feature = "argon2"))]
 use crate::http::security::crypto::NoOpPasswordEncoder;
 use crate::http::security::crypto::PasswordEncoder;
-use crate::http::security::password_check::PasswordCheckLimit;
+use crate::http::security::password_check::{PasswordCheckError, PasswordCheckLimit};
 use crate::http::security::user::User;
 
 #[cfg(feature = "http-basic")]
@@ -32,7 +32,9 @@ use crate::http::security::http_basic::basic_credentials;
 ///
 /// Passwords are checked on the blocking thread pool, through a
 /// [`PasswordCheckLimit`]: a few at a time, a bounded number waiting, the
-/// rest refused. A refused check leaves the request anonymous.
+/// rest refused. A request whose check is refused is answered `503` by
+/// `SecurityTransform` (see [`AuthenticationUnavailable`]): its credentials
+/// were not looked at and may be right.
 ///
 /// # Spring Security Equivalent
 /// `InMemoryUserDetailsManager`
@@ -150,6 +152,9 @@ impl MemoryAuthenticator {
     /// Logs in a user and returns a session ID.
     ///
     /// Returns `None` if credentials are invalid.
+    #[deprecated(
+        note = "checks the password on the calling thread, outside the PasswordCheckLimit, and answers at once for an unknown user; nothing in this crate reads the identifier it returns. Use authenticate, and a session to remember the login"
+    )]
     pub fn login(&mut self, user_name: String, password: String) -> Option<String> {
         self.users.get(&user_name).and_then(|u| {
             if self.password_encoder.matches(&password, u.get_password()) {
@@ -167,19 +172,30 @@ impl MemoryAuthenticator {
     }
 
     /// Logs out a user by session ID.
+    #[deprecated(note = "goes with login, which is deprecated")]
     pub fn logout(&mut self, id: &str) {
         self.logged_users.remove(id);
     }
 
     /// Checks a username and a password, for a login handler.
     ///
-    /// Returns the user when the password is right, and `None` otherwise:
-    /// unknown user, wrong password, or a check that was not made because
-    /// the [`PasswordCheckLimit`] is reached. An unknown user costs the same
+    /// Returns the user when the password is right, and `Ok(None)` for an
+    /// unknown user or a wrong password. An unknown user costs the same
     /// check as a known one, so the time taken does not tell them apart.
     ///
+    /// An error means that the password was not checked.
+    /// [`PasswordCheckError::Overloaded`] is the [`PasswordCheckLimit`]
+    /// refusing one more check: answer `503`, not the `401` of wrong
+    /// credentials. Answer any other error like wrong credentials, and log
+    /// it: a check that did not finish may have failed on the stored hash
+    /// of that account, and another answer would tell it from the others.
+    ///
     /// Has to be awaited inside the Actix (Tokio) runtime.
-    pub async fn authenticate(&self, username: &str, password: &str) -> Option<User> {
+    pub async fn authenticate(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<User>, PasswordCheckError> {
         self.check(username, password.to_string()).await
     }
 
@@ -189,7 +205,7 @@ impl MemoryAuthenticator {
         &self,
         username: &str,
         password: String,
-    ) -> impl Future<Output = Option<User>> + 'static {
+    ) -> impl Future<Output = Result<Option<User>, PasswordCheckError>> + 'static {
         let user = self.users.get(username).cloned();
         // Spend the same time as a real verification so response timing
         // does not reveal whether the username exists.
@@ -200,12 +216,8 @@ impl MemoryAuthenticator {
         let encoder = Arc::clone(&self.password_encoder);
         let limit = self.password_checks.clone();
         async move {
-            // A check that was not made accepts nothing.
-            let matched = limit
-                .run(move || encoder.matches(&password, &hash))
-                .await
-                .unwrap_or(false);
-            user.filter(|_| matched)
+            let matched = limit.run(move || encoder.matches(&password, &hash)).await?;
+            Ok(user.filter(|_| matched))
         }
     }
 
@@ -232,7 +244,11 @@ impl Default for MemoryAuthenticator {
 /// is set.
 ///
 /// The password is checked on the blocking thread pool, not on the worker
-/// thread that received the request.
+/// thread that received the request. A check that the
+/// [`PasswordCheckLimit`] refuses is reported as
+/// [`AuthenticationUnavailable`]. A check that does not finish leaves the
+/// request anonymous, like a wrong password; with the `audit` feature it is
+/// logged as an `AUTHENTICATION_BACKEND_ERROR` warning.
 impl AsyncAuthenticator for MemoryAuthenticator {
     fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>> {
         #[cfg(feature = "http-basic")]
@@ -243,13 +259,43 @@ impl AsyncAuthenticator for MemoryAuthenticator {
         let checks: Vec<_> = basic
             .into_iter()
             .chain(self.header_credentials(req))
-            .map(|(username, password)| self.check(&username, password))
+            .map(|(username, password)| {
+                let check = self.check(&username, password);
+                (username, check)
+            })
             .collect();
 
+        if checks.is_empty() {
+            return Box::pin(std::future::ready(None));
+        }
+        let unavailable = AuthenticationUnavailable::of(req);
+
         Box::pin(async move {
-            for check in checks {
-                if let Some(user) = check.await {
-                    return Some(user);
+            for (username, check) in checks {
+                match check.await {
+                    Ok(Some(user)) => return Some(user),
+                    Ok(None) => {}
+                    // Not checked, so not refused: these credentials may
+                    // be right. The refusal comes from the load of the
+                    // server alone, so saying so tells nothing about the
+                    // account.
+                    Err(PasswordCheckError::Overloaded) => unavailable.report(),
+                    // A check that did not finish accepts nothing and is
+                    // answered like a wrong password: it may have failed on
+                    // the stored hash of this account, and another answer
+                    // would tell the account from the others.
+                    Err(err) => {
+                        #[cfg(feature = "audit")]
+                        tracing::warn!(
+                            target: "actix_security::audit",
+                            event_type = "AUTHENTICATION_BACKEND_ERROR",
+                            user = ?username,
+                            error = ?err,
+                            "Password check did not finish"
+                        );
+                        #[cfg(not(feature = "audit"))]
+                        let _ = (&username, err);
+                    }
                 }
             }
             None
@@ -260,7 +306,6 @@ impl AsyncAuthenticator for MemoryAuthenticator {
 #[cfg(all(test, feature = "http-basic"))]
 mod tests {
     use super::*;
-    use crate::http::security::password_check::PasswordCheckLimit;
     use actix_web::test::TestRequest;
     use base64::prelude::*;
     use std::sync::Mutex;
@@ -317,13 +362,34 @@ mod tests {
         authenticator: &MemoryAuthenticator,
         headers: &[(&'static str, String)],
     ) -> Option<User> {
+        attempt(authenticator, headers).await.0
+    }
+
+    /// The user, and whether the credentials were reported as not checked.
+    async fn attempt(
+        authenticator: &MemoryAuthenticator,
+        headers: &[(&'static str, String)],
+    ) -> (Option<User>, bool) {
         let mut req = TestRequest::default();
         for (name, value) in headers {
             req = req.insert_header((*name, value.clone()));
         }
-        authenticator
-            .authenticate_request(&req.to_srv_request())
-            .await
+        let req = req.to_srv_request();
+        let user = authenticator.authenticate_request(&req).await;
+        (user, AuthenticationUnavailable::reported_for(&req))
+    }
+
+    /// Encoder whose check never returns.
+    struct Panicking;
+
+    impl PasswordEncoder for Panicking {
+        fn encode(&self, raw_password: &str) -> String {
+            raw_password.to_string()
+        }
+
+        fn matches(&self, _: &str, _: &str) -> bool {
+            panic!("encoder failure")
+        }
     }
 
     fn header_credentials(username: &str, password: &str) -> [(&'static str, String); 2] {
@@ -420,26 +486,119 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn check_that_is_refused_accepts_nothing() {
+    async fn check_that_is_refused_accepts_nothing_and_is_reported() {
         let encoder = Recording::default();
         let limit = PasswordCheckLimit::new(1, 0);
         let authenticator = authenticator(&encoder).password_check_limit(limit.clone());
 
-        let taken = limit.reserve().unwrap();
-        assert!(request(&authenticator, &[basic("alice", "secret")])
-            .await
-            .is_none());
-        assert!(authenticator
-            .authenticate("alice", "secret")
-            .await
-            .is_none());
+        let taken = limit.occupy();
+        let (user, unavailable) = attempt(&authenticator, &[basic("alice", "secret")]).await;
+        assert!(user.is_none());
+        assert!(
+            unavailable,
+            "credentials that were not checked pass for refused"
+        );
+        assert_eq!(
+            authenticator.authenticate("alice", "secret").await.err(),
+            Some(PasswordCheckError::Overloaded)
+        );
         assert!(encoder.checks().is_empty(), "a refused check was made");
         assert_eq!(limit.refused(), 2);
 
         drop(taken);
-        assert!(request(&authenticator, &[basic("alice", "secret")])
-            .await
-            .is_some());
+        let (user, unavailable) = attempt(&authenticator, &[basic("alice", "secret")]).await;
+        assert!(user.is_some());
+        assert!(!unavailable);
+    }
+
+    #[actix_web::test]
+    async fn credentials_that_were_checked_are_not_reported_as_unchecked() {
+        let encoder = Recording::default();
+        let authenticator = authenticator(&encoder).allow_header_credentials();
+        let [user_name, password] = header_credentials("alice", "wrong");
+
+        for headers in [
+            vec![basic("alice", "wrong")],
+            vec![basic("mallory", "secret")],
+            vec![user_name, password],
+            vec![],
+        ] {
+            let (user, unavailable) = attempt(&authenticator, &headers).await;
+            assert!(user.is_none());
+            assert!(!unavailable, "{headers:?}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn refused_check_of_the_headers_is_reported_too() {
+        let encoder = Recording::default();
+        let limit = PasswordCheckLimit::new(1, 0);
+        let authenticator = authenticator(&encoder)
+            .password_check_limit(limit.clone())
+            .allow_header_credentials();
+
+        let _taken = limit.occupy();
+        let (user, unavailable) =
+            attempt(&authenticator, &header_credentials("alice", "secret")).await;
+        assert!(user.is_none());
+        assert!(unavailable);
+    }
+
+    /// The limit may have room again for the second credential.
+    #[actix_web::test]
+    async fn refused_check_does_not_keep_the_other_credential_from_being_tried() {
+        let encoder = Recording::default();
+        let limit = PasswordCheckLimit::new(1, 0);
+        let authenticator = authenticator(&encoder)
+            .password_check_limit(limit.clone())
+            .allow_header_credentials();
+        let [user_name, password] = header_credentials("alice", "secret");
+
+        let _taken = limit.occupy();
+        let (user, unavailable) = attempt(
+            &authenticator,
+            &[basic("alice", "secret"), user_name, password],
+        )
+        .await;
+        assert!(user.is_none());
+        assert!(unavailable);
+        assert_eq!(limit.refused(), 2, "one refusal for each credential");
+    }
+
+    #[actix_web::test]
+    async fn check_that_does_not_finish_accepts_nothing() {
+        let limit = PasswordCheckLimit::new(1, 0);
+        let authenticator = MemoryAuthenticator::new()
+            .password_encoder(Panicking)
+            .password_check_limit(limit.clone())
+            .with_user(User::with_encoded_password("alice", "secret".to_string()));
+
+        assert_eq!(
+            authenticator.authenticate("alice", "secret").await.err(),
+            Some(PasswordCheckError::Interrupted)
+        );
+        let (user, unavailable) = attempt(&authenticator, &[basic("alice", "secret")]).await;
+        assert!(user.is_none());
+        assert!(
+            !unavailable,
+            "a check that failed is answered like a wrong password"
+        );
+        assert_eq!(limit.pending(), 0);
+        assert_eq!(limit.refused(), 0);
+    }
+
+    #[test]
+    fn passwords_go_through_the_limit_of_the_process_by_default() {
+        let encoder = Recording::default();
+        let by_default = MemoryAuthenticator::new().password_encoder(encoder.clone());
+        assert!(by_default
+            .password_checks
+            .same_as(&PasswordCheckLimit::shared()));
+
+        let own = PasswordCheckLimit::new(1, 0);
+        let given = by_default.password_check_limit(own.clone());
+        assert!(given.password_checks.same_as(&own));
+        assert!(given.clone().password_checks.same_as(&own));
     }
 
     #[actix_web::test]
@@ -485,19 +644,43 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn headers_are_not_checked_once_basic_credentials_are_accepted() {
+        let encoder = Recording::default();
+        let authenticator = authenticator(&encoder)
+            .with_user(User::with_encoded_password(
+                "bob",
+                encoder.encode("hunter2"),
+            ))
+            .allow_header_credentials();
+        let [user_name, password] = header_credentials("bob", "hunter2");
+
+        let user = request(
+            &authenticator,
+            &[basic("alice", "secret"), user_name, password],
+        )
+        .await
+        .expect("authenticated");
+        assert_eq!(user.get_username(), "alice");
+        assert_eq!(encoder.checks().len(), 1, "one check is enough");
+    }
+
+    #[actix_web::test]
     async fn authenticate_checks_a_username_and_a_password() {
         let encoder = Recording::default();
         let authenticator = authenticator(&encoder);
 
         let user = authenticator.authenticate("alice", "secret").await;
-        assert_eq!(user.expect("authenticated").get_username(), "alice");
-        assert!(authenticator.authenticate("alice", "wrong").await.is_none());
-        assert!(authenticator.authenticate("alice", "").await.is_none());
-        assert!(authenticator
-            .authenticate("mallory", "secret")
-            .await
-            .is_none());
-        assert!(authenticator.authenticate("", "").await.is_none());
+        let user = user.expect("checked").expect("authenticated");
+        assert_eq!(user.get_username(), "alice");
+        for (username, password) in [
+            ("alice", "wrong"),
+            ("alice", ""),
+            ("mallory", "secret"),
+            ("", ""),
+        ] {
+            let refused = authenticator.authenticate(username, password).await;
+            assert!(refused.expect("checked").is_none(), "{username}");
+        }
         assert_eq!(encoder.checks().len(), 5, "one check per attempt");
     }
 
@@ -510,9 +693,13 @@ mod tests {
             encoder.encode("hunter2"),
         ));
 
-        assert!(second.authenticate("bob", "hunter2").await.is_some());
-        assert!(second.authenticate("alice", "secret").await.is_some());
-        assert!(first.authenticate("bob", "hunter2").await.is_none());
+        let known_to = |authenticator: MemoryAuthenticator, username, password| async move {
+            let found = authenticator.authenticate(username, password).await;
+            found.expect("checked").is_some()
+        };
+        assert!(known_to(second.clone(), "bob", "hunter2").await);
+        assert!(known_to(second, "alice", "secret").await);
+        assert!(!known_to(first, "bob", "hunter2").await);
     }
 
     #[actix_web::test]
@@ -522,10 +709,8 @@ mod tests {
             .password_check_limit(PasswordCheckLimit::new(1, 0))
             .password_encoder(encoder.clone());
 
-        assert!(authenticator
-            .authenticate("mallory", "guess")
-            .await
-            .is_none());
+        let found = authenticator.authenticate("mallory", "guess").await;
+        assert!(found.expect("checked").is_none());
         assert_eq!(
             encoder.checks()[0].1,
             encoder.encode("dummy-password-for-timing-mitigation")
@@ -543,7 +728,7 @@ mod tests {
         use crate::http::security::authorizer::RequestMatcherAuthorizer;
         use crate::http::security::middleware::SecurityTransform;
         use crate::http::security::AuthenticatedUser;
-        use actix_web::http::header::WWW_AUTHENTICATE;
+        use actix_web::http::header::{RETRY_AFTER, WWW_AUTHENTICATE};
         use actix_web::http::StatusCode;
         use actix_web::test::{call_service, init_service, read_body};
         use actix_web::{web, App, HttpResponse};
@@ -564,8 +749,10 @@ mod tests {
             HttpResponse::Ok().body(user.get_username().to_string())
         }
 
+        /// The credentials were not looked at: a 401 would tell a browser
+        /// to ask for them again and a script that they are wrong.
         #[actix_web::test]
-        async fn check_that_is_refused_is_answered_as_unauthenticated() {
+        async fn check_that_is_refused_is_answered_as_unavailable() {
             let app = init_service(
                 App::new()
                     .wrap(
@@ -583,10 +770,11 @@ mod tests {
                     .to_request()
             };
 
-            let taken = LIMIT.reserve().unwrap();
+            let taken = LIMIT.occupy();
             let res = call_service(&app, request()).await;
-            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-            assert!(res.headers().contains_key(WWW_AUTHENTICATE));
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(res.headers().get(RETRY_AFTER).unwrap(), "1");
+            assert!(!res.headers().contains_key(WWW_AUTHENTICATE));
             assert_eq!(LIMIT.refused(), 1);
 
             drop(taken);

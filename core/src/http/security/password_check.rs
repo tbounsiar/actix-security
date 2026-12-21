@@ -9,12 +9,15 @@
 //!
 //! [`PasswordCheckLimit`] runs the checks on the blocking thread pool, a few
 //! at a time, lets a bounded number wait, and refuses the rest. A refused
-//! check is not made: the credentials are not accepted.
+//! check is not made: the credentials are not accepted, and they are not
+//! rejected either, since they may be right.
 //!
 //! [`MemoryAuthenticator`](crate::http::security::MemoryAuthenticator) and
 //! `UserDetailsAuthenticator` go through [`PasswordCheckLimit::shared`]
-//! unless they are given another limit. A login handler that checks a
-//! password itself can use it too:
+//! unless they are given another limit, and have a request whose check was
+//! refused answered `503` (see
+//! [`AuthenticationUnavailable`](crate::http::security::AuthenticationUnavailable)).
+//! A login handler that checks a password itself can use the limit too:
 //!
 //! ```
 //! use actix_security_core::http::security::crypto::PasswordEncoder;
@@ -32,9 +35,18 @@
 //! ```
 //!
 //! The limit is about the cost of one check. It does not count attempts:
-//! put a rate limiter in front of the application for that.
+//! put a rate limiter in front of the application for that. A rate limiter
+//! also keeps one client from filling the limit: while it is full, right
+//! credentials are refused like the others.
+//!
+//! # Spring Security Comparison
+//!
+//! Spring Security has no equivalent. It checks a password on the thread
+//! that handles the request, and the size of the servlet container's thread
+//! pool is the only bound.
 
 use std::num::NonZeroUsize;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 #[cfg(feature = "audit")]
@@ -58,32 +70,26 @@ const NEVER_LOGGED: u64 = u64::MAX;
 
 /// Why a password was not checked.
 ///
-/// Either way the password was not compared with anything: treat the
-/// credentials as not accepted.
+/// Either way the password was not compared with anything, and nobody is
+/// authenticated. What to answer depends on the variant.
 ///
-/// More variants may be added: a `match` needs a wildcard arm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// More variants may be added: a `match` needs a wildcard arm, which should
+/// answer as for wrong credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::Error)]
 #[non_exhaustive]
 pub enum PasswordCheckError {
-    /// As many checks as the limit allows are running or waiting.
+    /// As many checks as the limit allows are running or waiting. Answer
+    /// `503`: the credentials may be right. The refusal comes from the load
+    /// of the server alone, so the answer says nothing about the account.
+    #[display("too many password checks are running or waiting")]
     Overloaded,
     /// The check did not finish: it panicked, or the runtime is shutting
-    /// down.
+    /// down. Answer as for wrong credentials, and log it: a check can fail
+    /// on the stored hash of one account, and another answer would tell
+    /// that account from the others.
+    #[display("the password check did not finish")]
     Interrupted,
 }
-
-impl std::fmt::Display for PasswordCheckError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PasswordCheckError::Overloaded => {
-                write!(f, "too many password checks are running or waiting")
-            }
-            PasswordCheckError::Interrupted => write!(f, "the password check did not finish"),
-        }
-    }
-}
-
-impl std::error::Error for PasswordCheckError {}
 
 /// Runs password checks on the blocking thread pool, a bounded number at a
 /// time, with a bounded number waiting.
@@ -91,6 +97,14 @@ impl std::error::Error for PasswordCheckError {}
 /// Clones share the same bound. [`PasswordCheckLimit::shared`] is the one
 /// the authenticators of this crate use by default, so the bound holds for
 /// the whole process whatever the number of worker threads.
+///
+/// A check runs on the blocking thread pool of the worker thread that
+/// asked for it. Actix gives each worker 512 blocking threads divided by
+/// the number of cores (`HttpServer::worker_max_blocking_threads`). Where
+/// that is fewer than the checks the limit runs at once (the shared limit,
+/// from 23 cores up), a worker that receives most of the logins at one
+/// moment runs only as many as its pool has threads, and the rest wait
+/// there. The bounds hold either way.
 ///
 /// # Spring Equivalent
 /// None. Spring Security checks passwords on the request thread and leaves
@@ -114,7 +128,7 @@ struct Inner {
 }
 
 /// A place among the checks running or waiting, given back when dropped.
-pub(crate) struct Place {
+struct Place {
     inner: Arc<Inner>,
 }
 
@@ -171,13 +185,13 @@ impl PasswordCheckLimit {
             .clone()
     }
 
-    /// How many checks run at once.
-    pub fn concurrent(&self) -> usize {
+    /// How many checks the limit runs at once.
+    pub fn max_concurrent(&self) -> usize {
         self.inner.concurrent
     }
 
-    /// How many checks may wait for their turn.
-    pub fn waiting(&self) -> usize {
+    /// How many checks the limit lets wait for their turn.
+    pub fn max_waiting(&self) -> usize {
         self.inner.waiting
     }
 
@@ -186,9 +200,12 @@ impl PasswordCheckLimit {
         self.inner.pending.load(Ordering::Acquire)
     }
 
-    /// Checks refused since the limit was created, for monitoring. With the
-    /// `audit` feature a warning (`PASSWORD_CHECK_REFUSED`) is also logged,
-    /// at most once a minute.
+    /// Checks refused since the limit was created, for monitoring.
+    ///
+    /// With the `audit` feature a warning (`PASSWORD_CHECK_REFUSED`) is also
+    /// logged, for the first refusal of each minute. Its `refused_total` is
+    /// this count at that moment: what a burst refused after it shows on
+    /// the next line, or here.
     pub fn refused(&self) -> u64 {
         self.inner.refused.load(Ordering::Relaxed)
     }
@@ -198,23 +215,68 @@ impl PasswordCheckLimit {
     /// reached.
     ///
     /// `check` is the comparison itself, typically
-    /// `move || encoder.matches(&password, &hash)`. Do the lookup of the
-    /// stored hash before: whatever `check` does holds one of the
-    /// `concurrent` places.
+    /// `move || encoder.matches(&password, &hash)`, or the encoding of a new
+    /// password, which costs as much: `move || encoder.encode(&password)`.
+    /// Do the lookup of the stored hash before: whatever `check` does holds
+    /// one of the places of a running check.
     ///
     /// Has to be awaited inside the Actix (Tokio) runtime.
-    pub async fn run<F>(&self, check: F) -> Result<bool, PasswordCheckError>
+    pub async fn run<T, F>(&self, check: F) -> Result<T, PasswordCheckError>
     where
-        F: FnOnce() -> bool + Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
     {
-        self.reserve()?.run(check).await
+        let place = self.reserve()?;
+        let permit = Arc::clone(&self.inner.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| PasswordCheckError::Interrupted)?;
+        // The place and the permit go with the computation, not with this
+        // future. A caller that stops waiting, a client that closes its
+        // connection for instance, leaves its check running: giving the
+        // place back then would let any number of abandoned checks run at
+        // once.
+        actix_web::web::block(move || {
+            let _held = (place, permit);
+            check()
+        })
+        .await
+        .map_err(|_| PasswordCheckError::Interrupted)
     }
 
-    /// Takes a place before the check can be made, so that what precedes it
-    /// (loading the user from a store) is refused with it when the limit is
-    /// reached, and not paid for a check that will not run.
-    pub(crate) fn reserve(&self) -> Result<Reservation, PasswordCheckError> {
-        let capacity = self.inner.concurrent.saturating_add(self.inner.waiting);
+    /// Refuses, without taking a place, when the limit is reached. For what
+    /// precedes a check (loading the user from a store): not worth doing for
+    /// a check that would be refused. A place is not held across that work
+    /// instead, or a store that stops answering would keep them all and
+    /// every other password check of the process would be refused.
+    #[cfg(any(test, feature = "user-details"))]
+    pub(crate) fn refuse_if_full(&self) -> Result<(), PasswordCheckError> {
+        if self.pending() >= self.capacity() {
+            self.refuse();
+            return Err(PasswordCheckError::Overloaded);
+        }
+        Ok(())
+    }
+
+    /// Takes a place and keeps it until the value is dropped, for the tests
+    /// of what goes through a limit.
+    #[cfg(all(test, any(feature = "http-basic", feature = "user-details")))]
+    pub(crate) fn occupy(&self) -> impl Send + 'static {
+        self.reserve().expect("a free place")
+    }
+
+    /// Whether `other` is this limit, not just one of the same size.
+    #[cfg(test)]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    fn capacity(&self) -> usize {
+        self.inner.concurrent.saturating_add(self.inner.waiting)
+    }
+
+    fn reserve(&self) -> Result<Place, PasswordCheckError> {
+        let capacity = self.capacity();
         let mut pending = self.inner.pending.load(Ordering::Acquire);
         loop {
             if pending >= capacity {
@@ -228,10 +290,8 @@ impl PasswordCheckLimit {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    return Ok(Reservation {
-                        place: Place {
-                            inner: Arc::clone(&self.inner),
-                        },
+                    return Ok(Place {
+                        inner: Arc::clone(&self.inner),
                     })
                 }
                 Err(current) => pending = current,
@@ -294,35 +354,12 @@ impl std::fmt::Debug for PasswordCheckLimit {
     }
 }
 
-/// A place taken with [`PasswordCheckLimit::reserve`].
-pub(crate) struct Reservation {
-    place: Place,
-}
-
-impl Reservation {
-    pub(crate) async fn run<F>(self, check: F) -> Result<bool, PasswordCheckError>
-    where
-        F: FnOnce() -> bool + Send + 'static,
-    {
-        let permits = Arc::clone(&self.place.inner.permits);
-        let permit = permits
-            .acquire_owned()
-            .await
-            .map_err(|_| PasswordCheckError::Interrupted)?;
-        let place = self.place;
-        // The place and the permit go with the computation, not with this
-        // future. A caller that stops waiting, a client that closes its
-        // connection for instance, leaves its check running: giving the
-        // place back then would let any number of abandoned checks run at
-        // once.
-        actix_web::web::block(move || {
-            let _held = (place, permit);
-            check()
-        })
-        .await
-        .map_err(|_| PasswordCheckError::Interrupted)
-    }
-}
+// The state is counters and a semaphore, and what holds a place or a permit
+// gives it back when a panic unwinds: nothing is left half-updated. Stated
+// here because Tokio's semaphore implements the traits or not depending on
+// the mutex Tokio is built with, which another crate of the build decides.
+impl UnwindSafe for PasswordCheckLimit {}
+impl RefUnwindSafe for PasswordCheckLimit {}
 
 #[cfg(test)]
 mod tests {
@@ -392,6 +429,14 @@ mod tests {
         assert_eq!(promptly(limit.run(|| false)).await, Ok(false));
         assert_eq!(limit.pending(), 0);
         assert_eq!(limit.refused(), 0);
+    }
+
+    #[actix_web::test]
+    async fn check_can_return_something_else_than_a_verdict() {
+        let limit = PasswordCheckLimit::new(1, 0);
+        let encoded = promptly(limit.run(|| String::from("encoded"))).await;
+        assert_eq!(encoded.as_deref(), Ok("encoded"));
+        assert_eq!(limit.pending(), 0);
     }
 
     #[actix_web::test]
@@ -469,6 +514,37 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn no_more_checks_run_at_once_than_the_limit_says() {
+        let limit = PasswordCheckLimit::new(2, 10);
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let checks: Vec<_> = (0..12)
+            .map(|_| {
+                let limit = limit.clone();
+                let running = Arc::clone(&running);
+                let most = Arc::clone(&most);
+                actix_web::rt::spawn(async move {
+                    limit
+                        .run(move || {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(5));
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            true
+                        })
+                        .await
+                })
+            })
+            .collect();
+        for check in checks {
+            assert_eq!(promptly(check).await.unwrap(), Ok(true));
+        }
+        let most = most.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&most), "{most} checks ran at once");
+        assert_eq!(limit.refused(), 0);
+    }
+
+    #[actix_web::test]
     async fn abandoned_check_keeps_its_place_until_it_ends() {
         let limit = PasswordCheckLimit::new(1, 0);
         let held = hold(&limit);
@@ -501,31 +577,88 @@ mod tests {
         assert!(waiting.started.try_recv().is_err());
 
         assert_eq!(running.finish(true).await, Ok(true));
+        until(|| limit.pending() == 0).await;
+        // The turn it was waiting for goes to the next check, and the
+        // abandoned one is never run.
+        assert_eq!(promptly(limit.run(|| true)).await, Ok(true));
+        assert!(waiting.started.try_recv().is_err());
     }
 
     #[actix_web::test]
     async fn check_that_panics_is_reported_and_frees_its_place() {
         let limit = PasswordCheckLimit::new(1, 0);
-        let outcome = promptly(limit.run(|| panic!("encoder failure"))).await;
+        let outcome = promptly(limit.run(|| -> bool { panic!("encoder failure") })).await;
         assert_eq!(outcome, Err(PasswordCheckError::Interrupted));
         until(|| limit.pending() == 0).await;
         assert_eq!(promptly(limit.run(|| true)).await, Ok(true));
     }
 
-    #[actix_web::test]
-    async fn reservation_counts_before_the_check_runs() {
+    #[test]
+    fn place_counts_until_it_is_given_back() {
         let limit = PasswordCheckLimit::new(1, 0);
-        let reservation = limit.reserve().unwrap();
+        let place = limit.reserve().unwrap();
         assert_eq!(limit.pending(), 1);
         assert!(matches!(
             limit.reserve(),
             Err(PasswordCheckError::Overloaded)
         ));
-        assert_eq!(promptly(reservation.run(|| true)).await, Ok(true));
-        until(|| limit.pending() == 0).await;
 
-        drop(limit.reserve().unwrap());
+        drop(place);
         assert_eq!(limit.pending(), 0);
+        assert!(limit.reserve().is_ok());
+    }
+
+    #[test]
+    fn full_limit_refuses_ahead_of_a_check_without_taking_a_place() {
+        let limit = PasswordCheckLimit::new(1, 1);
+        assert_eq!(limit.refuse_if_full(), Ok(()));
+        let _running = limit.reserve().unwrap();
+        assert_eq!(limit.refuse_if_full(), Ok(()));
+        assert_eq!(limit.pending(), 1);
+        assert_eq!(limit.refused(), 0);
+
+        let _waiting = limit.reserve().unwrap();
+        assert_eq!(limit.refuse_if_full(), Err(PasswordCheckError::Overloaded));
+        assert_eq!(limit.pending(), 2);
+        assert_eq!(limit.refused(), 1);
+    }
+
+    #[test]
+    fn places_taken_from_several_threads_never_exceed_the_limit() {
+        const THREADS: usize = 8;
+        const ATTEMPTS: usize = 200;
+        let limit = PasswordCheckLimit::new(3, 4);
+        let start = Arc::new(std::sync::Barrier::new(THREADS));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let limit = limit.clone();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    (0..ATTEMPTS)
+                        .filter_map(|_| limit.reserve().ok())
+                        .collect::<Vec<Place>>()
+                })
+            })
+            .collect();
+        let places: Vec<Place> = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect();
+
+        // Nothing was given back while the threads ran: 7 places, and every
+        // other attempt refused.
+        assert_eq!(places.len(), 7);
+        assert_eq!(limit.pending(), 7);
+        assert_eq!(limit.refused(), (THREADS * ATTEMPTS - 7) as u64);
+        drop(places);
+        assert_eq!(limit.pending(), 0);
+    }
+
+    #[test]
+    fn limit_keeps_the_unwind_safety_of_what_holds_it() {
+        fn unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
+        unwind_safe::<PasswordCheckLimit>();
     }
 
     #[test]
@@ -537,12 +670,13 @@ mod tests {
     #[test]
     fn shared_limit_is_one_for_the_process() {
         let limit = PasswordCheckLimit::shared();
-        assert!(limit.concurrent() >= 1);
-        assert_eq!(limit.waiting(), shared_waiting(limit.concurrent()));
-        assert!(Arc::ptr_eq(
-            &limit.inner,
-            &PasswordCheckLimit::shared().inner
-        ));
+        assert!(limit.max_concurrent() >= 1);
+        assert_eq!(limit.max_waiting(), shared_waiting(limit.max_concurrent()));
+        assert!(limit.same_as(&PasswordCheckLimit::shared()));
+        assert!(!limit.same_as(&PasswordCheckLimit::new(
+            limit.max_concurrent(),
+            limit.max_waiting()
+        )));
     }
 
     #[test]
@@ -559,8 +693,8 @@ mod tests {
     #[test]
     fn limit_counts_its_bounds_without_overflowing() {
         let limit = PasswordCheckLimit::new(usize::MAX, usize::MAX);
-        assert_eq!(limit.concurrent(), Semaphore::MAX_PERMITS);
-        assert_eq!(limit.waiting(), usize::MAX);
+        assert_eq!(limit.max_concurrent(), Semaphore::MAX_PERMITS);
+        assert_eq!(limit.max_waiting(), usize::MAX);
         let _place = limit.reserve().unwrap();
         assert_eq!(limit.pending(), 1);
     }

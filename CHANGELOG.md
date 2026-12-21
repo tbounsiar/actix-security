@@ -88,13 +88,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PasswordCheckError` is `#[non_exhaustive]`.
   `PasswordCheckLimit::shared()` is the limit of the process: one check per
   core at once, sixteen waiting for each (64 at least).
-  `MemoryAuthenticator` and `UserDetailsAuthenticator` use it unless
-  `password_check_limit` gives them another; `run` is for a login handler
-  that checks a password itself. `refused()` counts the checks that were
-  not made, and with the `audit` feature a `PASSWORD_CHECK_REFUSED` warning
-  is logged at most once a minute.
+  `MemoryAuthenticator`, `UserDetailsAuthenticator` and
+  `InMemoryUserDetailsService` use it unless `password_check_limit` gives
+  them another; `run` is for a login handler that checks or encodes a
+  password itself. `refused()` counts the checks that were not made, and
+  with the `audit` feature a `PASSWORD_CHECK_REFUSED` warning is logged for
+  the first refusal of each minute.
+- `AuthenticationUnavailable`: how an authenticator tells
+  `SecurityTransform` that the server was too busy to check the credentials
+  of a request. The request is answered `503 Service Unavailable` with
+  `Retry-After` instead of going on as anonymous, unless another
+  authenticator of a `DelegatingAuthenticator` authenticates it. With the
+  `audit` feature the middleware logs `AUTHENTICATION_UNAVAILABLE` at debug
+  level. A failure that may come from one account (a storage error, a
+  password check that did not finish) is not reported: it is answered like
+  wrong credentials, and `MemoryAuthenticator` now logs it as
+  `AUTHENTICATION_BACKEND_ERROR`, as `UserDetailsAuthenticator` did.
 - `MemoryAuthenticator::authenticate(username, password)` checks
-  credentials for a login handler.
+  credentials for a login handler. It returns
+  `Result<Option<User>, PasswordCheckError>`: an error means that the
+  password was not checked.
 
 ### Changed
 - Sessions end after 30 minutes without a request and 12 hours after the
@@ -202,12 +215,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on it, returned it as `impl Authenticator` or required `Authenticator`
   for it has to use `AsyncAuthenticator`, or `authenticate` for a username
   and a password.
-- `MemoryAuthenticator` and `UserDetailsAuthenticator` leave a request
-  anonymous when the password check limit is reached, right credentials
-  included. `UserDetailsAuthenticator::authenticate` returns the new
-  `UserDetailsError::Overloaded` in that case, before it asks the store for
-  the user. `UserDetailsError` is now `#[non_exhaustive]`: a `match` on it
-  needs a wildcard arm.
+- `MemoryAuthenticator` and `UserDetailsAuthenticator` have a request
+  answered `503 Service Unavailable` with `Retry-After: 1` when the
+  password check limit is reached, right credentials included: the
+  credentials were not checked, so the request is neither authenticated
+  nor anonymous. `UserDetailsAuthenticator::authenticate` returns the new
+  `UserDetailsError::Overloaded` in that case, and while the limit is full
+  it does not ask the store for the user. `UserDetailsError` is now
+  `#[non_exhaustive]`: a `match` on it needs a wildcard arm.
+- `InMemoryUserDetailsService::change_password` verifies the old password
+  and encodes the new one on the blocking thread pool, through the
+  password check limit, and outside the lock of the user table. It has to
+  be awaited inside an Actix or Tokio runtime, returns
+  `UserDetailsError::Overloaded` when the limit is reached, and
+  `InvalidCredentials` when the stored password changed while it worked.
 - `SessionLoginService<A>` no longer requires `A: Authenticator`.
 
 ### Deprecated
@@ -224,6 +245,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token, so a user who was removed or lost a role keeps the roles of the
   login until the session ends. Load the user again and call
   `refresh_tokens_for`.
+- `MemoryAuthenticator::login` and `logout`: `login` checks the password on
+  the calling thread, outside the password check limit, and answers at once
+  for an unknown user; nothing reads the identifier it returns. Use
+  `authenticate`, and a session to remember the login.
 
 ### Fixed
 - URL rules: with an `any_request` rule, a path that has its own rule was
@@ -273,9 +298,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the blocking thread pool with no bound of its own, so hundreds could
   run at once, each with the memory of the encoder. Both now run the checks
   on the blocking thread pool through `PasswordCheckLimit`. A check past
-  the limit is not made and the request is answered as unauthenticated.
+  the limit is not made and the request is answered `503`.
   The limit bounds what the checks cost; it does not slow down password
-  guessing. Put a rate limiter in front of `SecurityTransform` for that.
+  guessing, and a client that keeps it full keeps the others out. Put a
+  rate limiter in front of `SecurityTransform` for both.
 - SAML: a response was not tied to the browser that started the login.
   Pending requests are one table for all browsers and `process_response`
   took the response alone, so someone with an account at the IdP could

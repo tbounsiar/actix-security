@@ -222,7 +222,9 @@ When the `audit` feature is enabled, the security middleware automatically emits
 ### Authentication Events
 - `AUTHENTICATION_SUCCESS` - User authenticated successfully
 - `AUTHENTICATION_ANONYMOUS` - Anonymous request (debug level)
-- `AUTHENTICATION_BACKEND_ERROR` - `UserDetailsAuthenticator`, `LdapAuthenticator` or `BearerTokenAuthenticator` could not check credentials (storage or directory error, JWK Set or introspection endpoint unavailable); the request continues as anonymous (warn level)
+- `AUTHENTICATION_UNAVAILABLE` - An authenticator reported that the server was too busy to check the credentials of the request, which is answered `503` (debug level)
+- `PASSWORD_CHECK_REFUSED` - `PasswordCheckLimit` refused a password check because too many are running or waiting. Logged by the limit for the first refusal of each minute; `refused_total` is the count at that moment, so the size of a burst shows on the next line or through `PasswordCheckLimit::refused()` (warn level)
+- `AUTHENTICATION_BACKEND_ERROR` - `MemoryAuthenticator`, `UserDetailsAuthenticator`, `LdapAuthenticator` or `BearerTokenAuthenticator` met a failure while checking credentials (storage or directory error, password check that did not finish, JWK Set or introspection endpoint unavailable); the request continues as anonymous (warn level)
 - `JWKS_REFRESH_FAILED` - `JwkSetDecoder` could not fetch or parse the JWK Set; cached keys stay in use (warn level)
 
 ### Authorization Events

@@ -9,10 +9,11 @@ use std::sync::Arc;
 use actix_service::{Service, Transform};
 use actix_web::body::EitherBody;
 use actix_web::dev::{ServiceRequest, ServiceResponse};
-use actix_web::{Error, HttpMessage, ResponseError};
+use actix_web::http::header::RETRY_AFTER;
+use actix_web::{Error, HttpMessage, HttpResponse, ResponseError};
 use futures_util::future::{ok, LocalBoxFuture, Ready};
 
-use crate::http::security::config::{AsyncAuthenticator, Authorizer};
+use crate::http::security::config::{AsyncAuthenticator, AuthenticationUnavailable, Authorizer};
 use crate::http::security::firewall::check_path;
 use crate::http::security::ip_address::{resolve_remote_address, IpAddressMatcher};
 use crate::http::security::permission::PermissionEvaluator;
@@ -30,6 +31,11 @@ fn get_client_ip(req: &ServiceRequest) -> String {
         .map(|addr| addr.ip().to_string())
         .unwrap_or_else(|| "-".to_string())
 }
+
+/// Seconds a client is told to wait when its credentials could not be
+/// checked. A password check takes tens of milliseconds and the checks that
+/// wait are few: the limit that refused it has room again within a second.
+const RETRY_AFTER_SECS: u64 = 1;
 
 /// Security middleware factory.
 ///
@@ -196,6 +202,7 @@ where
         // Step 1: Authenticate - extract user from request
         #[cfg(feature = "audit")]
         let has_authenticator = self.authenticator.is_some();
+        AuthenticationUnavailable::reset(&req);
         let authentication = self
             .authenticator
             .as_ref()
@@ -216,6 +223,10 @@ where
                 Some(fut) => fut.await,
                 None => None,
             };
+            // Credentials that could not be checked were not refused. The
+            // request is not an anonymous one, and neither the authorizer
+            // nor a handler may take it for one.
+            let unavailable = user.is_none() && AuthenticationUnavailable::reported_for(&req);
             // Attach the hierarchy here, the one place every user enters the
             // request, so the authorizer, extractors, macros and expressions
             // all see the same user.
@@ -252,6 +263,16 @@ where
                         method = %method,
                         "User authenticated successfully"
                     );
+                } else if unavailable {
+                    tracing::debug!(
+                        target: "actix_security::audit",
+                        event_type = "AUTHENTICATION_UNAVAILABLE",
+                        ip = %ip,
+                        client_ip = %client_ip,
+                        path = ?path,
+                        method = %method,
+                        "Credentials not checked, request answered 503"
+                    );
                 } else if has_authenticator {
                     tracing::debug!(
                         target: "actix_security::audit",
@@ -263,6 +284,14 @@ where
                         "Anonymous request (no valid credentials)"
                     );
                 }
+            }
+
+            if unavailable {
+                let response = HttpResponse::ServiceUnavailable()
+                    .insert_header((RETRY_AFTER, RETRY_AFTER_SECS))
+                    .finish()
+                    .map_into_right_body();
+                return Ok(req.into_response(response));
             }
 
             // Step 2: Store user in request extensions (if authenticated)
@@ -585,5 +614,220 @@ mod delegating_authenticator_tests {
         let res = call_service(&app, req).await;
 
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod unavailable_authentication_tests {
+    use super::*;
+    use crate::http::security::{DelegatingAuthenticator, User};
+    use actix_web::http::header::WWW_AUTHENTICATE;
+    use actix_web::http::StatusCode;
+    use actix_web::test::{call_service, init_service, read_body, TestRequest};
+    use actix_web::{web, App, HttpRequest};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Like a password authenticator under load: it cannot check the
+    /// credentials it is given, here the `X-Password` header.
+    struct Overloaded;
+
+    impl AsyncAuthenticator for Overloaded {
+        fn authenticate_request(
+            &self,
+            req: &ServiceRequest,
+        ) -> LocalBoxFuture<'static, Option<User>> {
+            if !req.headers().contains_key("X-Password") {
+                return Box::pin(std::future::ready(None));
+            }
+            let unavailable = AuthenticationUnavailable::of(req);
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                unavailable.report();
+                None
+            })
+        }
+    }
+
+    /// Accepts one token.
+    struct Token;
+
+    impl AsyncAuthenticator for Token {
+        fn authenticate_request(
+            &self,
+            req: &ServiceRequest,
+        ) -> LocalBoxFuture<'static, Option<User>> {
+            let accepted = req
+                .headers()
+                .get("X-Token")
+                .is_some_and(|token| token == "valid");
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                accepted.then(|| User::new("carol".into(), String::new()))
+            })
+        }
+    }
+
+    /// Authenticates nobody and reports nothing.
+    struct Nobody;
+
+    impl AsyncAuthenticator for Nobody {
+        fn authenticate_request(
+            &self,
+            _: &ServiceRequest,
+        ) -> LocalBoxFuture<'static, Option<User>> {
+            Box::pin(std::future::ready(None))
+        }
+    }
+
+    /// Lets every request through, anonymous ones included.
+    struct Open;
+
+    impl<B: 'static> Authorizer<B> for Open {
+        fn process(
+            &self,
+            req: ServiceRequest,
+            _user: Option<&User>,
+            next: impl FnOnce(ServiceRequest) -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>>
+                + 'static,
+        ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>> {
+            Box::pin(async move { Ok(next(req).await?.map_into_left_body()) })
+        }
+    }
+
+    fn chain() -> DelegatingAuthenticator {
+        DelegatingAuthenticator::new()
+            .add_authenticator(Overloaded)
+            .add_authenticator(Token)
+    }
+
+    async fn whoami(req: HttpRequest, calls: web::Data<AtomicUsize>) -> HttpResponse {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let user = req.extensions().get::<User>().cloned();
+        HttpResponse::Ok().body(match user {
+            Some(user) => user.get_username().to_string(),
+            None => "anonymous".to_string(),
+        })
+    }
+
+    #[actix_web::test]
+    async fn credentials_that_were_not_checked_reach_no_handler() {
+        let calls = web::Data::new(AtomicUsize::new(0));
+        let app = init_service(
+            App::new()
+                .app_data(calls.clone())
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(|| Overloaded)
+                        .config_authorizer(|| Open),
+                )
+                .route("/whoami", web::get().to(whoami)),
+        )
+        .await;
+
+        let req = TestRequest::get()
+            .uri("/whoami")
+            .insert_header(("X-Password", "secret"))
+            .to_request();
+        let res = call_service(&app, req).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.headers().get(RETRY_AFTER).unwrap(), "1");
+        assert!(!res.headers().contains_key(WWW_AUTHENTICATE));
+        assert!(read_body(res).await.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "served as anonymous");
+
+        // The same route, for a request that brought no credentials.
+        let res = call_service(&app, TestRequest::get().uri("/whoami").to_request()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(read_body(res).await, "anonymous");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[actix_web::test]
+    async fn user_found_by_another_authenticator_is_served() {
+        let calls = web::Data::new(AtomicUsize::new(0));
+        let app = init_service(
+            App::new()
+                .app_data(calls.clone())
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(chain)
+                        .config_authorizer(|| Open),
+                )
+                .route("/whoami", web::get().to(whoami)),
+        )
+        .await;
+        let request = |token: &'static str| {
+            TestRequest::get()
+                .uri("/whoami")
+                .insert_header(("X-Password", "secret"))
+                .insert_header(("X-Token", token))
+                .to_request()
+        };
+
+        let res = call_service(&app, request("valid")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(read_body(res).await, "carol");
+
+        let res = call_service(&app, request("forged")).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Each `SecurityTransform` answers for its own authenticator: what the
+    /// outer one was told does not turn the anonymous outcome of the inner
+    /// one into a 503.
+    #[actix_web::test]
+    async fn report_made_to_an_outer_transform_is_not_inherited() {
+        let calls = web::Data::new(AtomicUsize::new(0));
+        let app = init_service(
+            App::new()
+                .app_data(calls.clone())
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(chain)
+                        .config_authorizer(|| Open),
+                )
+                .service(
+                    web::scope("/inner")
+                        .wrap(
+                            SecurityTransform::new()
+                                .config_authenticator(|| Nobody)
+                                .config_authorizer(|| Open),
+                        )
+                        .route("/whoami", web::get().to(whoami)),
+                ),
+        )
+        .await;
+
+        let req = TestRequest::get()
+            .uri("/inner/whoami")
+            .insert_header(("X-Password", "secret"))
+            .insert_header(("X-Token", "valid"))
+            .to_request();
+        let res = call_service(&app, req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(read_body(res).await, "carol");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn handles_of_one_request_share_their_state() {
+        let req = TestRequest::default().to_srv_request();
+        assert!(!AuthenticationUnavailable::reported_for(&req));
+
+        let first = AuthenticationUnavailable::of(&req);
+        let second = AuthenticationUnavailable::of(&req);
+        assert!(!first.is_reported());
+        second.report();
+        assert!(first.is_reported());
+        assert!(AuthenticationUnavailable::reported_for(&req));
+
+        AuthenticationUnavailable::reset(&req);
+        assert!(!AuthenticationUnavailable::reported_for(&req));
+        assert!(!AuthenticationUnavailable::of(&req).is_reported());
+
+        let other = TestRequest::default().to_srv_request();
+        AuthenticationUnavailable::of(&req).report();
+        assert!(!AuthenticationUnavailable::of(&other).is_reported());
     }
 }

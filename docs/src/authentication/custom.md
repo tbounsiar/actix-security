@@ -231,6 +231,8 @@ Rules:
 - The future does not have to be `Send`. Actix Web runs it on the worker thread that received the request.
 - Await only I/O inside the future. CPU-heavy work still runs on the worker thread and stalls its other connections. Check a password with `PasswordCheckLimit::shared().run(move || encoder.matches(&password, &hash))`: it runs on the blocking pool and bounds how many checks run and wait. Move other CPU-heavy work there with `actix_web::web::block`.
 - Resolve to `None` for a missing credential and for any failure: wrong credentials, a storage error, an unreachable backend. The request then continues as anonymous and the authorizer denies it wherever a user is required.
+- The exception is a server too busy to look at the credentials, such as a password check that `PasswordCheckLimit` refused: those credentials may be right. Take `AuthenticationUnavailable::of(req)` before building the future and call `report()` on it: the request is answered `503` with `Retry-After` and reaches neither the authorizer nor a handler.
+- Report only a refusal decided on the load of the server. A failure met while looking the account up or checking its password (a storage error, a check that did not finish) may come from that one account: answered `503` where the others get `401`, it tells the account apart. Log it and resolve to `None`, as the authenticators of this crate do.
 - For HTTP Basic, `actix_security::http::security::http_basic::basic_credentials(req)` returns the owned `(username, password)` pair (feature `http-basic`).
 
 Plug it in like any other authenticator:
@@ -245,7 +247,7 @@ SecurityTransform::new()
     .config_authorizer(authorizer)
 ```
 
-The library ships four async authenticators:
+The library ships five async authenticators:
 
 | Type | Credentials | Features |
 |------|-------------|----------|
@@ -253,10 +255,11 @@ The library ships four async authenticators:
 | `UserDetailsAuthenticator` | HTTP Basic, checked through a `UserDetailsService` | `user-details`, `http-basic` |
 | `LdapAuthenticator` | HTTP Basic, bound against the directory | `ldap`, `http-basic` |
 | `AsyncApiKeyAuthenticator` | API key, loaded from an `AsyncApiKeyRepository` | `api-key` |
+| `BearerTokenAuthenticator` | Bearer token, validated against a JWK Set or by introspection | `resource-server` |
 
 ### Database Users with UserDetailsService
 
-Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads, and through a `PasswordCheckLimit`, so it does not start hundreds of checks either: past the limit the request stays anonymous and the store is not asked for the user (see [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check)). Called from a login handler, `authenticate` returns `UserDetailsError::Overloaded` in that case: answer 503, the credentials may be right.
+Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads, and through a `PasswordCheckLimit`, so it does not start hundreds of checks either: past the limit the request is answered `503` (see [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check)), and while the limit is full the store is not asked for the user. The limit covers the checks, not the lookups: give the store a connection pool with a timeout. Called from a login handler, `authenticate` returns `UserDetailsError::Overloaded` when the check was refused: answer 503, the credentials may be right.
 
 ```rust
 use actix_security::http::security::{
@@ -312,7 +315,7 @@ SecurityTransform::new()
     .config_authorizer(authorizer)
 ```
 
-The delegates run in the order they were added. A delegate is called only once every earlier one has resolved to `None`, and the first user returned wins, so a request with a valid session never reaches the database. When every delegate resolves to `None` the request is anonymous. Rejected credentials do not stop the chain: a forged session cookie still lets the next delegate check the `Authorization` header. Put the cheapest check first, and give each delegate a different credential to look for.
+The delegates run in the order they were added. A delegate is called only once every earlier one has resolved to `None`, and the first user returned wins, so a request with a valid session never reaches the database. When every delegate resolves to `None` the request is anonymous, or answered `503` if one of them reported through `AuthenticationUnavailable` that it was too busy to check the credentials. Rejected credentials do not stop the chain: a forged session cookie still lets the next delegate check the `Authorization` header. Put the cheapest check first, and give each delegate a different credential to look for.
 
 Each delegate gets a `ServiceRequest` without a payload, built from the same `HttpRequest`: headers, cookies, extensions and peer address are all there. Do not keep a clone of the request (`req.request().clone()`) after your future resolves, for example in a spawned task. Actix's router panics if the request is still shared when it routes it.
 

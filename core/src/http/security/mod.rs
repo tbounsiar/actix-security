@@ -16,6 +16,7 @@
 //! - `session` - Session-based Authentication, concurrent session control
 //! - `manager` - Factory methods (AuthenticationManager, AuthorizationManager)
 //! - `middleware` - Security middleware (SecurityTransform)
+//! - `password_check` - Bound on the password checks running at once (PasswordCheckLimit)
 //! - `user` - User model
 //! - `permission` - Domain object permissions (`hasPermission`, PermissionEvaluator)
 //! - `role_hierarchy` - Role hierarchy (`ADMIN > STAFF > USER`) applied by every role check
@@ -70,7 +71,7 @@ pub use audit::{
 pub use authenticator::MemoryAuthenticator;
 pub use authorizer::{request_path, Access, RequestMatcherAuthorizer};
 pub use channel::{ChannelRequirement, ChannelSecurity, ChannelSecurityConfig, PortMapper};
-pub use config::{AsyncAuthenticator, Authenticator, Authorizer};
+pub use config::{AsyncAuthenticator, AuthenticationUnavailable, Authenticator, Authorizer};
 pub use constant_time::{constant_time_eq, constant_time_eq_str};
 pub use context::SecurityContext;
 #[cfg(feature = "bcrypt")]

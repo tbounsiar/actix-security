@@ -66,7 +66,7 @@ pub trait Authenticator {
 
 ### AsyncAuthenticator Trait
 
-What the middleware actually awaits. Use it when authentication needs I/O.
+What the middleware actually awaits. Use it when authentication needs I/O or a password check.
 
 ```rust
 pub trait AsyncAuthenticator {
@@ -74,7 +74,7 @@ pub trait AsyncAuthenticator {
 }
 ```
 
-Every `Authenticator` implements it through a blanket implementation that returns a ready future. The future is `'static` and need not be `Send`. Any failure resolves to `None`, and the request continues as anonymous.
+Every `Authenticator` implements it through a blanket implementation that returns a ready future. The future is `'static` and need not be `Send`. Any failure resolves to `None`, and the request continues as anonymous, unless the authenticator reported through `AuthenticationUnavailable` that the server was too busy to check the credentials: the request is then answered `503`.
 
 **Implementations:**
 - Every `Authenticator`
@@ -82,6 +82,7 @@ Every `Authenticator` implements it through a blanket implementation that return
 - `UserDetailsAuthenticator` - HTTP Basic through a `UserDetailsService`
 - `LdapAuthenticator` - HTTP Basic bound against an LDAP directory
 - `AsyncApiKeyAuthenticator` - API keys from an `AsyncApiKeyRepository`
+- `BearerTokenAuthenticator` - Bearer tokens validated against a JWK Set or by introspection
 
 ### Authorizer Trait
 
@@ -234,7 +235,7 @@ tokio::task_local! {
 
 ## Extensibility Points
 
-1. **Custom Authenticator** - Implement `Authenticator`, or `AsyncAuthenticator` when authentication needs I/O
+1. **Custom Authenticator** - Implement `Authenticator`, or `AsyncAuthenticator` when authentication needs I/O or a password check
 2. **Custom Authorizer** - Implement `Authorizer` trait
 3. **Custom Password Encoder** - Implement `PasswordEncoder` trait
 4. **Custom Expressions** - Implement `ExpressionRoot` trait

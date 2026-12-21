@@ -5,12 +5,19 @@
 //! application accept several kinds of credentials, mixing synchronous
 //! [`Authenticator`](crate::http::security::Authenticator)s (session, JWT)
 //! with async-only ones (`MemoryAuthenticator`, `UserDetailsAuthenticator`,
-//! `LdapAuthenticator`, `AsyncApiKeyAuthenticator`).
+//! `LdapAuthenticator`, `AsyncApiKeyAuthenticator`,
+//! `BearerTokenAuthenticator`).
 //!
 //! The delegates are tried in the order they were added. Each one is called
 //! only after every earlier one has resolved to `None`, and the first user
 //! returned wins. If every delegate resolves to `None`, or none was added,
 //! the request is anonymous and the authorizer decides.
+//!
+//! A delegate that was too busy to check the credentials it was given
+//! reports it
+//! (see [`AuthenticationUnavailable`](crate::http::security::AuthenticationUnavailable)).
+//! The next delegates are still tried, and the request is answered `503`
+//! only if none of them authenticates it.
 //!
 //! # Usage
 //!

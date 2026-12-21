@@ -140,9 +140,11 @@ A client sends its credentials with every request, and each one is checked again
 |---|---|
 | Checks running at once | one per core of the machine |
 | Checks waiting | sixteen per running check, 64 at least |
-| Beyond that | the check is not made |
+| Beyond that | the check is not made, the request is answered `503` |
 
-A check that is not made accepts nothing: the request continues as unauthenticated and gets the `401` below, right credentials included. `PasswordCheckLimit::refused()` counts these, and with the `audit` feature a `PASSWORD_CHECK_REFUSED` warning is logged, at most once a minute.
+A check that is not made accepts nothing, and it refuses nothing either: the credentials were not looked at. `SecurityTransform` answers `503 Service Unavailable` with `Retry-After: 1`, and the request reaches neither the authorizer nor a handler. A `401` would tell a browser to ask for the password again and a script that its credentials are wrong.
+
+While the limit is full, a client with the right password gets the `503` too. One client that sends enough requests can keep it full: the rate limiter below is what stops it. `PasswordCheckLimit::refused()` counts the refusals, and with the `audit` feature a `PASSWORD_CHECK_REFUSED` warning is logged for the first refusal of each minute.
 
 The shared limit holds for the whole process. To size it yourself, keep one limit in a `static` and give it to the authenticator; `SecurityTransform` builds one authenticator per worker thread, and a limit created in the factory would be one per worker.
 
@@ -161,7 +163,7 @@ fn authenticator() -> MemoryAuthenticator {
 }
 ```
 
-The limit bounds what the checks cost the server. It does not slow down a client that guesses passwords: put a [rate limiter](../features/rate-limiting.md) in front, registered after `SecurityTransform` so that it runs first and a throttled request reaches no password check.
+The limit bounds what the checks cost the server. It does not slow down a client that guesses passwords, and it does not tell clients apart: put a [rate limiter](../features/rate-limiting.md) in front, registered after `SecurityTransform` so that it runs first and a throttled request reaches no password check.
 
 ```rust
 App::new()

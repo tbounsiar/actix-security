@@ -1103,6 +1103,15 @@ impl<A> SessionLoginService<A> {
 ///
 /// This trait is separate from `Authenticator` because it validates credentials
 /// directly rather than extracting them from a request.
+///
+/// `authenticate` is synchronous, and `FormLoginService` calls it on the
+/// thread that serves the request. An implementation must not hash a
+/// password there: that takes tens of milliseconds during which every other
+/// connection of the worker waits, and any client can ask for it. No
+/// authenticator of this crate implements the trait. To check a password,
+/// await `MemoryAuthenticator::authenticate` or
+/// `UserDetailsAuthenticator::authenticate` in the login handler and hand the
+/// result to `FormLoginHandler`.
 pub trait CredentialAuthenticator: Send + Sync {
     /// Validate username and password, returning the user if valid.
     fn authenticate(&self, username: &str, password: &str) -> Option<User>;

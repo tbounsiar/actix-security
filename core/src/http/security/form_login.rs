@@ -395,12 +395,15 @@ impl LoginForm {
 ///     form: Form<LoginForm>,
 ///     authenticator: Data<MemoryAuthenticator>,
 ///     handler: Data<FormLoginHandler>,
-/// ) -> impl Responder {
+/// ) -> HttpResponse {
 ///     // Validate credentials
-///     if let Some(user) = authenticator.authenticate(&form.username, &form.password).await {
-///         handler.on_authentication_success(&req, &user, None)
-///     } else {
-///         handler.on_authentication_failure()
+///     match authenticator.authenticate(&form.username, &form.password).await {
+///         Ok(Some(user)) => handler.on_authentication_success(&req, &user, None),
+///         // Too many password checks at once: this one was not made, and
+///         // the password may be the right one
+///         Err(PasswordCheckError::Overloaded) => HttpResponse::ServiceUnavailable().finish(),
+///         // Wrong credentials, or a check that did not finish
+///         Ok(None) | Err(_) => handler.on_authentication_failure(),
 ///     }
 /// }
 /// ```
@@ -564,10 +567,17 @@ impl FormLoginHandler {
 
 /// Complete form login service combining authentication and session management.
 ///
+/// [`attempt_authentication`](Self::attempt_authentication) calls the
+/// [`CredentialAuthenticator`] on the thread that serves the request, so the
+/// service suits an authenticator that answers without hashing a password.
+/// To check a password, use [`FormLoginHandler`] as its example shows:
+/// `MemoryAuthenticator` and `UserDetailsAuthenticator` check off that thread
+/// and do not implement `CredentialAuthenticator`.
+///
 /// # Example
 /// ```rust,ignore
 /// let service = FormLoginService::new(
-///     memory_authenticator,
+///     my_authenticator,
 ///     FormLoginConfig::new(),
 ///     SessionConfig::new(),
 /// );
@@ -576,7 +586,7 @@ impl FormLoginHandler {
 /// async fn login(
 ///     req: HttpRequest,
 ///     form: Form<LoginForm>,
-///     service: Data<FormLoginService<MemoryAuthenticator>>,
+///     service: Data<FormLoginService<MyAuthenticator>>,
 /// ) -> impl Responder {
 ///     service.attempt_authentication(&req, &form.username, &form.password)
 /// }

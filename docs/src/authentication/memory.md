@@ -123,7 +123,7 @@ AuthenticationManager::in_memory_authentication()
 
 ## Checking Credentials in a Handler
 
-`authenticate` checks a username and a password, for a login handler that then starts a session or issues a token. It returns the user, or `None` for an unknown user, a wrong password or a check that was not made.
+`authenticate` checks a username and a password, for a login handler that then starts a session or issues a token. It returns the user, or `Ok(None)` for an unknown user or a wrong password. An error means that the password was not checked. `PasswordCheckError::Overloaded` says that the [limit on password checks](#password-checks) is reached: answer `503`, the credentials may be right. Answer any other error like wrong credentials, and log it: a check that did not finish may have failed on the stored hash of that account, and a different answer would tell the account from the others.
 
 ```rust
 #[derive(serde::Deserialize)]
@@ -137,15 +137,21 @@ async fn login(
     users: web::Data<MemoryAuthenticator>,
 ) -> impl Responder {
     match users.authenticate(&form.username, &form.password).await {
-        Some(user) => HttpResponse::Ok().body(format!("Welcome, {}!", user.get_username())),
-        None => HttpResponse::Unauthorized().body("Invalid credentials"),
+        Ok(Some(user)) => HttpResponse::Ok().body(format!("Welcome, {}!", user.get_username())),
+        // Too many password checks at once: this one was not made, and the
+        // password may be the right one
+        Err(PasswordCheckError::Overloaded) => HttpResponse::ServiceUnavailable()
+            .insert_header(("Retry-After", "1"))
+            .finish(),
+        // Wrong credentials, or a check that did not finish
+        Ok(None) | Err(_) => HttpResponse::Unauthorized().body("Invalid credentials"),
     }
 }
 ```
 
 ## Password Checks
 
-Passwords are checked on Actix's blocking thread pool, a bounded number at a time. Past the bound a check is not made and the credentials are not accepted. See [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check) for the bound and how to change it with `password_check_limit`.
+Passwords are checked on Actix's blocking thread pool, a bounded number at a time. Past the bound a check is not made: `SecurityTransform` answers `503`, and `authenticate` returns an error. See [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check) for the bound and how to change it with `password_check_limit`.
 
 ## Thread Safety
 

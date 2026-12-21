@@ -27,10 +27,11 @@
 //! }
 //! ```
 
+use crate::http::security::constant_time::constant_time_eq_str;
 #[cfg(feature = "argon2")]
 use crate::http::security::crypto::Argon2PasswordEncoder;
 use crate::http::security::crypto::PasswordEncoder;
-use crate::http::security::password_check::PasswordCheckLimit;
+use crate::http::security::password_check::{PasswordCheckError, PasswordCheckLimit};
 use crate::http::security::User;
 use async_trait::async_trait;
 use rand::distributions::Alphanumeric;
@@ -91,6 +92,14 @@ impl std::fmt::Display for UserDetailsError {
 }
 
 impl std::error::Error for UserDetailsError {}
+
+/// What a password check that was not made becomes for a caller.
+fn not_checked(error: PasswordCheckError) -> UserDetailsError {
+    match error {
+        PasswordCheckError::Overloaded => UserDetailsError::Overloaded,
+        other => UserDetailsError::Other(format!("password check failed: {other}")),
+    }
+}
 
 // =============================================================================
 // User Details Service Trait
@@ -179,6 +188,10 @@ pub trait UserDetailsManager: UserDetailsService {
     /// mismatch; `new_password` is the raw password and is encoded before
     /// being stored.
     ///
+    /// Verifying and encoding each cost tens of milliseconds of CPU: run
+    /// them through a [`PasswordCheckLimit`], not on the thread that serves
+    /// the request.
+    ///
     /// # Arguments
     /// * `username` - The username
     /// * `old_password` - The current raw password (for verification)
@@ -201,10 +214,15 @@ pub trait UserDetailsManager: UserDetailsService {
 /// passwords encoded with the service's [`PasswordEncoder`]
 /// (`User::with_encoded_password`), which is what
 /// [`UserDetailsManager::change_password`] verifies against.
+///
+/// `change_password` verifies and encodes on the blocking thread pool,
+/// through a [`PasswordCheckLimit`], and fails with
+/// [`UserDetailsError::Overloaded`] when the limit refuses.
 #[derive(Clone)]
 pub struct InMemoryUserDetailsService {
     users: Arc<RwLock<HashMap<String, User>>>,
     encoder: Arc<dyn PasswordEncoder>,
+    password_checks: PasswordCheckLimit,
 }
 
 #[cfg(feature = "argon2")]
@@ -226,7 +244,15 @@ impl InMemoryUserDetailsService {
         Self {
             users: Arc::new(RwLock::new(HashMap::new())),
             encoder: Arc::new(encoder),
+            password_checks: PasswordCheckLimit::shared(),
         }
+    }
+
+    /// Runs the password work of `change_password` through `limit` instead
+    /// of [`PasswordCheckLimit::shared`].
+    pub fn password_check_limit(mut self, limit: PasswordCheckLimit) -> Self {
+        self.password_checks = limit;
+        self
     }
 
     /// The password encoder used to verify and store passwords.
@@ -296,12 +322,40 @@ impl UserDetailsManager for InMemoryUserDetailsService {
         old_password: &str,
         new_password: &str,
     ) -> Result<(), UserDetailsError> {
+        let verified = {
+            let users = self.users.read().await;
+            let user = users.get(username).ok_or(UserDetailsError::NotFound)?;
+            user.get_password().to_string()
+        };
+
+        // Verifying and encoding cost tens of milliseconds of CPU each.
+        // Neither is done on the calling thread, nor under the lock, which
+        // would hold up every lookup in the meantime.
+        let encoder = Arc::clone(&self.encoder);
+        let (stored, old_password, new_password) = (
+            verified.clone(),
+            old_password.to_string(),
+            new_password.to_string(),
+        );
+        let encoded = self
+            .password_checks
+            .run(move || {
+                encoder
+                    .matches(&old_password, &stored)
+                    .then(|| encoder.encode(&new_password))
+            })
+            .await
+            .map_err(not_checked)?
+            .ok_or(UserDetailsError::InvalidCredentials)?;
+
         let mut users = self.users.write().await;
         let user = users.get_mut(username).ok_or(UserDetailsError::NotFound)?;
-        if !self.encoder.matches(old_password, user.get_password()) {
+        // The lock was released while the passwords were worked on. If the
+        // credential changed in the meantime, the old password was verified
+        // against one that is no longer stored.
+        if !constant_time_eq_str(user.get_password(), &verified) {
             return Err(UserDetailsError::InvalidCredentials);
         }
-        let encoded = self.encoder.encode(new_password);
         let updated = User::with_encoded_password(user.get_username(), encoded)
             .roles(user.get_roles())
             .authorities(user.get_authorities());
@@ -496,8 +550,10 @@ where
 ///
 /// Passwords are checked on the blocking thread pool, through a
 /// [`PasswordCheckLimit`]: a few at a time, a bounded number waiting, the
-/// rest refused with [`UserDetailsError::Overloaded`] before the user is
-/// loaded.
+/// rest refused with [`UserDetailsError::Overloaded`]. While the limit is
+/// full, a request is refused before its user is loaded. The lookup itself
+/// is outside the limit: give the store its own timeouts and connection
+/// pool.
 ///
 /// # Spring Equivalent
 /// Similar to `DaoAuthenticationProvider` in Spring Security.
@@ -565,9 +621,12 @@ where
     ///
     /// Returns [`UserDetailsError::InvalidCredentials`] for both an unknown
     /// username and a wrong password. Storage errors are passed through.
-    /// [`UserDetailsError::Overloaded`] means that nothing was checked, and
-    /// the user was not loaded, because too many password checks are
-    /// running or waiting: answer 503, the credentials may be right.
+    /// [`UserDetailsError::Overloaded`] means that the password was not
+    /// checked, because too many password checks are running or waiting:
+    /// answer 503, the credentials may be right. Answer any other error
+    /// like wrong credentials, and log it: it may come from that one
+    /// account (a row that does not load, a stored hash the encoder cannot
+    /// read), and another answer would tell the account from the others.
     ///
     /// The password check runs on the runtime's blocking thread pool, so it
     /// must be awaited inside a Tokio (Actix) runtime.
@@ -579,13 +638,12 @@ where
     where
         E: 'static,
     {
-        // Taken before the store is asked, so that a flood of made-up
-        // credentials is refused here and does not become a flood of
-        // queries.
-        let check = self
-            .password_checks
-            .reserve()
-            .map_err(|_| UserDetailsError::Overloaded)?;
+        // Refused before the store is asked, so that a flood of made-up
+        // credentials does not become a flood of queries once the limit is
+        // full. No place is held while the store answers: one that stops
+        // answering would keep them all, and every other password check of
+        // the process would be refused.
+        self.password_checks.refuse_if_full().map_err(not_checked)?;
 
         let user = self.service.load_user_by_username(username).await?;
         let hash = match &user {
@@ -598,10 +656,11 @@ where
         // client can trigger it with made-up Basic credentials.
         let encoder = Arc::clone(&self.encoder);
         let password = password.to_string();
-        let matches = check
+        let matches = self
+            .password_checks
             .run(move || encoder.matches(&password, &hash))
             .await
-            .map_err(|e| UserDetailsError::Other(format!("password check failed: {e}")))?;
+            .map_err(not_checked)?;
 
         match user {
             Some(user) if matches => Ok(user),
@@ -638,9 +697,13 @@ fn is_backend_failure(error: &UserDetailsError) -> bool {
 /// [`UserDetailsService`], so a database-backed user store can be given
 /// directly to `SecurityTransform`.
 ///
-/// A storage error leaves the request anonymous, like wrong credentials.
-/// With the `audit` feature, errors other than wrong credentials are logged
-/// as `AUTHENTICATION_BACKEND_ERROR` warnings.
+/// A password check that the [`PasswordCheckLimit`] refused is reported as
+/// [`AuthenticationUnavailable`](crate::http::security::AuthenticationUnavailable):
+/// the request is answered `503`. Any other failure, a storage error or a
+/// password check that did not finish, leaves the request anonymous like
+/// wrong credentials, since it may come from one account and not from the
+/// others. With the `audit` feature it is logged as an
+/// `AUTHENTICATION_BACKEND_ERROR` warning.
 ///
 /// # Spring Equivalent
 /// `DaoAuthenticationProvider` behind `BasicAuthenticationFilter`
@@ -654,13 +717,24 @@ where
         &self,
         req: &actix_web::dev::ServiceRequest,
     ) -> futures_util::future::LocalBoxFuture<'static, Option<User>> {
-        let credentials = crate::http::security::http_basic::basic_credentials(req);
+        let Some((username, password)) = crate::http::security::http_basic::basic_credentials(req)
+        else {
+            return Box::pin(std::future::ready(None));
+        };
+        let unavailable = crate::http::security::AuthenticationUnavailable::of(req);
         let authenticator = self.clone();
         Box::pin(async move {
-            let (username, password) = credentials?;
             match authenticator.authenticate(&username, &password).await {
                 Ok(user) => Some(user),
                 Err(err) => {
+                    // Not checked, so not refused: the credentials may be
+                    // right. Only the refusal of the limit is reported: it
+                    // comes from the load of the server alone. A storage
+                    // error or a check that failed may come from this one
+                    // account, and is answered like wrong credentials.
+                    if matches!(err, UserDetailsError::Overloaded) {
+                        unavailable.report();
+                    }
                     // Without this, a storage outage only shows up as
                     // anonymous requests at debug level.
                     #[cfg(feature = "audit")]
@@ -781,6 +855,222 @@ mod tests {
 
         let result = service.change_password("nobody", "x", "y").await;
         assert!(matches!(result, Err(UserDetailsError::NotFound)));
+    }
+
+    /// Encoder that remembers what it did, and on which thread.
+    #[derive(Clone, Default)]
+    struct Threads {
+        seen: Arc<std::sync::Mutex<Vec<(&'static str, std::thread::ThreadId)>>>,
+    }
+
+    impl Threads {
+        fn seen(&self) -> Vec<(&'static str, std::thread::ThreadId)> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn note(&self, work: &'static str) {
+            let thread = std::thread::current().id();
+            self.seen.lock().unwrap().push((work, thread));
+        }
+    }
+
+    impl PasswordEncoder for Threads {
+        fn encode(&self, raw_password: &str) -> String {
+            self.note("encode");
+            format!("encoded:{raw_password}")
+        }
+
+        fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
+            self.note("matches");
+            encoded_password == format!("encoded:{raw_password}")
+        }
+    }
+
+    async fn stored_password(service: &InMemoryUserDetailsService, username: &str) -> String {
+        let user = service.load_user_by_username(username).await.unwrap();
+        user.expect("stored").get_password().to_string()
+    }
+
+    #[tokio::test]
+    async fn change_password_works_off_the_calling_thread() {
+        let encoder = Threads::default();
+        let service = InMemoryUserDetailsService::with_encoder(encoder.clone());
+        service
+            .add_user(User::with_encoded_password(
+                "alice",
+                "encoded:secret".into(),
+            ))
+            .await;
+
+        service
+            .change_password("alice", "secret", "next")
+            .await
+            .unwrap();
+
+        assert_eq!(stored_password(&service, "alice").await, "encoded:next");
+        let seen = encoder.seen();
+        let work: Vec<&str> = seen.iter().map(|(work, _)| *work).collect();
+        assert_eq!(work, ["matches", "encode"]);
+        let here = std::thread::current().id();
+        assert!(seen.iter().all(|(_, thread)| *thread != here));
+    }
+
+    #[tokio::test]
+    async fn change_password_encodes_nothing_for_a_wrong_old_password() {
+        let encoder = Threads::default();
+        let service = InMemoryUserDetailsService::with_encoder(encoder.clone());
+        service
+            .add_user(User::with_encoded_password(
+                "alice",
+                "encoded:secret".into(),
+            ))
+            .await;
+
+        let result = service.change_password("alice", "guess", "next").await;
+        assert!(matches!(result, Err(UserDetailsError::InvalidCredentials)));
+        let work: Vec<&str> = encoder.seen().iter().map(|(work, _)| *work).collect();
+        assert_eq!(work, ["matches"]);
+        assert_eq!(stored_password(&service, "alice").await, "encoded:secret");
+    }
+
+    #[tokio::test]
+    async fn change_password_goes_through_the_limit() {
+        let encoder = Threads::default();
+        let limit = PasswordCheckLimit::new(1, 0);
+        let service = InMemoryUserDetailsService::with_encoder(encoder.clone())
+            .password_check_limit(limit.clone());
+        service
+            .add_user(User::with_encoded_password(
+                "alice",
+                "encoded:secret".into(),
+            ))
+            .await;
+
+        let taken = limit.occupy();
+        let result = service.change_password("alice", "secret", "next").await;
+        assert!(matches!(result, Err(UserDetailsError::Overloaded)));
+        assert!(encoder.seen().is_empty(), "a refused check was made");
+        assert_eq!(stored_password(&service, "alice").await, "encoded:secret");
+        assert_eq!(limit.refused(), 1);
+
+        drop(taken);
+        service
+            .change_password("alice", "secret", "next")
+            .await
+            .unwrap();
+        assert_eq!(limit.pending(), 0);
+    }
+
+    #[test]
+    fn in_memory_service_uses_the_limit_of_the_process_by_default() {
+        let service = service();
+        assert!(service
+            .password_checks
+            .same_as(&PasswordCheckLimit::shared()));
+
+        let own = PasswordCheckLimit::new(1, 0);
+        let given = service.password_check_limit(own.clone());
+        assert!(given.clone().password_checks.same_as(&own));
+    }
+
+    /// Encoder whose check waits until the test lets it go on.
+    struct Gated {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        proceed: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl PasswordEncoder for Gated {
+        fn encode(&self, raw_password: &str) -> String {
+            format!("encoded:{raw_password}")
+        }
+
+        fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
+            let _ = self.started.send(());
+            let _ = self.proceed.lock().unwrap().recv();
+            encoded_password == self.encode(raw_password)
+        }
+    }
+
+    /// The old password is verified outside the lock. A credential replaced
+    /// in the meantime must not be overwritten on the strength of a
+    /// password that no longer opens the account.
+    #[tokio::test]
+    async fn change_password_gives_up_when_the_credential_changed_meanwhile() {
+        let (started, mut has_started) = tokio::sync::mpsc::unbounded_channel();
+        let (proceed, may_proceed) = std::sync::mpsc::channel();
+        let service = InMemoryUserDetailsService::with_encoder(Gated {
+            started,
+            proceed: std::sync::Mutex::new(may_proceed),
+        })
+        .password_check_limit(PasswordCheckLimit::new(1, 0));
+        service
+            .add_user(User::with_encoded_password(
+                "alice",
+                "encoded:secret".into(),
+            ))
+            .await;
+
+        let change = {
+            let service = service.clone();
+            tokio::spawn(async move { service.change_password("alice", "secret", "next").await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), has_started.recv())
+            .await
+            .expect("the old password is being verified");
+        // The user table is not locked while the passwords are worked on.
+        let reset = User::with_encoded_password("alice", "encoded:reset-by-an-admin".into());
+        tokio::time::timeout(Duration::from_secs(10), service.update_user(&reset))
+            .await
+            .expect("the user table is not locked")
+            .unwrap();
+        proceed.send(()).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), change)
+            .await
+            .expect("finished")
+            .unwrap();
+        assert!(matches!(result, Err(UserDetailsError::InvalidCredentials)));
+        assert_eq!(
+            stored_password(&service, "alice").await,
+            "encoded:reset-by-an-admin"
+        );
+    }
+
+    #[tokio::test]
+    async fn change_password_reports_a_user_deleted_meanwhile() {
+        let (started, mut has_started) = tokio::sync::mpsc::unbounded_channel();
+        let (proceed, may_proceed) = std::sync::mpsc::channel();
+        let service = InMemoryUserDetailsService::with_encoder(Gated {
+            started,
+            proceed: std::sync::Mutex::new(may_proceed),
+        })
+        .password_check_limit(PasswordCheckLimit::new(1, 0));
+        service
+            .add_user(User::with_encoded_password(
+                "alice",
+                "encoded:secret".into(),
+            ))
+            .await;
+
+        let change = {
+            let service = service.clone();
+            tokio::spawn(async move { service.change_password("alice", "secret", "next").await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), has_started.recv())
+            .await
+            .expect("the old password is being verified");
+        tokio::time::timeout(Duration::from_secs(10), service.delete_user("alice"))
+            .await
+            .expect("the user table is not locked")
+            .unwrap();
+        proceed.send(()).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), change)
+            .await
+            .expect("finished")
+            .unwrap();
+        assert!(matches!(result, Err(UserDetailsError::NotFound)));
+        assert!(!service.user_exists("alice").await.unwrap());
     }
 
     #[cfg(feature = "argon2")]
@@ -978,6 +1268,54 @@ mod tests {
     }
 
     #[test]
+    fn authenticator_uses_the_limit_of_the_process_by_default() {
+        let authenticator = UserDetailsAuthenticator::new(service(), NoOpPasswordEncoder);
+        assert!(authenticator
+            .password_checks
+            .same_as(&PasswordCheckLimit::shared()));
+
+        let own = PasswordCheckLimit::new(1, 0);
+        let given = authenticator.password_check_limit(own.clone());
+        assert!(given.clone().password_checks.same_as(&own));
+    }
+
+    /// Encoder whose check never returns.
+    #[derive(Clone)]
+    struct Panicking;
+
+    impl PasswordEncoder for Panicking {
+        fn encode(&self, raw_password: &str) -> String {
+            raw_password.to_string()
+        }
+
+        fn matches(&self, _: &str, _: &str) -> bool {
+            panic!("encoder failure")
+        }
+    }
+
+    #[tokio::test]
+    async fn check_that_does_not_finish_accepts_nothing() {
+        let service = InMemoryUserDetailsService::with_encoder(Panicking);
+        service
+            .add_user(User::with_encoded_password("alice", "secret".into()))
+            .await;
+        let limit = PasswordCheckLimit::new(1, 0);
+        let authenticator =
+            UserDetailsAuthenticator::new(service, Panicking).password_check_limit(limit.clone());
+
+        for username in ["alice", "ghost"] {
+            let result = authenticator.authenticate(username, "secret").await;
+            assert!(
+                matches!(&result, Err(UserDetailsError::Other(_))),
+                "{username}: {result:?}"
+            );
+            assert!(is_backend_failure(&result.unwrap_err()));
+        }
+        assert_eq!(limit.pending(), 0);
+        assert_eq!(limit.refused(), 0);
+    }
+
+    #[test]
     fn refused_check_is_not_logged_as_a_backend_failure() {
         assert!(!is_backend_failure(&UserDetailsError::Overloaded));
         assert!(!is_backend_failure(&UserDetailsError::InvalidCredentials));
@@ -1043,11 +1381,22 @@ mod async_authenticator_tests {
     }
 
     async fn authenticate<A: AsyncAuthenticator>(auth: &A, header: Option<String>) -> Option<User> {
+        attempt(auth, header).await.0
+    }
+
+    /// The user, and whether the credentials were reported as not checked.
+    async fn attempt<A: AsyncAuthenticator>(
+        auth: &A,
+        header: Option<String>,
+    ) -> (Option<User>, bool) {
         let mut req = TestRequest::default();
         if let Some(header) = header {
             req = req.insert_header(("Authorization", header));
         }
-        auth.authenticate_request(&req.to_srv_request()).await
+        let req = req.to_srv_request();
+        let user = auth.authenticate_request(&req).await;
+        let unavailable = crate::http::security::AuthenticationUnavailable::of(&req);
+        (user, unavailable.is_reported())
     }
 
     #[derive(Clone)]
@@ -1097,12 +1446,63 @@ mod async_authenticator_tests {
     }
 
     #[tokio::test]
+    async fn credentials_that_were_checked_are_not_reported_as_unchecked() {
+        let auth = authenticator().await;
+
+        for header in [
+            Some(basic("alice", "secret")),
+            Some(basic("alice", "wrong")),
+            Some(basic("mallory", "secret")),
+            Some("Bearer secret".to_string()),
+            None,
+        ] {
+            let (_, unavailable) = attempt(&auth, header.clone()).await;
+            assert!(!unavailable, "{header:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn storage_error_is_anonymous() {
         let auth = UserDetailsAuthenticator::new(FailingService, NoOpPasswordEncoder);
 
-        assert!(authenticate(&auth, Some(basic("alice", "secret")))
-            .await
-            .is_none());
+        let (user, unavailable) = attempt(&auth, Some(basic("alice", "secret"))).await;
+        assert!(user.is_none());
+        assert!(!unavailable);
+    }
+
+    /// Encoder whose check never returns.
+    #[derive(Clone)]
+    struct Panicking;
+
+    impl PasswordEncoder for Panicking {
+        fn encode(&self, raw_password: &str) -> String {
+            raw_password.to_string()
+        }
+
+        fn matches(&self, _: &str, _: &str) -> bool {
+            panic!("encoder failure")
+        }
+    }
+
+    /// A check may fail on the stored hash of one account: answered
+    /// otherwise than a wrong password, it would tell that account from the
+    /// others.
+    #[tokio::test]
+    async fn check_that_does_not_finish_is_anonymous() {
+        let service = InMemoryUserDetailsService::with_encoder(Panicking);
+        service
+            .add_user(User::with_encoded_password("alice", "secret".into()))
+            .await;
+        let limit = PasswordCheckLimit::new(1, 0);
+        let auth =
+            UserDetailsAuthenticator::new(service, Panicking).password_check_limit(limit.clone());
+
+        for username in ["alice", "ghost"] {
+            let (user, unavailable) = attempt(&auth, Some(basic(username, "secret"))).await;
+            assert!(user.is_none(), "{username}");
+            assert!(!unavailable, "{username}");
+        }
+        assert_eq!(limit.pending(), 0);
     }
 
     /// Store that counts how often it is asked for a user.
@@ -1138,14 +1538,17 @@ mod async_authenticator_tests {
         let auth = UserDetailsAuthenticator::new(service.clone(), NoOpPasswordEncoder)
             .password_check_limit(limit.clone());
 
-        let taken = limit.reserve().unwrap();
+        let taken = limit.occupy();
         assert!(matches!(
             auth.authenticate("alice", "secret").await,
             Err(UserDetailsError::Overloaded)
         ));
-        assert!(authenticate(&auth, Some(basic("alice", "secret")))
-            .await
-            .is_none());
+        let (user, unavailable) = attempt(&auth, Some(basic("alice", "secret"))).await;
+        assert!(user.is_none());
+        assert!(
+            unavailable,
+            "credentials that were not checked pass for refused"
+        );
         assert_eq!(service.lookups(), 0, "the store was asked for nothing");
         assert_eq!(limit.refused(), 2);
 
@@ -1154,6 +1557,109 @@ mod async_authenticator_tests {
         assert_eq!(user.get_username(), "alice");
         assert_eq!(service.lookups(), 1);
         assert_eq!(limit.pending(), 0);
+    }
+
+    /// Store that answers only once the test lets it.
+    #[derive(Clone)]
+    struct SlowService {
+        asked: tokio::sync::mpsc::UnboundedSender<()>,
+        answer: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl UserDetailsService for SlowService {
+        async fn load_user_by_username(
+            &self,
+            username: &str,
+        ) -> Result<Option<User>, UserDetailsError> {
+            let _ = self.asked.send(());
+            self.answer.notified().await;
+            Ok(
+                (username == "alice")
+                    .then(|| User::with_encoded_password("alice", "secret".into())),
+            )
+        }
+    }
+
+    /// A store that stops answering must not keep every other password
+    /// check of the process out.
+    #[tokio::test]
+    async fn store_that_does_not_answer_holds_no_place() {
+        let (asked, mut was_asked) = tokio::sync::mpsc::unbounded_channel();
+        let answer = Arc::new(tokio::sync::Notify::new());
+        let limit = PasswordCheckLimit::new(1, 0);
+        let auth = UserDetailsAuthenticator::new(
+            SlowService {
+                asked,
+                answer: Arc::clone(&answer),
+            },
+            NoOpPasswordEncoder,
+        )
+        .password_check_limit(limit.clone());
+
+        let login = {
+            let auth = auth.clone();
+            tokio::spawn(async move { auth.authenticate("alice", "secret").await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), was_asked.recv())
+            .await
+            .expect("the store was asked");
+
+        assert_eq!(limit.pending(), 0);
+        assert_eq!(limit.run(|| true).await, Ok(true));
+        assert_eq!(limit.refused(), 0);
+
+        answer.notify_one();
+        let user = tokio::time::timeout(Duration::from_secs(10), login)
+            .await
+            .expect("finished")
+            .unwrap();
+        assert_eq!(user.unwrap().get_username(), "alice");
+    }
+
+    /// Store during whose lookup the limit fills up.
+    #[derive(Clone)]
+    struct FillingService {
+        limit: PasswordCheckLimit,
+        taken: Arc<std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>>>,
+    }
+
+    #[async_trait]
+    impl UserDetailsService for FillingService {
+        async fn load_user_by_username(
+            &self,
+            username: &str,
+        ) -> Result<Option<User>, UserDetailsError> {
+            let place = Box::new(self.limit.occupy());
+            self.taken.lock().unwrap().push(place);
+            Ok(
+                (username == "alice")
+                    .then(|| User::with_encoded_password("alice", "secret".into())),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn check_refused_once_the_user_is_loaded_accepts_nothing() {
+        let limit = PasswordCheckLimit::new(1, 0);
+        let service = FillingService {
+            limit: limit.clone(),
+            taken: Arc::default(),
+        };
+        let auth = UserDetailsAuthenticator::new(service.clone(), NoOpPasswordEncoder)
+            .password_check_limit(limit.clone());
+
+        assert!(matches!(
+            auth.authenticate("alice", "secret").await,
+            Err(UserDetailsError::Overloaded)
+        ));
+        assert_eq!(limit.refused(), 1);
+
+        service.taken.lock().unwrap().clear();
+        let (user, unavailable) = attempt(&auth, Some(basic("alice", "secret"))).await;
+        assert!(user.is_none());
+        assert!(unavailable);
+        assert_eq!(limit.refused(), 2);
     }
 
     #[tokio::test]
@@ -1203,6 +1709,7 @@ mod async_authenticator_tests {
         use crate::http::security::authorizer::{Access, RequestMatcherAuthorizer};
         use crate::http::security::middleware::SecurityTransform;
         use crate::http::security::AuthenticatedUser;
+        use actix_web::http::header::{RETRY_AFTER, WWW_AUTHENTICATE};
         use actix_web::http::StatusCode;
         use actix_web::test::{call_service, init_service, read_body};
         use actix_web::{web, App, HttpResponse};
@@ -1248,14 +1755,18 @@ mod async_authenticator_tests {
             single_user().password_check_limit(LIMIT.clone())
         }
 
+        /// The credentials were not looked at: a 401 would tell a browser
+        /// to ask for them again and a script that they are wrong.
         #[actix_web::test]
-        async fn check_that_is_refused_is_answered_as_unauthenticated() {
+        async fn check_that_is_refused_is_answered_as_unavailable() {
             let app = app!(limited);
             let request = || get("/whoami", Some(basic("alice", "secret"))).to_request();
 
-            let taken = LIMIT.reserve().unwrap();
+            let taken = LIMIT.occupy();
             let res = call_service(&app, request()).await;
-            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(res.headers().get(RETRY_AFTER).unwrap(), "1");
+            assert!(!res.headers().contains_key(WWW_AUTHENTICATE));
             assert_eq!(LIMIT.refused(), 1);
 
             drop(taken);
@@ -1321,6 +1832,7 @@ mod async_authenticator_tests {
             .await;
 
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert!(res.headers().contains_key(WWW_AUTHENTICATE));
         }
     }
 }

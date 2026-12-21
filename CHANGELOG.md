@@ -178,14 +178,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session, up to the age given. A refresh token issued by an earlier
   version counts from its own issue time.
 - `JwtTokenService::validate_refresh_token` returns `JwtError::Expired`
-  for a refresh token whose session has ended, although the token itself
-  has not expired: a token issued before a shorter
-  `refresh_expiration_days` or `max_session_lifetime` was configured.
+  for a refresh token past its expiry (`JwtError::Decoding` before), and
+  for one whose session has ended although the token itself has not
+  expired: a token issued before a shorter `refresh_expiration_days` or
+  `max_session_lifetime` was configured. With a `RefreshTokenStore`, an
+  authentic refresh token presented past its expiry ends its session in
+  the store: the one case where this method writes to it.
+- `JwtTokenService::revoke_refresh_token` accepts a refresh token past its
+  expiry, or whose session has ended, and ends its session.
 - `TokenPair::expires_in` and `refresh_expires_in` give the lifetime of the
   tokens returned, which is shorter than the configured one near the end
   of a session.
 - `JwtError` has four new variants: `Revoked`, `Reused`, `SubjectMismatch`
-  and `Store`. A `match` that lists every variant has to handle them.
+  and `Store`, and is now `#[non_exhaustive]`: a `match` on it needs a
+  wildcard arm.
+- `JwtTokenService` no longer implements `UnwindSafe` and `RefUnwindSafe`,
+  since it can hold a `RefreshTokenStore`. Wrap it in `AssertUnwindSafe`
+  where `catch_unwind` asks for them.
 - `MemoryAuthenticator` implements `AsyncAuthenticator` and no longer
   `Authenticator`: the password is checked on the blocking thread pool, not
   in a synchronous `get_user`. `SecurityTransform` and
@@ -251,7 +260,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the login unless `max_session_lifetime` says otherwise,
   `refresh_tokens_for` takes the user as the application loads it at the
   time of the refresh, and with a `RefreshTokenStore` a refresh token works
-  once and a session can be revoked. Without a store, a refresh token is
+  once and a session can be revoked: a refresh token presented a second
+  time, or past its expiry, ends its session for whoever holds the tokens
+  obtained from it. Without a store, a refresh token is
   still accepted any number of times until its session ends, and nothing
   revokes it: configure one where a logout has to hold.
 - Password checks: a request with an `Authorization: Basic` header makes

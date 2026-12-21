@@ -99,7 +99,16 @@ async fn login(
             // Generate token pair
             match data.jwt_service.generate_token_pair(user) {
                 Ok(pair) => HttpResponse::Ok().json(TokenResponse::from(pair)),
-                Err(e) => HttpResponse::InternalServerError().body(format!("Token error: {}", e)),
+                // Nothing is wrong with the credentials, and the cause is
+                // for the log, not for the client.
+                Err(e) => {
+                    log::error!("no token issued for {}: {}", user.get_username(), e);
+                    match e {
+                        // The refresh token store is full or out of reach.
+                        JwtError::Store(_) => HttpResponse::ServiceUnavailable().finish(),
+                        _ => HttpResponse::InternalServerError().finish(),
+                    }
+                }
             }
         }
         _ => HttpResponse::Unauthorized().json(serde_json::json!({
@@ -114,6 +123,15 @@ fn refresh_token_refused() -> HttpResponse {
     HttpResponse::Unauthorized().json(serde_json::json!({
         "error": "Invalid refresh token"
     }))
+}
+
+/// The answer to a refresh that failed. When the store failed, nothing was
+/// decided about the token: the client may try again.
+fn refresh_failed(error: &JwtError) -> HttpResponse {
+    match error {
+        JwtError::Store(_) => HttpResponse::ServiceUnavailable().finish(),
+        _ => refresh_token_refused(),
+    }
 }
 
 /// Refresh token endpoint
@@ -131,8 +149,9 @@ async fn refresh(
         }
     };
 
-    let Ok(claims) = data.jwt_service.validate_refresh_token(refresh_token) else {
-        return refresh_token_refused();
+    let claims = match data.jwt_service.validate_refresh_token(refresh_token) {
+        Ok(claims) => claims,
+        Err(e) => return refresh_failed(&e),
     };
 
     // The token says who is asking. What that user may do is read from the
@@ -153,7 +172,7 @@ async fn refresh(
                     claims.sub
                 );
             }
-            refresh_token_refused()
+            refresh_failed(&e)
         }
     }
 }
@@ -173,8 +192,9 @@ async fn logout(
     match data.jwt_service.revoke_refresh_token(refresh_token) {
         // The store could not be reached: the session is still open.
         Err(JwtError::Store(_)) => HttpResponse::ServiceUnavailable().finish(),
-        // Revoked, or a token that could not have been exchanged anyway.
-        // The access token works until it expires, an hour at most here.
+        // Revoked, an expired token included, or a token that is not one
+        // of ours. The access token works until it expires, an hour at most
+        // here.
         _ => HttpResponse::NoContent().finish(),
     }
 }

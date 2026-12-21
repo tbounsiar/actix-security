@@ -81,9 +81,9 @@ or a secret store rather than hard-coding it.
 
 `exp` is required and `nbf` is enforced when present. The
 `dangerous_disable_exp_validation()` switch turns off `exp` checking: every
-token ever signed with the secret then stays valid forever, so keep it for
-offline debugging only. The former name `disable_exp_validation()` is
-deprecated.
+access token ever signed with the secret then stays valid forever, and a
+refresh token until its session ends, so keep it for offline debugging only.
+The former name `disable_exp_validation()` is deprecated.
 
 ## Token Generation
 
@@ -203,8 +203,9 @@ let service = JwtTokenService::new(config)
     .max_session_lifetime(Duration::from_secs(30 * 24 * 3600));
 ```
 
-Once the session has ended, its refresh tokens fail with `JwtError::Expired`.
-The access tokens of a pair do not outlive the session either.
+A refresh token past its expiry, or whose session has ended, fails with
+`JwtError::Expired`. The access tokens of a pair do not outlive the session
+either.
 `TokenPair::expires_in` and `refresh_expires_in` give the lifetimes the
 tokens really have.
 
@@ -236,7 +237,13 @@ With a store:
 - a refresh token presented a second time means two parties hold it. The
   exchange fails with `JwtError::Reused` and the session is revoked, so the
   successor fails as well, with `JwtError::Revoked`;
+- a refresh token presented past its expiry ends its session too. With
+  `max_session_lifetime` a session outlives its first tokens, and it is
+  still open only if that token was exchanged: by its owner, who then holds
+  a newer one, or by someone who took a copy. `validate_refresh_token` does
+  this as well, which is the one case where it writes to the store;
 - `revoke_refresh_token` and `revoke_user` end sessions before their time.
+  `revoke_refresh_token` also takes a refresh token that has expired.
   Access tokens already issued work until they expire, so keep them short.
 
 What to know before turning it on:
@@ -245,7 +252,8 @@ What to know before turning it on:
   one issued before the store was configured, by an instance that does not
   share the store, or before a restart with `InMemoryRefreshTokenStore`. For
   several instances, implement `RefreshTokenStore` over a shared database or
-  cache. Its `rotate` has to be atomic.
+  cache. Its `rotate` has to be atomic. The trait, `Rotation` and `JwtError`
+  are in `actix_security::http::security::jwt`.
 - A client that sends the same refresh token twice loses its session: two
   tabs refreshing at the same moment, or a retry after a lost response. Make
   the client send one refresh at a time.
@@ -258,7 +266,9 @@ What to know before turning it on:
   ends.
 
 Answer every refused refresh the same way, with a 401 that does not say
-which check failed.
+which check failed. `JwtError::Store` is the exception: the store failed
+and nothing was decided about the token, so answer 503 and let the client
+try again.
 
 ## Complete Example
 

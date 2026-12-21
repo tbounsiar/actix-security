@@ -2,27 +2,33 @@
 //!
 //! These tests verify JWT token generation, validation, and refresh token flow.
 
-use actix_security::http::security::jwt::JwtError;
+use actix_security::http::security::jwt::{Claims, JwtError, TOKEN_TYPE_REFRESH};
 use actix_security::http::security::{
     InMemoryRefreshTokenStore, JwtAuthenticator, JwtConfig, JwtTokenService,
 };
 use actix_security_examples::TestUsers;
 use std::sync::Arc;
+use std::time::Duration;
+
+fn jwt_config() -> JwtConfig {
+    JwtConfig::new("test-secret-key-for-jwt-at-least-32-bytes")
+        .issuer("test-issuer")
+        .audience("test-audience")
+        .expiration_secs(3600)
+}
 
 /// Create JWT service for tests.
 fn create_jwt_service() -> JwtTokenService {
-    let jwt_config = JwtConfig::new("test-secret-key-for-jwt-at-least-32-bytes")
-        .issuer("test-issuer")
-        .audience("test-audience")
-        .expiration_secs(3600);
-
-    JwtTokenService::new(jwt_config).refresh_expiration_days(1)
+    JwtTokenService::new(jwt_config()).refresh_expiration_days(1)
 }
 
-/// The service as the example configures it: refresh tokens recorded in a
-/// store.
+/// The sessions of the example: refresh tokens of seven days, renewed at
+/// each refresh for thirty days at most, and recorded in a store.
 fn create_jwt_service_with_store() -> JwtTokenService {
-    create_jwt_service().refresh_token_store(Arc::new(InMemoryRefreshTokenStore::new()))
+    JwtTokenService::new(jwt_config())
+        .refresh_expiration_days(7)
+        .max_session_lifetime(Duration::from_secs(30 * 24 * 3600))
+        .refresh_token_store(Arc::new(InMemoryRefreshTokenStore::new()))
 }
 
 #[actix_web::test]
@@ -158,6 +164,41 @@ async fn test_logout_revokes_the_refresh_token() {
 
     assert!(matches!(
         jwt_service.refresh_tokens_for(&refresh_token, &users.admin),
+        Err(JwtError::Revoked)
+    ));
+}
+
+/// A session of thirty days outlives a refresh token of seven. The token
+/// that comes back after its expiry ends the session someone kept alive.
+#[actix_web::test]
+async fn test_expired_refresh_token_ends_its_session() {
+    let users = TestUsers::new();
+    let jwt_service = create_jwt_service_with_store();
+
+    let pair = jwt_service.generate_token_pair(&users.admin).unwrap();
+    let current = pair.refresh_token.unwrap();
+    let issued = jwt_service.validate_refresh_token(&current).unwrap();
+
+    // The same session, eight days later for a token that lasted seven.
+    let mut claims = Claims::from_user(&users.admin, 0)
+        .token_type(TOKEN_TYPE_REFRESH)
+        .custom(serde_json::json!({
+            "sid": issued.session_id().unwrap(),
+            "auth_time": issued.iat - 8 * 24 * 3600,
+        }));
+    claims.jti = Some("an earlier token".to_string());
+    claims.iat = issued.iat - 8 * 24 * 3600;
+    claims.exp = issued.iat - 24 * 3600;
+    let expired = JwtAuthenticator::new(jwt_config())
+        .generate_token_with_claims(&claims)
+        .unwrap();
+
+    assert!(matches!(
+        jwt_service.refresh_tokens_for(&expired, &users.admin),
+        Err(JwtError::Expired)
+    ));
+    assert!(matches!(
+        jwt_service.refresh_tokens_for(&current, &users.admin),
         Err(JwtError::Revoked)
     ));
 }

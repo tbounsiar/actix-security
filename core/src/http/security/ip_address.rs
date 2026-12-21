@@ -35,10 +35,12 @@
 //!
 //! When the peer address matches a trusted proxy, `X-Forwarded-For` is read
 //! from right to left, skipping addresses of trusted proxies; the first other
-//! address is the client. If every address belongs to a trusted proxy the
+//! address is the client, and nothing left of it is read, since the client
+//! may have written it. If every address belongs to a trusted proxy the
 //! leftmost one is used. A request from a trusted proxy without
-//! `X-Forwarded-For`, or with an entry that is not an IP address (or
-//! `ip:port`), has an unknown client address, and `hasIpAddress` then denies.
+//! `X-Forwarded-For`, or where that reading meets an entry that is not an IP
+//! address (or `ip:port`), has an unknown client address, and `hasIpAddress`
+//! then denies.
 //! The socket peer's address is never used as the client address: a proxy that
 //! forgets the header on one route would otherwise make every client behind it
 //! look like it is on the proxy's network.
@@ -242,10 +244,10 @@ fn mask(address: IpAddr, prefix: u8) -> IpAddr {
 /// documentation). `None` when it cannot be determined.
 ///
 /// `forwarded_for` holds the `X-Forwarded-For` header values in the order
-/// they appear; `None` stands for a value that is not valid UTF-8.
+/// they appear, as the bytes received.
 fn resolve_remote_address<'a>(
     peer: Option<IpAddr>,
-    forwarded_for: impl IntoIterator<Item = Option<&'a str>>,
+    forwarded_for: impl IntoIterator<Item = &'a [u8]>,
     trusted_proxies: &[IpAddressMatcher],
 ) -> Option<IpAddr> {
     let peer = canonical(peer?);
@@ -258,7 +260,7 @@ fn resolve_remote_address<'a>(
 
     let mut entries = Vec::new();
     for value in forwarded_for {
-        entries.extend(value?.split(','));
+        entries.extend(value.split(|byte| *byte == b','));
     }
     // A trusted proxy that did not say who the client is: unknown, rather
     // than the proxy's own (internal) address.
@@ -268,8 +270,11 @@ fn resolve_remote_address<'a>(
 
     // Proxies append, so the right end was written by the closest (trusted)
     // proxy and everything left of the first untrusted address may be forged.
+    // Only an entry that is reached is decoded: bytes that are not text, sent
+    // by the client, must not hide the address its proxy wrote after them.
     let mut client = peer;
     for entry in entries.iter().rev() {
+        let entry = std::str::from_utf8(entry).ok()?;
         client = canonical(parse_forwarded_entry(entry)?);
         if !is_trusted(client) {
             return Some(client);
@@ -353,7 +358,7 @@ pub fn resolve_client_address(
         req.peer_addr().map(|peer| peer.ip()),
         req.headers()
             .get_all("x-forwarded-for")
-            .map(|value| value.to_str().ok()),
+            .map(|value| value.as_bytes()),
         trusted_proxies,
     )
 }
@@ -485,7 +490,7 @@ mod tests {
 
     fn resolve(peer: Option<&str>, xff: &[&str], trusted: &[&str]) -> Option<IpAddr> {
         let trusted: Vec<_> = trusted.iter().map(|t| matcher(t)).collect();
-        resolve_remote_address(peer.map(ip), xff.iter().map(|v| Some(*v)), &trusted)
+        resolve_remote_address(peer.map(ip), xff.iter().map(|v| v.as_bytes()), &trusted)
     }
 
     #[test]
@@ -589,10 +594,17 @@ mod tests {
             None
         );
         let trusted = [matcher("10.0.0.0/8")];
-        assert_eq!(
-            resolve_remote_address(Some(ip("10.0.0.5")), [None], &trusted),
-            None
-        );
+        for forwarded in [
+            &b"\xff"[..],
+            &b"203.0.113.7, \xff"[..],
+            &b"203.0.113.7, \xc3\xa9, 10.0.0.6"[..],
+        ] {
+            assert_eq!(
+                resolve_remote_address(Some(ip("10.0.0.5")), [forwarded], &trusted),
+                None,
+                "{forwarded:?}"
+            );
+        }
     }
 
     #[test]
@@ -602,6 +614,30 @@ mod tests {
                 Some("10.0.0.5"),
                 &["not-an-ip, 203.0.113.7"],
                 &["10.0.0.0/8"]
+            ),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_left_of_the_client_are_never_read() {
+        let trusted = [matcher("10.0.0.0/8")];
+
+        // On the line the proxy appended to.
+        assert_eq!(
+            resolve_remote_address(
+                Some(ip("10.0.0.5")),
+                [&b"\xc3\xa9\xff, 203.0.113.7"[..]],
+                &trusted
+            ),
+            Some(ip("203.0.113.7"))
+        );
+        // On a line of its own, before the one the proxy added.
+        assert_eq!(
+            resolve_remote_address(
+                Some(ip("10.0.0.5")),
+                [&b"\xff"[..], &b"203.0.113.7, 10.0.0.6"[..]],
+                &trusted
             ),
             Some(ip("203.0.113.7"))
         );
@@ -704,6 +740,24 @@ mod tests {
 
         // Several header lines are one list.
         let req = forwarded_request("10.0.0.5:4000", &["192.0.2.99", "203.0.113.7, 10.0.0.9"]);
+        assert_eq!(
+            resolve_client_address(&req, &proxies),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn resolving_reads_past_header_bytes_that_are_not_text() {
+        use actix_web::http::header::{HeaderName, HeaderValue};
+
+        let proxies = [matcher("10.0.0.0/8")];
+        let forged = HeaderValue::from_bytes(b"\xff\xc3\xa9, 203.0.113.7").unwrap();
+        assert!(forged.to_str().is_err());
+        let req = actix_web::test::TestRequest::default()
+            .peer_addr("10.0.0.5:4000".parse().unwrap())
+            .append_header((HeaderName::from_static("x-forwarded-for"), forged))
+            .to_http_request();
+
         assert_eq!(
             resolve_client_address(&req, &proxies),
             Some(ip("203.0.113.7"))

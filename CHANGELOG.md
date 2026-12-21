@@ -308,6 +308,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AccountLockManager`: a `lockout_duration` too long for the clock, such
   as `Duration::MAX`, made the failure that locks an account panic and left
   the account unlocked. The lock now lasts as long as the clock can tell.
+- Trusted proxies: a byte outside ASCII anywhere in an `X-Forwarded-For`
+  line made the client address unknown. A client behind the proxy could
+  put one left of the entry its proxy appends, and appear as `-` in the
+  `client_ip` of the audit log. The lines are now split first, and only
+  the entries that are read, from the right, are decoded.
 
 ### Security
 - Password guessing: nothing counted the wrong passwords sent to

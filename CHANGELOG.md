@@ -225,11 +225,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   since it can hold a `RefreshTokenStore`. Wrap it in `AssertUnwindSafe`
   where `catch_unwind` asks for them.
 - `AccountLockManager` may remove a record that counts failures or holds a
-  temporary lock when its table is full, where it used to leave the new
-  identifier out (see Security). `record_failure` returns the temporary
-  lock that stands for "not tracked" only when the table holds nothing but
-  permanent locks. Identifiers longer than 256 bytes share the record of
-  their first 256 bytes.
+  lock when its table is full, where it used to leave the new identifier
+  out (see Security). A lock set by `permanent_lock_threshold` is removed
+  like the others. `record_failure` no longer returns a temporary lock that
+  stood for "not tracked": every failure is recorded.
+- `AccountLockManager::lock_permanently`: the record does not count toward
+  `max_records` and is never removed to make room. `record_count` includes
+  these records.
+- `AccountLockManager`: an identifier longer than 256 bytes is followed
+  under its first 256 bytes and a keyed hash of the whole.
 - `MemoryAuthenticator` implements `AsyncAuthenticator` and no longer
   `Authenticator`: the password is checked on the blocking thread pool, not
   in a synchronous `get_user`. `SecurityTransform` and
@@ -282,6 +286,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SessionAuthenticator::login` returns `SessionError::InsertError` on a
   session that was purged earlier in the same request. It returned `Ok(())`
   although actix-session stores nothing in a purged session.
+- `AccountLockManager`: on Windows, `get_failed_attempts`,
+  `get_remaining_attempts`, `get_account_stats` and `check_login` could
+  panic for an account that has a record while the host had been up for
+  less than `attempt_window`, depending on the Rust toolchain.
+- `AccountLockManager`: a `lockout_duration` too long for the clock, such
+  as `Duration::MAX`, made the failure that locks an account panic and left
+  the account unlocked. The lock now lasts as long as the clock can tell.
 
 ### Security
 - Password guessing: nothing counted the wrong passwords sent to
@@ -301,10 +312,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then try passwords without limit on every account that had no record yet.
   A full table now makes room for the new identifier by removing its least
   recently updated records, idle ones first, then those that still count
-  failures or hold a temporary lock; permanent locks stay. Making the table
-  forget one account takes a failed login on about nine tenths of the
-  table. Identifiers are kept up to 256 bytes and IP addresses up to 64: a
-  record could hold a username of the size of a request head.
+  failures or hold a lock. Failed logins on about nine tenths of the table
+  make it forget every record older than they are: keep `max_records` above
+  the number of accounts and record failures for existing accounts only, as
+  the authenticators do. With the `audit` feature, records in use that are
+  removed are logged as `ACCOUNT_LOCK_RECORDS_DROPPED`. The bans of
+  `lock_permanently` are kept outside the bound: no failed login removes
+  one, and they no longer take the place of records that count. Record keys
+  are bounded to 273 bytes and IP addresses to 64: a record could hold a
+  username of the size of a request head.
 - Sessions: nothing ended a session held in a `CookieSessionStore`. The
   store keeps the state in the cookie and applies no lifetime, so a copy of
   a session cookie authenticated for as long as the cookie key was in use,

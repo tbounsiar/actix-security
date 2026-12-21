@@ -144,13 +144,18 @@ Failed attempts recorded while an account is locked are ignored: they do not ext
 
 **Permanent locking is a denial-of-service lever.** Anyone who knows a username can trigger temporary locks with wrong passwords, and with a threshold set, enough of them in a row lock the account for good. Leave `permanent_lock_threshold` at `None` unless an administrator can call `unlock()`. `LockConfig::strict()` sets it to `Some(5)`.
 
-When `max_records` is reached, a failure for a new identifier makes room by removing up to a tenth of the records, least recently updated first. Idle records go first: not locked, no failure within the attempt window, no lockout within the last two windows. When no record is idle, the ones that still count failures or hold a temporary lock are removed the same way, and those accounts start again from a clean record. Permanent locks are never removed.
+When `max_records` is reached, a failure for a new identifier makes room by removing up to a tenth of the records, least recently updated first. Idle records go first: not locked, no failure within the attempt window, and either no lockout so far or no update for two attempt windows. When no record is idle, the ones that still count failures or hold a lock are removed the same way, and those accounts start again from a clean record. A lock set by `permanent_lock_threshold` goes like the others.
 
-So a client can make the table forget the failures or the temporary lock of an account, but only with a failed login on about nine tenths of the table after the last failure of that account: with the default 100,000 records, about 90,000 failed logins for a few more attempts. Size `max_records` above the number of identifiers that can fail within one window, and put a rate limiter in front of the login endpoint.
+Failed logins on about nine tenths of the table therefore make it forget the failures and the locks of every account whose record is older than they are, not of one account: with the default 100,000 records, about 90,000 failed logins on as many identifiers. Two rules keep this out of reach:
 
-A table that holds nothing but permanent locks follows no new identifier: a failure for one is reported as a temporary lock for that response, and `check_login` and `is_locked` still see the identifier as unlocked.
+- record failures only for identifiers that belong to an account, as the built-in authenticators do. Made-up usernames then take no record, and the table holds at most one record per account;
+- keep `max_records` above the number of accounts.
 
-An identifier longer than 256 bytes shares the record of its first 256 bytes. Each record keeps the ten most recent IP addresses.
+The handler above records the failure of any name it is sent, so that its answers do not tell which names exist. It cannot follow the first rule: put a [rate limiter](./rate-limiting.md) in front of it. With the `audit` feature, an `ACCOUNT_LOCK_RECORDS_DROPPED` warning is logged each time records in use are removed.
+
+A ban set with `lock_permanently()` is outside all of this: its record does not count toward `max_records` and stays until `unlock()`.
+
+An identifier longer than 256 bytes is followed under its first 256 bytes and a keyed hash of the whole. Each record keeps the ten most recent IP addresses.
 
 ## Preset Configurations
 
@@ -207,6 +212,8 @@ lock_manager
     .lock_permanently(&username, "Suspicious activity detected")
     .await;
 ```
+
+A ban set with `lock_permanently()` holds until `unlock()`, whatever clients send: a full table never drops it. Each one keeps a record in memory, outside `max_records`.
 
 ## Check Result
 

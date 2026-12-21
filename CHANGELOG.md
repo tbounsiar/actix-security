@@ -208,6 +208,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `JwtTokenService` no longer implements `UnwindSafe` and `RefUnwindSafe`,
   since it can hold a `RefreshTokenStore`. Wrap it in `AssertUnwindSafe`
   where `catch_unwind` asks for them.
+- `AccountLockManager` may remove a record that counts failures or holds a
+  temporary lock when its table is full, where it used to leave the new
+  identifier out (see Security). `record_failure` returns the temporary
+  lock that stands for "not tracked" only when the table holds nothing but
+  permanent locks. Identifiers longer than 256 bytes share the record of
+  their first 256 bytes.
 - `MemoryAuthenticator` implements `AsyncAuthenticator` and no longer
   `Authenticator`: the password is checked on the blocking thread pool, not
   in a synchronous `get_user`. `SecurityTransform` and
@@ -262,6 +268,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   although actix-session stores nothing in a purged session.
 
 ### Security
+- Account locking: a full record table stopped counting. Since 0.3.0
+  `AccountLockManager` never removed a record that was locked or had recent
+  failures, and once `max_records` of them were in the table a failure for
+  any other identifier was answered as a lock and not recorded. A client
+  that kept the table full, with failed logins on made-up usernames, could
+  then try passwords without limit on every account that had no record yet.
+  A full table now makes room for the new identifier by removing its least
+  recently updated records, idle ones first, then those that still count
+  failures or hold a temporary lock; permanent locks stay. Making the table
+  forget one account takes a failed login on about nine tenths of the
+  table. Identifiers are kept up to 256 bytes and IP addresses up to 64: a
+  record could hold a username of the size of a request head.
 - Sessions: nothing ended a session held in a `CookieSessionStore`. The
   store keeps the state in the cookie and applies no lifetime, so a copy of
   a session cookie authenticated for as long as the cookie key was in use,

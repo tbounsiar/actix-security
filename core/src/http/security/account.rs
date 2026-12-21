@@ -38,6 +38,15 @@
 //! locking is opt-in ([`LockConfig::permanent_lock_threshold`], `None` by
 //! default) because every lock an attacker can trigger with nothing but a
 //! username is a denial of service against that user.
+//!
+//! # Bounded memory
+//!
+//! At most [`LockConfig::max_records`] identifiers are followed at once, and
+//! an identifier longer than 256 bytes shares the record of its first 256
+//! bytes. A full table makes room by dropping its least recently updated
+//! records, idle ones first: every failure is counted, and what a flood of
+//! other identifiers can buy is a fresh record for one account, at the price
+//! of failed logins on most of the table.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,6 +56,35 @@ use tokio::sync::RwLock;
 
 /// Maximum number of distinct IP addresses kept per account record.
 const MAX_IPS_PER_RECORD: usize = 10;
+
+/// Longest identifier, in bytes, that gets a record of its own.
+const MAX_IDENTIFIER_LEN: usize = 256;
+
+/// Longest IP address text kept in a record, in bytes. An IPv6 address
+/// takes at most 45.
+const MAX_IP_LEN: usize = 64;
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn bounded(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The key of an identifier's record.
+///
+/// Identifiers come from requests, and a header can carry tens of
+/// kilobytes: `max_records` of those would bound nothing. Longer ones share
+/// the record of their first bytes, which gives none of them more attempts
+/// than a record of its own would.
+fn record_key(identifier: &str) -> &str {
+    bounded(identifier, MAX_IDENTIFIER_LEN)
+}
 
 /// Message safe to return to clients when a login is blocked.
 const BLOCKED_CLIENT_MESSAGE: &str = "Too many failed login attempts. Please try again later.";
@@ -129,20 +167,25 @@ pub struct LockConfig {
     pub permanent_lock_threshold: Option<u32>,
     /// Maximum number of account records kept in memory.
     ///
-    /// When reached, the least recently updated evictable records are
-    /// removed. A record is never evicted while it is locked, while it has
-    /// failures inside `attempt_window`, or while it has a lockout history
-    /// (`lock_count > 0`) and was updated within two attempt windows:
-    /// evicting it would reset the lock or its progression.
+    /// When reached, up to a tenth of the records is removed to make room
+    /// for a new identifier, least recently updated first. Idle records go
+    /// first: not locked, no failure inside `attempt_window`, and no lockout
+    /// history (`lock_count > 0`) unless they have not been updated for two
+    /// attempt windows. When no record is idle, the ones that still count
+    /// failures or hold a temporary lock are removed the same way, and
+    /// their accounts start again from a clean record.
     ///
-    /// If no record is evictable, the new identifier is not tracked and
-    /// [`AccountLockManager::record_failure`] fails closed: it returns a
-    /// temporary lock for that attempt instead of `Unlocked`. Such
-    /// identifiers are not counted until room frees up, so size this above
-    /// the number of identifiers expected to fail within one window and put
-    /// a rate limiter in front of the login endpoint.
-    /// [`AccountLockManager::lock_permanently`] always stores its record,
-    /// even above this bound.
+    /// Forcing that on one account takes a failed login on about nine
+    /// tenths of the table after the last failure of that account. Size
+    /// this above the number of identifiers expected to fail within one
+    /// window (above the number of accounts, when only known users are
+    /// counted) and put a rate limiter in front of the login endpoint.
+    ///
+    /// Permanent locks are never removed. If they fill the table, a failure
+    /// for a new identifier is not tracked, and
+    /// [`AccountLockManager::record_failure`] returns a temporary lock for
+    /// that attempt only. [`AccountLockManager::lock_permanently`] always
+    /// stores its record, even above this bound.
     pub max_records: usize,
 }
 
@@ -286,6 +329,7 @@ impl AttemptRecord {
     }
 
     fn remember_ip(&mut self, ip: &str) {
+        let ip = bounded(ip, MAX_IP_LEN);
         if let Some(pos) = self.ip_addresses.iter().position(|known| known == ip) {
             self.ip_addresses.remove(pos);
         }
@@ -337,7 +381,7 @@ impl AccountLockManager {
     /// Check if an account is locked.
     pub async fn is_locked(&self, identifier: &str) -> bool {
         let records = self.records.read().await;
-        if let Some(record) = records.get(identifier) {
+        if let Some(record) = records.get(record_key(identifier)) {
             record.lock_status.is_locked()
         } else {
             false
@@ -349,7 +393,7 @@ impl AccountLockManager {
     /// An expired temporary lock is reported as [`LockStatus::Unlocked`].
     pub async fn get_lock_status(&self, identifier: &str) -> LockStatus {
         let records = self.records.read().await;
-        if let Some(record) = records.get(identifier) {
+        if let Some(record) = records.get(record_key(identifier)) {
             record.lock_status.clone().normalized(Instant::now())
         } else {
             LockStatus::Unlocked
@@ -359,7 +403,7 @@ impl AccountLockManager {
     /// Get the number of recent failed attempts.
     pub async fn get_failed_attempts(&self, identifier: &str) -> u32 {
         let records = self.records.read().await;
-        if let Some(record) = records.get(identifier) {
+        if let Some(record) = records.get(record_key(identifier)) {
             let cutoff = Instant::now() - self.config.attempt_window;
             record.attempts.iter().filter(|&&t| t > cutoff).count() as u32
         } else {
@@ -385,25 +429,27 @@ impl AccountLockManager {
     /// Failures recorded while the account is locked are not counted; the
     /// current status is returned unchanged.
     ///
-    /// When the record table is full and no record can be evicted, the
-    /// failure is not tracked and a temporary lock is returned (see
-    /// [`LockConfig::max_records`]). That lock applies to this response only:
-    /// nothing is stored, so later checks see the identifier as unlocked.
+    /// A new identifier always gets a record, at the expense of the least
+    /// recently updated ones when the table is full (see
+    /// [`LockConfig::max_records`]). The exception is a table full of
+    /// permanent locks: the failure is then not tracked and a temporary
+    /// lock is returned for this response only. Nothing is stored, so later
+    /// checks see the identifier as unlocked.
     pub async fn record_failure_with_ip(
         &self,
         identifier: &str,
         ip_address: Option<&str>,
     ) -> LockStatus {
+        let key = record_key(identifier);
         let now = Instant::now();
         let mut records = self.records.write().await;
 
-        if !records.contains_key(identifier)
+        if !records.contains_key(key)
             && records.len() >= self.config.max_records
-            && self.evict_least_recent(&mut records, now) == 0
+            && self.make_room(&mut records, now) == 0
         {
-            // Every tracked record is protected. Making room by dropping one
-            // would let a flood of usernames reset a victim's lock, so the
-            // new identifier is refused instead.
+            // Only permanent locks are left, and a flood of usernames must
+            // not lift one of those.
             return LockStatus::TemporarilyLocked {
                 until: now + self.config.lockout_duration,
                 reason: "Account record table full; failure not tracked".to_string(),
@@ -411,7 +457,7 @@ impl AccountLockManager {
         }
 
         let record = records
-            .entry(identifier.to_string())
+            .entry(key.to_string())
             .or_insert_with(|| AttemptRecord::new(now));
         record.last_seen = now;
 
@@ -468,7 +514,7 @@ impl AccountLockManager {
         }
 
         let mut records = self.records.write().await;
-        if let Some(record) = records.get_mut(identifier) {
+        if let Some(record) = records.get_mut(record_key(identifier)) {
             // A permanent lock survives a correct password; lock_count is
             // kept so the lockout history stays visible in the stats.
             if !matches!(record.lock_status, LockStatus::PermanentlyLocked { .. }) {
@@ -482,7 +528,7 @@ impl AccountLockManager {
     /// Manually unlock an account.
     pub async fn unlock(&self, identifier: &str) {
         let mut records = self.records.write().await;
-        if let Some(record) = records.get_mut(identifier) {
+        if let Some(record) = records.get_mut(record_key(identifier)) {
             record.attempts.clear();
             record.lock_status = LockStatus::Unlocked;
             record.last_seen = Instant::now();
@@ -492,15 +538,17 @@ impl AccountLockManager {
     /// Manually lock an account permanently.
     ///
     /// The record is stored even when [`LockConfig::max_records`] is reached
-    /// and nothing can be evicted.
+    /// and no record is idle: it then goes above the bound, where a failed
+    /// login would take the place of a record still in use.
     pub async fn lock_permanently(&self, identifier: &str, reason: &str) {
+        let key = record_key(identifier);
         let now = Instant::now();
         let mut records = self.records.write().await;
-        if !records.contains_key(identifier) && records.len() >= self.config.max_records {
-            self.evict_least_recent(&mut records, now);
+        if !records.contains_key(key) && records.len() >= self.config.max_records {
+            self.evict_idle(&mut records, now);
         }
         let record = records
-            .entry(identifier.to_string())
+            .entry(key.to_string())
             .or_insert_with(|| AttemptRecord::new(now));
         record.last_seen = now;
         record.lock_status = LockStatus::PermanentlyLocked {
@@ -511,7 +559,7 @@ impl AccountLockManager {
     /// Get statistics for an account.
     pub async fn get_account_stats(&self, identifier: &str) -> AccountStats {
         let records = self.records.read().await;
-        if let Some(record) = records.get(identifier) {
+        if let Some(record) = records.get(record_key(identifier)) {
             let cutoff = Instant::now() - self.config.attempt_window;
             let recent_attempts = record.attempts.iter().filter(|&&t| t > cutoff).count() as u32;
 
@@ -558,30 +606,59 @@ impl AccountLockManager {
         record.lock_count == 0 || now.duration_since(record.last_seen) >= window.saturating_mul(2)
     }
 
+    /// Removes idle records from a full table (see
+    /// [`drop_oldest`](Self::drop_oldest)). Returns how many were removed.
+    fn evict_idle(&self, records: &mut HashMap<String, AttemptRecord>, now: Instant) -> usize {
+        Self::drop_oldest(records, |record| self.is_evictable(record, now))
+    }
+
+    /// Makes room in a full table for an identifier that just failed.
+    /// Returns how many records were removed.
+    ///
+    /// Idle records go first. When there is none, the records that still
+    /// count failures or hold a temporary lock go the same way. Leaving the
+    /// new identifier out instead would stop the counting for every account
+    /// that has no record yet: whoever keeps the table full could then try
+    /// passwords on any of them without limit. Dropping records gives one
+    /// account a fresh count for failed logins on most of the table.
+    /// Permanent locks stay: they are lifted by an administrator only.
+    fn make_room(&self, records: &mut HashMap<String, AttemptRecord>, now: Instant) -> usize {
+        match self.evict_idle(records, now) {
+            0 => Self::drop_oldest(records, |record| {
+                !matches!(record.lock_status, LockStatus::PermanentlyLocked { .. })
+            }),
+            removed => removed,
+        }
+    }
+
     /// Removes up to a tenth of the records (at least one), least recently
-    /// updated first, among the evictable ones. Returns how many were
-    /// removed.
+    /// updated first, among those `candidate` accepts. Returns how many
+    /// were removed.
     ///
     /// Evicting a batch keeps the cost per new identifier amortised instead
     /// of scanning the whole map on every insert once full.
-    fn evict_least_recent(
-        &self,
+    fn drop_oldest(
         records: &mut HashMap<String, AttemptRecord>,
-        now: Instant,
+        candidate: impl Fn(&AttemptRecord) -> bool,
     ) -> usize {
         let count = (records.len() / 10).max(1);
-        let mut by_age: Vec<(Instant, String)> = records
-            .iter()
-            .filter(|(_, r)| self.is_evictable(r, now))
-            .map(|(k, r)| (r.last_seen, k.clone()))
-            .collect();
-        by_age.sort_unstable_by_key(|(seen, _)| *seen);
-        let mut removed = 0;
-        for (_, key) in by_age.into_iter().take(count) {
-            records.remove(&key);
-            removed += 1;
+        let doomed: Vec<String> = {
+            let mut by_age: Vec<(Instant, &String)> = records
+                .iter()
+                .filter(|(_, record)| candidate(record))
+                .map(|(key, record)| (record.last_seen, key))
+                .collect();
+            by_age.sort_unstable_by_key(|(seen, _)| *seen);
+            by_age
+                .into_iter()
+                .take(count)
+                .map(|(_, key)| key.clone())
+                .collect()
+        };
+        for key in &doomed {
+            records.remove(key);
         }
-        removed
+        doomed.len()
     }
 }
 
@@ -845,78 +922,290 @@ mod tests {
         assert_eq!(manager.get_failed_attempts("third").await, 1);
     }
 
+    /// Lets the clock move, so that two records are never updated at the
+    /// same instant where a test depends on their order.
+    async fn tick() {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
     #[tokio::test]
-    async fn eviction_flood_does_not_unlock_victim() {
+    async fn locked_record_is_dropped_only_after_the_older_ones() {
         let manager = AccountLockManager::new(
             LockConfig::new()
                 .max_attempts(2)
                 .lockout_duration(Duration::from_secs(3600))
-                .max_records(5),
+                .max_records(10),
         );
 
+        for i in 0..4 {
+            manager.record_failure(&format!("older-{i}")).await;
+            tick().await;
+        }
         manager.record_failure("victim").await;
         manager.record_failure("victim").await;
         assert!(manager.is_locked("victim").await);
-
-        for i in 0..20 {
-            manager.record_failure(&format!("flood-{i}")).await;
+        tick().await;
+        for i in 0..5 {
+            manager.record_failure(&format!("newer-{i}")).await;
+            tick().await;
         }
+        assert_eq!(manager.record_count().await, 10);
 
+        // Each new identifier takes the place of the oldest record: the
+        // four that are older than the victim's go first.
+        for i in 0..4 {
+            manager.record_failure(&format!("flood-{i}")).await;
+            tick().await;
+        }
         assert!(manager.is_locked("victim").await);
         assert!(!check_login(&manager, "victim").await.is_allowed());
         assert_eq!(manager.get_account_stats("victim").await.total_lockouts, 1);
-        assert!(manager.record_count().await <= 5);
+
+        manager.record_failure("flood-4").await;
+        assert!(!manager.is_locked("victim").await);
+        assert_eq!(manager.record_count().await, 10);
     }
 
     #[tokio::test]
-    async fn eviction_keeps_records_with_recent_failures() {
-        let manager = AccountLockManager::new(LockConfig::new().max_attempts(3).max_records(2));
+    async fn full_table_drops_its_least_recently_updated_record() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(3).max_records(3));
 
-        manager.record_failure("target").await;
-        manager.record_failure("target").await;
-        manager.record_failure("other").await;
+        for name in ["first", "second", "third"] {
+            manager.record_failure(name).await;
+            tick().await;
+        }
+        // The oldest record becomes the most recent one.
+        manager.record_failure("first").await;
+        tick().await;
+
+        let status = manager.record_failure("newcomer").await;
+
+        assert_eq!(status, LockStatus::Unlocked);
+        assert_eq!(manager.record_count().await, 3);
+        assert_eq!(manager.get_failed_attempts("newcomer").await, 1);
+        assert_eq!(manager.get_failed_attempts("first").await, 2);
+        assert_eq!(manager.get_failed_attempts("third").await, 1);
+        assert_eq!(manager.get_failed_attempts("second").await, 0);
+    }
+
+    /// Records go a batch at a time, so that a full table is not scanned
+    /// for every new identifier.
+    #[tokio::test]
+    async fn tenth_of_a_full_table_is_dropped_at_once() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(3).max_records(20));
+
+        for i in 0..20 {
+            manager.record_failure(&format!("user-{i}")).await;
+            if i < 3 {
+                tick().await;
+            }
+        }
+
         manager.record_failure("newcomer").await;
 
-        assert_eq!(manager.get_failed_attempts("target").await, 2);
-        assert_eq!(manager.get_failed_attempts("other").await, 1);
+        assert_eq!(manager.record_count().await, 19);
+        assert_eq!(manager.get_failed_attempts("user-0").await, 0);
+        assert_eq!(manager.get_failed_attempts("user-1").await, 0);
+        assert_eq!(manager.get_failed_attempts("user-2").await, 1);
+        assert_eq!(manager.get_failed_attempts("newcomer").await, 1);
     }
 
     #[tokio::test]
-    async fn eviction_keeps_expired_lock_history_within_two_windows() {
+    async fn idle_records_go_before_the_ones_in_use() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(3).max_records(2));
+
+        manager.record_failure("in-use").await;
+        tick().await;
+        manager.record_failure("idle").await;
+        tick().await;
+        // A success empties the record. It is now the most recently updated
+        // one, and the only one that protects nothing.
+        manager.record_success("idle").await;
+        tick().await;
+
+        manager.record_failure("newcomer").await;
+
+        assert_eq!(manager.record_count().await, 2);
+        assert_eq!(manager.get_failed_attempts("in-use").await, 1);
+        assert_eq!(manager.get_failed_attempts("newcomer").await, 1);
+    }
+
+    #[tokio::test]
+    async fn lock_history_keeps_a_record_in_use_for_two_windows() {
         let manager = AccountLockManager::new(
             LockConfig::new()
-                .max_attempts(1)
+                .max_attempts(2)
                 .lockout_duration(Duration::from_millis(20))
                 .attempt_window(Duration::from_secs(3600))
-                .max_records(1),
+                .max_records(2),
         );
 
+        manager.record_failure("victim").await;
         manager.record_failure("victim").await;
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!manager.is_locked("victim").await);
 
-        assert!(manager.record_failure("attacker").await.is_locked());
+        manager.record_failure("idle").await;
+        manager.record_success("idle").await;
+        tick().await;
+
+        manager.record_failure("newcomer").await;
+
         assert_eq!(manager.get_account_stats("victim").await.total_lockouts, 1);
+        assert_eq!(manager.get_failed_attempts("newcomer").await, 1);
+        assert_eq!(manager.record_count().await, 2);
     }
 
     #[tokio::test]
-    async fn full_table_of_locked_records_fails_closed() {
+    async fn failure_is_counted_when_every_record_is_locked() {
         let manager = AccountLockManager::new(
             LockConfig::new()
-                .max_attempts(1)
+                .max_attempts(2)
                 .lockout_duration(Duration::from_secs(3600))
                 .max_records(2),
         );
 
-        manager.record_failure("a").await;
-        manager.record_failure("b").await;
+        for name in ["a", "b"] {
+            manager.record_failure(name).await;
+            manager.record_failure(name).await;
+            tick().await;
+        }
+        assert!(manager.is_locked("a").await);
+        assert!(manager.is_locked("b").await);
+
+        assert_eq!(
+            manager.record_failure("newcomer").await,
+            LockStatus::Unlocked
+        );
+        assert_eq!(manager.get_failed_attempts("newcomer").await, 1);
+        assert!(manager.record_failure("newcomer").await.is_locked());
+        // Stored, where a table that left the newcomer out would only have
+        // answered "locked" to the failure itself.
+        assert!(manager.is_locked("newcomer").await);
+
+        assert_eq!(manager.record_count().await, 2);
+        assert!(!manager.is_locked("a").await);
+        assert!(manager.is_locked("b").await);
+    }
+
+    #[tokio::test]
+    async fn table_full_of_permanent_locks_does_not_follow_a_new_identifier() {
+        let manager = AccountLockManager::new(LockConfig::new().max_records(2));
+
+        manager.lock_permanently("a", "abuse").await;
+        manager.lock_permanently("b", "abuse").await;
 
         let status = manager.record_failure("newcomer").await;
-        assert!(status.is_locked());
+
         assert!(matches!(status, LockStatus::TemporarilyLocked { .. }));
         assert_eq!(manager.record_count().await, 2);
         assert!(manager.is_locked("a").await);
         assert!(manager.is_locked("b").await);
+        assert!(!manager.is_locked("newcomer").await);
+        assert_eq!(manager.get_failed_attempts("newcomer").await, 0);
+    }
+
+    #[tokio::test]
+    async fn permanent_lock_outlives_a_full_table_of_records_in_use() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(3).max_records(2));
+
+        manager.lock_permanently("banned", "abuse").await;
+        tick().await;
+        manager.record_failure("other").await;
+        tick().await;
+
+        manager.record_failure("newcomer").await;
+
+        assert!(manager.is_locked("banned").await);
+        assert_eq!(manager.get_failed_attempts("other").await, 0);
+        assert_eq!(manager.get_failed_attempts("newcomer").await, 1);
+        assert_eq!(manager.record_count().await, 2);
+    }
+
+    #[tokio::test]
+    async fn identifiers_beyond_the_bound_share_a_record() {
+        let manager = AccountLockManager::new(
+            LockConfig::new()
+                .max_attempts(2)
+                .lockout_duration(Duration::from_secs(3600)),
+        );
+        let prefix = "x".repeat(MAX_IDENTIFIER_LEN);
+        let one = format!("{prefix}-one");
+        let other = format!("{prefix}-other");
+
+        manager.record_failure(&one).await;
+        assert_eq!(manager.get_failed_attempts(&other).await, 1);
+        assert_eq!(manager.get_remaining_attempts(&other).await, 1);
+        assert_eq!(
+            manager
+                .get_account_stats(&other)
+                .await
+                .recent_failed_attempts,
+            1
+        );
+
+        manager.record_success(&other).await;
+        assert_eq!(manager.get_failed_attempts(&one).await, 0);
+
+        manager.record_failure(&one).await;
+        manager.record_failure(&other).await;
+        assert!(manager.is_locked(&one).await);
+        assert!(manager.get_lock_status(&other).await.is_locked());
+        assert!(!check_login(&manager, &other).await.is_allowed());
+
+        manager.unlock(&other).await;
+        assert!(!manager.is_locked(&one).await);
+
+        manager.lock_permanently(&one, "abuse").await;
+        assert!(matches!(
+            manager.get_lock_status(&other).await,
+            LockStatus::PermanentlyLocked { .. }
+        ));
+
+        assert_eq!(manager.record_count().await, 1);
+        let records = manager.records.read().await;
+        assert!(records.keys().all(|key| key.len() == MAX_IDENTIFIER_LEN));
+    }
+
+    #[tokio::test]
+    async fn identifier_within_the_bound_has_its_own_record() {
+        let manager = AccountLockManager::with_defaults();
+        let longest = "x".repeat(MAX_IDENTIFIER_LEN);
+        let shorter = "x".repeat(MAX_IDENTIFIER_LEN - 1);
+
+        manager.record_failure(&longest).await;
+
+        assert_eq!(manager.get_failed_attempts(&longest).await, 1);
+        assert_eq!(manager.get_failed_attempts(&shorter).await, 0);
+        assert_eq!(manager.get_failed_attempts(&format!("{longest}y")).await, 1);
+    }
+
+    #[test]
+    fn bound_cuts_on_a_character_boundary() {
+        assert_eq!(bounded("short", 256), "short");
+        assert_eq!(bounded("abcdef", 3), "abc");
+        // `é` takes two bytes: cutting in its middle would not be a string.
+        assert_eq!(bounded("abé", 3), "ab");
+        assert_eq!(bounded("abé", 4), "abé");
+        assert_eq!(bounded("é", 1), "");
+    }
+
+    #[tokio::test]
+    async fn kept_ip_addresses_are_bounded_in_length() {
+        let manager = AccountLockManager::with_defaults();
+        let long = "9".repeat(5000);
+
+        manager.record_failure_with_ip("user", Some(&long)).await;
+        manager.record_failure_with_ip("user", Some(&long)).await;
+        manager
+            .record_failure_with_ip("user", Some("2001:db8::1"))
+            .await;
+
+        let stats = manager.get_account_stats("user").await;
+        assert_eq!(
+            stats.associated_ips,
+            vec!["9".repeat(MAX_IP_LEN), "2001:db8::1".to_string()]
+        );
     }
 
     #[tokio::test]

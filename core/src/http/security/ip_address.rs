@@ -16,12 +16,12 @@
 //! use actix_security::http::security::{middleware::SecurityTransform, IpAddressMatcher};
 //! use actix_security::pre_authorize;
 //!
-//! // Behind a load balancer in 10.0.0.0/8 that appends to X-Forwarded-For
+//! // Behind a load balancer at 10.0.0.5 that appends to X-Forwarded-For
 //! App::new().wrap(
 //!     SecurityTransform::new()
 //!         .config_authenticator(authenticator)
 //!         .config_authorizer(authorizer)
-//!         .trusted_proxies([IpAddressMatcher::new("10.0.0.0/8")?]),
+//!         .trusted_proxies([IpAddressMatcher::new("10.0.0.5")?]),
 //! );
 //!
 //! #[pre_authorize("hasRole('ADMIN') and hasIpAddress('192.168.1.0/24')")]
@@ -43,9 +43,27 @@
 //! forgets the header on one route would otherwise make every client behind it
 //! look like it is on the proxy's network.
 //!
+//! Every address of the list is believed. List the addresses of the proxies
+//! themselves rather than the network they are in: another host of that
+//! network that reaches the application directly would choose the address
+//! it is seen under.
+//!
 //! IPv4-mapped IPv6 addresses (`::ffff:10.0.0.1`) are compared as the IPv4
 //! address they carry, so a dual-stack listener does not let them slip past an
 //! IPv4 network.
+//!
+//! # In a login handler
+//!
+//! A handler that counts failed logins by address, or gives one to
+//! `authenticate_from`, reads it with [`client_address`]: the address
+//! `SecurityTransform` resolved for the request. A handler that the
+//! middleware does not wrap, as a public login route often is, has the
+//! socket peer there. Behind a reverse proxy it resolves the address with
+//! [`resolve_client_address`] and its own list of proxies.
+//!
+//! `ConnectionInfo::realip_remote_addr()` of actix-web is not a substitute:
+//! it returns what the `Forwarded` and `X-Forwarded-For` headers say, whoever
+//! wrote them, so a client chooses the address it is counted under.
 //!
 //! # Spring Security Comparison
 //!
@@ -66,7 +84,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
 use actix_web::dev::ServiceRequest;
-use actix_web::HttpMessage;
+use actix_web::{HttpMessage, HttpRequest};
 use derive_more::{Display, Error};
 
 /// Errors raised by [`IpAddressMatcher::new`] and `User::check_ip_address`.
@@ -225,7 +243,7 @@ fn mask(address: IpAddr, prefix: u8) -> IpAddr {
 ///
 /// `forwarded_for` holds the `X-Forwarded-For` header values in the order
 /// they appear; `None` stands for a value that is not valid UTF-8.
-pub(crate) fn resolve_remote_address<'a>(
+fn resolve_remote_address<'a>(
     peer: Option<IpAddr>,
     forwarded_for: impl IntoIterator<Item = Option<&'a str>>,
     trusted_proxies: &[IpAddressMatcher],
@@ -270,14 +288,74 @@ pub(crate) fn remember_client_address(req: &ServiceRequest, address: Option<IpAd
     req.extensions_mut().insert(ResolvedClientAddress(address));
 }
 
-/// The client address of a request, for a login attempt guard: the one
-/// `SecurityTransform` resolved, with its trusted proxies, or the socket
-/// peer when the request did not come through it.
-pub(crate) fn client_address(req: &ServiceRequest) -> Option<IpAddr> {
+/// The client address of a request, as `SecurityTransform` resolved it.
+///
+/// It is the address `hasIpAddress` and the login attempt guards go by: the
+/// socket peer, or the one read from `X-Forwarded-For` when the peer is one
+/// of the `trusted_proxies` of the middleware. `None` stands for a client
+/// that could not be told, as with a trusted proxy that sent no such header:
+/// do not take the address of the proxy for it.
+///
+/// A request that did not come through a `SecurityTransform` has the address
+/// of its socket peer. Behind a reverse proxy that is the proxy: a handler
+/// registered outside the middleware calls [`resolve_client_address`].
+///
+/// # Example
+///
+/// ```
+/// use actix_security_core::http::security::client_address;
+/// use actix_web::{HttpRequest, HttpResponse};
+///
+/// async fn login(req: HttpRequest) -> HttpResponse {
+///     let address = client_address(&req);
+///     // authenticator.authenticate_from(username, password, address).await
+///     # let _ = address;
+///     HttpResponse::Ok().finish()
+/// }
+/// ```
+pub fn client_address(req: &HttpRequest) -> Option<IpAddr> {
     if let Some(resolved) = req.extensions().get::<ResolvedClientAddress>() {
         return resolved.0;
     }
     req.peer_addr().map(|peer| canonical(peer.ip()))
+}
+
+/// The client address of a request received behind `trusted_proxies`, for a
+/// handler that `SecurityTransform` does not wrap.
+///
+/// The address is resolved as the middleware does it (see the
+/// [module documentation](self#trusted-proxies)): the socket peer, unless
+/// it is one of `trusted_proxies`, in which case `X-Forwarded-For` is read
+/// from the right, past the trusted proxies. `None` when the client cannot
+/// be told. With no trusted proxy it is the socket peer, whatever the
+/// headers say.
+///
+/// # Example
+///
+/// ```
+/// use actix_security_core::http::security::{resolve_client_address, IpAddressMatcher};
+/// use actix_web::{HttpRequest, HttpResponse};
+///
+/// async fn login(req: HttpRequest) -> HttpResponse {
+///     // The address of the reverse proxy. Kept in the application state
+///     // in a real handler
+///     let proxies = [IpAddressMatcher::new("10.0.0.5").expect("valid address")];
+///     let address = resolve_client_address(&req, &proxies);
+///     # let _ = address;
+///     HttpResponse::Ok().finish()
+/// }
+/// ```
+pub fn resolve_client_address(
+    req: &HttpRequest,
+    trusted_proxies: &[IpAddressMatcher],
+) -> Option<IpAddr> {
+    resolve_remote_address(
+        req.peer_addr().map(|peer| peer.ip()),
+        req.headers()
+            .get_all("x-forwarded-for")
+            .map(|value| value.to_str().ok()),
+        trusted_proxies,
+    )
 }
 
 /// One `X-Forwarded-For` entry: `ip`, `ipv4:port` or `[ipv6]:port`.
@@ -553,14 +631,14 @@ mod tests {
     #[test]
     fn client_address_is_the_peer_until_a_transform_resolved_one() {
         assert_eq!(
-            client_address(&request_from(Some("198.51.100.4:4000"))),
+            client_address(request_from(Some("198.51.100.4:4000")).request()),
             Some(ip("198.51.100.4"))
         );
         assert_eq!(
-            client_address(&request_from(Some("[::ffff:192.0.2.10]:4000"))),
+            client_address(request_from(Some("[::ffff:192.0.2.10]:4000")).request()),
             Some(ip("192.0.2.10"))
         );
-        assert_eq!(client_address(&request_from(None)), None);
+        assert_eq!(client_address(request_from(None).request()), None);
     }
 
     #[test]
@@ -568,11 +646,11 @@ mod tests {
         let req = request_from(Some("10.0.0.5:4000"));
 
         remember_client_address(&req, Some(ip("203.0.113.7")));
-        assert_eq!(client_address(&req), Some(ip("203.0.113.7")));
+        assert_eq!(client_address(req.request()), Some(ip("203.0.113.7")));
 
         // A later transform, with other proxies, has the last word.
         remember_client_address(&req, Some(ip("192.0.2.10")));
-        assert_eq!(client_address(&req), Some(ip("192.0.2.10")));
+        assert_eq!(client_address(req.request()), Some(ip("192.0.2.10")));
     }
 
     /// A trusted proxy that named no client: the address of the proxy is
@@ -583,6 +661,76 @@ mod tests {
 
         remember_client_address(&req, None);
 
-        assert_eq!(client_address(&req), None);
+        assert_eq!(client_address(req.request()), None);
+    }
+
+    /// What a handler extracts is the request the middleware saw: it reads
+    /// the address that was resolved for it.
+    #[test]
+    fn handler_reads_the_address_resolved_for_its_request() {
+        let req = request_from(Some("10.0.0.5:4000"));
+        remember_client_address(&req, Some(ip("203.0.113.7")));
+
+        let (http_request, _payload) = req.into_parts();
+
+        assert_eq!(client_address(&http_request), Some(ip("203.0.113.7")));
+    }
+
+    fn forwarded_request(peer: &str, forwarded_for: &[&str]) -> HttpRequest {
+        let mut req = actix_web::test::TestRequest::default().peer_addr(peer.parse().unwrap());
+        for value in forwarded_for {
+            req = req.append_header(("X-Forwarded-For", *value));
+        }
+        req.to_http_request()
+    }
+
+    #[test]
+    fn resolving_without_proxies_ignores_the_forwarded_header() {
+        let req = forwarded_request("198.51.100.4:4000", &["203.0.113.7"]);
+
+        assert_eq!(resolve_client_address(&req, &[]), Some(ip("198.51.100.4")));
+    }
+
+    #[test]
+    fn resolving_behind_a_trusted_proxy_reads_the_forwarded_header() {
+        let proxies = [matcher("10.0.0.0/8")];
+
+        // What the client wrote on the left is not believed.
+        let req = forwarded_request("10.0.0.5:4000", &["192.0.2.99, 203.0.113.7"]);
+        assert_eq!(
+            resolve_client_address(&req, &proxies),
+            Some(ip("203.0.113.7"))
+        );
+
+        // Several header lines are one list.
+        let req = forwarded_request("10.0.0.5:4000", &["192.0.2.99", "203.0.113.7, 10.0.0.9"]);
+        assert_eq!(
+            resolve_client_address(&req, &proxies),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn resolving_behind_a_trusted_proxy_that_named_no_client_gives_none() {
+        let proxies = [matcher("10.0.0.0/8")];
+
+        let req = forwarded_request("10.0.0.5:4000", &[]);
+        assert_eq!(resolve_client_address(&req, &proxies), None);
+
+        let req = forwarded_request("10.0.0.5:4000", &["not an address"]);
+        assert_eq!(resolve_client_address(&req, &proxies), None);
+    }
+
+    #[test]
+    fn resolving_leaves_the_address_of_the_transform_alone() {
+        let req = request_from(Some("10.0.0.5:4000"));
+        remember_client_address(&req, Some(ip("203.0.113.7")));
+
+        // No proxy is trusted here: the peer it is.
+        assert_eq!(
+            resolve_client_address(req.request(), &[]),
+            Some(ip("10.0.0.5"))
+        );
+        assert_eq!(client_address(req.request()), Some(ip("203.0.113.7")));
     }
 }

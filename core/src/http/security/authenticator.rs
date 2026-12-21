@@ -222,6 +222,13 @@ impl MemoryAuthenticator {
     /// it: a check that did not finish may have failed on the stored hash
     /// of that account, and another answer would tell it from the others.
     ///
+    /// The [`login_attempt_guard`](Self::login_attempt_guard) is given no
+    /// client address. Every login made this way then counts as coming
+    /// from one client: with `AccountLockManager`, a right password clears
+    /// all the failures of the account, wherever they came from. A handler
+    /// that can tell the address calls
+    /// [`authenticate_from`](Self::authenticate_from).
+    ///
     /// Has to be awaited inside the Actix (Tokio) runtime.
     pub async fn authenticate(
         &self,
@@ -234,6 +241,15 @@ impl MemoryAuthenticator {
     /// [`authenticate`](Self::authenticate) for a client whose address is
     /// known. The address goes to the
     /// [`login_attempt_guard`](Self::login_attempt_guard) and nowhere else.
+    ///
+    /// Read it with [`client_address`], not from a header that the client
+    /// writes. Behind a reverse proxy, a handler that `SecurityTransform`
+    /// does not wrap reads it with
+    /// [`resolve_client_address`](crate::http::security::resolve_client_address):
+    /// the socket peer is the proxy there, for every client.
+    /// `AccountLockManager` goes by the address when a login succeeds: the
+    /// failures that came from it are cleared, and the clients without an
+    /// address count as one.
     pub async fn authenticate_from(
         &self,
         username: &str,
@@ -311,7 +327,7 @@ impl AsyncAuthenticator for MemoryAuthenticator {
         #[cfg(not(feature = "http-basic"))]
         let basic: Option<(String, String)> = None;
 
-        let remote_address = client_address(req);
+        let remote_address = client_address(req.request());
         let checks: Vec<_> = basic
             .into_iter()
             .chain(self.header_credentials(req))
@@ -1149,6 +1165,54 @@ mod tests {
 
         async fn whoami(user: AuthenticatedUser) -> HttpResponse {
             HttpResponse::Ok().body(user.get_username().to_string())
+        }
+
+        fn unguarded() -> MemoryAuthenticator {
+            authenticator(&Recording::default())
+        }
+
+        async fn address(req: actix_web::HttpRequest) -> HttpResponse {
+            let address = crate::http::security::client_address(&req);
+            HttpResponse::Ok().body(address.map_or("unknown".to_string(), |ip| ip.to_string()))
+        }
+
+        /// A login handler has to count by the address the guard is given:
+        /// the one the trusted proxy reported, not what the client wrote to
+        /// the left of it, and not the address of the proxy.
+        #[actix_web::test]
+        async fn handler_reads_the_address_the_transform_resolved() {
+            let proxy = std::net::SocketAddr::new("10.0.0.1".parse().unwrap(), 4000);
+            let app = init_service(
+                App::new()
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(unguarded)
+                            .config_authorizer(authorizer)
+                            .trusted_proxies([IpAddressMatcher::new("10.0.0.0/8").unwrap()]),
+                    )
+                    .route("/address", web::get().to(address)),
+            )
+            .await;
+
+            let req = TestRequest::get()
+                .uri("/address")
+                .peer_addr(proxy)
+                .insert_header(("X-Forwarded-For", "198.51.100.77, 203.0.113.9"))
+                .insert_header(basic("alice", "secret"))
+                .to_request();
+            let res = call_service(&app, req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(read_body(res).await, "203.0.113.9");
+
+            // The proxy named no client: unknown, not the proxy.
+            let req = TestRequest::get()
+                .uri("/address")
+                .peer_addr(proxy)
+                .insert_header(basic("alice", "secret"))
+                .to_request();
+            let res = call_service(&app, req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(read_body(res).await, "unknown");
         }
 
         /// Behind a proxy every client has the address of the proxy: the

@@ -45,7 +45,8 @@ What the authenticators do with it:
 - A right password sent while the account is locked is refused. So is one whose check ends after the failures of other requests locked the account: requests sent in parallel share `max_attempts`, they do not get it each.
 - A failure for a user the authenticator does not have is not recorded, so made-up usernames do not fill the table.
 - A password check that was not made (the `PasswordCheckLimit` refused it, the store failed) is neither a failure nor a success.
-- The client address kept with the record is the one `SecurityTransform` resolved with its `trusted_proxies`. From a login handler, pass it to `authenticate_from(username, password, address)`.
+- The client address kept with the record is the one `SecurityTransform` resolved with its `trusted_proxies`. A login handler gives it itself, with `authenticate_from` (see [The Address of the Client](#the-address-of-the-client)).
+- A right password clears the failures that came from its own address and leaves the others (see below).
 - With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning.
 
 What to set up:
@@ -58,12 +59,46 @@ What a lock costs:
 
 - Anyone who knows a username can lock its account with a few wrong passwords, and keep it locked by coming back. With HTTP Basic every request is a login: the clients of a locked account are refused until the lock ends, not only the new logins.
 - Progressive lockout is on by default. Each lockout of an account lasts twice as long as the one before, up to `max_lockout_duration` (24 hours by default), and a successful login does not reset that progression. Set `max_lockout_duration` to the outage you accept for one user, or turn `progressive_lockout` off.
-- A successful login resets the count of failures (`reset_on_success`). For an account whose client logs in all the time, as with HTTP Basic, wrong passwords sent in between may never add up to a lock. `reset_on_success(false)` counts every failure of the attempt window, and locks that client out sooner.
+- A successful login clears the failures that came from its own address (`reset_on_success`), not those of other addresses: wrong passwords sent from elsewhere between the logins of the owner still add up to a lock. If they were cleared too, an account that logs in often, with HTTP Basic at every request, would never be locked. Clients that share an address clear each other's failures: several users behind one NAT, every client behind a reverse proxy that is missing from `trusted_proxies`, and the logins of a handler that gives no address. `reset_on_success(false)` keeps every failure for the whole attempt window.
 - A lock does nothing against a client that tries one password on many accounts. Put a [rate limiter](./rate-limiting.md) in front of the application.
 
 `LdapAuthenticator` takes no guard. A directory decides which spellings name one entry (case, spaces, accents in Active Directory), and a count kept by the name the client sent could be escaped with another spelling. Use the lockout policy of the directory.
 
 `AccountLockManager` implements the `LoginAttemptGuard` trait. Implement it yourself to count in a store shared by several instances, or by client address: its documentation says what an implementation has to guarantee.
+
+## The Address of the Client
+
+A successful login clears the failures of its own address only, so the manager has to get the same address for the failures and for the successes of one client.
+
+Inside `SecurityTransform` (HTTP Basic) the authenticators get the address the middleware resolved: the socket peer, or the one read from `X-Forwarded-For` when the peer is one of its `trusted_proxies`.
+
+A login handler gives the address itself, with `authenticate_from`:
+
+```rust
+use actix_security::http::security::{client_address, MemoryAuthenticator, PasswordCheckError};
+
+async fn login(
+    req: HttpRequest,
+    form: web::Form<LoginForm>,
+    users: web::Data<MemoryAuthenticator>,
+) -> HttpResponse {
+    let address = client_address(&req);
+    match users
+        .authenticate_from(&form.username, &form.password, address)
+        .await
+    {
+        Ok(Some(user)) => HttpResponse::Ok().body(format!("Welcome, {}!", user.get_username())),
+        Err(PasswordCheckError::Overloaded) => HttpResponse::ServiceUnavailable()
+            .insert_header(("Retry-After", "1"))
+            .finish(),
+        Ok(None) | Err(_) => HttpResponse::Unauthorized().body("Invalid credentials"),
+    }
+}
+```
+
+`authenticate(username, password)` gives no address. All its logins count as coming from one client, and a right password then clears every failure of the account.
+
+`client_address(&req)` is the address the middleware resolved when `SecurityTransform` wraps the route. On a route registered outside it, as a public login route often is, it is the socket peer. Behind a reverse proxy that peer is the proxy, for every client: call `resolve_client_address(&req, &proxies)` there, with the addresses of the proxies. `ConnectionInfo::realip_remote_addr()` of actix-web returns what the `X-Forwarded-For` header says, whoever wrote it.
 
 ## In a Login Handler
 
@@ -71,7 +106,7 @@ A handler that checks the password itself calls the manager around the check:
 
 ```rust
 use actix_security::http::security::{
-    AccountLockManager, LockConfig, check_login
+    check_login, client_address, AccountLockManager, LockConfig,
 };
 use std::time::Duration;
 
@@ -82,39 +117,61 @@ let lock_manager = AccountLockManager::new(
         .lockout_duration(Duration::from_secs(15 * 60))
 );
 
+// The one answer for a locked account
+fn locked() -> HttpResponse {
+    HttpResponse::Forbidden().body("Too many failed login attempts. Please try again later.")
+}
+
 // In your login handler:
 async fn login(
+    req: HttpRequest,
     form: web::Form<LoginForm>,
     lock_manager: web::Data<AccountLockManager>,
 ) -> impl Responder {
     let username = &form.username;
+    // Not a header the client wrote. Behind a reverse proxy, see
+    // "The Address of the Client"
+    let address = client_address(&req).map(|address| address.to_string());
 
     // Check if account is locked
-    let result = check_login(&lock_manager, username).await;
-    if let Some(message) = result.client_message() {
-        return HttpResponse::Forbidden().body(message);
+    if !check_login(&lock_manager, username).await.is_allowed() {
+        return locked();
     }
 
     // Attempt authentication
     if authenticate(username, &form.password) {
         // Wrong passwords sent alongside this one may have locked the
         // account while it was being checked: the login then does not stand
-        if !lock_manager.record_success_unless_locked(username).await {
-            return HttpResponse::Forbidden().body("Account locked");
+        if !lock_manager
+            .record_success_unless_locked(username, address.as_deref())
+            .await
+        {
+            return locked();
         }
         HttpResponse::Ok().body("Logged in")
     } else {
-        lock_manager.record_failure(username).await;
-        let remaining = lock_manager.get_remaining_attempts(username).await;
-        HttpResponse::Unauthorized()
-            .body(format!("{} attempts remaining", remaining))
+        let status = lock_manager
+            .record_failure_with_ip(username, address.as_deref())
+            .await;
+        // The answer of the refused login above: another one would tell
+        // which of the passwords sent together was right
+        if status.is_locked() {
+            return locked();
+        }
+        HttpResponse::Unauthorized().body("Invalid username or password")
     }
 }
 ```
 
 `check_login` looks at the account before the password is checked, and a check takes time. Requests sent together all pass it before the first failure is recorded, and `record_success` lifts a temporary lock: with it, the one right password among them logs in and unlocks the account, however many wrong ones went with it. `record_success_unless_locked` tests and resets in one step, so that parallel requests share `max_attempts`.
 
-This handler tells the client that the account is locked and how many attempts remain, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below).
+Give a locked account one answer, whichever branch finds the lock: before the check, after a wrong password and after a right one. Passwords sent together are checked in parallel. If the right one is refused with another answer than the wrong ones that found the account locked, the client knows which password to send again once the lock has ended.
+
+Pass the same address for a failure and for a success: a success clears the failures of its own address only (see [The Address of the Client](#the-address-of-the-client)).
+
+`authenticate` stands for the password check of the application. Check a password for a name that has no account too, against a hash that matches nothing, and run the check off the worker thread (`web::block`): a name that is answered at once is a name that does not exist. The built-in authenticators do both.
+
+This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below). Do not show the lock state or `get_remaining_attempts` from a manager that is also the guard of an authenticator: the guard keeps no record for a user that does not exist, so these answers tell which names do.
 
 ## Configuration Options
 
@@ -190,7 +247,7 @@ match status {
 Track which IP addresses have attempted to access an account:
 
 ```rust
-// Record failure with IP
+// Record failure with IP. `ip_address` is the text of `client_address(&req)`
 lock_manager
     .record_failure_with_ip(&username, Some(&ip_address))
     .await;

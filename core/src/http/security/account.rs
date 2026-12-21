@@ -27,19 +27,29 @@
 //! );
 //!
 //! // On login attempt
-//! if lock_manager.is_locked("user@example.com").await {
+//! if lock_manager.is_locked(username).await {
 //!     return Err(AuthError::AccountLocked);
 //! }
 //!
-//! // On failed login
-//! lock_manager.record_failure("user@example.com").await;
+//! // On failed login. A failure that finds or sets a lock gets the answer
+//! // of the refused login below: another answer would tell which of the
+//! // passwords sent together was the right one.
+//! if lock_manager.record_failure_with_ip(username, address).await.is_locked() {
+//!     return Err(AuthError::AccountLocked);
+//! }
 //!
 //! // On successful login. Failures recorded while this password was being
 //! // checked may have locked the account: the login then does not stand.
-//! if !lock_manager.record_success_unless_locked("user@example.com").await {
+//! if !lock_manager.record_success_unless_locked(username, address).await {
 //!     return Err(AuthError::AccountLocked);
 //! }
 //! ```
+//!
+//! `address` is the text of the client address, the same for a failure and
+//! for a success: a success clears the failures of its own address only
+//! (see [`LockConfig::reset_on_success`]). Read it with
+//! [`client_address`](super::client_address), not from a header the client
+//! writes.
 //!
 //! # Lockout semantics
 //!
@@ -178,7 +188,20 @@ pub struct LockConfig {
     pub lockout_duration: Duration,
     /// Window for counting failed attempts
     pub attempt_window: Duration,
-    /// Whether to reset attempts after successful login
+    /// Whether a successful login clears the failures recorded so far.
+    ///
+    /// [`AccountLockManager::record_success_unless_locked`], which the
+    /// authenticators call, clears the failures that came from the address
+    /// of the login and leaves the others: a login says nothing about the
+    /// attempts of other clients. Wrong passwords sent from elsewhere
+    /// between the logins of the owner therefore add up to a lock. If they
+    /// were cleared too, an account that logs in often, with HTTP Basic at
+    /// every request, would never be locked. Clients that share an address
+    /// clear each other's failures: behind one NAT, behind a reverse proxy
+    /// that is not among the trusted ones, and all the logins that come
+    /// without an address.
+    ///
+    /// `false` keeps every failure for the whole `attempt_window`.
     pub reset_on_success: bool,
     /// Whether to use progressive lockout (longer each time)
     pub progressive_lockout: bool,
@@ -261,7 +284,9 @@ impl LockConfig {
         self
     }
 
-    /// Set whether to reset attempts on successful login.
+    /// Set whether a successful login clears the failures recorded so far.
+    ///
+    /// See [`LockConfig::reset_on_success`] for which failures it clears.
     pub fn reset_on_success(mut self, reset: bool) -> Self {
         self.reset_on_success = reset;
         self
@@ -335,11 +360,20 @@ impl LockConfig {
     }
 }
 
+/// One failed attempt.
+#[derive(Debug, Clone, Copy)]
+struct FailedAttempt {
+    at: Instant,
+    /// Where it came from, as [`AccountLockManager::address_tag`] gives it:
+    /// `None` when no address was given.
+    from: Option<u64>,
+}
+
 /// Failed attempt record.
 #[derive(Debug, Clone)]
 struct AttemptRecord {
-    /// Timestamps of failed attempts
-    attempts: Vec<Instant>,
+    /// Failed attempts inside the attempt window
+    attempts: Vec<FailedAttempt>,
     /// Number of times account has been locked
     lock_count: u32,
     /// Current lock status
@@ -398,7 +432,10 @@ impl Table {
     /// under `max_records`.
     ///
     /// Evicting a batch keeps the cost per new identifier amortised instead
-    /// of scanning the whole map on every insert once full.
+    /// of scanning the whole map on every insert once full. That holds when
+    /// a pass finds a batch to remove, as the one over the records in use
+    /// always does. The pass over the idle records removes the idle ones
+    /// only: with fewer of them than a batch, the next scan comes sooner.
     fn batch(&self, max_records: usize) -> usize {
         let counted = self.counted();
         let excess = (counted + 1).saturating_sub(max_records);
@@ -501,8 +538,16 @@ impl AccountLockManager {
         record
             .attempts
             .iter()
-            .filter(|&&t| now.duration_since(t) < window)
+            .filter(|attempt| now.duration_since(attempt.at) < window)
             .count() as u32
+    }
+
+    /// What a failed attempt keeps of the address it came from, to tell
+    /// later whether a successful login came from the same one. A hash
+    /// keeps the record small whatever text is given, and it is keyed so
+    /// that a client cannot find another address with the tag of its own.
+    fn address_tag(&self, ip_address: Option<&str>) -> Option<u64> {
+        ip_address.map(|ip| self.key_hasher.hash_one(bounded(ip, MAX_IP_LEN)))
     }
 
     /// Check if an account is locked.
@@ -616,8 +661,11 @@ impl AccountLockManager {
 
         record
             .attempts
-            .retain(|&t| now.duration_since(t) < self.config.attempt_window);
-        record.attempts.push(now);
+            .retain(|attempt| now.duration_since(attempt.at) < self.config.attempt_window);
+        record.attempts.push(FailedAttempt {
+            at: now,
+            from: self.address_tag(ip_address),
+        });
 
         if let Some(ip) = ip_address {
             record.remember_ip(ip);
@@ -675,7 +723,8 @@ impl AccountLockManager {
 
     /// Record a successful login.
     ///
-    /// This resets the failed attempt counter if `reset_on_success` is enabled.
+    /// This resets the failed attempt counter if `reset_on_success` is
+    /// enabled: every failure, whichever address it came from.
     ///
     /// It also lifts a temporary lock, whoever set it: after a password
     /// check, use
@@ -710,9 +759,27 @@ impl AccountLockManager {
     /// `false` nothing changed, and the login has to be refused however
     /// right its password was.
     ///
-    /// The failed attempt counter is reset only if `reset_on_success` is
-    /// enabled; the answer does not depend on it.
-    pub async fn record_success_unless_locked(&self, identifier: &str) -> bool {
+    /// With `reset_on_success`, the failures recorded from `ip_address` are
+    /// cleared, and those of other addresses stay: the owner of an account
+    /// who logs in does not answer for whoever else is trying its password
+    /// (see [`LockConfig::reset_on_success`]). Pass the text that
+    /// [`record_failure_with_ip`](Self::record_failure_with_ip) gets for the
+    /// same client; `None` clears the failures recorded without an address.
+    /// Two texts are one address when their first 64 bytes are the same,
+    /// which is what a record keeps of an address. The answer does not
+    /// depend on `reset_on_success`.
+    ///
+    /// When [`record_failure_with_ip`](Self::record_failure_with_ip) returns
+    /// a locked status, give the client the answer you give when this method
+    /// returns `false`. Passwords sent together are checked in parallel: a
+    /// right one refused here must not be told from the wrong ones that
+    /// found the account locked, or the client learns which one to send
+    /// again once the lock has ended.
+    pub async fn record_success_unless_locked(
+        &self,
+        identifier: &str,
+        ip_address: Option<&str>,
+    ) -> bool {
         let key = self.record_key(identifier);
         // Most logins are of accounts that never failed: those need no
         // write lock.
@@ -728,7 +795,8 @@ impl AccountLockManager {
             return false;
         }
         if self.config.reset_on_success {
-            record.attempts.clear();
+            let from = self.address_tag(ip_address);
+            record.attempts.retain(|attempt| attempt.from != from);
         }
         true
     }
@@ -819,7 +887,7 @@ impl AccountLockManager {
         if record
             .attempts
             .iter()
-            .any(|&t| now.duration_since(t) < window)
+            .any(|attempt| now.duration_since(attempt.at) < window)
         {
             return false;
         }
@@ -860,6 +928,9 @@ impl Default for AccountLockManager {
 /// - A wrong password counts against the name of the attempt, and its
 ///   client address is kept with the record (see
 ///   [`AccountStats::associated_ips`]).
+/// - A right password clears the failures that came from its own address
+///   (see [`LockConfig::reset_on_success`]): wrong passwords sent from
+///   elsewhere between the logins of the owner still add up to a lock.
 /// - A wrong password for a user the store does not have leaves no
 ///   record: there is no account to protect, and made-up usernames would
 ///   fill the table.
@@ -899,7 +970,11 @@ impl LoginAttemptGuard for AccountLockManager {
     }
 
     fn succeeded<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
-        Box::pin(self.record_success_unless_locked(attempt.username()))
+        Box::pin(async move {
+            let address = attempt.remote_address().map(|address| address.to_string());
+            self.record_success_unless_locked(attempt.username(), address.as_deref())
+                .await
+        })
     }
 }
 
@@ -1909,7 +1984,7 @@ mod tests {
         manager.record_failure("user").await;
         manager.record_failure("user").await;
 
-        assert!(manager.record_success_unless_locked("user").await);
+        assert!(manager.record_success_unless_locked("user", None).await);
         assert_eq!(manager.get_failed_attempts("user").await, 0);
     }
 
@@ -1926,7 +2001,7 @@ mod tests {
         let locked = manager.get_lock_status("user").await;
         assert!(locked.is_locked());
 
-        assert!(!manager.record_success_unless_locked("user").await);
+        assert!(!manager.record_success_unless_locked("user", None).await);
 
         assert_eq!(manager.get_lock_status("user").await, locked);
         assert_eq!(manager.get_account_stats("user").await.total_lockouts, 1);
@@ -1937,7 +2012,7 @@ mod tests {
         let manager = AccountLockManager::with_defaults();
         manager.lock_permanently("user", "abuse").await;
 
-        assert!(!manager.record_success_unless_locked("user").await);
+        assert!(!manager.record_success_unless_locked("user", None).await);
         assert!(matches!(
             manager.get_lock_status("user").await,
             LockStatus::PermanentlyLocked { .. }
@@ -1955,7 +2030,7 @@ mod tests {
         manager.record_failure("user").await;
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        assert!(manager.record_success_unless_locked("user").await);
+        assert!(manager.record_success_unless_locked("user", None).await);
         assert_eq!(manager.get_lock_status("user").await, LockStatus::Unlocked);
         assert_eq!(manager.get_account_stats("user").await.total_lockouts, 1);
     }
@@ -1964,7 +2039,7 @@ mod tests {
     async fn success_without_a_record_stands_and_creates_none() {
         let manager = AccountLockManager::with_defaults();
 
-        assert!(manager.record_success_unless_locked("user").await);
+        assert!(manager.record_success_unless_locked("user", None).await);
         assert_eq!(manager.record_count().await, 0);
     }
 
@@ -1976,11 +2051,11 @@ mod tests {
         manager.record_failure("user").await;
         manager.record_failure("user").await;
 
-        assert!(manager.record_success_unless_locked("user").await);
+        assert!(manager.record_success_unless_locked("user", None).await);
         assert_eq!(manager.get_failed_attempts("user").await, 2);
 
         manager.record_failure("user").await;
-        assert!(!manager.record_success_unless_locked("user").await);
+        assert!(!manager.record_success_unless_locked("user", None).await);
     }
 
     /// A login is no reason to keep a record longer. With HTTP Basic every
@@ -1998,10 +2073,22 @@ mod tests {
             .record_failure_with_ip("second", Some("192.0.2.2"))
             .await;
         tick().await;
-        assert!(manager.record_success_unless_locked("second").await);
+        assert!(
+            manager
+                .record_success_unless_locked("second", Some("192.0.2.2"))
+                .await
+        );
         tick().await;
-        assert!(manager.record_success_unless_locked("first").await);
+        assert!(
+            manager
+                .record_success_unless_locked("first", Some("192.0.2.1"))
+                .await
+        );
         tick().await;
+        // Both records are idle now: the older one goes, by the time of its
+        // failure and not by the time of its login.
+        assert_eq!(manager.get_failed_attempts("first").await, 0);
+        assert_eq!(manager.get_failed_attempts("second").await, 0);
 
         manager.record_failure("newcomer").await;
 
@@ -2024,18 +2111,185 @@ mod tests {
 
         assert!(
             manager
-                .record_success_unless_locked(&format!("{prefix}-other"))
+                .record_success_unless_locked(&format!("{prefix}-other"), None)
                 .await
         );
         assert!(
             !manager
-                .record_success_unless_locked(&format!("{prefix}-one"))
+                .record_success_unless_locked(&format!("{prefix}-one"), None)
                 .await
         );
     }
 
+    #[tokio::test]
+    async fn success_clears_the_failures_of_its_own_address_only() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
+
+        manager
+            .record_failure_with_ip("user", Some("192.0.2.1"))
+            .await;
+        manager
+            .record_failure_with_ip("user", Some("192.0.2.1"))
+            .await;
+        manager
+            .record_failure_with_ip("user", Some("198.51.100.9"))
+            .await;
+
+        assert!(
+            manager
+                .record_success_unless_locked("user", Some("192.0.2.1"))
+                .await
+        );
+        assert_eq!(manager.get_failed_attempts("user").await, 1);
+    }
+
+    #[tokio::test]
+    async fn success_without_an_address_clears_the_failures_that_have_none() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
+
+        manager
+            .record_failure_with_ip("user", Some("192.0.2.1"))
+            .await;
+        manager.record_failure("user").await;
+
+        assert!(manager.record_success_unless_locked("user", None).await);
+        assert_eq!(manager.get_failed_attempts("user").await, 1);
+
+        manager.record_failure("user").await;
+        assert!(
+            manager
+                .record_success_unless_locked("user", Some("192.0.2.1"))
+                .await
+        );
+        assert_eq!(manager.get_failed_attempts("user").await, 1);
+    }
+
+    /// The owner of an account logs in all the time, as with HTTP Basic,
+    /// and someone else tries passwords in between: the logins of the one
+    /// must not wipe the failures of the other.
+    #[tokio::test]
+    async fn guesses_between_the_logins_of_the_owner_still_lock_the_account() {
+        let manager = AccountLockManager::new(
+            LockConfig::new()
+                .max_attempts(3)
+                .lockout_duration(Duration::from_secs(3600)),
+        );
+        let owner = Some("192.0.2.1");
+        let other = Some("203.0.113.66");
+
+        for _ in 0..2 {
+            let status = manager.record_failure_with_ip("user", other).await;
+            assert!(!status.is_locked());
+            assert!(manager.record_success_unless_locked("user", owner).await);
+        }
+
+        let status = manager.record_failure_with_ip("user", other).await;
+        assert!(status.is_locked());
+        assert!(!manager.record_success_unless_locked("user", owner).await);
+    }
+
+    #[tokio::test]
+    async fn record_success_clears_the_failures_of_every_address() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
+
+        manager
+            .record_failure_with_ip("user", Some("192.0.2.1"))
+            .await;
+        manager
+            .record_failure_with_ip("user", Some("198.51.100.9"))
+            .await;
+        manager.record_failure("user").await;
+
+        manager.record_success("user").await;
+
+        assert_eq!(manager.get_failed_attempts("user").await, 0);
+    }
+
+    /// Each worker gives its authenticator a clone of the manager: a login
+    /// served by one has to clear the failures another recorded.
+    #[tokio::test]
+    async fn clones_agree_on_the_address_of_a_failure() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
+        let clone = manager.clone();
+
+        manager
+            .record_failure_with_ip("user", Some("192.0.2.1"))
+            .await;
+
+        assert!(
+            clone
+                .record_success_unless_locked("user", Some("192.0.2.1"))
+                .await
+        );
+        assert_eq!(manager.get_failed_attempts("user").await, 0);
+    }
+
+    /// An address is what a record keeps of it: texts that agree within
+    /// the bound are one address.
+    #[tokio::test]
+    async fn address_of_a_failure_is_compared_within_its_bound() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
+        let shared = "9".repeat(MAX_IP_LEN);
+
+        manager
+            .record_failure_with_ip("user", Some(&format!("{shared}a")))
+            .await;
+
+        assert!(
+            manager
+                .record_success_unless_locked("user", Some(&format!("{shared}b")))
+                .await
+        );
+        assert_eq!(manager.get_failed_attempts("user").await, 0);
+    }
+
     fn attempt(username: &str) -> LoginAttempt {
         LoginAttempt::new(username, Some("192.0.2.7".parse().unwrap()))
+    }
+
+    fn attempt_from(username: &str, address: &str) -> LoginAttempt {
+        LoginAttempt::new(username, Some(address.parse().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn guard_clears_the_failures_of_the_address_that_logs_in() {
+        let manager = AccountLockManager::new(
+            LockConfig::new()
+                .max_attempts(3)
+                .lockout_duration(Duration::from_secs(3600)),
+        );
+        let owner = attempt_from("user", "192.0.2.7");
+        let other = attempt_from("user", "203.0.113.66");
+
+        manager.failed(&other).await;
+        manager.failed(&owner).await;
+        assert!(manager.succeeded(&owner).await);
+        assert_eq!(manager.get_failed_attempts("user").await, 1);
+
+        manager.failed(&other).await;
+        assert!(manager.succeeded(&owner).await);
+        manager.failed(&other).await;
+
+        assert!(!manager.permits(&owner).await);
+        assert!(!manager.succeeded(&owner).await);
+    }
+
+    /// Clients whose address could not be told are one client for the
+    /// count: the login of one clears the failures of the others, and of
+    /// nobody else.
+    #[tokio::test]
+    async fn guard_counts_the_clients_without_an_address_together() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
+        let unknown = LoginAttempt::new("user", None);
+        let known = attempt_from("user", "203.0.113.66");
+
+        manager.failed(&unknown).await;
+        assert!(manager.succeeded(&unknown).await);
+        assert_eq!(manager.get_failed_attempts("user").await, 0);
+
+        manager.failed(&known).await;
+        assert!(manager.succeeded(&unknown).await);
+        assert_eq!(manager.get_failed_attempts("user").await, 1);
     }
 
     #[tokio::test]
@@ -2195,5 +2449,244 @@ mod tests {
         assert_eq!(config.max_attempts, 10);
         assert_eq!(config.lockout_duration, Duration::from_secs(300));
         assert!(!config.progressive_lockout);
+    }
+
+    #[cfg(feature = "audit")]
+    mod audit_events {
+        use super::*;
+        use std::cell::RefCell;
+        use std::sync::Once;
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        type Fields = Vec<(String, String)>;
+
+        thread_local! {
+            /// The audit events logged on this thread since its test called
+            /// [`Captured::start`].
+            static EVENTS: RefCell<Option<Vec<Fields>>> = const { RefCell::new(None) };
+        }
+
+        /// The audit events of the test that runs on this thread.
+        struct Captured;
+
+        impl Captured {
+            /// Starts keeping the audit events logged on this thread.
+            ///
+            /// The subscriber is one for the test binary, not one per test.
+            /// tracing decides once per callsite, for the whole process,
+            /// whether anyone listens, and while a single subscriber exists
+            /// it asks the default one of the thread that gets there first.
+            /// A subscriber set for one test thread (`set_default`) then
+            /// misses every event of a callsite that a test without
+            /// subscriber reached before it.
+            fn start() -> Self {
+                static INSTALL: Once = Once::new();
+                INSTALL.call_once(|| {
+                    tracing::subscriber::set_global_default(Recorder)
+                        .expect("one audit capture per test binary: share this one");
+                    tracing::callsite::rebuild_interest_cache();
+                });
+                EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+                Captured
+            }
+
+            /// The events logged so far, in order.
+            fn all(&self) -> Vec<Fields> {
+                EVENTS.with(|events| events.borrow().clone().unwrap_or_default())
+            }
+
+            /// The events of one type, in the order they were logged.
+            fn of_type(&self, event_type: &str) -> Vec<Fields> {
+                self.all()
+                    .into_iter()
+                    .filter(|fields| field(fields, "event_type") == event_type)
+                    .collect()
+            }
+        }
+
+        impl Drop for Captured {
+            fn drop(&mut self) {
+                EVENTS.with(|events| *events.borrow_mut() = None);
+            }
+        }
+
+        fn field<'a>(fields: &'a Fields, name: &str) -> &'a str {
+            fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map_or("", |(_, value)| value.as_str())
+        }
+
+        struct Collect(Fields);
+
+        impl Visit for Collect {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .push((field.name().to_string(), format!("{value:?}")));
+            }
+        }
+
+        /// Files each audit event under the thread that logged it.
+        struct Recorder;
+
+        impl Subscriber for Recorder {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target() == "actix_security::audit"
+            }
+
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                EVENTS.with(|events| {
+                    if let Some(events) = events.borrow_mut().as_mut() {
+                        let mut fields = Collect(Vec::new());
+                        event.record(&mut fields);
+                        events.push(fields.0);
+                    }
+                });
+            }
+
+            fn enter(&self, _span: &Id) {}
+
+            fn exit(&self, _span: &Id) {}
+        }
+
+        fn locks_after(max_attempts: u32) -> AccountLockManager {
+            AccountLockManager::new(
+                LockConfig::new()
+                    .max_attempts(max_attempts)
+                    .lockout_duration(Duration::from_secs(3600)),
+            )
+        }
+
+        #[tokio::test]
+        async fn failure_that_locks_an_account_is_logged_once() {
+            let captured = Captured::start();
+            let manager = locks_after(2);
+            let attempt = attempt("alice");
+
+            manager.failed(&attempt).await;
+            assert!(captured.of_type("ACCOUNT_LOCKED").is_empty());
+
+            manager.failed(&attempt).await;
+            // The account is locked already: nothing new to report.
+            manager.failed(&attempt).await;
+
+            let events = captured.of_type("ACCOUNT_LOCKED");
+            assert_eq!(events.len(), 1);
+            assert_eq!(field(&events[0], "user"), "\"alice\"");
+            assert_eq!(field(&events[0], "client_ip"), "192.0.2.7");
+            assert_eq!(field(&events[0], "permanent"), "false");
+        }
+
+        /// The name comes from the request: a line break in it must not
+        /// start a log line of its own, and its length must not be the
+        /// length of the log line.
+        #[tokio::test]
+        async fn logged_name_is_escaped_and_bounded() {
+            let captured = Captured::start();
+            let manager = locks_after(1);
+
+            manager
+                .failed(&LoginAttempt::new("eve\nevent_type=LOGIN", None))
+                .await;
+            manager
+                .failed(&attempt(&"x".repeat(MAX_IDENTIFIER_LEN + 100)))
+                .await;
+
+            let events = captured.of_type("ACCOUNT_LOCKED");
+            assert_eq!(events.len(), 2);
+            assert_eq!(field(&events[0], "user"), "\"eve\\nevent_type=LOGIN\"");
+            assert_eq!(field(&events[0], "client_ip"), "-");
+            // The name within its bound, and the quotes of `Debug`.
+            assert_eq!(field(&events[1], "user").len(), MAX_IDENTIFIER_LEN + 2);
+        }
+
+        #[tokio::test]
+        async fn lock_made_by_the_threshold_is_logged_as_permanent() {
+            let captured = Captured::start();
+            let manager = AccountLockManager::new(
+                LockConfig::new()
+                    .max_attempts(1)
+                    .permanent_lock_threshold(Some(1)),
+            );
+
+            manager.failed(&attempt("alice")).await;
+
+            let events = captured.of_type("ACCOUNT_LOCKED");
+            assert_eq!(events.len(), 1);
+            assert_eq!(field(&events[0], "permanent"), "true");
+        }
+
+        /// Only the guard logs a lock: a handler that records failures
+        /// itself has the status in hand and logs what it wants.
+        #[tokio::test]
+        async fn lock_recorded_by_a_handler_is_not_logged() {
+            let captured = Captured::start();
+            let manager = locks_after(1);
+
+            assert!(manager.record_failure("alice").await.is_locked());
+
+            assert!(captured.of_type("ACCOUNT_LOCKED").is_empty());
+        }
+
+        #[tokio::test]
+        async fn failure_for_an_unknown_user_logs_nothing() {
+            let captured = Captured::start();
+            let manager = locks_after(1);
+
+            manager.failed(&attempt("ghost").unknown_user()).await;
+
+            assert!(captured.all().is_empty());
+        }
+
+        #[tokio::test]
+        async fn records_in_use_that_are_dropped_are_logged() {
+            let captured = Captured::start();
+            let manager = AccountLockManager::new(LockConfig::new().max_attempts(3).max_records(2));
+
+            manager.record_failure("first").await;
+            tick().await;
+            manager.record_failure("second").await;
+            assert!(captured.of_type("ACCOUNT_LOCK_RECORDS_DROPPED").is_empty());
+
+            manager.record_failure("third").await;
+
+            let events = captured.of_type("ACCOUNT_LOCK_RECORDS_DROPPED");
+            assert_eq!(events.len(), 1);
+            assert_eq!(field(&events[0], "dropped"), "1");
+            assert_eq!(field(&events[0], "max_records"), "2");
+        }
+
+        #[tokio::test]
+        async fn idle_records_that_are_dropped_are_not_logged() {
+            let captured = Captured::start();
+            let manager = AccountLockManager::new(
+                LockConfig::new()
+                    .max_attempts(3)
+                    .attempt_window(Duration::from_millis(10))
+                    .max_records(2),
+            );
+
+            manager.record_failure("first").await;
+            manager.record_failure("second").await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            manager.record_failure("third").await;
+
+            assert_eq!(manager.record_count().await, 2);
+            assert!(captured.of_type("ACCOUNT_LOCK_RECORDS_DROPPED").is_empty());
+        }
     }
 }

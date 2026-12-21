@@ -16,7 +16,7 @@ use futures_util::future::{ok, LocalBoxFuture, Ready};
 use crate::http::security::config::{AsyncAuthenticator, AuthenticationUnavailable, Authorizer};
 use crate::http::security::firewall::check_path;
 use crate::http::security::ip_address::{
-    remember_client_address, resolve_remote_address, IpAddressMatcher,
+    remember_client_address, resolve_client_address, IpAddressMatcher,
 };
 use crate::http::security::permission::PermissionEvaluator;
 use crate::http::security::role_hierarchy::RoleHierarchy;
@@ -201,13 +201,7 @@ where
             return Box::pin(async move { Ok(req.into_response(response)) });
         }
 
-        let remote_address = resolve_remote_address(
-            req.peer_addr().map(|addr| addr.ip()),
-            req.headers()
-                .get_all("x-forwarded-for")
-                .map(|value| value.to_str().ok()),
-            &self.trusted_proxies,
-        );
+        let remote_address = resolve_client_address(req.request(), &self.trusted_proxies);
         // For the authenticator, which may hand it to a login attempt
         // guard. Always overwritten: an outer transform has its own proxies.
         remember_client_address(&req, remote_address);

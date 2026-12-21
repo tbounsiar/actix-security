@@ -666,6 +666,13 @@ where
     /// account (a row that does not load, a stored hash the encoder cannot
     /// read), and another answer would tell the account from the others.
     ///
+    /// The [`login_attempt_guard`](Self::login_attempt_guard) is given no
+    /// client address. Every login made this way then counts as coming
+    /// from one client: with `AccountLockManager`, a right password clears
+    /// all the failures of the account, wherever they came from. A handler
+    /// that can tell the address calls
+    /// [`authenticate_from`](Self::authenticate_from).
+    ///
     /// The password check runs on the runtime's blocking thread pool, so it
     /// must be awaited inside a Tokio (Actix) runtime.
     pub async fn authenticate(
@@ -682,6 +689,15 @@ where
     /// [`authenticate`](Self::authenticate) for a client whose address is
     /// known. The address goes to the
     /// [`login_attempt_guard`](Self::login_attempt_guard) and nowhere else.
+    ///
+    /// Read it with [`client_address`](crate::http::security::client_address),
+    /// not from a header that the client writes. Behind a reverse proxy, a
+    /// handler that `SecurityTransform` does not wrap reads it with
+    /// [`resolve_client_address`](crate::http::security::resolve_client_address):
+    /// the socket peer is the proxy there, for every client.
+    /// `AccountLockManager` goes by the address when a login succeeds: the
+    /// failures that came from it are cleared, and the clients without an
+    /// address count as one.
     pub async fn authenticate_from(
         &self,
         username: &str,
@@ -781,7 +797,7 @@ where
             return Box::pin(std::future::ready(None));
         };
         let unavailable = crate::http::security::AuthenticationUnavailable::of(req);
-        let remote_address = crate::http::security::ip_address::client_address(req);
+        let remote_address = crate::http::security::ip_address::client_address(req.request());
         let authenticator = self.clone();
         Box::pin(async move {
             match authenticator
@@ -1999,6 +2015,16 @@ mod async_authenticator_tests {
                 .to_srv_request();
             assert!(auth.authenticate_request(&req).await.is_none());
 
+            // Behind the middleware: the address it resolved, not the peer,
+            // which is the proxy there.
+            let resolved: IpAddr = "203.0.113.9".parse().unwrap();
+            let req = TestRequest::default()
+                .peer_addr(SocketAddr::new(peer, 4000))
+                .insert_header(("Authorization", basic("alice", "wrong")))
+                .to_srv_request();
+            crate::http::security::ip_address::remember_client_address(&req, Some(resolved));
+            assert!(auth.authenticate_request(&req).await.is_none());
+
             let addresses: Vec<_> = guard
                 .calls()
                 .into_iter()
@@ -2006,8 +2032,36 @@ mod async_authenticator_tests {
                 .collect();
             assert_eq!(
                 addresses,
-                [Some(given), Some(given), Some(peer), Some(peer)]
+                [
+                    Some(given),
+                    Some(given),
+                    Some(peer),
+                    Some(peer),
+                    Some(resolved),
+                    Some(resolved)
+                ]
             );
+        }
+
+        /// A guard is a trait object, which carries neither trait: the
+        /// authenticator must not lose them for holding one.
+        #[test]
+        fn authenticator_keeps_the_unwind_safety_of_its_store_and_encoder() {
+            #[derive(Clone)]
+            struct NoUsers;
+
+            #[async_trait]
+            impl UserDetailsService for NoUsers {
+                async fn load_user_by_username(
+                    &self,
+                    _username: &str,
+                ) -> Result<Option<User>, UserDetailsError> {
+                    Ok(None)
+                }
+            }
+
+            fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+            unwind_safe::<UserDetailsAuthenticator<NoUsers, NoOpPasswordEncoder>>();
         }
 
         #[cfg(feature = "account-lock")]

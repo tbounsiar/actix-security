@@ -102,7 +102,7 @@ pub use form_login::{
 pub use headers::SecurityHeaders;
 #[cfg(feature = "http-basic")]
 pub use http_basic::HttpBasicConfig;
-pub use ip_address::{IpAddressError, IpAddressMatcher};
+pub use ip_address::{client_address, resolve_client_address, IpAddressError, IpAddressMatcher};
 #[cfg(feature = "jwt")]
 pub use jwt::{
     Claims as JwtClaims, InMemoryRefreshTokenStore, JwtAuthenticator, JwtConfig, JwtTokenService,

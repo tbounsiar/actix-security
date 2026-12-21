@@ -76,6 +76,7 @@
 //! calls, and a refusal is not told apart from wrong credentials.
 
 use std::net::IpAddr;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -164,6 +165,14 @@ impl LoginAttempt {
 ///   instance.
 /// - Keep what is stored bounded: the names come from requests.
 /// - Do not block: the methods run on the threads that serve requests.
+/// - Expect a call that does not finish. The methods run in the future of
+///   the request, and Actix drops that future when the client goes away:
+///   what follows an `.await` may never run. Write what has to hold in one
+///   step, and leave nothing half-written across an `.await`.
+/// - Answer after a panic in one of the methods, or refuse from then on.
+///   The panic ends one request, and the next ones call the same guard. An
+///   authenticator keeps its `UnwindSafe` and `RefUnwindSafe` markers
+///   whatever guard it holds: they say nothing about the guard.
 ///
 /// # Example
 ///
@@ -237,6 +246,15 @@ impl<T: LoginAttemptGuard + ?Sized> LoginAttemptGuard for Arc<T> {
 /// The guard of an authenticator, or none.
 #[derive(Clone, Default)]
 pub(crate) struct AttemptGuard(Option<Arc<dyn LoginAttemptGuard>>);
+
+// An authenticator only calls its guard and keeps nothing of its own across
+// the call: a panic inside a guard leaves the authenticator as it was. What
+// state the guard is in after that is for the guard to say, as for anything
+// else a request can panic in, and the documentation of the trait tells
+// implementors so. Stated here because a trait object carries neither
+// trait, and an authenticator would lose them for holding a guard.
+impl UnwindSafe for AttemptGuard {}
+impl RefUnwindSafe for AttemptGuard {}
 
 impl AttemptGuard {
     pub(crate) fn new(guard: impl LoginAttemptGuard + 'static) -> Self {
@@ -387,6 +405,12 @@ mod tests {
         assert_eq!(unknown.username(), "ghost");
         assert_eq!(unknown.remote_address(), None);
         assert!(unknown.is_unknown_user());
+    }
+
+    #[test]
+    fn guard_keeps_the_unwind_safety_of_what_holds_it() {
+        fn unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
+        unwind_safe::<AttemptGuard>();
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@
 use actix_security::http::security::{
     account::{check_login, AccountLockManager, LockConfig},
     audit::{AuditLogger, SecurityEvent, SecurityEventType, StdoutHandler},
+    client_address,
     rate_limit::{RateLimitConfig, RateLimiter},
     Argon2PasswordEncoder, PasswordEncoder, SecurityHeaders, User,
 };
@@ -35,6 +36,9 @@ use std::sync::Arc;
 struct AppState {
     users: Vec<User>,
     encoder: Argon2PasswordEncoder,
+    /// Checked for a login that names no user, so that it takes the time
+    /// of a login that names one.
+    dummy_hash: String,
     lock_manager: AccountLockManager,
     audit_logger: AuditLogger,
 }
@@ -129,6 +133,23 @@ async fn index(session: Session) -> impl Responder {
     }
 }
 
+/// The address of the client, as text.
+///
+/// It is the socket peer here. Behind a reverse proxy, resolve it with
+/// `resolve_client_address` and the addresses of the proxy. The
+/// `X-Forwarded-For` header alone is whatever the client wrote.
+fn client_ip(req: &HttpRequest) -> String {
+    client_address(req).map_or_else(|| "unknown".to_string(), |address| address.to_string())
+}
+
+/// The one answer for a locked account: before the password is checked,
+/// after a wrong password and after a right one. With different answers, a
+/// client that sends several passwords at once would learn which one was
+/// right although the account got locked meanwhile.
+fn account_locked() -> HttpResponse {
+    HttpResponse::Forbidden().body("Account is locked. Please try again later.")
+}
+
 /// Login handler
 #[post("/login")]
 async fn login(
@@ -137,11 +158,7 @@ async fn login(
     form: web::Form<LoginForm>,
     data: web::Data<Arc<AppState>>,
 ) -> impl Responder {
-    let ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or("unknown")
-        .to_string();
+    let ip = client_ip(&req);
 
     // Check if account is locked
     let lock_result = check_login(&data.lock_manager, &form.username).await;
@@ -152,28 +169,36 @@ async fn login(
                 .ip_address(&ip)
                 .error("Account locked"),
         );
-        return HttpResponse::Forbidden()
-            .body("Account is locked. Please try again later.".to_string());
+        return account_locked();
     }
 
-    // Find user and verify password
+    // Find user and verify password. An unknown name is checked as well,
+    // against a hash that stands for no account: answered at once, it would
+    // tell which names exist. Argon2 is slow on purpose, so the check runs
+    // on the blocking pool and not on a thread that serves requests
     let user = data
         .users
         .iter()
         .find(|u| u.get_username() == form.username);
+    let hash = user.map_or_else(|| data.dummy_hash.clone(), |u| u.get_password().to_string());
+    let encoder = data.encoder.clone();
+    let password = form.password.clone();
+    let Ok(matched) = web::block(move || encoder.matches(&password, &hash)).await else {
+        // The check did not run: neither a wrong password nor a right one
+        return HttpResponse::ServiceUnavailable().finish();
+    };
 
     match user {
-        Some(u) if data.encoder.matches(&form.password, u.get_password()) => {
+        Some(_) if matched => {
             // Wrong passwords sent alongside this one may have locked the
             // account while it was being checked: the login then does not
             // stand
             if !data
                 .lock_manager
-                .record_success_unless_locked(&form.username)
+                .record_success_unless_locked(&form.username, Some(&ip))
                 .await
             {
-                return HttpResponse::Forbidden()
-                    .body("Account is locked. Please try again later.".to_string());
+                return account_locked();
             }
             data.audit_logger.log_login_success(&form.username, &ip);
 
@@ -193,22 +218,19 @@ async fn login(
             data.audit_logger
                 .log_login_failure(&form.username, &ip, "Invalid credentials");
 
+            if status.is_locked() {
+                return account_locked();
+            }
+
             let remaining = data
                 .lock_manager
                 .get_remaining_attempts(&form.username)
                 .await;
 
-            let message = if status.is_locked() {
-                "Account has been locked due to too many failed attempts. Please try again later."
-                    .to_string()
-            } else {
-                format!(
-                    "Invalid credentials. {} attempts remaining before account lock.",
-                    remaining
-                )
-            };
-
-            HttpResponse::Unauthorized().body(message)
+            HttpResponse::Unauthorized().body(format!(
+                "Invalid credentials. {} attempts remaining before account lock.",
+                remaining
+            ))
         }
     }
 }
@@ -220,11 +242,7 @@ async fn logout(
     session: Session,
     data: web::Data<Arc<AppState>>,
 ) -> impl Responder {
-    let ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or("unknown")
-        .to_string();
+    let ip = client_ip(&req);
 
     if let Ok(Some(username)) = session.get::<String>("username") {
         data.audit_logger.log(
@@ -252,6 +270,7 @@ async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
     let encoder = Argon2PasswordEncoder::new();
+    let dummy_hash = encoder.encode("dummy-password-for-timing-mitigation");
 
     // Create users
     let users = vec![
@@ -274,6 +293,7 @@ async fn main() -> std::io::Result<()> {
     let state = Arc::new(AppState {
         users,
         encoder,
+        dummy_hash,
         lock_manager,
         audit_logger,
     });

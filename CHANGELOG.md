@@ -19,11 +19,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a user the store does not have, and logs `ACCOUNT_LOCKED` with the `audit`
   feature. `authenticate_from(username, password, address)` gives the guard
   the address of the client; behind `SecurityTransform` it gets the address
-  resolved with `trusted_proxies`.
-- `AccountLockManager::record_success_unless_locked`: records a successful
-  login unless the account is locked, and tells whether the login stands, in
-  one step. `record_success` after a password check lifts a lock that the
-  failures of parallel requests set while the check was running.
+  resolved with `trusted_proxies`. A right password clears the failures
+  that came from its own address and leaves those of other addresses, so
+  wrong passwords sent between the logins of the owner still add up to a
+  lock. `authenticate(username, password)` gives the guard no address: its
+  logins count as coming from one client, and a right password then clears
+  every failure of the account.
+- `AccountLockManager::record_success_unless_locked(identifier,
+  ip_address)`: records a successful login unless the account is locked,
+  and tells whether the login stands, in one step. `record_success` after a
+  password check lifts a lock that the failures of parallel requests set
+  while the check was running. With `reset_on_success` it clears the
+  failures recorded from `ip_address` only; `record_success` still clears
+  them all. A handler has to give a refused login the answer it gives a
+  failure that found the account locked, or a client that sends several
+  passwords at once learns which one was right.
+- `client_address(&HttpRequest)`: the client address `SecurityTransform`
+  resolved for a request, for a login handler that counts failed logins by
+  address or calls `authenticate_from`. `resolve_client_address(&HttpRequest,
+  &[IpAddressMatcher])` resolves it the same way for a handler that the
+  middleware does not wrap.
 - Concurrent session control (`session` feature), Spring's
   `sessionManagement().maximumSessions(n)`:
   `SessionConfig::concurrent_sessions(ConcurrentSessionControl)` with

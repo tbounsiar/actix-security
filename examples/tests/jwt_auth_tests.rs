@@ -2,8 +2,12 @@
 //!
 //! These tests verify JWT token generation, validation, and refresh token flow.
 
-use actix_security::http::security::{JwtAuthenticator, JwtConfig, JwtTokenService};
+use actix_security::http::security::jwt::JwtError;
+use actix_security::http::security::{
+    InMemoryRefreshTokenStore, JwtAuthenticator, JwtConfig, JwtTokenService,
+};
 use actix_security_examples::TestUsers;
+use std::sync::Arc;
 
 /// Create JWT service for tests.
 fn create_jwt_service() -> JwtTokenService {
@@ -13,6 +17,12 @@ fn create_jwt_service() -> JwtTokenService {
         .expiration_secs(3600);
 
     JwtTokenService::new(jwt_config).refresh_expiration_days(1)
+}
+
+/// The service as the example configures it: refresh tokens recorded in a
+/// store.
+fn create_jwt_service_with_store() -> JwtTokenService {
+    create_jwt_service().refresh_token_store(Arc::new(InMemoryRefreshTokenStore::new()))
 }
 
 #[actix_web::test]
@@ -93,7 +103,7 @@ async fn test_refresh_token_flow() {
     let refresh_token = pair.refresh_token.unwrap();
 
     // Refresh tokens
-    let result = jwt_service.refresh_tokens(&refresh_token);
+    let result = jwt_service.refresh_tokens_for(&refresh_token, &users.admin);
     assert!(result.is_ok());
 
     let new_pair = result.unwrap();
@@ -108,8 +118,61 @@ async fn test_refresh_token_flow() {
 async fn test_invalid_refresh_token() {
     let jwt_service = create_jwt_service();
 
-    let result = jwt_service.refresh_tokens("invalid-refresh-token");
+    let users = TestUsers::new();
+    let result = jwt_service.refresh_tokens_for("invalid-refresh-token", &users.admin);
     assert!(result.is_err());
+}
+
+#[actix_web::test]
+async fn test_refresh_token_works_once() {
+    let users = TestUsers::new();
+    let jwt_service = create_jwt_service_with_store();
+
+    let pair = jwt_service.generate_token_pair(&users.admin).unwrap();
+    let refresh_token = pair.refresh_token.unwrap();
+    let new_pair = jwt_service
+        .refresh_tokens_for(&refresh_token, &users.admin)
+        .unwrap();
+
+    // Presented again, the token ends the session: its successor is refused
+    // as well.
+    assert!(matches!(
+        jwt_service.refresh_tokens_for(&refresh_token, &users.admin),
+        Err(JwtError::Reused)
+    ));
+    assert!(matches!(
+        jwt_service.refresh_tokens_for(&new_pair.refresh_token.unwrap(), &users.admin),
+        Err(JwtError::Revoked)
+    ));
+}
+
+#[actix_web::test]
+async fn test_logout_revokes_the_refresh_token() {
+    let users = TestUsers::new();
+    let jwt_service = create_jwt_service_with_store();
+
+    let pair = jwt_service.generate_token_pair(&users.admin).unwrap();
+    let refresh_token = pair.refresh_token.unwrap();
+
+    jwt_service.revoke_refresh_token(&refresh_token).unwrap();
+
+    assert!(matches!(
+        jwt_service.refresh_tokens_for(&refresh_token, &users.admin),
+        Err(JwtError::Revoked)
+    ));
+}
+
+#[actix_web::test]
+async fn test_refresh_token_of_another_user_is_refused() {
+    let users = TestUsers::new();
+    let jwt_service = create_jwt_service();
+
+    let pair = jwt_service.generate_token_pair(&users.user).unwrap();
+
+    assert!(matches!(
+        jwt_service.refresh_tokens_for(&pair.refresh_token.unwrap(), &users.admin),
+        Err(JwtError::SubjectMismatch)
+    ));
 }
 
 #[actix_web::test]
@@ -159,17 +222,19 @@ async fn test_access_token_rejected_by_refresh() {
 
     let pair = jwt_service.generate_token_pair(&users.admin).unwrap();
 
-    assert!(jwt_service.refresh_tokens(&pair.access_token).is_err());
+    assert!(jwt_service
+        .refresh_tokens_for(&pair.access_token, &users.admin)
+        .is_err());
 }
 
 #[actix_web::test]
-async fn test_refreshed_access_token_keeps_roles() {
+async fn test_refreshed_access_token_has_the_roles_of_the_user() {
     let users = TestUsers::new();
     let jwt_service = create_jwt_service();
 
     let pair = jwt_service.generate_token_pair(&users.admin).unwrap();
     let new_pair = jwt_service
-        .refresh_tokens(&pair.refresh_token.unwrap())
+        .refresh_tokens_for(&pair.refresh_token.unwrap(), &users.admin)
         .unwrap();
 
     let claims = jwt_service.validate_token(&new_pair.access_token).unwrap();

@@ -155,23 +155,110 @@ let service = JwtTokenService::new(config)
 // Generate access token (short-lived)
 let access_token = service.generate_token(&user)?;
 
-// Generate refresh token (long-lived, token_type = "refresh")
-let refresh_token = service.generate_refresh_token(&user)?;
-
-// Or both at once
+// At login: an access token and the refresh token of a new session
 let pair = service.generate_token_pair(&user)?;
 
-// Exchange a refresh token for a new pair; access tokens are rejected here
-let new_pair = service.refresh_tokens(pair.refresh_token.as_deref().unwrap())?;
+// When the access token has expired: read whose refresh token it is, load
+// that user again, then exchange the token for a new pair
+let claims = service.validate_refresh_token(&refresh_token)?;
+let user = load_user(&claims.sub).await?; // your user store
+let new_pair = service.refresh_tokens_for(&refresh_token, &user)?;
 ```
 
 Access and refresh tokens are not interchangeable. Both carry a `token_type`
 claim (`"access"` or `"refresh"`); the middleware and `validate_token` accept
-only access tokens, while `refresh_tokens` and `validate_refresh_token`
-accept only refresh tokens. Refresh tokens also carry the configured issuer
-and audience and the user's roles and authorities, so the refreshed access
-token keeps the same permissions. Tokens issued without a `token_type` claim
-are treated as access tokens.
+only access tokens, while `refresh_tokens_for` and `validate_refresh_token`
+accept only refresh tokens. The claim is required: a token without it is
+refused by both. Refresh tokens also carry the configured issuer and
+audience.
+
+### Reloading the user
+
+`refresh_tokens_for` takes the user as the application knows them when the
+refresh happens. Refuse the refresh when the account is gone or disabled. The
+new access token carries the roles and authorities of the user you pass, so a
+change of roles takes effect at the next refresh. A refresh token issued to
+another user fails with `JwtError::SubjectMismatch`.
+
+`refresh_tokens(&refresh_token)` is deprecated. It rebuilds the user from the
+claims of the refresh token, so a removed or demoted user keeps the roles of
+the login until the session ends.
+
+### Session lifetime
+
+The tokens obtained from one login form a session. A refresh token carries
+the time of the login (`auth_time` claim) and passes it on to its successors.
+
+| Setting | A refresh returns a refresh token that expires | The user logs in again |
+|---------|------------------------------------------------|------------------------|
+| default | when the one issued at login would have | one refresh token lifetime after the login |
+| `.max_session_lifetime(d)` | a full lifetime later, but not later than `d` after the login | `d` after the login, or after one refresh token lifetime without a refresh |
+
+```rust
+use std::time::Duration;
+
+// Refresh tokens of 7 days, renewed at each refresh, for 30 days at most
+let service = JwtTokenService::new(config)
+    .refresh_expiration_days(7)
+    .max_session_lifetime(Duration::from_secs(30 * 24 * 3600));
+```
+
+Once the session has ended, its refresh tokens fail with `JwtError::Expired`.
+The access tokens of a pair do not outlive the session either.
+`TokenPair::expires_in` and `refresh_expires_in` give the lifetimes the
+tokens really have.
+
+### Rotation, reuse detection and revocation
+
+A refresh token is a signed JWT. On its own it works for whoever holds it, as
+often as it is presented, until it expires. A `RefreshTokenStore` records the
+one refresh token of each session that may still be exchanged:
+
+```rust
+use actix_security::http::security::{InMemoryRefreshTokenStore, JwtTokenService};
+use std::sync::Arc;
+
+let service = JwtTokenService::new(config)
+    .refresh_expiration_days(7)
+    .refresh_token_store(Arc::new(InMemoryRefreshTokenStore::new()));
+
+// Logout: the session of this refresh token cannot be refreshed any more
+service.revoke_refresh_token(&refresh_token)?;
+
+// Password change, disabled account, reduced roles: every session of the user
+service.revoke_user("alice")?;
+```
+
+With a store:
+
+- each refresh token is exchanged once, and the exchange returns its
+  successor;
+- a refresh token presented a second time means two parties hold it. The
+  exchange fails with `JwtError::Reused` and the session is revoked, so the
+  successor fails as well, with `JwtError::Revoked`;
+- `revoke_refresh_token` and `revoke_user` end sessions before their time.
+  Access tokens already issued work until they expire, so keep them short.
+
+What to know before turning it on:
+
+- A refresh token the store does not know fails with `JwtError::Revoked`:
+  one issued before the store was configured, by an instance that does not
+  share the store, or before a restart with `InMemoryRefreshTokenStore`. For
+  several instances, implement `RefreshTokenStore` over a shared database or
+  cache. Its `rotate` has to be atomic.
+- A client that sends the same refresh token twice loses its session: two
+  tabs refreshing at the same moment, or a retry after a lost response. Make
+  the client send one refresh at a time.
+- `InMemoryRefreshTokenStore` holds 20 sessions per user (one more revokes
+  the least recently used) and 100,000 in all (past that, logins fail with
+  `JwtError::Store`). `maximum_per_user` and `maximum_entries` change the
+  limits.
+- Without a store, `revoke_refresh_token` and `revoke_user` fail with
+  `JwtError::Store`, and a stolen refresh token works until the session
+  ends.
+
+Answer every refused refresh the same way, with a 401 that does not say
+which check failed.
 
 ## Complete Example
 
@@ -289,7 +376,7 @@ Supported algorithms:
 3. **Use HTTPS** - Always transmit tokens over HTTPS
 4. **Validate claims** - Always validate issuer and audience
 5. **Store tokens securely** - Never store in localStorage for web apps
-6. **Implement token refresh** - Use refresh tokens for long sessions; they are only accepted by `refresh_tokens`
+6. **Implement token refresh** - Use refresh tokens for long sessions; they are only accepted by `refresh_tokens_for`. Configure a `RefreshTokenStore` so that a stolen refresh token is detected and a logout revokes the session
 7. **Never disable expiration** - `dangerous_disable_exp_validation()` is for offline debugging only
 
 ## Spring Security Comparison

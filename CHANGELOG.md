@@ -63,6 +63,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_timestamps_key` complete the configuration. The defaults are
   `SessionConfig::DEFAULT_IDLE_TIMEOUT` and
   `SessionConfig::DEFAULT_MAX_LIFETIME`.
+- JWT refresh tokens (`jwt` feature), see Security:
+  - `JwtTokenService::refresh_tokens_for(refresh_token, &user)` exchanges a
+    refresh token for a pair that carries the roles and authorities of the
+    user given, loaded again by the application.
+  - `JwtTokenService::max_session_lifetime(duration)` lets refreshes extend
+    a session up to that age.
+  - `JwtTokenService::refresh_token_store(store)` records the sessions in a
+    `RefreshTokenStore`: a refresh token is then exchanged once, an
+    exchanged token presented again ends its session
+    (`JwtError::Reused`), and `revoke_refresh_token` (logout) and
+    `revoke_user` end sessions before their time. A refresh token the
+    store does not know is refused, so users log in again once when a
+    store is first configured. `InMemoryRefreshTokenStore` keeps at most 20
+    sessions per user and 100,000 in all; it lives in the process, so a
+    restart or a second instance needs an implementation over a shared
+    store. `Rotation` is what a store answers to an exchange.
+  - Refresh tokens carry `jti`, the session (`sid`) and the time of the
+    login (`auth_time`); `Claims::session_id()` and `Claims::auth_time()`
+    read them.
 
 ### Changed
 - Sessions end after 30 minutes without a request and 12 hours after the
@@ -139,6 +158,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SamlAuthResult` has a new public field, `in_response_to`. Code that
   builds the struct with a literal has to set it.
 - The `saml` feature requires `roxmltree` 0.21.3 (0.20 before).
+- `JwtTokenService`: a refresh no longer extends the session. The refresh
+  token returned by an exchange expires when the one issued at login would
+  have, so users log in again one refresh token lifetime after the login
+  (see Security). Call `max_session_lifetime` to let refreshes extend the
+  session, up to the age given. A refresh token issued by an earlier
+  version counts from its own issue time.
+- `JwtTokenService::validate_refresh_token` returns `JwtError::Expired`
+  for a refresh token whose session has ended, although the token itself
+  has not expired: a token issued before a shorter
+  `refresh_expiration_days` or `max_session_lifetime` was configured.
+- `TokenPair::expires_in` and `refresh_expires_in` give the lifetime of the
+  tokens returned, which is shorter than the configured one near the end
+  of a session.
+- `JwtError` has four new variants: `Revoked`, `Reused`, `SubjectMismatch`
+  and `Store`. A `match` that lists every variant has to handle them.
 
 ### Deprecated
 - `SamlAuthenticator::process_response`: it accepts the response to any
@@ -150,6 +184,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user without checking the `Origin` header. Use
   `WebSocketUser::extract_with_origin`, with `OriginValidator::allow_any()`
   where every origin is meant to be accepted.
+- `JwtTokenService::refresh_tokens`: it rebuilds the user from the refresh
+  token, so a user who was removed or lost a role keeps the roles of the
+  login until the session ends. Load the user again and call
+  `refresh_tokens_for`.
 
 ### Fixed
 - URL rules: with an `any_request` rule, a path that has its own rule was
@@ -176,6 +214,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state on the server for that. An application that writes the user into
   the session itself and never goes through `SessionAuthenticator` is not
   covered.
+- JWT: a session kept alive with refresh tokens never ended and could not
+  be revoked. `JwtTokenService::refresh_tokens` returned a refresh token
+  with a full lifetime at every exchange, accepted the same refresh token
+  any number of times and copied the roles out of the token. A stolen
+  refresh token therefore gave access for as long as its holder kept
+  refreshing, with the roles of the login, after a logout and after the
+  account was removed. A session now ends one refresh token lifetime after
+  the login unless `max_session_lifetime` says otherwise,
+  `refresh_tokens_for` takes the user as the application loads it at the
+  time of the refresh, and with a `RefreshTokenStore` a refresh token works
+  once and a session can be revoked. Without a store, a refresh token is
+  still accepted any number of times until its session ends, and nothing
+  revokes it: configure one where a logout has to hold.
 - SAML: a response was not tied to the browser that started the login.
   Pending requests are one table for all browsers and `process_response`
   took the response alone, so someone with an account at the IdP could

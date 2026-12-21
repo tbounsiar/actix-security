@@ -21,14 +21,27 @@
 //! curl -X POST http://localhost:8080/login \
 //!   -H "Content-Type: application/json" \
 //!   -d '{"username":"admin","password":"admin"}'
+//!
+//! # Exchange the refresh token for a new pair (each one works once)
+//! curl -X POST http://localhost:8080/refresh \
+//!   -H "Content-Type: application/json" \
+//!   -d '{"refresh_token":"<refresh token>"}'
+//!
+//! # Log out: the refresh token and its successors stop working
+//! curl -X POST http://localhost:8080/logout \
+//!   -H "Content-Type: application/json" \
+//!   -d '{"refresh_token":"<refresh token>"}'
 //! ```
 
+use actix_security::http::security::jwt::{JwtError, TokenPair};
 use actix_security::http::security::{
-    Argon2PasswordEncoder, JwtAuthenticator, JwtConfig, JwtTokenService, PasswordEncoder, User,
+    Argon2PasswordEncoder, InMemoryRefreshTokenStore, JwtAuthenticator, JwtConfig, JwtTokenService,
+    PasswordEncoder, User,
 };
 use actix_web::{get, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Login credentials
 #[derive(Deserialize)]
@@ -44,6 +57,17 @@ struct TokenResponse {
     refresh_token: Option<String>,
     token_type: String,
     expires_in: u64,
+}
+
+impl From<TokenPair> for TokenResponse {
+    fn from(pair: TokenPair) -> Self {
+        Self {
+            access_token: pair.access_token,
+            refresh_token: pair.refresh_token,
+            token_type: pair.token_type,
+            expires_in: pair.expires_in,
+        }
+    }
 }
 
 /// Application state
@@ -74,12 +98,7 @@ async fn login(
         {
             // Generate token pair
             match data.jwt_service.generate_token_pair(user) {
-                Ok(pair) => HttpResponse::Ok().json(TokenResponse {
-                    access_token: pair.access_token,
-                    refresh_token: pair.refresh_token,
-                    token_type: pair.token_type,
-                    expires_in: pair.expires_in,
-                }),
+                Ok(pair) => HttpResponse::Ok().json(TokenResponse::from(pair)),
                 Err(e) => HttpResponse::InternalServerError().body(format!("Token error: {}", e)),
             }
         }
@@ -87,6 +106,14 @@ async fn login(
             "error": "Invalid credentials"
         })),
     }
+}
+
+/// One answer for every refresh token that is not accepted, so the response
+/// does not say whether it was expired, revoked, already used or forged.
+fn refresh_token_refused() -> HttpResponse {
+    HttpResponse::Unauthorized().json(serde_json::json!({
+        "error": "Invalid refresh token"
+    }))
 }
 
 /// Refresh token endpoint
@@ -104,16 +131,51 @@ async fn refresh(
         }
     };
 
-    match data.jwt_service.refresh_tokens(refresh_token) {
-        Ok(pair) => HttpResponse::Ok().json(TokenResponse {
-            access_token: pair.access_token,
-            refresh_token: pair.refresh_token,
-            token_type: pair.token_type,
-            expires_in: pair.expires_in,
-        }),
-        Err(e) => HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": format!("Invalid refresh token: {}", e)
-        })),
+    let Ok(claims) = data.jwt_service.validate_refresh_token(refresh_token) else {
+        return refresh_token_refused();
+    };
+
+    // The token says who is asking. What that user may do is read from the
+    // user store again: a user removed since the login gets nothing, and a
+    // user whose roles changed gets the roles of today.
+    let Some(user) = data.users.iter().find(|u| u.get_username() == claims.sub) else {
+        return refresh_token_refused();
+    };
+
+    match data.jwt_service.refresh_tokens_for(refresh_token, user) {
+        Ok(pair) => HttpResponse::Ok().json(TokenResponse::from(pair)),
+        Err(e) => {
+            if matches!(e, JwtError::Reused) {
+                // Two parties hold the same refresh token. The session is
+                // already revoked; the account owner may need to be told.
+                log::warn!(
+                    "refresh token of {} presented twice, session revoked",
+                    claims.sub
+                );
+            }
+            refresh_token_refused()
+        }
+    }
+}
+
+/// Logout endpoint - ends the session the refresh token belongs to
+#[post("/logout")]
+async fn logout(
+    data: web::Data<Arc<AppState>>,
+    body: web::Json<serde_json::Value>,
+) -> impl Responder {
+    let Some(refresh_token) = body.get("refresh_token").and_then(|v| v.as_str()) else {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "refresh_token required"
+        }));
+    };
+
+    match data.jwt_service.revoke_refresh_token(refresh_token) {
+        // The store could not be reached: the session is still open.
+        Err(JwtError::Store(_)) => HttpResponse::ServiceUnavailable().finish(),
+        // Revoked, or a token that could not have been exchanged anyway.
+        // The access token works until it expires, an hour at most here.
+        _ => HttpResponse::NoContent().finish(),
     }
 }
 
@@ -160,6 +222,7 @@ async fn index() -> impl Responder {
         "endpoints": {
             "POST /login": "Get JWT token (body: {username, password})",
             "POST /refresh": "Refresh token (body: {refresh_token})",
+            "POST /logout": "End the session (body: {refresh_token})",
             "GET /api/me": "Get current user (requires Authorization header)"
         }
     }))
@@ -187,7 +250,15 @@ async fn main() -> std::io::Result<()> {
         .audience("api-users")
         .expiration_secs(3600); // 1 hour
 
-    let jwt_service = JwtTokenService::new(jwt_config.clone()).refresh_expiration_days(7); // 7 days
+    // A refresh token is valid for 7 days and a refresh gives a new one, but
+    // the user logs in again 30 days after the login whatever happens. The
+    // store makes each refresh token work once and lets /logout revoke the
+    // session. It lives in this process: with several instances, implement
+    // RefreshTokenStore over a shared database or cache.
+    let jwt_service = JwtTokenService::new(jwt_config.clone())
+        .refresh_expiration_days(7)
+        .max_session_lifetime(Duration::from_secs(30 * 24 * 3600))
+        .refresh_token_store(Arc::new(InMemoryRefreshTokenStore::new()));
 
     let jwt_authenticator = JwtAuthenticator::new(jwt_config);
 
@@ -219,6 +290,7 @@ async fn main() -> std::io::Result<()> {
             .service(index)
             .service(login)
             .service(refresh)
+            .service(logout)
             .service(me)
     })
     .bind("127.0.0.1:8080")?

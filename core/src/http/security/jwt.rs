@@ -9,6 +9,8 @@
 //! - Multiple signing algorithms (HS256, HS384, HS512, RS256, etc.)
 //! - Token expiration handling
 //! - Distinct access and refresh tokens (`token_type` claim)
+//! - Refresh tokens bounded by the lifetime of the session, with optional
+//!   rotation, reuse detection and revocation (see [`refresh`])
 //!
 //! # Example
 //! ```rust,ignore
@@ -26,17 +28,25 @@
 //! - HMAC secrets must be at least [`MIN_SECRET_LEN`] bytes; `JwtConfig::new`
 //!   panics otherwise, since a short secret is a startup misconfiguration.
 //! - Tokens carry a `token_type` claim. The middleware and `validate_token`
-//!   accept only `"access"` tokens; `JwtTokenService::refresh_tokens` accepts
-//!   only `"refresh"` tokens, so a long-lived refresh token can never be used
-//!   as a bearer credential. The claim is required: a token without it
-//!   (such as one minted by 0.2) fails validation.
+//!   accept only `"access"` tokens; `JwtTokenService::refresh_tokens_for`
+//!   accepts only `"refresh"` tokens, so a long-lived refresh token can never
+//!   be used as a bearer credential. The claim is required: a token without
+//!   it (such as one minted by 0.2) fails validation.
 //! - `exp` is required and `nbf` is enforced when present.
+//! - A refresh never extends the session unless
+//!   [`JwtTokenService::max_session_lifetime`] says how far. A stolen refresh
+//!   token is otherwise only stopped by a [`RefreshTokenStore`].
+
+pub mod refresh;
+
+pub use refresh::{InMemoryRefreshTokenStore, RefreshTokenStore, Rotation};
 
 use crate::http::security::config::Authenticator;
 use crate::http::security::User;
 use actix_web::dev::ServiceRequest;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, TokenData, Validation};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Re-export Algorithm for convenience
@@ -50,6 +60,12 @@ pub const TOKEN_TYPE_ACCESS: &str = "access";
 
 /// `token_type` claim value of a refresh token.
 pub const TOKEN_TYPE_REFRESH: &str = "refresh";
+
+/// Claim of a refresh token that names the login it belongs to.
+const CLAIM_SESSION_ID: &str = "sid";
+
+/// Claim of a refresh token that holds the time of that login.
+const CLAIM_AUTH_TIME: &str = "auth_time";
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -177,6 +193,19 @@ impl Claims {
     pub fn custom(mut self, custom: serde_json::Value) -> Self {
         self.custom = Some(custom);
         self
+    }
+
+    /// Identifier of the login a refresh token comes from (`sid` claim). Every
+    /// refresh token obtained from one login carries the same.
+    pub fn session_id(&self) -> Option<&str> {
+        self.custom.as_ref()?.get(CLAIM_SESSION_ID)?.as_str()
+    }
+
+    /// Time of the login a refresh token comes from (`auth_time` claim, Unix
+    /// timestamp). It is carried from a refresh token to the next, and the
+    /// lifetime of the session is counted from it.
+    pub fn auth_time(&self) -> Option<u64> {
+        self.custom.as_ref()?.get(CLAIM_AUTH_TIME)?.as_u64()
     }
 
     /// Create claims from a User.
@@ -550,6 +579,18 @@ pub enum JwtError {
     /// The token is valid but its `token_type` is not the one expected here
     /// (a refresh token presented as a bearer token, or the reverse)
     WrongTokenType,
+    /// The refresh token belongs to a login the [`RefreshTokenStore`] does
+    /// not know: revoked, ended, or never recorded there
+    Revoked,
+    /// The refresh token was already exchanged. Its owner and someone else
+    /// both hold it: the store has revoked the whole login
+    Reused,
+    /// The user given to [`JwtTokenService::refresh_tokens_for`] is not the
+    /// one the refresh token was issued to
+    SubjectMismatch,
+    /// The [`RefreshTokenStore`] failed, or the operation needs one and none
+    /// is configured
+    Store(String),
 }
 
 impl std::fmt::Display for JwtError {
@@ -560,6 +601,12 @@ impl std::fmt::Display for JwtError {
             JwtError::Expired => write!(f, "JWT token expired"),
             JwtError::InvalidFormat => write!(f, "Invalid JWT format"),
             JwtError::WrongTokenType => write!(f, "JWT token type not accepted here"),
+            JwtError::Revoked => write!(f, "Refresh token revoked or unknown"),
+            JwtError::Reused => write!(f, "Refresh token already used"),
+            JwtError::SubjectMismatch => {
+                write!(f, "Refresh token issued to another user")
+            }
+            JwtError::Store(e) => write!(f, "Refresh token store error: {}", e),
         }
     }
 }
@@ -572,20 +619,45 @@ impl std::error::Error for JwtError {}
 
 /// Service for generating and managing JWT tokens.
 ///
+/// A login gives an access token and a refresh token
+/// ([`generate_token_pair`](Self::generate_token_pair)); the refresh token is
+/// exchanged for a new pair when the access token expires
+/// ([`refresh_tokens_for`](Self::refresh_tokens_for)). The tokens obtained
+/// from one login form a session:
+///
+/// - it ends a refresh token lifetime after the login, whatever is
+///   refreshed in between, unless
+///   [`max_session_lifetime`](Self::max_session_lifetime) sets another
+///   limit;
+/// - with a [`RefreshTokenStore`]
+///   ([`refresh_token_store`](Self::refresh_token_store)), each refresh token
+///   is exchanged once, an exchanged token presented again ends the session,
+///   and a session or all the sessions of a user can be revoked.
+///
 /// # Example
 /// ```rust,ignore
-/// let token_service = JwtTokenService::new(config);
+/// let token_service = JwtTokenService::new(config)
+///     .refresh_expiration_days(7)
+///     .refresh_token_store(Arc::new(InMemoryRefreshTokenStore::new()));
 ///
-/// // Generate token for user
-/// let token = token_service.generate_token(&user)?;
+/// // At login
+/// let pair = token_service.generate_token_pair(&user)?;
 ///
-/// // Generate refresh token (longer expiration)
-/// let refresh_token = token_service.generate_refresh_token(&user)?;
+/// // When the access token has expired: find out whose token it is, load
+/// // that user again, then exchange
+/// let claims = token_service.validate_refresh_token(&refresh_token)?;
+/// let user = load_enabled_user(&claims.sub).ok_or(Unauthorized)?;
+/// let pair = token_service.refresh_tokens_for(&refresh_token, &user)?;
+///
+/// // At logout
+/// token_service.revoke_refresh_token(&refresh_token)?;
 /// ```
 #[derive(Clone)]
 pub struct JwtTokenService {
     config: JwtConfig,
     refresh_expiration_secs: u64,
+    max_session_secs: Option<u64>,
+    refresh_store: Option<Arc<dyn RefreshTokenStore>>,
 }
 
 impl JwtTokenService {
@@ -594,6 +666,8 @@ impl JwtTokenService {
         Self {
             refresh_expiration_secs: config.expiration_secs.saturating_mul(24),
             config,
+            max_session_secs: None,
+            refresh_store: None,
         }
     }
 
@@ -603,24 +677,134 @@ impl JwtTokenService {
         self
     }
 
+    /// Let refreshes extend the session, up to `lifetime` after the login.
+    ///
+    /// Without this setting a refresh extends nothing: the refresh token it
+    /// returns expires when the one issued at login would have, and the user
+    /// logs in again one refresh token lifetime after the login.
+    ///
+    /// With it, each refresh returns a refresh token with a full lifetime,
+    /// cut at `lifetime` after the login. The user logs in again when
+    /// `lifetime` is reached, or after not refreshing for a whole refresh
+    /// token lifetime.
+    ///
+    /// No token of the session, access tokens included, outlives it.
+    ///
+    /// # Panics
+    /// If `lifetime` is shorter than a second.
+    pub fn max_session_lifetime(mut self, lifetime: Duration) -> Self {
+        assert!(
+            lifetime.as_secs() > 0,
+            "max_session_lifetime must be at least one second"
+        );
+        self.max_session_secs = Some(lifetime.as_secs());
+        self
+    }
+
+    /// Record the sessions in `store`.
+    ///
+    /// Every refresh token is then exchanged once: the exchange replaces it
+    /// (rotation), and presenting it again ends the session with
+    /// [`JwtError::Reused`], for whoever holds the tokens obtained from it.
+    /// [`revoke_refresh_token`](Self::revoke_refresh_token) and
+    /// [`revoke_user`](Self::revoke_user) end sessions before their time.
+    ///
+    /// A refresh token the store does not know is refused: one issued before
+    /// the store was configured, by another instance that does not share it,
+    /// or before a restart when the store is in memory. A client that sends
+    /// the same refresh token twice, after a lost response for instance,
+    /// loses its session: send one refresh at a time.
+    ///
+    /// Without a store, a refresh token can be exchanged any number of times
+    /// until it expires and nothing can revoke it.
+    pub fn refresh_token_store(mut self, store: Arc<dyn RefreshTokenStore>) -> Self {
+        self.refresh_store = Some(store);
+        self
+    }
+
+    fn session_lifetime_secs(&self) -> u64 {
+        self.max_session_secs
+            .unwrap_or(self.refresh_expiration_secs)
+    }
+
+    /// When the session of a refresh token ends. A token issued before the
+    /// `auth_time` claim existed counts from its own issue time, which no
+    /// refresh can move.
+    fn session_end(&self, claims: &Claims) -> u64 {
+        claims
+            .auth_time()
+            .unwrap_or(claims.iat)
+            .saturating_add(self.session_lifetime_secs())
+    }
+
+    fn sign_access_token(&self, user: &User, lifetime_secs: u64) -> Result<String, JwtError> {
+        JwtAuthenticator::new(self.config.clone())
+            .generate_token_with_claims(&Claims::from_user(user, lifetime_secs))
+    }
+
+    fn sign_refresh_token(
+        &self,
+        user: &User,
+        family: &str,
+        token_id: &str,
+        auth_time: u64,
+        lifetime_secs: u64,
+    ) -> Result<String, JwtError> {
+        let mut claims = Claims::from_user(user, lifetime_secs)
+            .token_type(TOKEN_TYPE_REFRESH)
+            .custom(serde_json::json!({
+                CLAIM_SESSION_ID: family,
+                CLAIM_AUTH_TIME: auth_time,
+            }));
+        claims.jti = Some(token_id.to_string());
+        JwtAuthenticator::new(self.config.clone()).generate_token_with_claims(&claims)
+    }
+
+    /// Until when a refresh token issued at `now` for `lifetime_secs` passes
+    /// validation: what the store keeps its entry for.
+    fn accepted_until(&self, now: u64, lifetime_secs: u64) -> u64 {
+        now.saturating_add(lifetime_secs)
+            .saturating_add(self.config.leeway_secs)
+    }
+
+    /// Start a session: sign its first refresh token and record it.
+    /// Returns the token and its lifetime in seconds.
+    fn start_session(&self, user: &User) -> Result<(String, u64), JwtError> {
+        let now = now_secs();
+        let lifetime = self
+            .refresh_expiration_secs
+            .min(self.session_lifetime_secs());
+        let family = refresh::random_id();
+        let token_id = refresh::random_id();
+        let token = self.sign_refresh_token(user, &family, &token_id, now, lifetime)?;
+        if let Some(store) = &self.refresh_store {
+            store.start(
+                &family,
+                &token_id,
+                user.get_username(),
+                self.accepted_until(now, lifetime),
+            )?;
+        }
+        Ok((token, lifetime))
+    }
+
     /// Generate an access token.
     pub fn generate_token(&self, user: &User) -> Result<String, JwtError> {
         let authenticator = JwtAuthenticator::new(self.config.clone());
         authenticator.generate_token(user)
     }
 
-    /// Generate a refresh token.
+    /// Generate the refresh token of a new session.
     ///
     /// The token carries `token_type = "refresh"`, the configured issuer and
-    /// audience, and the user's roles and authorities so that
-    /// [`refresh_tokens`](Self::refresh_tokens) can mint a new access token
-    /// without a user store lookup. It is rejected by
-    /// [`JwtAuthenticator::validate_token`] and by the middleware.
+    /// audience, the user's roles and authorities, an identifier of its own
+    /// (`jti`), the identifier of the session (`sid`) and the time of the
+    /// login (`auth_time`). It is rejected by
+    /// [`JwtAuthenticator::validate_token`] and by the middleware. With a
+    /// [`RefreshTokenStore`], the session is recorded there; an error of the
+    /// store is returned and no token is issued.
     pub fn generate_refresh_token(&self, user: &User) -> Result<String, JwtError> {
-        let claims =
-            Claims::from_user(user, self.refresh_expiration_secs).token_type(TOKEN_TYPE_REFRESH);
-        let authenticator = JwtAuthenticator::new(self.config.clone());
-        authenticator.generate_token_with_claims(&claims)
+        self.start_session(user).map(|(token, _)| token)
     }
 
     /// Validate an access token and return claims.
@@ -633,12 +817,19 @@ impl JwtTokenService {
 
     /// Validate a refresh token and return claims.
     ///
-    /// Access tokens are rejected with [`JwtError::WrongTokenType`].
+    /// Access tokens are rejected with [`JwtError::WrongTokenType`], and a
+    /// token whose session has ended with [`JwtError::Expired`]. The
+    /// [`RefreshTokenStore`] is not consulted: only an exchange
+    /// ([`refresh_tokens_for`](Self::refresh_tokens_for)) tells whether the
+    /// token was revoked or already used.
     pub fn validate_refresh_token(&self, token: &str) -> Result<Claims, JwtError> {
         let authenticator = JwtAuthenticator::new(self.config.clone());
         let claims = authenticator.decode_token(token)?.claims;
         if !claims.is_refresh_token() {
             return Err(JwtError::WrongTokenType);
+        }
+        if now_secs() >= self.session_end(&claims) {
+            return Err(JwtError::Expired);
         }
         Ok(claims)
     }
@@ -703,25 +894,147 @@ impl JwtTokenService {
     /// println!("Refresh: {:?}", token_pair.refresh_token);
     /// ```
     pub fn generate_token_pair(&self, user: &User) -> Result<TokenPair, JwtError> {
-        let access_token = self.generate_token(user)?;
-        let refresh_token = self.generate_refresh_token(user)?;
+        let access_lifetime = self
+            .config
+            .expiration_secs
+            .min(self.session_lifetime_secs());
+        let access_token = self.sign_access_token(user, access_lifetime)?;
+        let (refresh_token, refresh_lifetime) = self.start_session(user)?;
 
-        Ok(TokenPair::new(access_token, self.config.expiration_secs)
-            .with_refresh_token(refresh_token, self.refresh_expiration_secs))
+        Ok(TokenPair::new(access_token, access_lifetime)
+            .with_refresh_token(refresh_token, refresh_lifetime))
     }
 
-    /// Refresh tokens using a valid refresh token.
+    /// Exchange a refresh token for a new pair issued to `user`.
     ///
-    /// Returns a new token pair if the refresh token is valid. Access tokens
-    /// are rejected with [`JwtError::WrongTokenType`].
+    /// `user` is the owner of the token as the application knows them now:
+    /// read the username with
+    /// [`validate_refresh_token`](Self::validate_refresh_token), load the
+    /// user again, refuse if the account is gone or disabled, then call this.
+    /// The new access token carries the roles and authorities of `user`, not
+    /// those the refresh token was issued with.
+    ///
+    /// Fails with:
+    /// - [`JwtError::WrongTokenType`] for an access token;
+    /// - [`JwtError::Expired`] when the session has ended (see
+    ///   [`max_session_lifetime`](Self::max_session_lifetime));
+    /// - [`JwtError::SubjectMismatch`] when the token was issued to another
+    ///   user than `user`;
+    /// - with a [`RefreshTokenStore`], [`JwtError::Reused`] when the token was
+    ///   already exchanged (the session is revoked) and
+    ///   [`JwtError::Revoked`] when the store does not know its session.
+    ///
+    /// Answer all of them the same way: the caller has to log in again.
+    pub fn refresh_tokens_for(
+        &self,
+        refresh_token: &str,
+        user: &User,
+    ) -> Result<TokenPair, JwtError> {
+        let claims = self.validate_refresh_token(refresh_token)?;
+        if claims.sub != user.get_username() {
+            return Err(JwtError::SubjectMismatch);
+        }
+        self.exchange(&claims, user)
+    }
+
+    /// Exchange a refresh token for a new pair, for the user described by
+    /// the token itself.
+    ///
+    /// The roles and authorities are copied from the refresh token: a user
+    /// who was removed, disabled or demoted since the login keeps
+    /// refreshing, with the roles of that day, until the session ends.
+    #[deprecated(
+        note = "the user is rebuilt from the token, so a removed or demoted user keeps the roles of the login; load the user again and call refresh_tokens_for"
+    )]
     pub fn refresh_tokens(&self, refresh_token: &str) -> Result<TokenPair, JwtError> {
         let claims = self.validate_refresh_token(refresh_token)?;
 
-        let user = User::new(claims.sub, String::new())
+        let user = User::new(claims.sub.clone(), String::new())
             .roles(&claims.roles)
             .authorities(&claims.authorities);
 
-        self.generate_token_pair(&user)
+        self.exchange(&claims, &user)
+    }
+
+    /// `claims` are those of a refresh token that
+    /// [`validate_refresh_token`](Self::validate_refresh_token) accepted.
+    fn exchange(&self, claims: &Claims, user: &User) -> Result<TokenPair, JwtError> {
+        let now = now_secs();
+        let remaining = self.session_end(claims).saturating_sub(now);
+        if remaining == 0 {
+            return Err(JwtError::Expired);
+        }
+
+        // A token without `sid` or `jti` was issued before the store
+        // existed: the store cannot know it.
+        let recorded = match &self.refresh_store {
+            Some(store) => match (claims.session_id(), claims.jti.as_deref()) {
+                (Some(family), Some(presented)) => Some((store, family, presented)),
+                _ => return Err(JwtError::Revoked),
+            },
+            None => None,
+        };
+        let family = claims
+            .session_id()
+            .map_or_else(refresh::random_id, str::to_string);
+        let token_id = refresh::random_id();
+
+        let access_lifetime = self.config.expiration_secs.min(remaining);
+        let refresh_lifetime = self.refresh_expiration_secs.min(remaining);
+        let auth_time = claims.auth_time().unwrap_or(claims.iat);
+        let access_token = self.sign_access_token(user, access_lifetime)?;
+        let refresh_token =
+            self.sign_refresh_token(user, &family, &token_id, auth_time, refresh_lifetime)?;
+
+        // The store is written last: had signing failed after the rotation,
+        // the presented token would be spent with nothing to replace it.
+        // Tokens signed for an exchange the store refuses are dropped here.
+        if let Some((store, family, presented)) = recorded {
+            let expires_at = self.accepted_until(now, refresh_lifetime);
+            match store.rotate(family, presented, &token_id, expires_at)? {
+                Rotation::Rotated => {}
+                Rotation::Reused => return Err(JwtError::Reused),
+                Rotation::Unknown => return Err(JwtError::Revoked),
+            }
+        }
+
+        Ok(TokenPair::new(access_token, access_lifetime)
+            .with_refresh_token(refresh_token, refresh_lifetime))
+    }
+
+    /// End the session a refresh token belongs to, at logout for instance.
+    ///
+    /// None of the refresh tokens of that login can be exchanged afterwards.
+    /// Access tokens already issued work until they expire: keep them short.
+    ///
+    /// Needs a [`RefreshTokenStore`]; fails with [`JwtError::Store`] without
+    /// one, and with the errors of
+    /// [`validate_refresh_token`](Self::validate_refresh_token) for a token
+    /// that is not a valid refresh token.
+    pub fn revoke_refresh_token(&self, refresh_token: &str) -> Result<(), JwtError> {
+        let store = self.store()?;
+        let claims = self.validate_refresh_token(refresh_token)?;
+        match claims.session_id() {
+            Some(family) => store.revoke_family(family),
+            // Issued before the store existed: it was never recorded, and an
+            // exchange already refuses it.
+            None => Ok(()),
+        }
+    }
+
+    /// End every session of `username`: after a password change, or when the
+    /// account is disabled or its roles are reduced.
+    ///
+    /// Needs a [`RefreshTokenStore`]; fails with [`JwtError::Store`] without
+    /// one.
+    pub fn revoke_user(&self, username: &str) -> Result<(), JwtError> {
+        self.store()?.revoke_user(username)
+    }
+
+    fn store(&self) -> Result<&Arc<dyn RefreshTokenStore>, JwtError> {
+        self.refresh_store
+            .as_ref()
+            .ok_or_else(|| JwtError::Store("no refresh token store is configured".into()))
     }
 }
 
@@ -982,13 +1295,13 @@ mod tests {
             Err(JwtError::WrongTokenType)
         ));
         assert!(matches!(
-            service.refresh_tokens(&access_token),
+            service.refresh_tokens_for(&access_token, &test_user()),
             Err(JwtError::WrongTokenType)
         ));
     }
 
     #[test]
-    fn refreshed_access_token_keeps_roles_and_config_claims() {
+    fn refreshed_access_token_has_the_user_roles_and_config_claims() {
         let config = JwtConfig::new("super-secret-key-that-is-long-enough")
             .issuer("test-app")
             .audience("api");
@@ -996,7 +1309,7 @@ mod tests {
         let pair = service.generate_token_pair(&test_user()).unwrap();
 
         let new_pair = service
-            .refresh_tokens(&pair.refresh_token.unwrap())
+            .refresh_tokens_for(&pair.refresh_token.unwrap(), &test_user())
             .unwrap();
         let claims = service.validate_token(&new_pair.access_token).unwrap();
         assert_eq!(claims.iss.as_deref(), Some("test-app"));
@@ -1057,7 +1370,11 @@ mod tests {
         let token = legacy_token_without_token_type();
 
         assert!(service.validate_refresh_token(&token).is_err());
-        assert!(service.refresh_tokens(&token).is_err());
+        let legacy = User::new("legacy".to_string(), String::new());
+        assert!(matches!(
+            service.refresh_tokens_for(&token, &legacy),
+            Err(JwtError::Decoding(_))
+        ));
     }
 
     #[test]
@@ -1251,12 +1568,558 @@ mod tests {
         let token = foreign_token(None, None, TOKEN_TYPE_REFRESH);
 
         assert!(service.validate_refresh_token(&token).is_err());
-        assert!(service.refresh_tokens(&token).is_err());
+        let mallory = User::new("mallory".to_string(), String::new());
+        assert!(matches!(
+            service.refresh_tokens_for(&token, &mallory),
+            Err(JwtError::Decoding(_))
+        ));
 
         // A pair minted by the service still refreshes.
         let pair = service.generate_token_pair(&test_user()).unwrap();
         let refresh = pair.refresh_token.expect("pair has a refresh token");
-        assert!(service.refresh_tokens(&refresh).is_ok());
+        assert!(service.refresh_tokens_for(&refresh, &test_user()).is_ok());
+    }
+
+    mod session {
+        use super::*;
+
+        const SECRET: &str = "super-secret-key-that-is-long-enough";
+        const HOUR: u64 = 3600;
+        const DAY: u64 = 24 * HOUR;
+
+        /// Access tokens of one hour, refresh tokens of 24: the defaults.
+        fn service() -> JwtTokenService {
+            JwtTokenService::new(JwtConfig::new(SECRET))
+        }
+
+        fn with_store() -> (JwtTokenService, Arc<InMemoryRefreshTokenStore>) {
+            let store = Arc::new(InMemoryRefreshTokenStore::new());
+            (service().refresh_token_store(store.clone()), store)
+        }
+
+        fn alice() -> User {
+            User::new("alice".to_string(), String::new()).roles(&["USER".into()])
+        }
+
+        fn bob() -> User {
+            User::new("bob".to_string(), String::new()).roles(&["USER".into()])
+        }
+
+        fn refresh_token(pair: &TokenPair) -> &str {
+            pair.refresh_token.as_deref().expect("refresh token")
+        }
+
+        fn refresh_claims(service: &JwtTokenService, pair: &TokenPair) -> Claims {
+            service
+                .validate_refresh_token(refresh_token(pair))
+                .expect("valid refresh token")
+        }
+
+        /// A refresh token of alice whose login was `age` seconds ago and
+        /// that expires in `remaining` seconds.
+        fn logged_in_ago(service: &JwtTokenService, age: u64, remaining: u64) -> String {
+            signed(service, "session", Some("token"), age, remaining)
+        }
+
+        fn signed(
+            service: &JwtTokenService,
+            session: &str,
+            token_id: Option<&str>,
+            age: u64,
+            remaining: u64,
+        ) -> String {
+            let mut claims = Claims::from_user(&alice(), remaining)
+                .token_type(TOKEN_TYPE_REFRESH)
+                .custom(serde_json::json!({
+                    "sid": session,
+                    "auth_time": now_secs() - age,
+                }));
+            claims.jti = token_id.map(str::to_string);
+            JwtAuthenticator::new(service.config().clone())
+                .generate_token_with_claims(&claims)
+                .unwrap()
+        }
+
+        /// A refresh token as 0.5.0 issued them, `age` seconds ago: no
+        /// `jti`, `sid` or `auth_time`.
+        fn issued_by_an_earlier_version(service: &JwtTokenService, age: u64) -> String {
+            let mut claims = Claims::from_user(&alice(), HOUR).token_type(TOKEN_TYPE_REFRESH);
+            claims.iat = now_secs() - age;
+            JwtAuthenticator::new(service.config().clone())
+                .generate_token_with_claims(&claims)
+                .unwrap()
+        }
+
+        fn seconds_left(claims: &Claims) -> u64 {
+            claims.exp.saturating_sub(now_secs())
+        }
+
+        #[test]
+        fn refresh_does_not_extend_the_session() {
+            let service = service();
+            // Logged in 23 hours and a half ago: half an hour of session left.
+            let token = logged_in_ago(&service, 23 * HOUR + HOUR / 2, HOUR);
+
+            let pair = service.refresh_tokens_for(&token, &alice()).unwrap();
+
+            assert!(pair.refresh_expires_in.unwrap() <= HOUR / 2);
+            assert!(seconds_left(&refresh_claims(&service, &pair)) <= HOUR / 2);
+            // The access token does not outlive the session either.
+            assert!(pair.expires_in <= HOUR / 2);
+            let access = service.validate_token(&pair.access_token).unwrap();
+            assert!(seconds_left(&access) <= HOUR / 2);
+        }
+
+        #[test]
+        fn refresh_keeps_the_time_of_the_login() {
+            let service = service();
+            let token = logged_in_ago(&service, 2 * HOUR, DAY);
+            let login = service.validate_refresh_token(&token).unwrap().auth_time();
+
+            let pair = service.refresh_tokens_for(&token, &alice()).unwrap();
+            let again = service
+                .refresh_tokens_for(refresh_token(&pair), &alice())
+                .unwrap();
+
+            assert!(login.is_some());
+            assert_eq!(refresh_claims(&service, &pair).auth_time(), login);
+            assert_eq!(refresh_claims(&service, &again).auth_time(), login);
+            // 22 hours of session are left, however often it is refreshed.
+            assert!(again.refresh_expires_in.unwrap() <= 22 * HOUR);
+        }
+
+        #[test]
+        fn ended_session_cannot_be_refreshed() {
+            let service = service();
+            // Still an hour before `exp`, as if a longer session had been
+            // configured when it was issued.
+            let token = logged_in_ago(&service, 25 * HOUR, HOUR);
+
+            assert!(matches!(
+                service.validate_refresh_token(&token),
+                Err(JwtError::Expired)
+            ));
+            assert!(matches!(
+                service.refresh_tokens_for(&token, &alice()),
+                Err(JwtError::Expired)
+            ));
+        }
+
+        #[test]
+        fn max_session_lifetime_lets_refreshes_extend_the_session_up_to_it() {
+            let service = service()
+                .refresh_expiration_days(7)
+                .max_session_lifetime(Duration::from_secs(30 * DAY));
+
+            let pair = service
+                .refresh_tokens_for(&logged_in_ago(&service, DAY, HOUR), &alice())
+                .unwrap();
+            assert_eq!(pair.refresh_expires_in, Some(7 * DAY));
+            assert!(seconds_left(&refresh_claims(&service, &pair)) > 6 * DAY);
+
+            let pair = service
+                .refresh_tokens_for(&logged_in_ago(&service, 29 * DAY, HOUR), &alice())
+                .unwrap();
+            assert!(pair.refresh_expires_in.unwrap() <= DAY);
+            assert!(seconds_left(&refresh_claims(&service, &pair)) <= DAY);
+
+            assert!(matches!(
+                service.refresh_tokens_for(&logged_in_ago(&service, 30 * DAY, HOUR), &alice()),
+                Err(JwtError::Expired)
+            ));
+        }
+
+        #[test]
+        fn tokens_of_a_login_do_not_outlive_a_short_session() {
+            let service = service().max_session_lifetime(Duration::from_secs(600));
+
+            let pair = service.generate_token_pair(&alice()).unwrap();
+
+            assert_eq!(pair.expires_in, 600);
+            assert_eq!(pair.refresh_expires_in, Some(600));
+            let access = service.validate_token(&pair.access_token).unwrap();
+            assert!(seconds_left(&access) <= 600);
+            assert!(seconds_left(&refresh_claims(&service, &pair)) <= 600);
+        }
+
+        #[test]
+        #[should_panic(expected = "max_session_lifetime must be at least one second")]
+        fn session_shorter_than_a_second_is_refused() {
+            let _ = service().max_session_lifetime(Duration::from_millis(999));
+        }
+
+        #[test]
+        fn refresh_token_names_itself_and_its_session() {
+            let service = service();
+            let before = now_secs();
+            let first = refresh_claims(&service, &service.generate_token_pair(&alice()).unwrap());
+            let other_login =
+                refresh_claims(&service, &service.generate_token_pair(&alice()).unwrap());
+
+            assert_eq!(first.jti.as_deref().map(str::len), Some(32));
+            assert_eq!(first.session_id().map(str::len), Some(32));
+            assert!(first.auth_time().is_some_and(|at| at >= before));
+            assert_ne!(first.session_id(), other_login.session_id());
+            assert_ne!(first.jti, other_login.jti);
+
+            let token = service.generate_refresh_token(&alice()).unwrap();
+            let login = service.validate_refresh_token(&token).unwrap();
+            let pair = service.refresh_tokens_for(&token, &alice()).unwrap();
+            let refreshed = refresh_claims(&service, &pair);
+            assert_eq!(refreshed.session_id(), login.session_id());
+            assert_ne!(refreshed.jti, login.jti);
+        }
+
+        #[test]
+        fn token_of_an_earlier_version_counts_from_its_issue_time() {
+            let service = service();
+            let token = issued_by_an_earlier_version(&service, 23 * HOUR + HOUR / 2);
+            let issued = service.validate_refresh_token(&token).unwrap().iat;
+
+            let pair = service.refresh_tokens_for(&token, &alice()).unwrap();
+            let refreshed = refresh_claims(&service, &pair);
+
+            assert!(pair.refresh_expires_in.unwrap() <= HOUR / 2);
+            assert_eq!(refreshed.auth_time(), Some(issued));
+            assert!(refreshed.session_id().is_some());
+            assert!(refreshed.jti.is_some());
+
+            assert!(matches!(
+                service.refresh_tokens_for(
+                    &issued_by_an_earlier_version(&service, 24 * HOUR),
+                    &alice()
+                ),
+                Err(JwtError::Expired)
+            ));
+        }
+
+        #[test]
+        fn refreshed_tokens_carry_the_roles_of_the_user_given() {
+            let service = service();
+            let pair = service.generate_token_pair(&alice()).unwrap();
+            let demoted = User::new("alice".to_string(), String::new()).roles(&["GUEST".into()]);
+
+            let pair = service
+                .refresh_tokens_for(refresh_token(&pair), &demoted)
+                .unwrap();
+
+            let access = service.validate_token(&pair.access_token).unwrap();
+            assert_eq!(access.roles, ["GUEST"]);
+            assert_eq!(refresh_claims(&service, &pair).roles, ["GUEST"]);
+        }
+
+        #[test]
+        fn refresh_for_another_user_is_refused_and_uses_nothing() {
+            let (service, _store) = with_store();
+            let pair = service.generate_token_pair(&alice()).unwrap();
+
+            assert!(matches!(
+                service.refresh_tokens_for(refresh_token(&pair), &bob()),
+                Err(JwtError::SubjectMismatch)
+            ));
+            // The token was not exchanged: its owner can still use it.
+            assert!(service
+                .refresh_tokens_for(refresh_token(&pair), &alice())
+                .is_ok());
+        }
+
+        #[test]
+        fn refresh_tokens_are_exchanged_in_chain() {
+            let (service, store) = with_store();
+            let first = service.generate_token_pair(&alice()).unwrap();
+            let second = service
+                .refresh_tokens_for(refresh_token(&first), &alice())
+                .unwrap();
+            let third = service
+                .refresh_tokens_for(refresh_token(&second), &alice())
+                .unwrap();
+
+            assert!(service.validate_token(&third.access_token).is_ok());
+            assert_eq!(store.len(), 1);
+        }
+
+        #[test]
+        fn exchanged_refresh_token_ends_the_session() {
+            let (service, store) = with_store();
+            let first = service.generate_token_pair(&alice()).unwrap();
+            let second = service
+                .refresh_tokens_for(refresh_token(&first), &alice())
+                .unwrap();
+
+            assert!(matches!(
+                service.refresh_tokens_for(refresh_token(&first), &alice()),
+                Err(JwtError::Reused)
+            ));
+            // Whoever got the second pair, thief or owner, is out too.
+            assert!(matches!(
+                service.refresh_tokens_for(refresh_token(&second), &alice()),
+                Err(JwtError::Revoked)
+            ));
+            assert!(store.is_empty());
+        }
+
+        #[test]
+        fn session_the_store_does_not_know_is_refused() {
+            let (service, _store) = with_store();
+            let pair = service.generate_token_pair(&alice()).unwrap();
+
+            // Another instance, or the same one after a restart.
+            let (elsewhere, _other_store) = with_store();
+            assert!(matches!(
+                elsewhere.refresh_tokens_for(refresh_token(&pair), &alice()),
+                Err(JwtError::Revoked)
+            ));
+            // Issued before any store was configured.
+            let stateless = self::service().generate_token_pair(&alice()).unwrap();
+            assert!(matches!(
+                service.refresh_tokens_for(refresh_token(&stateless), &alice()),
+                Err(JwtError::Revoked)
+            ));
+            let earlier = issued_by_an_earlier_version(&service, HOUR);
+            assert!(matches!(
+                service.refresh_tokens_for(&earlier, &alice()),
+                Err(JwtError::Revoked)
+            ));
+        }
+
+        #[test]
+        fn token_without_an_identifier_is_refused_and_spends_nothing() {
+            let (service, _store) = with_store();
+            let pair = service.generate_token_pair(&alice()).unwrap();
+            let session = refresh_claims(&service, &pair)
+                .session_id()
+                .expect("session id")
+                .to_string();
+
+            let unnamed = signed(&service, &session, None, 0, HOUR);
+            assert!(matches!(
+                service.refresh_tokens_for(&unnamed, &alice()),
+                Err(JwtError::Revoked)
+            ));
+            assert!(service
+                .refresh_tokens_for(refresh_token(&pair), &alice())
+                .is_ok());
+        }
+
+        /// Keeps the expiry the service asks the store to record.
+        #[derive(Default)]
+        struct Recording {
+            expiries: std::sync::Mutex<Vec<u64>>,
+        }
+
+        impl RefreshTokenStore for Recording {
+            fn start(&self, _: &str, _: &str, _: &str, expires_at: u64) -> Result<(), JwtError> {
+                self.expiries.lock().unwrap().push(expires_at);
+                Ok(())
+            }
+
+            fn rotate(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                expires_at: u64,
+            ) -> Result<Rotation, JwtError> {
+                self.expiries.lock().unwrap().push(expires_at);
+                Ok(Rotation::Rotated)
+            }
+
+            fn revoke_family(&self, _: &str) -> Result<(), JwtError> {
+                Ok(())
+            }
+
+            fn revoke_user(&self, _: &str) -> Result<(), JwtError> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn store_keeps_an_entry_as_long_as_its_token_is_accepted() {
+            let store = Arc::new(Recording::default());
+            let service = JwtTokenService::new(JwtConfig::new(SECRET).leeway_secs(30))
+                .refresh_expiration_days(7)
+                .max_session_lifetime(Duration::from_secs(30 * DAY))
+                .refresh_token_store(store.clone());
+
+            let before = now_secs();
+            service.generate_token_pair(&alice()).unwrap();
+            // A day of session is left: the next token lasts a day, not seven.
+            let token = logged_in_ago(&service, 29 * DAY, HOUR);
+            service.refresh_tokens_for(&token, &alice()).unwrap();
+            let after = now_secs();
+
+            let expiries = store.expiries.lock().unwrap().clone();
+            assert_eq!(expiries.len(), 2);
+            assert!((before + 7 * DAY + 30..=after + 7 * DAY + 30).contains(&expiries[0]));
+            assert!((before + DAY + 30..=after + DAY + 30).contains(&expiries[1]));
+        }
+
+        #[test]
+        fn logout_revokes_the_session_and_no_other() {
+            let (service, store) = with_store();
+            let phone = service.generate_token_pair(&alice()).unwrap();
+            let laptop = service.generate_token_pair(&alice()).unwrap();
+
+            service.revoke_refresh_token(refresh_token(&phone)).unwrap();
+
+            assert!(matches!(
+                service.refresh_tokens_for(refresh_token(&phone), &alice()),
+                Err(JwtError::Revoked)
+            ));
+            assert!(service
+                .refresh_tokens_for(refresh_token(&laptop), &alice())
+                .is_ok());
+            assert_eq!(store.len(), 1);
+        }
+
+        #[test]
+        fn revoking_a_user_ends_all_their_sessions() {
+            let (service, _store) = with_store();
+            let phone = service.generate_token_pair(&alice()).unwrap();
+            let laptop = service.generate_token_pair(&alice()).unwrap();
+            let other = service.generate_token_pair(&bob()).unwrap();
+
+            service.revoke_user("alice").unwrap();
+
+            for pair in [&phone, &laptop] {
+                assert!(matches!(
+                    service.refresh_tokens_for(refresh_token(pair), &alice()),
+                    Err(JwtError::Revoked)
+                ));
+            }
+            assert!(service
+                .refresh_tokens_for(refresh_token(&other), &bob())
+                .is_ok());
+        }
+
+        #[test]
+        fn only_a_refresh_token_revokes() {
+            let (service, store) = with_store();
+            let pair = service.generate_token_pair(&alice()).unwrap();
+
+            assert!(matches!(
+                service.revoke_refresh_token(&pair.access_token),
+                Err(JwtError::WrongTokenType)
+            ));
+            assert!(service.revoke_refresh_token("not a token").is_err());
+            assert_eq!(store.len(), 1);
+            // Never recorded: nothing to revoke, and no error.
+            let earlier = issued_by_an_earlier_version(&service, HOUR);
+            assert!(service.revoke_refresh_token(&earlier).is_ok());
+            assert_eq!(store.len(), 1);
+        }
+
+        #[test]
+        fn revocation_needs_a_store() {
+            let service = service();
+            let pair = service.generate_token_pair(&alice()).unwrap();
+
+            assert!(matches!(
+                service.revoke_refresh_token(refresh_token(&pair)),
+                Err(JwtError::Store(_))
+            ));
+            assert!(matches!(
+                service.revoke_user("alice"),
+                Err(JwtError::Store(_))
+            ));
+        }
+
+        /// Nothing records the token without a store: this is the limit the
+        /// guide states.
+        #[test]
+        fn without_a_store_a_refresh_token_is_exchanged_as_often_as_presented() {
+            let service = service();
+            let pair = service.generate_token_pair(&alice()).unwrap();
+
+            assert!(service
+                .refresh_tokens_for(refresh_token(&pair), &alice())
+                .is_ok());
+            assert!(service
+                .refresh_tokens_for(refresh_token(&pair), &alice())
+                .is_ok());
+        }
+
+        #[test]
+        fn full_store_refuses_the_login() {
+            let store = Arc::new(InMemoryRefreshTokenStore::new().maximum_entries(1));
+            let service = service().refresh_token_store(store.clone());
+            service.generate_token_pair(&alice()).unwrap();
+
+            assert!(matches!(
+                service.generate_token_pair(&bob()),
+                Err(JwtError::Store(_))
+            ));
+            assert!(matches!(
+                service.generate_refresh_token(&bob()),
+                Err(JwtError::Store(_))
+            ));
+            assert_eq!(store.len(), 1);
+        }
+
+        /// A store whose backend is down.
+        struct Unreachable;
+
+        impl RefreshTokenStore for Unreachable {
+            fn start(&self, _: &str, _: &str, _: &str, _: u64) -> Result<(), JwtError> {
+                Ok(())
+            }
+
+            fn rotate(&self, _: &str, _: &str, _: &str, _: u64) -> Result<Rotation, JwtError> {
+                Err(JwtError::Store("connection refused".into()))
+            }
+
+            fn revoke_family(&self, _: &str) -> Result<(), JwtError> {
+                Err(JwtError::Store("connection refused".into()))
+            }
+
+            fn revoke_user(&self, _: &str) -> Result<(), JwtError> {
+                Err(JwtError::Store("connection refused".into()))
+            }
+        }
+
+        #[test]
+        fn failing_store_refuses_the_refresh_and_reports_the_revocation() {
+            let service = service().refresh_token_store(Arc::new(Unreachable));
+            let pair = service.generate_token_pair(&alice()).unwrap();
+
+            assert!(matches!(
+                service.refresh_tokens_for(refresh_token(&pair), &alice()),
+                Err(JwtError::Store(_))
+            ));
+            assert!(matches!(
+                service.revoke_refresh_token(refresh_token(&pair)),
+                Err(JwtError::Store(_))
+            ));
+            assert!(matches!(
+                service.revoke_user("alice"),
+                Err(JwtError::Store(_))
+            ));
+        }
+
+        #[test]
+        #[allow(deprecated)]
+        fn deprecated_refresh_copies_the_roles_of_the_token_under_the_same_rules() {
+            let (service, _store) = with_store();
+            let first = service.generate_token_pair(&alice()).unwrap();
+
+            let second = service.refresh_tokens(refresh_token(&first)).unwrap();
+            let access = service.validate_token(&second.access_token).unwrap();
+            assert_eq!(access.sub, "alice");
+            assert_eq!(access.roles, ["USER"]);
+
+            assert!(matches!(
+                service.refresh_tokens(refresh_token(&first)),
+                Err(JwtError::Reused)
+            ));
+            assert!(matches!(
+                service.refresh_tokens(&logged_in_ago(&service, 25 * HOUR, HOUR)),
+                Err(JwtError::Expired)
+            ));
+            assert!(matches!(
+                service.refresh_tokens(&first.access_token),
+                Err(JwtError::WrongTokenType)
+            ));
+        }
     }
 
     #[test]

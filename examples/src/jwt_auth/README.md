@@ -19,6 +19,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 - JWT token generation and validation
 - Access token and refresh token support
+- Refresh tokens that work once, and a logout that revokes them
 - Configurable token expiration
 - Role and authority extraction from claims
 - Bearer token authentication
@@ -43,6 +44,7 @@ The server will start at `http://localhost:8080`.
 | `/protected` | GET | Bearer token | Protected resource |
 | `/admin` | GET | Role: ADMIN | Admin-only resource |
 | `/refresh` | POST | Refresh token | Refresh access token |
+| `/logout` | POST | Refresh token | End the session of the refresh token |
 
 ## Test Users
 
@@ -101,16 +103,27 @@ let jwt_config = JwtConfig::new("your-secret-key-min-32-chars-long!")
     .audience("example-app")
     .expiration_secs(3600);
 
-// JWT token service
-let token_service = JwtTokenService::new(jwt_config.clone());
+// JWT token service. Refresh tokens last 7 days and a refresh gives a new
+// one, for 30 days after the login at most. The store makes each refresh
+// token work once and lets a logout revoke the session.
+let token_service = JwtTokenService::new(jwt_config.clone())
+    .refresh_expiration_days(7)
+    .max_session_lifetime(Duration::from_secs(30 * 24 * 3600))
+    .refresh_token_store(Arc::new(InMemoryRefreshTokenStore::new()));
 
 // Generate an access token, or an access + refresh pair
 let token = token_service.generate_token(&user)?;
 let pair = token_service.generate_token_pair(&user)?;
 
-// Refresh tokens carry token_type = "refresh": the middleware rejects them,
-// and only JwtTokenService::refresh_tokens accepts them.
-let new_pair = token_service.refresh_tokens(pair.refresh_token.as_deref().unwrap())?;
+// Refresh tokens carry token_type = "refresh": the middleware rejects them.
+// To exchange one, read whose it is, load that user again, then ask for a
+// new pair.
+let claims = token_service.validate_refresh_token(&refresh_token)?;
+let user = find_user(&claims.sub).ok_or(Unauthorized)?;
+let new_pair = token_service.refresh_tokens_for(&refresh_token, &user)?;
+
+// Logout
+token_service.revoke_refresh_token(&refresh_token)?;
 
 // Create authenticator
 let authenticator = JwtAuthenticator::new(jwt_config);

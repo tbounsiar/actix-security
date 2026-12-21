@@ -121,6 +121,9 @@ use actix_security::http::security::jwt::{
     Claims,
     JwtError,
     Algorithm,
+    RefreshTokenStore,
+    InMemoryRefreshTokenStore,
+    Rotation,
 };
 ```
 

@@ -102,7 +102,10 @@ pub use headers::SecurityHeaders;
 pub use http_basic::HttpBasicConfig;
 pub use ip_address::{IpAddressError, IpAddressMatcher};
 #[cfg(feature = "jwt")]
-pub use jwt::{Claims as JwtClaims, JwtAuthenticator, JwtConfig, JwtTokenService};
+pub use jwt::{
+    Claims as JwtClaims, InMemoryRefreshTokenStore, JwtAuthenticator, JwtConfig, JwtTokenService,
+    RefreshTokenStore,
+};
 #[cfg(feature = "ldap")]
 pub use ldap::{
     LdapAuthResult, LdapAuthenticator, LdapConfig, LdapContextMapper, LdapError, MockLdapClient,

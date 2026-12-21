@@ -21,7 +21,9 @@ Implement `Authenticator` when the user can be built from the request alone (a s
 
 ```rust
 use actix_security::http::security::http_basic::basic_credentials;
-use actix_security::http::security::{Argon2PasswordEncoder, AsyncAuthenticator, PasswordEncoder, User};
+use actix_security::http::security::{
+    Argon2PasswordEncoder, AsyncAuthenticator, PasswordCheckLimit, PasswordEncoder, User,
+};
 use actix_web::dev::ServiceRequest;
 use futures_util::future::LocalBoxFuture;
 use std::sync::Arc;
@@ -44,8 +46,14 @@ impl AsyncAuthenticator for DatabaseAuthenticator {
             // 2. Query database; an error is treated like an unknown user
             let user_record = this.find_user(&username).await.ok()??;
 
-            // 3. Verify password
-            if !this.encoder.matches(&password, &user_record.password_hash) {
+            // 3. Verify password: off the worker thread, a bounded number at a time
+            let encoder = Arc::clone(&this.encoder);
+            let hash = user_record.password_hash.clone();
+            let matched = PasswordCheckLimit::shared()
+                .run(move || encoder.matches(&password, &hash))
+                .await
+                .unwrap_or(false); // not checked: not accepted
+            if !matched {
                 return None;
             }
 

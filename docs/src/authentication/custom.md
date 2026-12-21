@@ -4,41 +4,18 @@ Create custom authenticators for database-backed user stores, OAuth, JWT, and mo
 
 ## Implementing the Authenticator Trait
 
+`Authenticator` builds the user from the request alone, on the worker thread that received it. Implement it when that takes no I/O and no password check: a signed token, a key looked up in memory, a session.
+
 ```rust
-use actix_security::http::security::config::Authenticator;
 use actix_security::http::security::User;
 use actix_web::dev::ServiceRequest;
 
-#[derive(Clone)]
-pub struct DatabaseAuthenticator {
-    pool: sqlx::PgPool,  // Your database connection pool
-}
-
-impl Authenticator for DatabaseAuthenticator {
-    fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
-        // 1. Extract credentials from request
-        let auth_header = req.headers().get("Authorization")?;
-        let (username, password) = parse_basic_auth(auth_header)?;
-
-        // 2. Look up user in database
-        // Blocking lookup: for an async driver, see "Async Authenticators" below
-        let user_record = self.find_user(&username)?;
-
-        // 3. Verify password
-        if !self.verify_password(&password, &user_record.password_hash) {
-            return None;
-        }
-
-        // 4. Build and return User
-        Some(User {
-            username: user_record.username,
-            password: user_record.password_hash,
-            roles: user_record.roles.into_iter().collect(),
-            authorities: user_record.authorities.into_iter().collect(),
-        })
-    }
+pub trait Authenticator {
+    fn get_user(&self, req: &ServiceRequest) -> Option<User>;
 }
 ```
+
+Users and password hashes kept in a database need both. Implement `UserDetailsService` and let `UserDetailsAuthenticator` check the password, or implement `AsyncAuthenticator` yourself: see [Async Authenticators](#async-authenticators).
 
 ## Example: JWT Authentication
 
@@ -208,7 +185,7 @@ App::new()
 
 ## Async Authenticators
 
-`Authenticator::get_user` is synchronous. When authentication needs I/O (a database, an LDAP server, a remote identity provider), implement `AsyncAuthenticator` instead. `SecurityTransform` awaits it before calling the authorizer, so waiting on I/O does not block the worker thread.
+`Authenticator::get_user` is synchronous and runs on the worker thread that received the request. When authentication needs I/O (a database, an LDAP server, a remote identity provider) or a password check, implement `AsyncAuthenticator` instead. `SecurityTransform` awaits it before calling the authorizer, so waiting does not block the worker thread. A password check is CPU work, not I/O: hand it to `PasswordCheckLimit::run`, as `MemoryAuthenticator` and `UserDetailsAuthenticator` do, and never call `PasswordEncoder::matches` in `get_user`.
 
 ```rust
 pub trait AsyncAuthenticator {
@@ -252,7 +229,7 @@ Rules:
 
 - The future is `'static`. Copy headers, cookies or query values out of the request first, and keep shared state (pools, clients) behind an `Arc`.
 - The future does not have to be `Send`. Actix Web runs it on the worker thread that received the request.
-- Await only I/O inside the future. CPU-heavy work such as a password hash check still runs on the worker thread and stalls its other connections: move it to the blocking pool with `actix_web::web::block`.
+- Await only I/O inside the future. CPU-heavy work still runs on the worker thread and stalls its other connections. Check a password with `PasswordCheckLimit::shared().run(move || encoder.matches(&password, &hash))`: it runs on the blocking pool and bounds how many checks run and wait. Move other CPU-heavy work there with `actix_web::web::block`.
 - Resolve to `None` for a missing credential and for any failure: wrong credentials, a storage error, an unreachable backend. The request then continues as anonymous and the authorizer denies it wherever a user is required.
 - For HTTP Basic, `actix_security::http::security::http_basic::basic_credentials(req)` returns the owned `(username, password)` pair (feature `http-basic`).
 
@@ -268,17 +245,18 @@ SecurityTransform::new()
     .config_authorizer(authorizer)
 ```
 
-The library ships three async authenticators:
+The library ships four async authenticators:
 
 | Type | Credentials | Features |
 |------|-------------|----------|
+| `MemoryAuthenticator` | HTTP Basic, checked against users kept in memory | `http-basic` |
 | `UserDetailsAuthenticator` | HTTP Basic, checked through a `UserDetailsService` | `user-details`, `http-basic` |
 | `LdapAuthenticator` | HTTP Basic, bound against the directory | `ldap`, `http-basic` |
 | `AsyncApiKeyAuthenticator` | API key, loaded from an `AsyncApiKeyRepository` | `api-key` |
 
 ### Database Users with UserDetailsService
 
-Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads.
+Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads, and through a `PasswordCheckLimit`, so it does not start hundreds of checks either: past the limit the request stays anonymous and the store is not asked for the user (see [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check)). Called from a login handler, `authenticate` returns `UserDetailsError::Overloaded` in that case: answer 503, the credentials may be right.
 
 ```rust
 use actix_security::http::security::{

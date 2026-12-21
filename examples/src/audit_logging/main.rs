@@ -28,7 +28,7 @@
 //! ```
 
 use actix_security::http::security::middleware::SecurityTransform;
-use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
+use actix_security::http::security::web::{Access, MemoryAuthenticator, RequestMatcherAuthorizer};
 use actix_security::http::security::{
     Argon2PasswordEncoder, AuditLogger, AuthenticatedUser, AuthenticationManager,
     AuthorizationManager, PasswordEncoder, SecurityEvent, SecurityEventType, StdoutHandler,
@@ -94,7 +94,7 @@ async fn health() -> impl Responder {
     }))
 }
 
-fn authenticator() -> impl actix_security::http::security::Authenticator {
+fn authenticator() -> MemoryAuthenticator {
     let encoder = Argon2PasswordEncoder::new();
 
     AuthenticationManager::in_memory_authentication()

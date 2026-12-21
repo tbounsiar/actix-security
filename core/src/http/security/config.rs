@@ -18,13 +18,19 @@ use crate::http::security::user::User;
 /// # Implementation Note
 /// Returns an owned `User` so it can be stored in request extensions
 /// for access by handlers.
+///
+/// `get_user` runs on the worker thread that received the request. Check no
+/// password in it: a check takes tens of milliseconds during which the
+/// worker serves nothing else, and any client can ask for one. Implement
+/// [`AsyncAuthenticator`] and run the check through
+/// [`PasswordCheckLimit`](crate::http::security::PasswordCheckLimit).
 pub trait Authenticator {
     /// Attempts to authenticate the request and returns the user if successful.
     fn get_user(&self, req: &ServiceRequest) -> Option<User>;
 }
 
 /// Trait for authenticating a request when that needs I/O (a database, an
-/// LDAP server, a remote identity provider).
+/// LDAP server, a remote identity provider) or a password check.
 ///
 /// This is what [`SecurityTransform`](crate::http::security::middleware::SecurityTransform)
 /// awaits. Every [`Authenticator`] implements it through a blanket

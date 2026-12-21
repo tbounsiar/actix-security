@@ -130,6 +130,46 @@ HttpServer::new(|| App::new())
     .await
 ```
 
+### Every request costs a password check
+
+A client sends its credentials with every request, and each one is checked against the stored hash. That check takes tens of milliseconds of CPU and megabytes of memory on purpose, and anyone can ask for one: made-up credentials on any path are enough.
+
+`MemoryAuthenticator` and `UserDetailsAuthenticator` run the checks on Actix's blocking thread pool, not on the worker thread that received the request, and through a `PasswordCheckLimit`:
+
+| | `PasswordCheckLimit::shared()` |
+|---|---|
+| Checks running at once | one per core of the machine |
+| Checks waiting | sixteen per running check, 64 at least |
+| Beyond that | the check is not made |
+
+A check that is not made accepts nothing: the request continues as unauthenticated and gets the `401` below, right credentials included. `PasswordCheckLimit::refused()` counts these, and with the `audit` feature a `PASSWORD_CHECK_REFUSED` warning is logged, at most once a minute.
+
+The shared limit holds for the whole process. To size it yourself, keep one limit in a `static` and give it to the authenticator; `SecurityTransform` builds one authenticator per worker thread, and a limit created in the factory would be one per worker.
+
+```rust
+use std::sync::LazyLock;
+use actix_security::http::security::{AuthenticationManager, MemoryAuthenticator, PasswordCheckLimit};
+
+// 4 checks at once, 32 waiting
+static PASSWORD_CHECKS: LazyLock<PasswordCheckLimit> =
+    LazyLock::new(|| PasswordCheckLimit::new(4, 32));
+
+fn authenticator() -> MemoryAuthenticator {
+    AuthenticationManager::in_memory_authentication()
+        .password_check_limit(PASSWORD_CHECKS.clone())
+    // .password_encoder(...).with_user(...)
+}
+```
+
+The limit bounds what the checks cost the server. It does not slow down a client that guesses passwords: put a [rate limiter](../features/rate-limiting.md) in front, registered after `SecurityTransform` so that it runs first and a throttled request reaches no password check.
+
+```rust
+App::new()
+    .wrap(SecurityTransform::new() /* ... */)
+    // The last middleware registered is the first to run
+    .wrap(rate_limiter.clone())
+```
+
 ### Consider Token-Based Auth
 
 For APIs, consider using:

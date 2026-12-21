@@ -3,8 +3,8 @@
 //! [`SecurityTransform`](crate::http::security::middleware::SecurityTransform)
 //! takes a single authenticator. [`DelegatingAuthenticator`] lets an
 //! application accept several kinds of credentials, mixing synchronous
-//! [`Authenticator`](crate::http::security::Authenticator)s (session, JWT,
-//! in-memory HTTP Basic) with async-only ones (`UserDetailsAuthenticator`,
+//! [`Authenticator`](crate::http::security::Authenticator)s (session, JWT)
+//! with async-only ones (`MemoryAuthenticator`, `UserDetailsAuthenticator`,
 //! `LdapAuthenticator`, `AsyncApiKeyAuthenticator`).
 //!
 //! The delegates are tried in the order they were added. Each one is called

@@ -121,6 +121,32 @@ AuthenticationManager::in_memory_authentication()
     )
 ```
 
+## Checking Credentials in a Handler
+
+`authenticate` checks a username and a password, for a login handler that then starts a session or issues a token. It returns the user, or `None` for an unknown user, a wrong password or a check that was not made.
+
+```rust
+#[derive(serde::Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+async fn login(
+    form: web::Json<LoginRequest>,
+    users: web::Data<MemoryAuthenticator>,
+) -> impl Responder {
+    match users.authenticate(&form.username, &form.password).await {
+        Some(user) => HttpResponse::Ok().body(format!("Welcome, {}!", user.get_username())),
+        None => HttpResponse::Unauthorized().body("Invalid credentials"),
+    }
+}
+```
+
+## Password Checks
+
+Passwords are checked on Actix's blocking thread pool, a bounded number at a time. Past the bound a check is not made and the credentials are not accepted. See [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check) for the bound and how to change it with `password_check_limit`.
+
 ## Thread Safety
 
 `MemoryAuthenticator` is thread-safe and can be shared across multiple worker threads. It implements `Clone + Send + Sync`.

@@ -62,7 +62,7 @@ pub trait Authenticator {
 ```
 
 **Implementations:**
-- `MemoryAuthenticator` - In-memory user store
+- `JwtAuthenticator`, `SessionAuthenticator`, `ApiKeyAuthenticator`
 
 ### AsyncAuthenticator Trait
 
@@ -78,6 +78,7 @@ Every `Authenticator` implements it through a blanket implementation that return
 
 **Implementations:**
 - Every `Authenticator`
+- `MemoryAuthenticator` - HTTP Basic against an in-memory user store
 - `UserDetailsAuthenticator` - HTTP Basic through a `UserDetailsService`
 - `LdapAuthenticator` - HTTP Basic bound against an LDAP directory
 - `AsyncApiKeyAuthenticator` - API keys from an `AsyncApiKeyRepository`

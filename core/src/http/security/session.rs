@@ -1037,10 +1037,7 @@ impl std::error::Error for SessionError {}
 /// }
 /// ```
 #[derive(Clone)]
-pub struct SessionLoginService<A>
-where
-    A: Authenticator,
-{
+pub struct SessionLoginService<A> {
     /// Authenticator for validating credentials
     #[allow(dead_code)]
     credential_authenticator: A,
@@ -1048,10 +1045,7 @@ where
     config: SessionConfig,
 }
 
-impl<A> SessionLoginService<A>
-where
-    A: Authenticator,
-{
+impl<A> SessionLoginService<A> {
     /// Create a new login service.
     pub fn new(credential_authenticator: A, config: SessionConfig) -> Self {
         Self {

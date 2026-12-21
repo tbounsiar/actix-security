@@ -116,6 +116,7 @@ pub use oauth2::{
     ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
     ClientCredentialsToken, OAuth2Client, OAuth2Config, OAuth2Provider, OAuth2User, OidcUser,
 };
+pub use password_check::{PasswordCheckError, PasswordCheckLimit};
 pub use permission::{DenyAllPermissionEvaluator, PermissionError, PermissionEvaluator};
 #[cfg(feature = "rate-limit")]
 pub use rate_limit::{
@@ -192,6 +193,7 @@ pub mod manager;
 pub mod middleware;
 #[cfg(feature = "oauth2")]
 pub mod oauth2;
+pub mod password_check;
 pub mod permission;
 #[cfg(feature = "rate-limit")]
 pub mod rate_limit;

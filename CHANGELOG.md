@@ -82,6 +82,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Refresh tokens carry `jti`, the session (`sid`) and the time of the
     login (`auth_time`); `Claims::session_id()` and `Claims::auth_time()`
     read them.
+- `PasswordCheckLimit`: runs password checks on the blocking thread pool, a
+  bounded number at a time with a bounded number waiting, and refuses the
+  rest with `PasswordCheckError::Overloaded` (see Security).
+  `PasswordCheckError` is `#[non_exhaustive]`.
+  `PasswordCheckLimit::shared()` is the limit of the process: one check per
+  core at once, sixteen waiting for each (64 at least).
+  `MemoryAuthenticator` and `UserDetailsAuthenticator` use it unless
+  `password_check_limit` gives them another; `run` is for a login handler
+  that checks a password itself. `refused()` counts the checks that were
+  not made, and with the `audit` feature a `PASSWORD_CHECK_REFUSED` warning
+  is logged at most once a minute.
+- `MemoryAuthenticator::authenticate(username, password)` checks
+  credentials for a login handler.
 
 ### Changed
 - Sessions end after 30 minutes without a request and 12 hours after the
@@ -173,6 +186,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a session.
 - `JwtError` has four new variants: `Revoked`, `Reused`, `SubjectMismatch`
   and `Store`. A `match` that lists every variant has to handle them.
+- `MemoryAuthenticator` implements `AsyncAuthenticator` and no longer
+  `Authenticator`: the password is checked on the blocking thread pool, not
+  in a synchronous `get_user`. `SecurityTransform` and
+  `DelegatingAuthenticator` take it as before. Code that called `get_user`
+  on it, returned it as `impl Authenticator` or required `Authenticator`
+  for it has to use `AsyncAuthenticator`, or `authenticate` for a username
+  and a password.
+- `MemoryAuthenticator` and `UserDetailsAuthenticator` leave a request
+  anonymous when the password check limit is reached, right credentials
+  included. `UserDetailsAuthenticator::authenticate` returns the new
+  `UserDetailsError::Overloaded` in that case, before it asks the store for
+  the user. `UserDetailsError` is now `#[non_exhaustive]`: a `match` on it
+  needs a wildcard arm.
+- `SessionLoginService<A>` no longer requires `A: Authenticator`.
 
 ### Deprecated
 - `SamlAuthenticator::process_response`: it accepts the response to any
@@ -227,6 +254,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once and a session can be revoked. Without a store, a refresh token is
   still accepted any number of times until its session ends, and nothing
   revokes it: configure one where a logout has to hold.
+- Password checks: a request with an `Authorization: Basic` header makes
+  the server check a password, on any path and before authorization, and a
+  check costs tens of milliseconds of CPU. `MemoryAuthenticator` ran it on
+  the worker thread that received the request, which stalled every other
+  connection of that worker meanwhile. `UserDetailsAuthenticator` handed it
+  to the blocking thread pool with no bound of its own, so hundreds could
+  run at once, each with the memory of the encoder. Both now run the checks
+  on the blocking thread pool through `PasswordCheckLimit`. A check past
+  the limit is not made and the request is answered as unauthenticated.
+  The limit bounds what the checks cost; it does not slow down password
+  guessing. Put a rate limiter in front of `SecurityTransform` for that.
 - SAML: a response was not tied to the browser that started the login.
   Pending requests are one table for all browsers and `process_response`
   took the response alone, so someone with an account at the IdP could

@@ -30,6 +30,7 @@
 #[cfg(feature = "argon2")]
 use crate::http::security::crypto::Argon2PasswordEncoder;
 use crate::http::security::crypto::PasswordEncoder;
+use crate::http::security::password_check::PasswordCheckLimit;
 use crate::http::security::User;
 use async_trait::async_trait;
 use rand::distributions::Alphanumeric;
@@ -44,7 +45,10 @@ use tokio::sync::RwLock;
 // =============================================================================
 
 /// Errors that can occur when loading or managing user details.
+///
+/// More variants may be added: a `match` needs a wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum UserDetailsError {
     /// User not found
     NotFound,
@@ -62,6 +66,9 @@ pub enum UserDetailsError {
     CredentialsExpired,
     /// Database or storage error
     StorageError(String),
+    /// The password was not checked: too many checks are running or
+    /// waiting (see [`PasswordCheckLimit`]).
+    Overloaded,
     /// Other error
     Other(String),
 }
@@ -77,6 +84,7 @@ impl std::fmt::Display for UserDetailsError {
             UserDetailsError::AccountExpired => write!(f, "Account is expired"),
             UserDetailsError::CredentialsExpired => write!(f, "Credentials are expired"),
             UserDetailsError::StorageError(e) => write!(f, "Storage error: {}", e),
+            UserDetailsError::Overloaded => write!(f, "Too many password checks are waiting"),
             UserDetailsError::Other(e) => write!(f, "Error: {}", e),
         }
     }
@@ -486,6 +494,11 @@ where
 /// be given to `SecurityTransform` directly. Without it, call
 /// [`authenticate`](Self::authenticate) from your own login flow.
 ///
+/// Passwords are checked on the blocking thread pool, through a
+/// [`PasswordCheckLimit`]: a few at a time, a bounded number waiting, the
+/// rest refused with [`UserDetailsError::Overloaded`] before the user is
+/// loaded.
+///
 /// # Spring Equivalent
 /// Similar to `DaoAuthenticationProvider` in Spring Security.
 ///
@@ -510,6 +523,7 @@ where
     /// Hash of a random password, verified against when the user does not
     /// exist so that path costs as much as a real password check.
     dummy_hash: Arc<String>,
+    password_checks: PasswordCheckLimit,
 }
 
 impl<S, E> UserDetailsAuthenticator<S, E>
@@ -532,13 +546,28 @@ where
             service: Arc::new(service),
             encoder: Arc::new(encoder),
             dummy_hash: Arc::new(dummy_hash),
+            password_checks: PasswordCheckLimit::shared(),
         }
+    }
+
+    /// Checks passwords through `limit` instead of
+    /// [`PasswordCheckLimit::shared`].
+    ///
+    /// `SecurityTransform` builds one authenticator per worker thread: keep
+    /// the limit in a `static` and give each a clone, or every worker gets a
+    /// bound of its own.
+    pub fn password_check_limit(mut self, limit: PasswordCheckLimit) -> Self {
+        self.password_checks = limit;
+        self
     }
 
     /// Authenticate a user with username and password.
     ///
     /// Returns [`UserDetailsError::InvalidCredentials`] for both an unknown
     /// username and a wrong password. Storage errors are passed through.
+    /// [`UserDetailsError::Overloaded`] means that nothing was checked, and
+    /// the user was not loaded, because too many password checks are
+    /// running or waiting: answer 503, the credentials may be right.
     ///
     /// The password check runs on the runtime's blocking thread pool, so it
     /// must be awaited inside a Tokio (Actix) runtime.
@@ -550,6 +579,14 @@ where
     where
         E: 'static,
     {
+        // Taken before the store is asked, so that a flood of made-up
+        // credentials is refused here and does not become a flood of
+        // queries.
+        let check = self
+            .password_checks
+            .reserve()
+            .map_err(|_| UserDetailsError::Overloaded)?;
+
         let user = self.service.load_user_by_username(username).await?;
         let hash = match &user {
             Some(user) => user.get_password().to_string(),
@@ -561,7 +598,8 @@ where
         // client can trigger it with made-up Basic credentials.
         let encoder = Arc::clone(&self.encoder);
         let password = password.to_string();
-        let matches = actix_web::web::block(move || encoder.matches(&password, &hash))
+        let matches = check
+            .run(move || encoder.matches(&password, &hash))
             .await
             .map_err(|e| UserDetailsError::Other(format!("password check failed: {e}")))?;
 
@@ -582,6 +620,18 @@ where
     pub fn encoder(&self) -> &E {
         &self.encoder
     }
+}
+
+/// Whether a failed authentication is worth a warning: the store or the
+/// check failed, not the credentials. A refused check is left out. The
+/// limit logs its refusals itself, at most once a minute, where a line for
+/// each refused request would let a flood of requests fill the log.
+#[cfg(any(test, all(feature = "http-basic", feature = "audit")))]
+fn is_backend_failure(error: &UserDetailsError) -> bool {
+    !matches!(
+        error,
+        UserDetailsError::InvalidCredentials | UserDetailsError::Overloaded
+    )
 }
 
 /// Authenticates `Authorization: Basic` credentials through the
@@ -610,18 +660,19 @@ where
             let (username, password) = credentials?;
             match authenticator.authenticate(&username, &password).await {
                 Ok(user) => Some(user),
-                Err(UserDetailsError::InvalidCredentials) => None,
                 Err(err) => {
                     // Without this, a storage outage only shows up as
                     // anonymous requests at debug level.
                     #[cfg(feature = "audit")]
-                    tracing::warn!(
-                        target: "actix_security::audit",
-                        event_type = "AUTHENTICATION_BACKEND_ERROR",
-                        user = ?username,
-                        error = ?err,
-                        "User details authentication failed on a backend error"
-                    );
+                    if is_backend_failure(&err) {
+                        tracing::warn!(
+                            target: "actix_security::audit",
+                            event_type = "AUTHENTICATION_BACKEND_ERROR",
+                            user = ?username,
+                            error = ?err,
+                            "User details authentication failed on a backend error"
+                        );
+                    }
                     #[cfg(not(feature = "audit"))]
                     let _ = err;
                     None
@@ -881,6 +932,79 @@ mod tests {
         );
     }
 
+    /// Encoder that remembers the hashes it compared, and on which thread.
+    #[derive(Clone, Default)]
+    struct Recording {
+        checks: Arc<std::sync::Mutex<Vec<(String, std::thread::ThreadId)>>>,
+    }
+
+    impl Recording {
+        fn checks(&self) -> Vec<(String, std::thread::ThreadId)> {
+            self.checks.lock().unwrap().clone()
+        }
+    }
+
+    impl PasswordEncoder for Recording {
+        fn encode(&self, raw_password: &str) -> String {
+            format!("encoded:{raw_password}")
+        }
+
+        fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
+            self.checks
+                .lock()
+                .unwrap()
+                .push((encoded_password.to_string(), std::thread::current().id()));
+            encoded_password == self.encode(raw_password)
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticator_checks_the_password_off_the_calling_thread() {
+        let encoder = Recording::default();
+        let service = InMemoryUserDetailsService::with_encoder(encoder.clone());
+        service
+            .add_user(User::with_encoded_password(
+                "alice",
+                encoder.encode("secret"),
+            ))
+            .await;
+        let authenticator = UserDetailsAuthenticator::new(service, encoder.clone());
+
+        assert!(authenticator.authenticate("alice", "secret").await.is_ok());
+
+        let checks = encoder.checks();
+        assert_eq!(checks.len(), 1);
+        assert_ne!(checks[0].1, std::thread::current().id());
+    }
+
+    #[test]
+    fn refused_check_is_not_logged_as_a_backend_failure() {
+        assert!(!is_backend_failure(&UserDetailsError::Overloaded));
+        assert!(!is_backend_failure(&UserDetailsError::InvalidCredentials));
+        assert!(is_backend_failure(&UserDetailsError::StorageError(
+            "connection refused".into()
+        )));
+        assert!(is_backend_failure(&UserDetailsError::Other(
+            "password check failed".into()
+        )));
+    }
+
+    #[tokio::test]
+    async fn authenticator_checks_an_unknown_user_against_the_dummy_hash() {
+        let encoder = Recording::default();
+        let service = InMemoryUserDetailsService::with_encoder(encoder.clone());
+        let authenticator = UserDetailsAuthenticator::new(service, encoder.clone());
+
+        assert!(matches!(
+            authenticator.authenticate("ghost", "guess").await,
+            Err(UserDetailsError::InvalidCredentials)
+        ));
+
+        let checks = encoder.checks();
+        assert_eq!(checks.len(), 1, "one check, as for a known user");
+        assert_eq!(checks[0].0, *authenticator.dummy_hash);
+    }
+
     #[cfg(feature = "argon2")]
     #[tokio::test]
     async fn authenticator_dummy_hash_is_a_real_argon2_hash() {
@@ -981,6 +1105,82 @@ mod async_authenticator_tests {
             .is_none());
     }
 
+    /// Store that counts how often it is asked for a user.
+    #[derive(Clone, Default)]
+    struct CountingService {
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingService {
+        fn lookups(&self) -> usize {
+            self.lookups.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl UserDetailsService for CountingService {
+        async fn load_user_by_username(
+            &self,
+            username: &str,
+        ) -> Result<Option<User>, UserDetailsError> {
+            self.lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((username == "alice").then(|| {
+                User::with_encoded_password("alice", "secret".into()).roles(&["USER".into()])
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn check_that_is_refused_accepts_nothing_and_asks_the_store_nothing() {
+        let service = CountingService::default();
+        let limit = PasswordCheckLimit::new(1, 0);
+        let auth = UserDetailsAuthenticator::new(service.clone(), NoOpPasswordEncoder)
+            .password_check_limit(limit.clone());
+
+        let taken = limit.reserve().unwrap();
+        assert!(matches!(
+            auth.authenticate("alice", "secret").await,
+            Err(UserDetailsError::Overloaded)
+        ));
+        assert!(authenticate(&auth, Some(basic("alice", "secret")))
+            .await
+            .is_none());
+        assert_eq!(service.lookups(), 0, "the store was asked for nothing");
+        assert_eq!(limit.refused(), 2);
+
+        drop(taken);
+        let user = auth.authenticate("alice", "secret").await.unwrap();
+        assert_eq!(user.get_username(), "alice");
+        assert_eq!(service.lookups(), 1);
+        assert_eq!(limit.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn place_is_given_back_whatever_the_outcome() {
+        let limit = PasswordCheckLimit::new(1, 0);
+        let failing = UserDetailsAuthenticator::new(FailingService, NoOpPasswordEncoder)
+            .password_check_limit(limit.clone());
+        let auth = authenticator().await.password_check_limit(limit.clone());
+
+        assert!(matches!(
+            failing.authenticate("alice", "secret").await,
+            Err(UserDetailsError::StorageError(_))
+        ));
+        assert_eq!(limit.pending(), 0);
+        assert!(matches!(
+            auth.authenticate("alice", "wrong").await,
+            Err(UserDetailsError::InvalidCredentials)
+        ));
+        assert!(matches!(
+            auth.authenticate("mallory", "secret").await,
+            Err(UserDetailsError::InvalidCredentials)
+        ));
+        assert!(auth.authenticate("alice", "secret").await.is_ok());
+        assert_eq!(limit.pending(), 0);
+        assert_eq!(limit.refused(), 0);
+    }
+
     /// Store holding one user, built without awaiting so a plain `fn` can
     /// create it for `SecurityTransform`.
     #[derive(Clone)]
@@ -1039,6 +1239,29 @@ mod async_authenticator_tests {
 
         fn failing() -> UserDetailsAuthenticator<FailingService, NoOpPasswordEncoder> {
             UserDetailsAuthenticator::new(FailingService, NoOpPasswordEncoder)
+        }
+
+        static LIMIT: std::sync::LazyLock<PasswordCheckLimit> =
+            std::sync::LazyLock::new(|| PasswordCheckLimit::new(1, 0));
+
+        fn limited() -> UserDetailsAuthenticator<SingleUserService, NoOpPasswordEncoder> {
+            single_user().password_check_limit(LIMIT.clone())
+        }
+
+        #[actix_web::test]
+        async fn check_that_is_refused_is_answered_as_unauthenticated() {
+            let app = app!(limited);
+            let request = || get("/whoami", Some(basic("alice", "secret"))).to_request();
+
+            let taken = LIMIT.reserve().unwrap();
+            let res = call_service(&app, request()).await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(LIMIT.refused(), 1);
+
+            drop(taken);
+            let res = call_service(&app, request()).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(read_body(res).await, "alice");
         }
 
         fn get(uri: &str, header: Option<String>) -> TestRequest {

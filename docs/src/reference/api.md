@@ -27,6 +27,7 @@ cargo doc -p actix-security --open
 | `SecurityContext` | Current user access |
 | `SecurityHeaders` | Security headers middleware |
 | `PasswordEncoder` | Password encoding trait |
+| `PasswordCheckLimit` | Bound on the password checks running and waiting |
 | `ExpressionRoot` | Custom expression trait |
 | `JwtAuthenticator` | JWT authentication (feature: `jwt`) |
 | `JwtConfig` | JWT configuration (feature: `jwt`) |
@@ -60,6 +61,7 @@ Main security module.
 use actix_security::http::security::{
     // Traits
     Authenticator,
+    AsyncAuthenticator,
     Authorizer,
     PasswordEncoder,
 
@@ -77,6 +79,8 @@ use actix_security::http::security::{
     Argon2PasswordEncoder,
     NoOpPasswordEncoder,
     DelegatingPasswordEncoder,
+    PasswordCheckLimit,
+    PasswordCheckError,
 
     // Factory methods
     AuthenticationManager,

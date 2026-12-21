@@ -397,7 +397,7 @@ impl LoginForm {
 ///     handler: Data<FormLoginHandler>,
 /// ) -> impl Responder {
 ///     // Validate credentials
-///     if let Some(user) = authenticator.verify_credentials(&form.username, &form.password) {
+///     if let Some(user) = authenticator.authenticate(&form.username, &form.password).await {
 ///         handler.on_authentication_success(&req, &user, None)
 ///     } else {
 ///         handler.on_authentication_failure()

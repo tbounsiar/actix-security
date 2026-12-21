@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SamlConfig::max_response_size` (`saml` feature): the largest
   base64-encoded `SAMLResponse` that `process_response` accepts, 256 KiB by
   default.
+- `request_path(&ServiceRequest)`: the percent-decoded request path, the
+  one the router dispatches on and `RequestMatcherAuthorizer` matches its
+  rules against. A custom `Authorizer` has to read the path there, not with
+  `req.path()`.
 
 ### Changed
 - `OAuth2Error` implements `PartialEq` and `Eq`.
@@ -98,6 +102,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   although actix-session stores nothing in a purged session.
 
 ### Security
+- Custom authorizers: the guide decided on `req.path()`, the path as the
+  client encoded it, so an authorizer written from it let `/%61dmin/secret`
+  through to the `/admin/secret` handler. Its examples also called an
+  `authorize` method and an `AuthorizationResult` type that do not exist.
+  The page now documents `Authorizer::process` and `request_path`, and its
+  examples are compiled and tested (`test/tests/custom_authorizer_tests.rs`).
 - SAML: the work done on a response before its signature is checked is
   bounded (see Changed). The size of a response was not limited, and both
   the XML parser and the canonicalizer took time growing with the cube of

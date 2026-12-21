@@ -187,6 +187,7 @@ dependencies = [
  "actix-session",
  "actix-web",
  "base64 0.22.1",
+ "futures-util",
  "once_cell",
  "serde",
  "tokio",

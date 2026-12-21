@@ -46,18 +46,18 @@ where
 ```
 
 **Responsibilities:**
+- Rejects a path that is not canonical (400)
 - Extracts user via authenticator
-- Checks access via authorizer
-- Sets up SecurityContext
-- Calls your service if authorized
+- Stores the user in the request extensions, for the `AuthenticatedUser` extractor
+- Hands the request to the authorizer, which calls your service or refuses
 
 ### Authenticator Trait
 
 Defines how to extract user identity from requests.
 
 ```rust
-pub trait Authenticator: Clone + Send + Sync + 'static {
-    fn authenticate(&self, req: &ServiceRequest) -> Option<User>;
+pub trait Authenticator {
+    fn get_user(&self, req: &ServiceRequest) -> Option<User>;
 }
 ```
 
@@ -84,19 +84,21 @@ Every `Authenticator` implements it through a blanket implementation that return
 
 ### Authorizer Trait
 
-Defines how to check access permissions.
+Decides whether the request reaches the handler, and answers it otherwise.
 
 ```rust
-pub trait Authorizer: Clone + Send + Sync + 'static {
-    fn authorize(&self, user: Option<&User>, req: &ServiceRequest) -> AuthorizationResult;
-}
-
-pub enum AuthorizationResult {
-    Granted,
-    Denied,
-    LoginRequired,
+pub trait Authorizer<B> {
+    fn process(
+        &self,
+        req: ServiceRequest,
+        user: Option<&User>,
+        next: impl FnOnce(ServiceRequest) -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>>
+            + 'static,
+    ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>>;
 }
 ```
+
+See [Custom Authorizers](../authorization/custom.md) to implement it.
 
 **Implementations:**
 - `RequestMatcherAuthorizer` - URL pattern-based authorization
@@ -107,17 +109,18 @@ pub enum AuthorizationResult {
 1. Request arrives
    ↓
 2. SecurityService.call() invoked
+   └─ Path not canonical (firewall): 400 Bad Request
    ↓
 3. AsyncAuthenticator.authenticate_request(req).await
    ├─ Success: User extracted
    └─ Failure: user = None
    ↓
-4. Authorizer.authorize(user, request)
-   ├─ Granted: Continue
-   ├─ Denied: 403 Forbidden
-   └─ LoginRequired: 401 or redirect
+4. User stored in the request extensions
    ↓
-5. SecurityContext.run_with(user, ...)
+5. Authorizer.process(req, user, next)
+   ├─ Granted: calls next
+   ├─ Denied: 403 Forbidden
+   └─ No user: 401 or redirect
    ↓
 6. Your handler executes
    ├─ Method security macros check

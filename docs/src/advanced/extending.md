@@ -76,54 +76,11 @@ App::new()
 
 ## Custom Authorizer
 
-Implement custom authorization logic.
+Implement `Authorizer::process` to decide from something other than URL patterns, roles and authorities. It receives the request, the authenticated user if there is one, and the rest of the chain. It returns the response: it calls `next(req)` to let the request through, or builds the refusal itself.
 
-### Implement the Trait
+Read the path with `request_path(&req)`, not `req.path()`. The latter is the path as the client encoded it, and `/%61dmin/x` is routed to the `/admin/x` handler.
 
-```rust
-use actix_security::http::security::config::{Authorizer, AuthorizationResult};
-use actix_security::http::security::User;
-use actix_web::dev::ServiceRequest;
-
-#[derive(Clone)]
-pub struct AbacAuthorizer {
-    policy_engine: PolicyEngine,
-}
-
-impl Authorizer for AbacAuthorizer {
-    fn authorize(&self, user: Option<&User>, req: &ServiceRequest) -> AuthorizationResult {
-        // Build policy context
-        let context = PolicyContext {
-            subject: user.map(|u| Subject {
-                id: u.username.clone(),
-                roles: u.roles.clone(),
-                attributes: self.get_user_attributes(user),
-            }),
-            resource: Resource {
-                path: req.path().to_string(),
-                method: req.method().to_string(),
-            },
-            environment: Environment {
-                time: chrono::Utc::now(),
-                ip: req.peer_addr().map(|a| a.ip()),
-            },
-        };
-
-        // Evaluate policy
-        match self.policy_engine.evaluate(&context) {
-            PolicyDecision::Allow => AuthorizationResult::Granted,
-            PolicyDecision::Deny => AuthorizationResult::Denied,
-            PolicyDecision::NotApplicable => {
-                if user.is_some() {
-                    AuthorizationResult::Denied
-                } else {
-                    AuthorizationResult::LoginRequired
-                }
-            }
-        }
-    }
-}
-```
+[Custom Authorizers](../authorization/custom.md) has three complete examples: one that wraps `RequestMatcherAuthorizer`, one written from scratch and one that asks a policy service.
 
 ## Custom Password Encoder
 
@@ -263,27 +220,15 @@ fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
 
 ### 3. Log Security Events
 
+Log a refusal where it is decided, with the user and the decoded path. Format values taken from the request with `{:?}`, so a line break in a username or a path cannot forge a log line:
+
 ```rust
-fn authorize(&self, user: Option<&User>, req: &ServiceRequest) -> AuthorizationResult {
-    let result = self.do_authorize(user, req);
-
-    match &result {
-        AuthorizationResult::Denied => {
-            log::warn!(
-                "Access denied: user={:?} path={} method={}",
-                user.map(|u| &u.username),
-                req.path(),
-                req.method()
-            );
-        }
-        AuthorizationResult::Granted => {
-            log::debug!("Access granted: user={:?}", user.map(|u| &u.username));
-        }
-        _ => {}
-    }
-
-    result
-}
+log::warn!(
+    "Access denied: user={:?} path={:?} method={}",
+    user.map(|u| u.get_username()),
+    request_path(&req),
+    req.method()
+);
 ```
 
 ### 4. Test Extensions

@@ -10,17 +10,18 @@ Authorization determines **what** an authenticated user can do. Actix Security p
 ### The Authorizer Trait
 
 ```rust
-pub trait Authorizer: Clone + Send + Sync + 'static {
-    /// Check if the user can access the requested resource.
-    fn authorize(&self, user: Option<&User>, req: &ServiceRequest) -> AuthorizationResult;
-}
-
-pub enum AuthorizationResult {
-    Granted,           // Access allowed
-    Denied,            // 403 Forbidden
-    LoginRequired,     // 401 Unauthorized / redirect to login
+pub trait Authorizer<B> {
+    fn process(
+        &self,
+        req: ServiceRequest,
+        user: Option<&User>,
+        next: impl FnOnce(ServiceRequest) -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>>
+            + 'static,
+    ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>>;
 }
 ```
+
+The authorizer answers the request: it calls `next` to let it through, or returns the refusal (403, 401 with a challenge, redirect to the login page). `RequestMatcherAuthorizer` is the implementation for URL rules; see [Custom Authorizers](./custom.md) to write another.
 
 ### Roles vs Authorities
 

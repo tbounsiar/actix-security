@@ -68,7 +68,7 @@ pub use audit::{
     TracingHandler,
 };
 pub use authenticator::MemoryAuthenticator;
-pub use authorizer::{Access, RequestMatcherAuthorizer};
+pub use authorizer::{request_path, Access, RequestMatcherAuthorizer};
 pub use channel::{ChannelRequirement, ChannelSecurity, ChannelSecurityConfig, PortMapper};
 pub use config::{AsyncAuthenticator, Authenticator, Authorizer};
 pub use constant_time::{constant_time_eq, constant_time_eq_str};

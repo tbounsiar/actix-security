@@ -85,6 +85,59 @@ impl<T: Authenticator> AsyncAuthenticator for T {
 /// The `process` method returns a boxed future that resolves to:
 /// - `EitherBody::left()` when forwarding to the inner service
 /// - `EitherBody::right()` for custom responses (redirects, forbidden, etc.)
+///
+/// # Writing an authorizer
+///
+/// `process` answers the request. It lets it through by calling `next(req)`
+/// and mapping the response with `map_into_left_body`, refuses it with
+/// `req.into_response(..)` and `map_into_right_body`, or hands it to another
+/// authorizer.
+///
+/// Read the path with [`request_path`](crate::http::security::request_path),
+/// never with `req.path()`: the latter is the path as the client encoded it,
+/// and `/%61dmin/users` reaches the `/admin/users` handler without starting
+/// with `/admin/`. Refuse whatever the code cannot decide.
+///
+/// ```
+/// use actix_security_core::http::security::{
+///     request_path, Authorizer, RequestMatcherAuthorizer, User,
+/// };
+/// use actix_web::body::EitherBody;
+/// use actix_web::dev::{ServiceRequest, ServiceResponse};
+/// use actix_web::{Error, HttpResponse};
+/// use futures_util::future::LocalBoxFuture;
+/// use std::net::IpAddr;
+///
+/// /// Serves `/admin` to the listed addresses only, then applies the URL
+/// /// rules of `inner`.
+/// struct AdminNetworkAuthorizer {
+///     inner: RequestMatcherAuthorizer,
+///     admin_addresses: Vec<IpAddr>,
+/// }
+///
+/// impl<B: 'static> Authorizer<B> for AdminNetworkAuthorizer {
+///     fn process(
+///         &self,
+///         req: ServiceRequest,
+///         user: Option<&User>,
+///         next: impl FnOnce(ServiceRequest) -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>>
+///             + 'static,
+///     ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>> {
+///         let path = request_path(&req);
+///         if path == "/admin" || path.starts_with("/admin/") {
+///             let from_admin_network = req
+///                 .peer_addr()
+///                 .is_some_and(|peer| self.admin_addresses.contains(&peer.ip()));
+///             if !from_admin_network {
+///                 return Box::pin(async move {
+///                     Ok(req.into_response(HttpResponse::Forbidden().finish().map_into_right_body()))
+///                 });
+///             }
+///         }
+///         self.inner.process(req, user, next)
+///     }
+/// }
+/// ```
 pub trait Authorizer<B> {
     /// Processes the authorization decision.
     ///

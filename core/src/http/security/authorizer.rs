@@ -15,6 +15,23 @@ use crate::http::security::user::User;
 #[cfg(feature = "http-basic")]
 use crate::http::security::http_basic::HttpBasicConfig;
 
+/// The path to base an access decision on: the request path as the router
+/// reads it, with percent-encoded characters decoded.
+///
+/// `ServiceRequest::path` returns the path as the client sent it, and a
+/// client may encode any character: `/%61dmin/users` is routed to the
+/// `/admin/users` handler but does not start with `/admin/`. An
+/// [`Authorizer`] that compares the path with a prefix or a pattern has to
+/// read it here, as [`RequestMatcherAuthorizer`] does.
+///
+/// Behind `SecurityTransform` the path is also canonical: the
+/// [firewall](crate::http::security::firewall) has answered 400 to the
+/// encodings the router leaves alone (`%2F`, `%2E`, `%5C`, `%25`), to control
+/// characters and to `//`, `/./` and `/../`.
+pub fn request_path(req: &ServiceRequest) -> &str {
+    req.match_info().get_ref().path()
+}
+
 /// URL pattern-based authorization.
 ///
 /// # Spring Security Equivalent
@@ -215,7 +232,7 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
     ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>> {
         // The router dispatches on the percent-decoded path, so rules must
         // see the same string or `/%61dmin` would escape a `/admin` rule.
-        let path = req.match_info().get_ref().path().to_string();
+        let path = request_path(&req).to_string();
         let login_url = self.login_url;
         let mut challenges: Vec<String> = Vec::new();
         #[cfg(feature = "http-basic")]
@@ -526,6 +543,17 @@ mod tests {
 
     fn roles_of(access: Option<&Access>) -> Option<Vec<String>> {
         access.map(|a| a.roles.clone())
+    }
+
+    #[test]
+    fn request_path_is_the_path_the_router_reads() {
+        let req = actix_web::test::TestRequest::with_uri("/%61dmin/us%65rs?next=%2Fadmin")
+            .to_srv_request();
+        assert_eq!(req.path(), "/%61dmin/us%65rs");
+        assert_eq!(request_path(&req), "/admin/users");
+
+        let req = actix_web::test::TestRequest::with_uri("/admin/users").to_srv_request();
+        assert_eq!(request_path(&req), "/admin/users");
     }
 
     #[test]

@@ -153,6 +153,10 @@ async fn login(
 
 Passwords are checked on Actix's blocking thread pool, a bounded number at a time. Past the bound a check is not made: `SecurityTransform` answers `503`, and `authenticate` returns an error. See [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check) for the bound and how to change it with `password_check_limit`.
 
+## Locking Accounts
+
+Nothing counts the wrong passwords sent for a user unless the authenticator is given a guard with `login_attempt_guard`. `AccountLockManager` (feature `account-lock`) locks an account after too many of them, for HTTP Basic and for `authenticate`. See [Account Locking](../features/account-locking.md#with-the-built-in-authenticators).
+
 ## Thread Safety
 
 `MemoryAuthenticator` is thread-safe and can be shared across multiple worker threads. It implements `Clone + Send + Sync`.

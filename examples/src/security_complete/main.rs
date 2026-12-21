@@ -164,8 +164,17 @@ async fn login(
 
     match user {
         Some(u) if data.encoder.matches(&form.password, u.get_password()) => {
-            // Successful login
-            data.lock_manager.record_success(&form.username).await;
+            // Wrong passwords sent alongside this one may have locked the
+            // account while it was being checked: the login then does not
+            // stand
+            if !data
+                .lock_manager
+                .record_success_unless_locked(&form.username)
+                .await
+            {
+                return HttpResponse::Forbidden()
+                    .body("Account is locked. Please try again later.".to_string());
+            }
             data.audit_logger.log_login_success(&form.username, &ip);
 
             session.insert("username", &form.username).ok();

@@ -65,6 +65,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
+use actix_web::dev::ServiceRequest;
+use actix_web::HttpMessage;
 use derive_more::{Display, Error};
 
 /// Errors raised by [`IpAddressMatcher::new`] and `User::check_ip_address`.
@@ -256,6 +258,26 @@ pub(crate) fn resolve_remote_address<'a>(
         }
     }
     Some(client)
+}
+
+/// The client address `SecurityTransform` resolved for a request, kept in the
+/// request for the authenticator it is about to call.
+#[derive(Clone, Copy)]
+struct ResolvedClientAddress(Option<IpAddr>);
+
+/// Keeps the client address of a request for [`client_address`].
+pub(crate) fn remember_client_address(req: &ServiceRequest, address: Option<IpAddr>) {
+    req.extensions_mut().insert(ResolvedClientAddress(address));
+}
+
+/// The client address of a request, for a login attempt guard: the one
+/// `SecurityTransform` resolved, with its trusted proxies, or the socket
+/// peer when the request did not come through it.
+pub(crate) fn client_address(req: &ServiceRequest) -> Option<IpAddr> {
+    if let Some(resolved) = req.extensions().get::<ResolvedClientAddress>() {
+        return resolved.0;
+    }
+    req.peer_addr().map(|peer| canonical(peer.ip()))
 }
 
 /// One `X-Forwarded-For` entry: `ip`, `ipv4:port` or `[ipv6]:port`.
@@ -517,5 +539,50 @@ mod tests {
             resolve(Some("::ffff:10.0.0.5"), &["203.0.113.7"], &["10.0.0.0/8"]),
             Some(ip("203.0.113.7"))
         );
+    }
+
+    fn request_from(peer: Option<&str>) -> ServiceRequest {
+        let req = actix_web::test::TestRequest::default();
+        match peer {
+            Some(peer) => req.peer_addr(peer.parse().unwrap()),
+            None => req,
+        }
+        .to_srv_request()
+    }
+
+    #[test]
+    fn client_address_is_the_peer_until_a_transform_resolved_one() {
+        assert_eq!(
+            client_address(&request_from(Some("198.51.100.4:4000"))),
+            Some(ip("198.51.100.4"))
+        );
+        assert_eq!(
+            client_address(&request_from(Some("[::ffff:192.0.2.10]:4000"))),
+            Some(ip("192.0.2.10"))
+        );
+        assert_eq!(client_address(&request_from(None)), None);
+    }
+
+    #[test]
+    fn client_address_is_the_one_the_transform_resolved() {
+        let req = request_from(Some("10.0.0.5:4000"));
+
+        remember_client_address(&req, Some(ip("203.0.113.7")));
+        assert_eq!(client_address(&req), Some(ip("203.0.113.7")));
+
+        // A later transform, with other proxies, has the last word.
+        remember_client_address(&req, Some(ip("192.0.2.10")));
+        assert_eq!(client_address(&req), Some(ip("192.0.2.10")));
+    }
+
+    /// A trusted proxy that named no client: the address of the proxy is
+    /// shared by every client behind it, and must not pass for one of them.
+    #[test]
+    fn client_the_transform_could_not_tell_is_not_the_peer() {
+        let req = request_from(Some("10.0.0.5:4000"));
+
+        remember_client_address(&req, None);
+
+        assert_eq!(client_address(&req), None);
     }
 }

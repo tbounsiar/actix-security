@@ -261,6 +261,8 @@ The library ships five async authenticators:
 
 Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads, and through a `PasswordCheckLimit`, so it does not start hundreds of checks either: past the limit the request is answered `503` (see [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check)), and while the limit is full the store is not asked for the user. The limit covers the checks, not the lookups: give the store a connection pool with a timeout. Called from a login handler, `authenticate` returns `UserDetailsError::Overloaded` when the check was refused: answer 503, the credentials may be right.
 
+Nothing counts the wrong passwords sent for an account unless the authenticator is given a guard with `login_attempt_guard`, such as an `AccountLockManager` (see [Account Locking](../features/account-locking.md#with-the-built-in-authenticators)). The guard counts by the username of the `User` the store returned: build it from the stored name, not from the argument of `load_user_by_username`, or two spellings that the store takes for one account are counted apart.
+
 ```rust
 use actix_security::http::security::{
     Argon2PasswordEncoder, User, UserDetailsAuthenticator, UserDetailsError, UserDetailsService,

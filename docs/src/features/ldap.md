@@ -77,6 +77,10 @@ An unknown user is reported as `LdapError::AuthenticationFailed` with the same m
 
 `LdapConfig` redacts `bind_password` in its `Debug` output.
 
+## Account Lockout
+
+`LdapAuthenticator` does not count failed binds and takes no login attempt guard. The directory decides which spellings name one entry (case, spaces, accents in Active Directory) and says nothing about the entry when a bind fails, so a count kept by the name the client sent could be escaped with another spelling. Turn on the lockout policy of the directory (the `ppolicy` overlay of OpenLDAP, the account lockout threshold of Active Directory), and put a [rate limiter](./rate-limiting.md) in front of the application.
+
 ## Configuration Options
 
 ```rust

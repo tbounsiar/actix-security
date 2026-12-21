@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use actix_web::dev::ServiceRequest;
@@ -18,6 +19,8 @@ use crate::http::security::crypto::DelegatingPasswordEncoder;
 #[cfg(not(feature = "argon2"))]
 use crate::http::security::crypto::NoOpPasswordEncoder;
 use crate::http::security::crypto::PasswordEncoder;
+use crate::http::security::ip_address::client_address;
+use crate::http::security::login_attempt::{AttemptGuard, LoginAttempt, LoginAttemptGuard};
 use crate::http::security::password_check::{PasswordCheckError, PasswordCheckLimit};
 use crate::http::security::user::User;
 
@@ -35,6 +38,9 @@ use crate::http::security::http_basic::basic_credentials;
 /// rest refused. A request whose check is refused is answered `503` by
 /// `SecurityTransform` (see [`AuthenticationUnavailable`]): its credentials
 /// were not looked at and may be right.
+///
+/// Nothing limits the attempts on an account unless a
+/// [`login_attempt_guard`](Self::login_attempt_guard) is set.
 ///
 /// # Spring Security Equivalent
 /// `InMemoryUserDetailsManager`
@@ -62,6 +68,7 @@ pub struct MemoryAuthenticator {
     dummy_hash: Arc<str>,
     allow_header_credentials: bool,
     password_checks: PasswordCheckLimit,
+    login_attempts: AttemptGuard,
 }
 
 impl MemoryAuthenticator {
@@ -83,6 +90,7 @@ impl MemoryAuthenticator {
             dummy_hash: dummy_hash.into(),
             allow_header_credentials: false,
             password_checks: PasswordCheckLimit::shared(),
+            login_attempts: AttemptGuard::default(),
         }
     }
 
@@ -113,6 +121,28 @@ impl MemoryAuthenticator {
     /// bound of its own.
     pub fn password_check_limit(mut self, limit: PasswordCheckLimit) -> Self {
         self.password_checks = limit;
+        self
+    }
+
+    /// Asks `guard` about every login attempt: before the password check,
+    /// after a wrong password, and before a right one is accepted.
+    ///
+    /// `AccountLockManager` (feature `account-lock`) is a guard that locks
+    /// an account after too many wrong passwords. An attempt the guard
+    /// refuses is answered like wrong credentials, after the same password
+    /// check: neither the answer nor its timing tells the two apart.
+    ///
+    /// `SecurityTransform` builds one authenticator per worker thread: keep
+    /// the guard in a `static` and give each a clone, or every worker
+    /// counts on its own (see
+    /// [`login_attempt`](crate::http::security::login_attempt)).
+    ///
+    /// The deprecated `login` does not ask the guard.
+    ///
+    /// # Spring Security Equivalent
+    /// `DaoAuthenticationProvider.setPreAuthenticationChecks(UserDetailsChecker)`
+    pub fn login_attempt_guard(mut self, guard: impl LoginAttemptGuard + 'static) -> Self {
+        self.login_attempts = AttemptGuard::new(guard);
         self
     }
 
@@ -180,8 +210,10 @@ impl MemoryAuthenticator {
     /// Checks a username and a password, for a login handler.
     ///
     /// Returns the user when the password is right, and `Ok(None)` for an
-    /// unknown user or a wrong password. An unknown user costs the same
-    /// check as a known one, so the time taken does not tell them apart.
+    /// unknown user, a wrong password or an attempt that the
+    /// [`login_attempt_guard`](Self::login_attempt_guard) refuses. Each of
+    /// them costs the same check, so the time taken does not tell them
+    /// apart.
     ///
     /// An error means that the password was not checked.
     /// [`PasswordCheckError::Overloaded`] is the [`PasswordCheckLimit`]
@@ -196,7 +228,20 @@ impl MemoryAuthenticator {
         username: &str,
         password: &str,
     ) -> Result<Option<User>, PasswordCheckError> {
-        self.check(username, password.to_string()).await
+        self.authenticate_from(username, password, None).await
+    }
+
+    /// [`authenticate`](Self::authenticate) for a client whose address is
+    /// known. The address goes to the
+    /// [`login_attempt_guard`](Self::login_attempt_guard) and nowhere else.
+    pub async fn authenticate_from(
+        &self,
+        username: &str,
+        password: &str,
+        remote_address: Option<IpAddr>,
+    ) -> Result<Option<User>, PasswordCheckError> {
+        self.check(username, password.to_string(), remote_address)
+            .await
     }
 
     /// The check as a future that borrows nothing, so that it can outlive
@@ -205,6 +250,7 @@ impl MemoryAuthenticator {
         &self,
         username: &str,
         password: String,
+        remote_address: Option<IpAddr>,
     ) -> impl Future<Output = Result<Option<User>, PasswordCheckError>> + 'static {
         let user = self.users.get(username).cloned();
         // Spend the same time as a real verification so response timing
@@ -213,11 +259,20 @@ impl MemoryAuthenticator {
             Some(user) => user.get_password().to_string(),
             None => self.dummy_hash.to_string(),
         };
+        let attempt = LoginAttempt::new(username, remote_address);
+        let admission = self.login_attempts.admit(match &user {
+            Some(_) => attempt,
+            None => attempt.unknown_user(),
+        });
         let encoder = Arc::clone(&self.password_encoder);
         let limit = self.password_checks.clone();
         async move {
+            let admission = admission.await;
+            // An attempt the guard refused is checked all the same: without
+            // the check, the time taken would tell a locked account from a
+            // wrong password.
             let matched = limit.run(move || encoder.matches(&password, &hash)).await?;
-            Ok(user.filter(|_| matched))
+            Ok(admission.settle(user.filter(|_| matched)).await)
         }
     }
 
@@ -256,11 +311,12 @@ impl AsyncAuthenticator for MemoryAuthenticator {
         #[cfg(not(feature = "http-basic"))]
         let basic: Option<(String, String)> = None;
 
+        let remote_address = client_address(req);
         let checks: Vec<_> = basic
             .into_iter()
             .chain(self.header_credentials(req))
             .map(|(username, password)| {
-                let check = self.check(&username, password);
+                let check = self.check(&username, password, remote_address);
                 (username, check)
             })
             .collect();
@@ -389,6 +445,26 @@ mod tests {
 
         fn matches(&self, _: &str, _: &str) -> bool {
             panic!("encoder failure")
+        }
+    }
+
+    /// Encoder whose check waits until the test lets it go on.
+    #[cfg(feature = "account-lock")]
+    struct Gated {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        proceed: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    #[cfg(feature = "account-lock")]
+    impl PasswordEncoder for Gated {
+        fn encode(&self, raw_password: &str) -> String {
+            format!("encoded:{raw_password}")
+        }
+
+        fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
+            let _ = self.started.send(());
+            let _ = self.proceed.lock().unwrap().recv();
+            encoded_password == self.encode(raw_password)
         }
     }
 
@@ -723,9 +799,328 @@ mod tests {
         shared::<MemoryAuthenticator>();
     }
 
+    mod login_attempts {
+        use super::*;
+        use crate::http::security::login_attempt::testing::Recording as RecordingGuard;
+
+        fn guarded(encoder: &Recording, guard: &Arc<RecordingGuard>) -> MemoryAuthenticator {
+            authenticator(encoder).login_attempt_guard(Arc::clone(guard))
+        }
+
+        fn alice() -> LoginAttempt {
+            LoginAttempt::new("alice", None)
+        }
+
+        #[actix_web::test]
+        async fn guard_is_asked_first_and_told_of_a_wrong_password() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::default());
+            let authenticator = guarded(&encoder, &guard);
+
+            assert!(request(&authenticator, &[basic("alice", "wrong")])
+                .await
+                .is_none());
+
+            assert_eq!(guard.calls(), [("permits", alice()), ("failed", alice())]);
+        }
+
+        #[actix_web::test]
+        async fn guard_confirms_a_right_password() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::default());
+            let authenticator = guarded(&encoder, &guard);
+
+            let user = request(&authenticator, &[basic("alice", "secret")]).await;
+            assert_eq!(user.expect("authenticated").get_username(), "alice");
+
+            assert_eq!(
+                guard.calls(),
+                [("permits", alice()), ("succeeded", alice())]
+            );
+        }
+
+        /// A refusal that skipped the check would be answered sooner than a
+        /// wrong password, and tell a locked account from the others.
+        #[actix_web::test]
+        async fn refused_attempt_is_checked_and_authenticates_nobody() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::refusing());
+            let authenticator = guarded(&encoder, &guard);
+
+            let (user, unavailable) = attempt(&authenticator, &[basic("alice", "secret")]).await;
+            assert!(user.is_none());
+            assert!(!unavailable, "a refusal is answered like wrong credentials");
+            let checked = authenticator.authenticate("alice", "secret").await;
+            assert!(checked.expect("checked").is_none());
+
+            let checks = encoder.checks();
+            assert_eq!(checks.len(), 2, "a refused attempt costs the same check");
+            assert_eq!(checks[0].1, encoder.encode("secret"));
+            assert_eq!(guard.names(), ["permits", "permits"]);
+        }
+
+        #[actix_web::test]
+        async fn login_the_guard_does_not_confirm_authenticates_nobody() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::rejecting_success());
+            let authenticator = guarded(&encoder, &guard);
+
+            assert!(request(&authenticator, &[basic("alice", "secret")])
+                .await
+                .is_none());
+            let checked = authenticator.authenticate("alice", "secret").await;
+            assert!(checked.expect("checked").is_none());
+
+            assert_eq!(
+                guard.names(),
+                ["permits", "succeeded", "permits", "succeeded"]
+            );
+        }
+
+        #[actix_web::test]
+        async fn user_the_authenticator_does_not_have_is_reported_as_unknown() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::default());
+            let authenticator = guarded(&encoder, &guard);
+
+            assert!(request(&authenticator, &[basic("mallory", "guess")])
+                .await
+                .is_none());
+
+            let mallory = LoginAttempt::new("mallory", None).unknown_user();
+            assert_eq!(
+                guard.calls(),
+                [("permits", mallory.clone()), ("failed", mallory)]
+            );
+        }
+
+        /// The password of the dummy hash logs nobody in, guard or not.
+        #[actix_web::test]
+        async fn unknown_user_is_never_reported_as_a_success() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::default());
+            let authenticator = guarded(&encoder, &guard);
+
+            let found = request(
+                &authenticator,
+                &[basic("mallory", "dummy-password-for-timing-mitigation")],
+            )
+            .await;
+            assert!(found.is_none());
+            assert_eq!(guard.names(), ["permits", "failed"]);
+        }
+
+        #[actix_web::test]
+        async fn check_that_was_refused_is_not_reported_to_the_guard() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::default());
+            let limit = PasswordCheckLimit::new(1, 0);
+            let authenticator = guarded(&encoder, &guard).password_check_limit(limit.clone());
+
+            let _taken = limit.occupy();
+            let (user, unavailable) = attempt(&authenticator, &[basic("alice", "wrong")]).await;
+            assert!(user.is_none());
+            assert!(unavailable);
+            assert_eq!(
+                guard.names(),
+                ["permits"],
+                "neither a failure nor a success"
+            );
+        }
+
+        #[actix_web::test]
+        async fn check_that_does_not_finish_is_not_reported_to_the_guard() {
+            let guard = Arc::new(RecordingGuard::default());
+            let authenticator = MemoryAuthenticator::new()
+                .password_encoder(Panicking)
+                .password_check_limit(PasswordCheckLimit::new(1, 0))
+                .with_user(User::with_encoded_password("alice", "secret".to_string()))
+                .login_attempt_guard(Arc::clone(&guard));
+
+            assert_eq!(
+                authenticator.authenticate("alice", "secret").await.err(),
+                Some(PasswordCheckError::Interrupted)
+            );
+            assert_eq!(guard.names(), ["permits"]);
+        }
+
+        #[actix_web::test]
+        async fn guard_is_given_the_address_of_the_client() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::default());
+            let authenticator = guarded(&encoder, &guard);
+            let given: IpAddr = "192.0.2.7".parse().unwrap();
+            let peer: IpAddr = "198.51.100.4".parse().unwrap();
+
+            let found = authenticator
+                .authenticate_from("alice", "wrong", Some(given))
+                .await;
+            assert!(found.expect("checked").is_none());
+
+            let req = TestRequest::default()
+                .peer_addr(std::net::SocketAddr::new(peer, 4000))
+                .insert_header(basic("alice", "wrong"))
+                .to_srv_request();
+            assert!(authenticator.authenticate_request(&req).await.is_none());
+
+            let addresses: Vec<_> = guard
+                .calls()
+                .into_iter()
+                .map(|(_, attempt)| attempt.remote_address())
+                .collect();
+            assert_eq!(
+                addresses,
+                [Some(given), Some(given), Some(peer), Some(peer)]
+            );
+        }
+
+        #[actix_web::test]
+        async fn each_credential_of_a_request_is_an_attempt() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::default());
+            let authenticator = guarded(&encoder, &guard).allow_header_credentials();
+            let [user_name, password] = header_credentials("alice", "secret");
+
+            let user = request(
+                &authenticator,
+                &[basic("alice", "wrong"), user_name, password],
+            )
+            .await;
+            assert!(user.is_some());
+            assert_eq!(guard.names(), ["permits", "failed", "permits", "succeeded"]);
+        }
+
+        #[actix_web::test]
+        async fn clone_keeps_the_guard() {
+            let encoder = Recording::default();
+            let guard = Arc::new(RecordingGuard::default());
+            let authenticator = guarded(&encoder, &guard).clone();
+
+            assert!(request(&authenticator, &[basic("alice", "wrong")])
+                .await
+                .is_none());
+            assert_eq!(guard.names(), ["permits", "failed"]);
+        }
+
+        #[cfg(feature = "account-lock")]
+        mod with_account_locks {
+            use super::*;
+            use crate::http::security::account::{AccountLockManager, LockConfig};
+            use std::time::Duration;
+
+            fn locks(max_attempts: u32) -> AccountLockManager {
+                AccountLockManager::new(
+                    LockConfig::new()
+                        .max_attempts(max_attempts)
+                        .lockout_duration(Duration::from_secs(3600)),
+                )
+            }
+
+            #[actix_web::test]
+            async fn account_is_locked_after_the_configured_failures() {
+                let encoder = Recording::default();
+                let locks = locks(2);
+                let authenticator = authenticator(&encoder).login_attempt_guard(locks.clone());
+
+                for _ in 0..2 {
+                    assert!(request(&authenticator, &[basic("alice", "wrong")])
+                        .await
+                        .is_none());
+                }
+                assert!(locks.is_locked("alice").await);
+
+                let (user, unavailable) =
+                    attempt(&authenticator, &[basic("alice", "secret")]).await;
+                assert!(user.is_none(), "the right password of a locked account");
+                assert!(!unavailable);
+                assert_eq!(encoder.checks().len(), 3, "checked all the same");
+
+                locks.unlock("alice").await;
+                assert!(request(&authenticator, &[basic("alice", "secret")])
+                    .await
+                    .is_some());
+            }
+
+            #[actix_web::test]
+            async fn right_password_resets_the_count() {
+                let encoder = Recording::default();
+                let locks = locks(2);
+                let authenticator = authenticator(&encoder).login_attempt_guard(locks.clone());
+
+                for password in ["wrong", "secret", "wrong"] {
+                    request(&authenticator, &[basic("alice", password)]).await;
+                }
+
+                assert!(!locks.is_locked("alice").await);
+                assert!(request(&authenticator, &[basic("alice", "secret")])
+                    .await
+                    .is_some());
+            }
+
+            /// Made-up usernames must not fill the table of the locks.
+            #[actix_web::test]
+            async fn unknown_users_leave_no_record() {
+                let encoder = Recording::default();
+                let locks = locks(1);
+                let authenticator = authenticator(&encoder).login_attempt_guard(locks.clone());
+
+                for username in ["mallory", "trudy", "mallory"] {
+                    assert!(request(&authenticator, &[basic(username, "guess")])
+                        .await
+                        .is_none());
+                }
+
+                assert_eq!(locks.record_count().await, 0);
+                assert!(!locks.is_locked("mallory").await);
+            }
+
+            /// The guard permitted the attempt, and the failures of others
+            /// locked the account while its password was being checked.
+            #[actix_web::test]
+            async fn lock_set_during_the_check_refuses_the_right_password() {
+                let (started, mut has_started) = tokio::sync::mpsc::unbounded_channel();
+                let (proceed, gate) = std::sync::mpsc::channel();
+                let encoder = Gated {
+                    started,
+                    proceed: Mutex::new(gate),
+                };
+                let locks = locks(2);
+                let authenticator = MemoryAuthenticator::new()
+                    .password_encoder(encoder)
+                    .password_check_limit(PasswordCheckLimit::new(1, 0))
+                    .with_user(User::with_encoded_password(
+                        "alice",
+                        "encoded:secret".to_string(),
+                    ))
+                    .login_attempt_guard(locks.clone());
+
+                let login = authenticator.authenticate("alice", "secret");
+                let lock = async {
+                    has_started.recv().await.expect("the check started");
+                    locks.record_failure("alice").await;
+                    locks.record_failure("alice").await;
+                    proceed.send(()).expect("the check is waiting");
+                };
+                let (outcome, ()) = futures_util::future::join(login, lock).await;
+
+                let user = outcome.expect("checked");
+                assert!(
+                    user.is_none(),
+                    "the account was locked before the check ended"
+                );
+                assert!(
+                    locks.is_locked("alice").await,
+                    "a refused login lifts no lock"
+                );
+            }
+        }
+    }
+
     mod through_middleware {
         use super::*;
         use crate::http::security::authorizer::RequestMatcherAuthorizer;
+        use crate::http::security::ip_address::IpAddressMatcher;
+        use crate::http::security::login_attempt::testing::Recording as RecordingGuard;
         use crate::http::security::middleware::SecurityTransform;
         use crate::http::security::AuthenticatedUser;
         use actix_web::http::header::{RETRY_AFTER, WWW_AUTHENTICATE};
@@ -737,6 +1132,13 @@ mod tests {
         static LIMIT: LazyLock<PasswordCheckLimit> =
             LazyLock::new(|| PasswordCheckLimit::new(1, 0));
 
+        static GUARD: LazyLock<Arc<RecordingGuard>> =
+            LazyLock::new(|| Arc::new(RecordingGuard::default()));
+
+        fn guarded() -> MemoryAuthenticator {
+            authenticator(&Recording::default()).login_attempt_guard(Arc::clone(&GUARD))
+        }
+
         fn limited() -> MemoryAuthenticator {
             authenticator(&Recording::default()).password_check_limit(LIMIT.clone())
         }
@@ -747,6 +1149,40 @@ mod tests {
 
         async fn whoami(user: AuthenticatedUser) -> HttpResponse {
             HttpResponse::Ok().body(user.get_username().to_string())
+        }
+
+        /// Behind a proxy every client has the address of the proxy: the
+        /// guard needs the one the transform read from the header.
+        #[actix_web::test]
+        async fn guard_is_given_the_address_the_transform_resolved() {
+            let proxy: IpAddr = "10.0.0.1".parse().unwrap();
+            let client: IpAddr = "203.0.113.9".parse().unwrap();
+            let app = init_service(
+                App::new()
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(guarded)
+                            .config_authorizer(authorizer)
+                            .trusted_proxies([IpAddressMatcher::new("10.0.0.0/8").unwrap()]),
+                    )
+                    .route("/whoami", web::get().to(whoami)),
+            )
+            .await;
+
+            let req = TestRequest::get()
+                .uri("/whoami")
+                .peer_addr(std::net::SocketAddr::new(proxy, 4000))
+                .insert_header(("X-Forwarded-For", "203.0.113.9"))
+                .insert_header(basic("alice", "wrong"))
+                .to_request();
+            let res = call_service(&app, req).await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+            let alice = LoginAttempt::new("alice", Some(client));
+            assert_eq!(
+                GUARD.calls(),
+                [("permits", alice.clone()), ("failed", alice)]
+            );
         }
 
         /// The credentials were not looked at: a 401 would tell a browser

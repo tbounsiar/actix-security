@@ -1,6 +1,6 @@
 # Account Locking
 
-Account locking automatically locks user accounts after multiple failed login attempts, protecting against brute-force attacks.
+Account locking locks a user account after repeated failed login attempts, which slows down password guessing. `AccountLockManager` keeps the count. Give it to a password authenticator, or call it from your own login handler.
 
 ## Enabling Account Locking
 
@@ -11,7 +11,63 @@ Add the `account-lock` feature to your `Cargo.toml`:
 actix-security = { version = "0.5", features = ["account-lock"] }
 ```
 
-## Basic Usage
+## With the Built-in Authenticators
+
+`MemoryAuthenticator` and `UserDetailsAuthenticator` take the manager as a login attempt guard. They ask it before each password check, tell it about a wrong password, and ask it again before they accept a right one. This covers HTTP Basic, where the password is checked inside `SecurityTransform`, and `authenticate` called from a login handler.
+
+```rust
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use actix_security::http::security::{
+    AccountLockManager, AuthenticationManager, LockConfig, MemoryAuthenticator,
+};
+
+// One table of failed attempts for the process
+static LOCKS: LazyLock<AccountLockManager> = LazyLock::new(|| {
+    AccountLockManager::new(
+        LockConfig::new()
+            .max_attempts(5)
+            .lockout_duration(Duration::from_secs(15 * 60)),
+    )
+});
+
+fn authenticator() -> MemoryAuthenticator {
+    AuthenticationManager::in_memory_authentication()
+        .login_attempt_guard(LOCKS.clone())
+    // .password_encoder(...).with_user(...)
+}
+```
+
+What the authenticators do with it:
+
+- A locked account is answered like a wrong password, after the same password check. Neither the status nor the time taken tells a client that the account is locked, or that it exists.
+- A right password sent while the account is locked is refused. So is one whose check ends after the failures of other requests locked the account: requests sent in parallel share `max_attempts`, they do not get it each.
+- A failure for a user the authenticator does not have is not recorded, so made-up usernames do not fill the table.
+- A password check that was not made (the `PasswordCheckLimit` refused it, the store failed) is neither a failure nor a success.
+- The client address kept with the record is the one `SecurityTransform` resolved with its `trusted_proxies`. From a login handler, pass it to `authenticate_from(username, password, address)`.
+- With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning.
+
+What to set up:
+
+- Keep the manager in a `static`. `SecurityTransform` calls `authenticator` once per worker thread: a manager created there would be one per worker, and a client would get `max_attempts` from each of them.
+- `UserDetailsAuthenticator` counts by the username of the `User` its store returned. A store that takes `Alice` and `alice` for one account has to build the `User` from the stored name, not from the name it was asked for, or each spelling gets its own count.
+- Call `cleanup()` from a periodic task. It drops the records that have been quiet for two attempt windows, and with them the lockout history that progressive lockout builds on.
+
+What a lock costs:
+
+- Anyone who knows a username can lock its account with a few wrong passwords, and keep it locked by coming back. With HTTP Basic every request is a login: the clients of a locked account are refused until the lock ends, not only the new logins.
+- Progressive lockout is on by default. Each lockout of an account lasts twice as long as the one before, up to `max_lockout_duration` (24 hours by default), and a successful login does not reset that progression. Set `max_lockout_duration` to the outage you accept for one user, or turn `progressive_lockout` off.
+- A successful login resets the count of failures (`reset_on_success`). For an account whose client logs in all the time, as with HTTP Basic, wrong passwords sent in between may never add up to a lock. `reset_on_success(false)` counts every failure of the attempt window, and locks that client out sooner.
+- A lock does nothing against a client that tries one password on many accounts. Put a [rate limiter](./rate-limiting.md) in front of the application.
+
+`LdapAuthenticator` takes no guard. A directory decides which spellings name one entry (case, spaces, accents in Active Directory), and a count kept by the name the client sent could be escaped with another spelling. Use the lockout policy of the directory.
+
+`AccountLockManager` implements the `LoginAttemptGuard` trait. Implement it yourself to count in a store shared by several instances, or by client address: its documentation says what an implementation has to guarantee.
+
+## In a Login Handler
+
+A handler that checks the password itself calls the manager around the check:
 
 ```rust
 use actix_security::http::security::{
@@ -41,7 +97,11 @@ async fn login(
 
     // Attempt authentication
     if authenticate(username, &form.password) {
-        lock_manager.record_success(username).await;
+        // Wrong passwords sent alongside this one may have locked the
+        // account while it was being checked: the login then does not stand
+        if !lock_manager.record_success_unless_locked(username).await {
+            return HttpResponse::Forbidden().body("Account locked");
+        }
         HttpResponse::Ok().body("Logged in")
     } else {
         lock_manager.record_failure(username).await;
@@ -51,6 +111,10 @@ async fn login(
     }
 }
 ```
+
+`check_login` looks at the account before the password is checked, and a check takes time. Requests sent together all pass it before the first failure is recorded, and `record_success` lifts a temporary lock: with it, the one right password among them logs in and unlocks the account, however many wrong ones went with it. `record_success_unless_locked` tests and resets in one step, so that parallel requests share `max_attempts`.
+
+This handler tells the client that the account is locked and how many attempts remain, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below).
 
 ## Configuration Options
 
@@ -128,7 +192,7 @@ lock_manager
 
 // Get account statistics
 let stats = lock_manager.get_account_stats(&username).await;
-println!("Failed attempts: {}", stats.failed_attempts);
+println!("Failed attempts: {}", stats.recent_failed_attempts);
 println!("Associated IPs: {:?}", stats.associated_ips);
 ```
 

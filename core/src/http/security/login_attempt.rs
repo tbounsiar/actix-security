@@ -1,0 +1,482 @@
+//! Guard asked about each login attempt of the password authenticators.
+//!
+//! [`MemoryAuthenticator`](super::MemoryAuthenticator) and
+//! `UserDetailsAuthenticator` count nothing by themselves: a client may try
+//! as many passwords as the server can check. Given a [`LoginAttemptGuard`],
+//! an authenticator asks it before it checks a password, tells it about a
+//! wrong one, and asks it again before it accepts a right one.
+//! `AccountLockManager` (feature `account-lock`) is such a guard: it locks an
+//! account after too many wrong passwords.
+//!
+//! # Usage
+//!
+//! ```
+//! # #[cfg(feature = "account-lock")]
+//! # {
+//! use std::sync::LazyLock;
+//!
+//! use actix_security_core::http::security::{
+//!     AccountLockManager, AuthenticationManager, LockConfig, MemoryAuthenticator, User,
+//! };
+//!
+//! // One table of failed attempts for the process, whatever the number of
+//! // worker threads.
+//! static LOCKS: LazyLock<AccountLockManager> =
+//!     LazyLock::new(|| AccountLockManager::new(LockConfig::new().max_attempts(5)));
+//!
+//! fn authenticator() -> MemoryAuthenticator {
+//!     AuthenticationManager::in_memory_authentication()
+//!         .with_user(User::with_encoded_password("admin", stored_hash()))
+//!         .login_attempt_guard(LOCKS.clone())
+//! }
+//! # fn stored_hash() -> String { String::new() }
+//! # let _ = authenticator();
+//! # }
+//! ```
+//!
+//! # One guard for the process
+//!
+//! `SecurityTransform` calls the function it is given once per worker thread.
+//! A guard built there is one guard per worker, and a client gets as many
+//! times its attempts as there are workers. Keep the guard in a `static` and
+//! give each authenticator a clone of it, as above.
+//!
+//! # What the client sees
+//!
+//! An attempt the guard refuses is answered like wrong credentials: the same
+//! status, after the same password check, so that neither the answer nor the
+//! time it takes tells a locked account from a wrong password.
+//!
+//! # Which name is counted
+//!
+//! `MemoryAuthenticator` knows a user by one exact name.
+//! `UserDetailsAuthenticator` gives the guard the name its store returned the
+//! user under: a store that takes `Alice` and `alice` for one account has to
+//! return one name for both, or each spelling gets its own count.
+//!
+//! `LdapAuthenticator` takes no guard. A directory decides which spellings
+//! name one entry (case, spaces, accents in Active Directory) and says
+//! nothing about the entry when a bind fails: a count kept by the name the
+//! client sent is escaped with another spelling. Use the lockout policy of
+//! the directory.
+//!
+//! The token and API key authenticators take none either: limit their
+//! clients by rate.
+//!
+//! # Spring Security Comparison
+//!
+//! | Spring Security | actix-security |
+//! |---|---|
+//! | `UserDetailsChecker` run before the password check | [`LoginAttemptGuard::permits`] |
+//! | listener of `AuthenticationFailureBadCredentialsEvent` | [`LoginAttemptGuard::failed`] |
+//! | listener of `AuthenticationSuccessEvent` | [`LoginAttemptGuard::succeeded`] |
+//!
+//! Spring leaves the counting to the application and answers a locked
+//! account with its own `LockedException`. Here the authenticators do the
+//! calls, and a refusal is not told apart from wrong credentials.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+
+/// One attempt to log in with a username and a password.
+///
+/// It carries no password: a guard decides on who tries, and from where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginAttempt {
+    username: String,
+    remote_address: Option<IpAddr>,
+    unknown_user: bool,
+}
+
+impl LoginAttempt {
+    /// An attempt to log in as `username`, from `remote_address` when the
+    /// address is known.
+    pub fn new(username: impl Into<String>, remote_address: Option<IpAddr>) -> Self {
+        Self {
+            username: username.into(),
+            remote_address,
+            unknown_user: false,
+        }
+    }
+
+    /// Marks the attempt as one for a user the store does not have.
+    ///
+    /// No account stands behind such an attempt. `AccountLockManager` keeps
+    /// no record of it, so that made-up usernames do not fill its table.
+    pub fn unknown_user(mut self) -> Self {
+        self.unknown_user = true;
+        self
+    }
+
+    /// The name the attempt is for.
+    ///
+    /// The built-in authenticators give the name the user store knows the
+    /// account by, and the name the client sent when the store has no such
+    /// user. That one comes from a request as it is: bound what is kept of
+    /// it.
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// The address of the client, when it is known.
+    ///
+    /// Behind `SecurityTransform` it is the address `hasIpAddress` uses: the
+    /// socket peer, or the one read from `X-Forwarded-For` when the peer is
+    /// one of the `trusted_proxies`. `None` stands for a client that could
+    /// not be told, as with a trusted proxy that sent no such header. A
+    /// guard that limits attempts by address has to count those together or
+    /// refuse them.
+    pub fn remote_address(&self) -> Option<IpAddr> {
+        self.remote_address
+    }
+
+    /// Whether the user store was asked and has no such user.
+    pub fn is_unknown_user(&self) -> bool {
+        self.unknown_user
+    }
+}
+
+/// Decides whether a login attempt may go on, and is told how it ended.
+///
+/// The password authenticators call it around each password check:
+///
+/// 1. [`permits`](Self::permits) before the check. `false` refuses the
+///    attempt, whatever its password.
+/// 2. After the check of a permitted attempt, [`failed`](Self::failed) for
+///    wrong credentials or [`succeeded`](Self::succeeded) for right ones.
+///    `succeeded` has the last word: `false` refuses the login.
+///
+/// Nothing is called after a check that could not be made (the
+/// [`PasswordCheckLimit`](super::PasswordCheckLimit) refused it, the user
+/// store failed): such an attempt is neither a failure nor a success.
+///
+/// # Implementing
+///
+/// - Answer `succeeded` from what `failed` wrote, in one step. Password
+///   checks take time and run in parallel: when a right password is known
+///   at last, the wrong ones sent alongside it may have used up what the
+///   account was allowed. A guard that only looks before the check lets a
+///   client multiply its attempts by the number of requests it sends at
+///   once.
+/// - Refuse when the answer cannot be had, from an unreachable store for
+///   instance.
+/// - Keep what is stored bounded: the names come from requests.
+/// - Do not block: the methods run on the threads that serve requests.
+///
+/// # Example
+///
+/// A guard for the accounts an administrator suspended:
+///
+/// ```
+/// use std::collections::HashSet;
+/// use std::sync::RwLock;
+///
+/// use actix_security_core::http::security::{LoginAttempt, LoginAttemptGuard};
+/// use futures_util::future::BoxFuture;
+///
+/// #[derive(Default)]
+/// struct Suspended(RwLock<HashSet<String>>);
+///
+/// impl Suspended {
+///     fn has(&self, username: &str) -> bool {
+///         // A poisoned lock cannot answer: refuse.
+///         self.0.read().map_or(true, |names| names.contains(username))
+///     }
+/// }
+///
+/// impl LoginAttemptGuard for Suspended {
+///     fn permits<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
+///         Box::pin(async move { !self.has(attempt.username()) })
+///     }
+///
+///     fn failed<'a>(&'a self, _attempt: &'a LoginAttempt) -> BoxFuture<'a, ()> {
+///         Box::pin(async {})
+///     }
+///
+///     // Asked again: the account may have been suspended while its
+///     // password was being checked.
+///     fn succeeded<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
+///         Box::pin(async move { !self.has(attempt.username()) })
+///     }
+/// }
+/// ```
+///
+/// # Spring Security Equivalent
+/// `UserDetailsChecker` for `permits`, and listeners of
+/// `AuthenticationFailureBadCredentialsEvent` and
+/// `AuthenticationSuccessEvent` for the two others.
+pub trait LoginAttemptGuard: Send + Sync {
+    /// Whether the attempt may go on. Called before the password check.
+    fn permits<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool>;
+
+    /// A permitted attempt had wrong credentials: a wrong password, or a
+    /// user that does not exist (see [`LoginAttempt::is_unknown_user`]).
+    fn failed<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, ()>;
+
+    /// A permitted attempt had the right credentials. Returns whether the
+    /// login stands.
+    fn succeeded<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool>;
+}
+
+impl<T: LoginAttemptGuard + ?Sized> LoginAttemptGuard for Arc<T> {
+    fn permits<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
+        (**self).permits(attempt)
+    }
+
+    fn failed<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, ()> {
+        (**self).failed(attempt)
+    }
+
+    fn succeeded<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
+        (**self).succeeded(attempt)
+    }
+}
+
+/// The guard of an authenticator, or none.
+#[derive(Clone, Default)]
+pub(crate) struct AttemptGuard(Option<Arc<dyn LoginAttemptGuard>>);
+
+impl AttemptGuard {
+    pub(crate) fn new(guard: impl LoginAttemptGuard + 'static) -> Self {
+        Self(Some(Arc::new(guard)))
+    }
+
+    /// Asks the guard about an attempt, before its password is checked.
+    /// Without a guard every attempt is admitted.
+    ///
+    /// The future borrows nothing, so that it can outlive the request the
+    /// attempt came with.
+    pub(crate) fn admit(
+        &self,
+        attempt: LoginAttempt,
+    ) -> impl std::future::Future<Output = Admission> + Send + 'static {
+        let guard = self.0.clone();
+        async move {
+            let permitted = match &guard {
+                Some(guard) => guard.permits(&attempt).await,
+                None => true,
+            };
+            Admission {
+                guard,
+                attempt,
+                permitted,
+            }
+        }
+    }
+}
+
+/// An attempt the guard was asked about, until its credentials are checked.
+///
+/// Dropped without [`settle`](Self::settle), it reports nothing: that is
+/// right for a check that could not be made, and wrong for any other.
+#[must_use = "an attempt that is not settled is not counted"]
+pub(crate) struct Admission {
+    guard: Option<Arc<dyn LoginAttemptGuard>>,
+    attempt: LoginAttempt,
+    permitted: bool,
+}
+
+impl Admission {
+    /// What becomes of the attempt now that its credentials were checked:
+    /// `user` is who they belong to, `None` when they were wrong.
+    ///
+    /// A refused attempt yields nobody and is not reported: its credentials
+    /// were only checked so that it costs what any other attempt costs.
+    /// Right credentials yield their user only if the guard still agrees.
+    pub(crate) async fn settle<U>(self, user: Option<U>) -> Option<U> {
+        let Some(guard) = &self.guard else {
+            return user;
+        };
+        if !self.permitted {
+            return None;
+        }
+        match user {
+            Some(user) => guard.succeeded(&self.attempt).await.then_some(user),
+            None => {
+                guard.failed(&self.attempt).await;
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Guard that remembers what it was told and answers what the test set.
+    #[derive(Default)]
+    pub(crate) struct Recording {
+        calls: Mutex<Vec<(&'static str, LoginAttempt)>>,
+        refuses: AtomicBool,
+        rejects_success: AtomicBool,
+    }
+
+    impl Recording {
+        /// A guard that refuses every attempt before its check.
+        pub(crate) fn refusing() -> Self {
+            let guard = Self::default();
+            guard.refuses.store(true, Ordering::SeqCst);
+            guard
+        }
+
+        /// A guard that permits every attempt and lets no login stand.
+        pub(crate) fn rejecting_success() -> Self {
+            let guard = Self::default();
+            guard.rejects_success.store(true, Ordering::SeqCst);
+            guard
+        }
+
+        pub(crate) fn calls(&self) -> Vec<(&'static str, LoginAttempt)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        /// The calls without their attempts.
+        pub(crate) fn names(&self) -> Vec<&'static str> {
+            self.calls().into_iter().map(|(name, _)| name).collect()
+        }
+
+        fn record(&self, name: &'static str, attempt: &LoginAttempt) {
+            self.calls.lock().unwrap().push((name, attempt.clone()));
+        }
+    }
+
+    impl LoginAttemptGuard for Recording {
+        fn permits<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
+            Box::pin(async move {
+                self.record("permits", attempt);
+                !self.refuses.load(Ordering::SeqCst)
+            })
+        }
+
+        fn failed<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, ()> {
+            Box::pin(async move { self.record("failed", attempt) })
+        }
+
+        fn succeeded<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
+            Box::pin(async move {
+                self.record("succeeded", attempt);
+                !self.rejects_success.load(Ordering::SeqCst)
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::Recording;
+    use super::*;
+
+    fn attempt() -> LoginAttempt {
+        LoginAttempt::new("alice", Some("192.0.2.7".parse().unwrap()))
+    }
+
+    #[test]
+    fn attempt_tells_who_and_from_where() {
+        let attempt = attempt();
+        assert_eq!(attempt.username(), "alice");
+        assert_eq!(attempt.remote_address(), Some("192.0.2.7".parse().unwrap()));
+        assert!(!attempt.is_unknown_user());
+
+        let unknown = LoginAttempt::new(String::from("ghost"), None).unknown_user();
+        assert_eq!(unknown.username(), "ghost");
+        assert_eq!(unknown.remote_address(), None);
+        assert!(unknown.is_unknown_user());
+    }
+
+    #[tokio::test]
+    async fn without_a_guard_every_attempt_goes_through() {
+        let guard = AttemptGuard::default();
+
+        let admission = guard.admit(attempt()).await;
+        assert_eq!(admission.settle(Some("user")).await, Some("user"));
+
+        let admission = guard.admit(attempt()).await;
+        assert_eq!(admission.settle(None::<&str>).await, None);
+    }
+
+    #[tokio::test]
+    async fn wrong_credentials_are_reported_as_a_failure() {
+        let recording = Arc::new(Recording::default());
+        let guard = AttemptGuard::new(Arc::clone(&recording));
+
+        let admission = guard.admit(attempt()).await;
+        assert_eq!(admission.settle(None::<&str>).await, None);
+
+        assert_eq!(
+            recording.calls(),
+            [("permits", attempt()), ("failed", attempt())]
+        );
+    }
+
+    #[tokio::test]
+    async fn right_credentials_are_confirmed_by_the_guard() {
+        let recording = Arc::new(Recording::default());
+        let guard = AttemptGuard::new(Arc::clone(&recording));
+
+        let admission = guard.admit(attempt()).await;
+        assert_eq!(admission.settle(Some("user")).await, Some("user"));
+
+        assert_eq!(
+            recording.calls(),
+            [("permits", attempt()), ("succeeded", attempt())]
+        );
+    }
+
+    #[tokio::test]
+    async fn login_the_guard_does_not_confirm_does_not_stand() {
+        let recording = Arc::new(Recording::rejecting_success());
+        let guard = AttemptGuard::new(Arc::clone(&recording));
+
+        let admission = guard.admit(attempt()).await;
+        assert_eq!(admission.settle(Some("user")).await, None);
+
+        assert_eq!(recording.names(), ["permits", "succeeded"]);
+    }
+
+    #[tokio::test]
+    async fn refused_attempt_yields_nobody_and_is_not_reported() {
+        let recording = Arc::new(Recording::refusing());
+        let guard = AttemptGuard::new(Arc::clone(&recording));
+
+        let admission = guard.admit(attempt()).await;
+        assert_eq!(admission.settle(Some("user")).await, None);
+
+        let admission = guard.admit(attempt()).await;
+        assert_eq!(admission.settle(None::<&str>).await, None);
+
+        assert_eq!(recording.names(), ["permits", "permits"]);
+    }
+
+    #[tokio::test]
+    async fn attempt_that_is_not_settled_is_not_reported() {
+        let recording = Arc::new(Recording::default());
+        let guard = AttemptGuard::new(Arc::clone(&recording));
+
+        drop(guard.admit(attempt()).await);
+
+        assert_eq!(recording.names(), ["permits"]);
+    }
+
+    #[tokio::test]
+    async fn attempt_for_an_unknown_user_is_reported_as_such() {
+        let recording = Arc::new(Recording::default());
+        let guard = AttemptGuard::new(Arc::clone(&recording));
+
+        let admission = guard.admit(attempt().unknown_user()).await;
+        assert_eq!(admission.settle(None::<&str>).await, None);
+
+        assert_eq!(
+            recording.calls(),
+            [
+                ("permits", attempt().unknown_user()),
+                ("failed", attempt().unknown_user())
+            ]
+        );
+    }
+}

@@ -31,7 +31,7 @@ Actix Security brings the power and familiarity of Spring Security to Rust, prov
 ### Security Features
 - **CSRF Protection** - Token-based CSRF protection middleware
 - **Rate Limiting** - Brute-force protection with configurable algorithms (Fixed Window, Sliding Window, Token Bucket)
-- **Account Locking** - Automatic account lockout after failed attempts with progressive delays
+- **Account Locking** - Account lockout after failed login attempts with progressive delays, applied by the password authenticators or called from a login handler
 - **Audit Logging** - Security event logging with JSON support
 - **Security Headers** - Built-in middleware for CSP, HSTS, X-Frame-Options, etc.
 - **Channel Security** - HTTPS enforcement and redirect

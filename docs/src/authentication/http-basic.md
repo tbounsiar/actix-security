@@ -172,6 +172,20 @@ App::new()
     .wrap(rate_limiter.clone())
 ```
 
+### Limit the attempts on an account
+
+Nothing counts the wrong passwords sent for an account unless the authenticator is given a login attempt guard. `AccountLockManager` (feature `account-lock`) is one: it locks an account after too many wrong passwords.
+
+```rust
+fn authenticator() -> MemoryAuthenticator {
+    AuthenticationManager::in_memory_authentication()
+        .login_attempt_guard(LOCKS.clone())
+    // .password_encoder(...).with_user(...)
+}
+```
+
+`LOCKS` is a `static`, for the same reason as the limit above. See [Account Locking](../features/account-locking.md#with-the-built-in-authenticators) for its configuration and for what a locked account is answered.
+
 ### Consider Token-Based Auth
 
 For APIs, consider using:

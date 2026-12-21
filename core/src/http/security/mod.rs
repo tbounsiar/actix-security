@@ -13,6 +13,7 @@
 //! - `extractor` - Actix Web extractors (AuthenticatedUser, OptionalUser)
 //! - `http_basic` - HTTP Basic Authentication support
 //! - `jwt` - JWT (JSON Web Token) Authentication
+//! - `login_attempt` - Guard asked about each login attempt of the password authenticators (LoginAttemptGuard)
 //! - `session` - Session-based Authentication, concurrent session control
 //! - `manager` - Factory methods (AuthenticationManager, AuthorizationManager)
 //! - `middleware` - Security middleware (SecurityTransform)
@@ -111,6 +112,7 @@ pub use jwt::{
 pub use ldap::{
     LdapAuthResult, LdapAuthenticator, LdapConfig, LdapContextMapper, LdapError, MockLdapClient,
 };
+pub use login_attempt::{LoginAttempt, LoginAttemptGuard};
 pub use manager::{AuthenticationManager, AuthorizationManager};
 #[cfg(feature = "oauth2")]
 pub use oauth2::{
@@ -190,6 +192,7 @@ pub mod ip_address;
 pub mod jwt;
 #[cfg(feature = "ldap")]
 pub mod ldap;
+pub mod login_attempt;
 pub mod manager;
 pub mod middleware;
 #[cfg(feature = "oauth2")]

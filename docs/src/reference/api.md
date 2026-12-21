@@ -29,6 +29,7 @@ cargo doc -p actix-security --open
 | `PasswordEncoder` | Password encoding trait |
 | `PasswordCheckLimit` | Bound on the password checks running and waiting |
 | `AuthenticationUnavailable` | How an authenticator reports credentials the server was too busy to check (answered `503`) |
+| `LoginAttemptGuard` | Guard the password authenticators ask about each login attempt (`AccountLockManager` is one) |
 | `ExpressionRoot` | Custom expression trait |
 | `JwtAuthenticator` | JWT authentication (feature: `jwt`) |
 | `JwtConfig` | JWT configuration (feature: `jwt`) |
@@ -64,10 +65,12 @@ use actix_security::http::security::{
     Authenticator,
     AsyncAuthenticator,
     Authorizer,
+    LoginAttemptGuard,
     PasswordEncoder,
 
     // Types
     AuthenticationUnavailable,
+    LoginAttempt,
     User,
     AuthenticatedUser,
     OptionalUser,

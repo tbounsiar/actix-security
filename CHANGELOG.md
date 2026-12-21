@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Login attempt guard. `MemoryAuthenticator` and `UserDetailsAuthenticator`
+  take a `LoginAttemptGuard` with `login_attempt_guard(...)`: it is asked
+  before each password check, told about a wrong password, and asked again
+  before a right one is accepted, for HTTP Basic through `SecurityTransform`
+  and for `authenticate` called from a login handler. An attempt it refuses
+  is answered like wrong credentials, after the same password check.
+  `AccountLockManager` implements the trait: given to an authenticator, it
+  locks an account after `max_attempts` wrong passwords, keeps no record for
+  a user the store does not have, and logs `ACCOUNT_LOCKED` with the `audit`
+  feature. `authenticate_from(username, password, address)` gives the guard
+  the address of the client; behind `SecurityTransform` it gets the address
+  resolved with `trusted_proxies`.
+- `AccountLockManager::record_success_unless_locked`: records a successful
+  login unless the account is locked, and tells whether the login stands, in
+  one step. `record_success` after a password check lifts a lock that the
+  failures of parallel requests set while the check was running.
 - Concurrent session control (`session` feature), Spring's
   `sessionManagement().maximumSessions(n)`:
   `SessionConfig::concurrent_sessions(ConcurrentSessionControl)` with
@@ -268,6 +284,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   although actix-session stores nothing in a purged session.
 
 ### Security
+- Password guessing: nothing counted the wrong passwords sent to
+  `MemoryAuthenticator` or `UserDetailsAuthenticator`. `AccountLockManager`
+  existed, but no authenticator called it, and HTTP Basic credentials are
+  checked inside `SecurityTransform`, where an application has no place to
+  call it from. Both authenticators now take a login attempt guard (see
+  Added). It is not set by default: call `login_attempt_guard` with an
+  `AccountLockManager` kept in a `static` to limit the attempts on an
+  account. `LdapAuthenticator` takes no guard: use the lockout policy of the
+  directory. The README and the guide presented the lockout as automatic.
 - Account locking: a full record table stopped counting. Since 0.3.0
   `AccountLockManager` never removed a record that was locked or had recent
   failures, and once `max_records` of them were in the table a failure for

@@ -31,7 +31,7 @@ If you're coming from the Java/Spring ecosystem, you'll feel right at home. Acti
 |-------|------------------|-------------|
 | `#[secured("ADMIN")]` | `@Secured("ROLE_ADMIN")` | Role-based access |
 | `#[pre_authorize(...)]` | `@PreAuthorize(...)` | Expression-based access |
-| `#[permit_all]` | `@PermitAll` | Public access |
+| `#[permit_all]` | `@PermitAll` | Marks a public handler (checks nothing) |
 | `#[deny_all]` | `@DenyAll` | Deny all access |
 | `#[roles_allowed("ADMIN")]` | `@RolesAllowed("ADMIN")` | Java EE style |
 

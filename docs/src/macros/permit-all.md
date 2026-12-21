@@ -1,6 +1,6 @@
 # @permit_all
 
-Marks an endpoint as publicly accessible. No authentication required.
+Marks a handler as public. The macro checks nothing and changes nothing: it documents the intent, next to the other security annotations. Whether an anonymous request reaches the handler is decided by the middleware in front of it, see [Making the Route Public](#making-the-route-public).
 
 ## Syntax
 
@@ -49,6 +49,8 @@ async fn info(user: Option<AuthenticatedUser>) -> impl Responder {
     }
 }
 ```
+
+The handler sees both cases only behind a `SecurityTransform` whose authorizer lets anonymous requests through, as a [custom authorizer](../authorization/custom.md) can. Behind `RequestMatcherAuthorizer` an anonymous request does not reach it, and outside the middleware the user is always `None` (see [Making the Route Public](#making-the-route-public)).
 
 ## Common Use Cases
 
@@ -121,26 +123,34 @@ async fn register(form: web::Form<RegisterForm>) -> impl Responder {
 }
 ```
 
-## Important Note
+## Making the Route Public
 
-`#[permit_all]` marks the **handler** as public, but URL-based authorization still applies. If your URL matcher requires authentication for the path, users will still need to authenticate.
+Behind `SecurityTransform`, `RequestMatcherAuthorizer` answers every anonymous request with `401` or a redirect to the login URL, whatever the path and whatever the handler is annotated with. Only the login URL itself is let through. A missing URL rule does not make a path public: it lets any authenticated user through.
 
-To make an endpoint truly public, ensure your URL matcher doesn't require authentication for that path:
+A public route is registered outside the scope that the middleware wraps, and before it:
 
 ```rust
-// URL authorization
-let authorizer = AuthorizationManager::request_matcher()
-    .add_matcher("/api/private/.*", Access::new().authenticated())
-    // /api/public/.* has no matcher, so it's public by default
-    ;
-
-// Handler authorization
-#[permit_all]  // Explicitly marks handler as public
+#[permit_all]
 #[get("/api/public/info")]
 async fn public_info() -> impl Responder {
     HttpResponse::Ok().body("Public info")
 }
+
+App::new()
+    // Not behind the security middleware
+    .service(public_info)
+    .service(
+        web::scope("")
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(authenticator)
+                    .config_authorizer(authorizer),
+            )
+            .service(private_info),
+    )
 ```
+
+A handler registered there never sees a user: the `AuthenticatedUser` extractor answers `401`, and `Option<AuthenticatedUser>` is always `None`.
 
 ## How It Works
 
@@ -192,4 +202,4 @@ Use `#[permit_all]` for:
 - Landing pages
 - Any endpoint that should be accessible without authentication
 
-Consider using URL-based authorization instead when you have many public endpoints under a common path prefix.
+In each case the route also has to be registered outside the secured scope. The login URL of `RequestMatcherAuthorizer` is the exception: anonymous requests reach it inside the scope. For many public endpoints under a common prefix, register a scope of their own before the secured one.

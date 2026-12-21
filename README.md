@@ -39,7 +39,7 @@ Actix Security brings the power and familiarity of Spring Security to Rust, prov
 ### Password Encoding
 - **Argon2** - Recommended password hashing algorithm
 - **BCrypt** - Compatible with existing BCrypt hashes
-- **PBKDF2** - PBKDF2-HMAC-SHA256, for FIPS-140 environments
+- **PBKDF2** - PBKDF2-HMAC-SHA256, the function of NIST SP 800-132 (the implementation is not a FIPS 140 validated module)
 - **scrypt** - Memory-hard alternative to Argon2
 - **Delegating Encoder** - Automatic encoder detection from hash prefix
 
@@ -152,7 +152,7 @@ curl -i -u admin:admin http://127.0.0.1:8080/admin         # 200
 |-------|------------------|-------------|
 | `#[secured("ADMIN")]` | `@Secured("ROLE_ADMIN")` | Role-based access |
 | `#[pre_authorize("...")]` | `@PreAuthorize("...")` | Expression-based access |
-| `#[permit_all]` | `@PermitAll` | Public access |
+| `#[permit_all]` | `@PermitAll` | Marks a public handler (checks nothing) |
 | `#[deny_all]` | `@DenyAll` | Deny all access |
 | `#[roles_allowed("ADMIN")]` | `@RolesAllowed("ADMIN")` | Java EE style |
 
@@ -211,28 +211,31 @@ App::new()
 ## Account Locking
 
 ```rust
-use actix_security::http::security::{AccountLockManager, LockConfig};
+use std::sync::LazyLock;
 use std::time::Duration;
 
-let lock_manager = AccountLockManager::new(
-    LockConfig::new()
-        .max_attempts(5)
-        .lockout_duration(Duration::from_secs(15 * 60))
-        .progressive_lockout(true)
-);
+use actix_security::http::security::{
+    AccountLockManager, AuthenticationManager, LockConfig, MemoryAuthenticator,
+};
 
-// Check before login
-let result = check_login(&lock_manager, &username).await;
-if !result.is_allowed() {
-    return HttpResponse::Forbidden().body("Account locked");
+// One table of failed attempts for the process
+static LOCKS: LazyLock<AccountLockManager> = LazyLock::new(|| {
+    AccountLockManager::new(
+        LockConfig::new()
+            .max_attempts(5)
+            .lockout_duration(Duration::from_secs(15 * 60)),
+    )
+});
+
+fn authenticator() -> MemoryAuthenticator {
+    AuthenticationManager::in_memory_authentication()
+        // Asked before each password check, and told how it ended
+        .login_attempt_guard(LOCKS.clone())
+    // .with_user(...)
 }
-
-// Record failure
-lock_manager.record_failure(&username).await;
-
-// Record success (resets counter)
-lock_manager.record_success(&username).await;
 ```
+
+Locking is off until an authenticator is given the manager. A login handler that checks passwords itself calls it around the check: see [Account Locking](./docs/src/features/account-locking.md).
 
 ## Audit Logging
 

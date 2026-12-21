@@ -59,23 +59,26 @@ User::with_encoded_password("admin", encoder.encode("admin"))
 
 ## Integration with SecurityTransform
 
+`config_authenticator` takes a plain function, which the middleware calls once per worker thread. It cannot capture a variable, so the authenticator is built inside it:
+
 ```rust
 use actix_security::http::security::middleware::SecurityTransform;
 
-let encoder = Argon2PasswordEncoder::new();
+fn authenticator() -> MemoryAuthenticator {
+    let encoder = Argon2PasswordEncoder::new();
+
+    AuthenticationManager::in_memory_authentication()
+        .password_encoder(encoder.clone())
+        .with_user(
+            User::with_encoded_password("admin", encoder.encode("admin"))
+                .roles(&["ADMIN".into()])
+        )
+}
 
 App::new()
     .wrap(
         SecurityTransform::new()
-            .config_authenticator(move || {
-                let enc = encoder.clone();
-                AuthenticationManager::in_memory_authentication()
-                    .password_encoder(enc.clone())
-                    .with_user(
-                        User::with_encoded_password("admin", enc.encode("admin"))
-                            .roles(&["ADMIN".into()])
-                    )
-            })
+            .config_authenticator(authenticator)
             .config_authorizer(|| {
                 AuthorizationManager::request_matcher()
                     .http_basic()
@@ -155,7 +158,7 @@ Passwords are checked on Actix's blocking thread pool, a bounded number at a tim
 
 ## Locking Accounts
 
-Nothing counts the wrong passwords sent for a user unless the authenticator is given a guard with `login_attempt_guard`. `AccountLockManager` (feature `account-lock`) locks an account after too many of them, for HTTP Basic and for `authenticate`. See [Account Locking](../features/account-locking.md#with-the-built-in-authenticators).
+Nothing counts the wrong passwords sent for a user unless the authenticator is given a guard with `login_attempt_guard`. `AccountLockManager` (feature `account-lock`) locks an account after too many of them, for HTTP Basic and for `authenticate`. See [Account Locking](../features/account-locking.md#with-the-built-in-authenticators). With a guard, a login handler calls `authenticate_from` with the [address of the client](../features/account-locking.md#the-address-of-the-client): `authenticate` gives the guard none.
 
 ## Thread Safety
 

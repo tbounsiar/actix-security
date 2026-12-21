@@ -35,17 +35,21 @@
 //!     cookie_key.clone()
 //! );
 //!
-//! // Configure session authenticator with fixation protection
-//! let config = SessionConfig::new()
-//!     .fixation_strategy(SessionFixationStrategy::MigrateSession);
-//!
-//! let authenticator = SessionAuthenticator::new(config);
+//! // Configure session authenticator with fixation protection.
+//! // `config_authenticator` takes a plain function.
+//! fn authenticator() -> SessionAuthenticator {
+//!     SessionAuthenticator::new(
+//!         SessionConfig::new().fixation_strategy(SessionFixationStrategy::MigrateSession),
+//!     )
+//! }
 //!
 //! App::new()
-//!     .wrap(session_middleware)
 //!     .wrap(SecurityTransform::new()
-//!         .config_authenticator(move || authenticator.clone())
+//!         .config_authenticator(authenticator)
 //!         .config_authorizer(|| /* ... */))
+//!     // Registered last, so it runs first: the session has to be loaded
+//!     // before the authenticator reads it
+//!     .wrap(session_middleware)
 //! ```
 
 pub mod concurrency;
@@ -1015,12 +1019,15 @@ impl std::error::Error for SessionError {}
 
 /// Service for handling login/logout with sessions.
 ///
-/// Combines authentication validation with session management.
+/// It writes and clears the session of a user. It checks no credentials:
+/// the authenticator given to [`new`](Self::new) is kept and not used.
+/// Check the password first, then call
+/// [`login_with_user`](Self::login_with_user).
 ///
 /// # Example
 /// ```rust,ignore
 /// let login_service = SessionLoginService::new(
-///     memory_authenticator,  // For validating credentials
+///     memory_authenticator.clone(),
 ///     session_config,
 /// );
 ///
@@ -1028,11 +1035,22 @@ impl std::error::Error for SessionError {}
 /// async fn login(
 ///     session: Session,
 ///     form: Form<LoginForm>,
+///     users: Data<MemoryAuthenticator>,
 ///     login_service: Data<SessionLoginService<MemoryAuthenticator>>,
 /// ) -> impl Responder {
-///     match login_service.login(&session, &form.username, &form.password) {
-///         Ok(user) => HttpResponse::Ok().body(format!("Welcome, {}!", user.get_username())),
-///         Err(_) => HttpResponse::Unauthorized().body("Invalid credentials"),
+///     let user = match users.authenticate(&form.username, &form.password).await {
+///         Ok(Some(user)) => user,
+///         // Too many password checks at once: this one was not made
+///         Err(PasswordCheckError::Overloaded) => {
+///             return HttpResponse::ServiceUnavailable().finish()
+///         }
+///         // Wrong credentials, or a check that did not finish
+///         Ok(None) | Err(_) => return HttpResponse::Unauthorized().body("Invalid credentials"),
+///     };
+///
+///     match login_service.login_with_user(&session, &user) {
+///         Ok(()) => HttpResponse::Ok().body(format!("Welcome, {}!", user.get_username())),
+///         Err(_) => HttpResponse::InternalServerError().finish(),
 ///     }
 /// }
 /// ```

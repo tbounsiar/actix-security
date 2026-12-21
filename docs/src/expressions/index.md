@@ -179,25 +179,25 @@ public void premiumContent() {}
 **Actix Security (Rust) - Spring style:**
 ```rust
 #[pre_authorize("hasRole('ADMIN') OR hasAuthority('users:write')")]
-async fn update_user() {}
+async fn update_user(user: AuthenticatedUser) {}
 
 #[pre_authorize("hasAnyRole('ADMIN', 'MANAGER') AND hasAuthority('reports:view')")]
-async fn view_reports() {}
+async fn view_reports(user: AuthenticatedUser) {}
 
 #[pre_authorize("isAuthenticated() AND NOT hasRole('GUEST')")]
-async fn premium_content() {}
+async fn premium_content(user: AuthenticatedUser) {}
 ```
 
 **Actix Security (Rust) - Rust style:**
 ```rust
 #[pre_authorize("has_role('ADMIN') || has_authority('users:write')")]
-async fn update_user() {}
+async fn update_user(user: AuthenticatedUser) {}
 
 #[pre_authorize("has_any_role('ADMIN', 'MANAGER') && has_authority('reports:view')")]
-async fn view_reports() {}
+async fn view_reports(user: AuthenticatedUser) {}
 
 #[pre_authorize("is_authenticated() && !has_role('GUEST')")]
-async fn premium_content() {}
+async fn premium_content(user: AuthenticatedUser) {}
 ```
 
 **Syntax flexibility:**

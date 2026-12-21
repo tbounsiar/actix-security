@@ -40,9 +40,9 @@ The server will start at `http://localhost:8080`.
 
 | Endpoint | Method | Authorization | Description |
 |----------|--------|---------------|-------------|
+| `/` | GET | None | List of the endpoints |
 | `/login` | POST | None | Get JWT token |
-| `/protected` | GET | Bearer token | Protected resource |
-| `/admin` | GET | Role: ADMIN | Admin-only resource |
+| `/api/me` | GET | Bearer token | Claims of the token |
 | `/refresh` | POST | Refresh token | Refresh access token |
 | `/logout` | POST | Refresh token | End the session of the refresh token |
 
@@ -78,18 +78,16 @@ curl -X POST http://localhost:8080/login \
 TOKEN="eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9..."
 
 # Access protected endpoint
-curl http://localhost:8080/protected \
-  -H "Authorization: Bearer $TOKEN"
-
-# Access admin endpoint
-curl http://localhost:8080/admin \
+curl http://localhost:8080/api/me \
   -H "Authorization: Bearer $TOKEN"
 ```
+
+The example has no endpoint restricted to a role: `/api/me` returns the roles and authorities that the token carries.
 
 ### Without Token (401 Unauthorized)
 
 ```bash
-curl http://localhost:8080/protected
+curl http://localhost:8080/api/me
 # Returns 401 Unauthorized
 ```
 

@@ -204,19 +204,21 @@ Key differences:
 
 ## The ExpressionRoot Trait
 
-Custom expression functions are added by implementing `ExpressionRoot`:
+`#[pre_authorize]` does not use this trait. The macro compiles its expression, and a function that is not built in becomes a call to the Rust function of that name, as described above.
+
+`ExpressionRoot` adds functions to `ExpressionEvaluator`, which evaluates an expression given as text at run time, such as a rule read from a configuration file:
 
 ```rust
 use actix_security::http::security::expression::ExpressionRoot;
 use actix_security::http::security::User;
 
 pub trait ExpressionRoot: Send + Sync {
-    /// Evaluate a custom function.
+    /// Evaluate a function.
     ///
     /// Returns:
     /// - `Some(true)` - Function matched and returned true
     /// - `Some(false)` - Function matched and returned false
-    /// - `None` - Function not recognized, try default implementation
+    /// - `None` - Function not recognized: the evaluation fails
     fn evaluate_function(
         &self,
         name: &str,
@@ -226,10 +228,12 @@ pub trait ExpressionRoot: Send + Sync {
 }
 ```
 
+A custom root replaces the default one. `hasRole`, `hasAuthority` and the other functions that `DefaultExpressionRoot` answers become unknown functions unless your root calls it for the names it does not define. `hasIpAddress` and `hasPermission` are not among them: the evaluator handles both itself, whatever the root.
+
 ## Creating a Custom ExpressionRoot
 
 ```rust
-use actix_security::http::security::expression::ExpressionRoot;
+use actix_security::http::security::expression::{DefaultExpressionRoot, ExpressionRoot};
 use actix_security::http::security::User;
 use std::collections::HashSet;
 
@@ -249,8 +253,8 @@ impl ExpressionRoot for CustomExpressionRoot {
         match name {
             // isPremium() - check if user has premium subscription
             "isPremium" => {
-                let username = user?.username.clone();
-                Some(self.premium_users.contains(&username))
+                let username = user?.get_username();
+                Some(self.premium_users.contains(username))
             }
 
             // hasBetaAccess('feature') - check beta feature access
@@ -275,11 +279,11 @@ impl ExpressionRoot for CustomExpressionRoot {
                 let resource_id = args.get(0)?;
                 let user = user?;
                 // Your ownership logic
-                Some(self.check_ownership(&user.username, resource_id))
+                Some(self.check_ownership(user.get_username(), resource_id))
             }
 
-            // Unknown function - return None to use default
-            _ => None,
+            // Not one of ours: the built-in functions
+            _ => DefaultExpressionRoot::new().evaluate_function(name, args, user),
         }
     }
 }
@@ -292,9 +296,9 @@ impl CustomExpressionRoot {
 }
 ```
 
-## Registering Custom Expressions
+## Evaluating an Expression
 
-Register your custom `ExpressionRoot` with the security configuration:
+Give the root to an `ExpressionEvaluator`:
 
 ```rust
 use actix_security::http::security::expression::ExpressionEvaluator;
@@ -305,37 +309,50 @@ let custom_root = CustomExpressionRoot {
 };
 
 // Create evaluator with custom root
-let evaluator = ExpressionEvaluator::with_root(Box::new(custom_root));
+let evaluator = ExpressionEvaluator::with_root(custom_root);
 ```
 
 ## Using Custom Functions
 
-Once registered, use your custom functions in expressions:
+Share the evaluator through the application data and call it where the decision is made. `evaluate_str` returns an error for an expression that does not parse and for a function the root does not know: read it as a refusal.
 
 ```rust
+use actix_security::http::security::expression::ExpressionEvaluator;
+
+// Combine with built-in functions
+#[get("/premium/profile")]
+async fn premium_profile(
+    user: AuthenticatedUser,
+    evaluator: web::Data<ExpressionEvaluator>,
+) -> impl Responder {
+    match evaluator.evaluate_str("hasRole('USER') AND isPremium()", Some(&user)) {
+        Ok(true) => HttpResponse::Ok().body("Premium profile"),
+        // `false`, or an expression that could not be evaluated
+        _ => HttpResponse::Forbidden().finish(),
+    }
+}
+```
+
+For a rule that is fixed in the source, write a function and name it in `#[pre_authorize]` instead: the expression is then checked when the application is compiled.
+
+```rust
+pub async fn is_premium(user: &User) -> bool {
+    user.has_authority("subscription:premium")
+}
+
+pub async fn has_beta_access(user: &User, name: &str) -> bool {
+    user.has_role("ADMIN") || user.has_authority(&format!("beta:{}", name))
+}
+
 // Check premium status
-#[pre_authorize("isPremium()")]
+#[pre_authorize("is_premium()")]
 #[get("/premium/content")]
 async fn premium_content(user: AuthenticatedUser) -> impl Responder {
     HttpResponse::Ok().body("Premium content")
 }
 
-// Check beta access
-#[pre_authorize("hasBetaAccess('new_dashboard')")]
-#[get("/beta/dashboard")]
-async fn beta_dashboard(user: AuthenticatedUser) -> impl Responder {
-    HttpResponse::Ok().body("Beta dashboard")
-}
-
-// Combine with built-in functions
-#[pre_authorize("hasRole('USER') AND isPremium()")]
-#[get("/premium/profile")]
-async fn premium_profile(user: AuthenticatedUser) -> impl Responder {
-    HttpResponse::Ok().body("Premium profile")
-}
-
 // Complex custom expression
-#[pre_authorize("hasRole('ADMIN') OR (hasRole('USER') AND hasBetaAccess('feature'))")]
+#[pre_authorize("hasRole('ADMIN') OR (hasRole('USER') AND has_beta_access('feature'))")]
 #[get("/feature")]
 async fn feature(user: AuthenticatedUser) -> impl Responder {
     HttpResponse::Ok().body("Feature")
@@ -370,24 +387,24 @@ public void betaFeature() {}
 
 **Actix Security:**
 ```rust
-// Custom ExpressionRoot
-impl ExpressionRoot for CustomExpressionRoot {
-    fn evaluate_function(&self, name: &str, args: &[String], user: Option<&User>) -> Option<bool> {
-        match name {
-            "isPremium" => Some(self.premium_service.is_premium(user?)),
-            "hasBetaAccess" => Some(self.beta_service.has_access(user?, args.get(0)?)),
-            _ => None,
-        }
-    }
+// A function per check, with the user as first parameter
+pub async fn is_premium(user: &User) -> bool {
+    user.has_authority("subscription:premium")
+}
+
+pub async fn has_beta_access(user: &User, feature: &str) -> bool {
+    user.has_authority(&format!("beta:{}", feature))
 }
 
 // Usage
-#[pre_authorize("isPremium()")]
-async fn premium_content() {}
+#[pre_authorize("is_premium()")]
+async fn premium_content(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 
-#[pre_authorize("hasBetaAccess('new_feature')")]
-async fn beta_feature() {}
+#[pre_authorize("has_beta_access('new_feature')")]
+async fn beta_feature(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```
+
+An `ExpressionRoot` is the counterpart of `SecurityExpressionRoot` only for expressions evaluated at run time with `ExpressionEvaluator`.
 
 ## Example: Organization-Based Access
 
@@ -409,14 +426,14 @@ impl ExpressionRoot for OrgExpressionRoot {
             "belongsToOrg" => {
                 let org_id = args.get(0)?;
                 let user = user?;
-                Some(self.org_service.user_belongs_to(&user.username, org_id))
+                Some(self.org_service.user_belongs_to(user.get_username(), org_id))
             }
 
             // isOrgAdmin('org_id') - user is admin of organization
             "isOrgAdmin" => {
                 let org_id = args.get(0)?;
                 let user = user?;
-                Some(self.org_service.is_org_admin(&user.username, org_id))
+                Some(self.org_service.is_org_admin(user.get_username(), org_id))
             }
 
             // hasOrgPermission('org_id', 'permission')
@@ -424,48 +441,46 @@ impl ExpressionRoot for OrgExpressionRoot {
                 let org_id = args.get(0)?;
                 let permission = args.get(1)?;
                 let user = user?;
-                Some(self.org_service.has_permission(&user.username, org_id, permission))
+                Some(self.org_service.has_permission(user.get_username(), org_id, permission))
             }
 
-            _ => None,
+            _ => DefaultExpressionRoot::new().evaluate_function(name, args, user),
         }
     }
 }
 
-// Usage
-#[pre_authorize("belongsToOrg('acme-corp')")]
-async fn org_dashboard() {}
+// Usage: `user` is an `Option<&User>`, and an error is a refusal
+let evaluator = ExpressionEvaluator::with_root(OrgExpressionRoot { org_service });
 
-#[pre_authorize("isOrgAdmin('acme-corp') OR hasRole('SUPER_ADMIN')")]
-async fn org_settings() {}
-
-#[pre_authorize("hasOrgPermission('acme-corp', 'billing:manage')")]
-async fn billing() {}
+let dashboard = evaluator.evaluate_str("belongsToOrg('acme-corp')", user);
+let settings = evaluator.evaluate_str("isOrgAdmin('acme-corp') OR hasRole('SUPER_ADMIN')", user);
+let billing = evaluator.evaluate_str("hasOrgPermission('acme-corp', 'billing:manage')", user);
 ```
 
 ## Best Practices
 
-### 1. Return None for Unknown Functions
+### 1. Delegate the Built-in Functions
 
-Allow fallback to default implementation:
+`None` means that the function is unknown, and the evaluation fails. Send the names you do not define to `DefaultExpressionRoot`:
 
 ```rust
 fn evaluate_function(&self, name: &str, args: &[String], user: Option<&User>) -> Option<bool> {
     match name {
         "myFunction" => Some(/* ... */),
-        _ => None,  // Important: let default handle unknown functions
+        // Without this arm, hasRole() and the others are unknown functions
+        _ => DefaultExpressionRoot::new().evaluate_function(name, args, user),
     }
 }
 ```
 
 ### 2. Handle Missing User
 
-Return `false` or `None` when user is required but missing:
+Return `false` or `None` when user is required but missing. `None` fails the evaluation, which the caller reads as a refusal:
 
 ```rust
 "isPremium" => {
     let user = user?;  // Returns None if no user
-    Some(self.check_premium(&user.username))
+    Some(self.check_premium(user.get_username()))
 }
 ```
 

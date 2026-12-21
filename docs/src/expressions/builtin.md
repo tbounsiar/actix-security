@@ -177,12 +177,16 @@ use actix_security::http::security::IpAddressMatcher;
 SecurityTransform::new()
     .config_authenticator(authenticator)
     .config_authorizer(authorizer)
-    .trusted_proxies([IpAddressMatcher::new("10.0.0.0/8").unwrap()])
+    .trusted_proxies([IpAddressMatcher::new("10.0.0.5").unwrap()])
 ```
 
 When the peer is one of them, the header is read from right to left and the
 first address that is not a trusted proxy is the client. Addresses further
 left are never read, since the client can write them.
+
+List the addresses of the proxies, not the network they are in. Every
+address of the list is believed: another host of a trusted network that
+reaches the application directly chooses the address it is seen under.
 
 When the address is unknown (no socket peer, a request from a trusted proxy
 without `X-Forwarded-For`, or an entry from a trusted proxy that is not an IP
@@ -208,13 +212,16 @@ async fn profile(username: Path<String>, user: AuthenticatedUser) -> impl Respon
     HttpResponse::Ok()
 }
 
-// A field of a Json, Form, Query or Path parameter.
+// A field of a Json, Form, Query or Path parameter: here the owner that
+// the client wrote in the body.
 #[pre_authorize("#post.owner == principal.username")]
 #[put("/posts")]
 async fn save_post(post: Json<Post>, user: AuthenticatedUser) -> impl Responder {
     HttpResponse::Ok()
 }
 ```
+
+A parameter holds what the client sent. The second rule stops a client from saving a post under another user's name. It does not show that the caller owns the post being replaced: the stored post is not read. To decide from the stored object, load it in the handler and compare there, or use [`hasPermission`](../authorization/permissions.md) with an evaluator that reads the storage.
 
 Both sides are compared in their `Display` form, exactly (no case folding or
 trimming). An unknown property such as `principal.password` is a compile
@@ -245,7 +252,7 @@ async fn public_info(user: AuthenticatedUser) -> impl Responder {
 }
 ```
 
-> **Note:** For public endpoints, consider using `#[permit_all]` macro instead, which doesn't require `AuthenticatedUser`.
+> **Note:** `permitAll()` grants every authenticated user: the handler takes an `AuthenticatedUser`, which an anonymous request does not have. For a route that anonymous clients may reach, see [Public routes](../authorization/url-based.md#public-routes).
 
 ### denyAll
 

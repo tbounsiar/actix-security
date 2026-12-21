@@ -6,7 +6,7 @@
 //! # Feature Flags
 //! - `argon2`: Enables `Argon2PasswordEncoder` (recommended, default)
 //! - `bcrypt`: Enables `BCryptPasswordEncoder` (widely compatible)
-//! - `pbkdf2`: Enables `Pbkdf2PasswordEncoder` (FIPS-friendly)
+//! - `pbkdf2`: Enables `Pbkdf2PasswordEncoder` (the function of NIST SP 800-132)
 //! - `scrypt`: Enables `SCryptPasswordEncoder` (memory-hard)
 
 use crate::http::security::constant_time::constant_time_eq_str;
@@ -227,8 +227,10 @@ pub struct InvalidEncoderParams {
 /// and the `SPRING_SECURITY_v5_8` defaults: 310,000 iterations, a 16-byte random
 /// salt and a 256-bit hash.
 ///
-/// Use it when a FIPS-140 validated algorithm is required. Otherwise prefer
-/// [`Argon2PasswordEncoder`].
+/// Use it when a policy asks for the password hashing function that NIST
+/// approves (SP 800-132). Otherwise prefer [`Argon2PasswordEncoder`]. The
+/// `pbkdf2` crate that computes it is not a FIPS 140 validated module: this
+/// encoder alone does not make an application FIPS 140 compliant.
 ///
 /// Hashes are written in the PHC string format
 /// (`$pbkdf2-sha256$i=310000,l=32$<salt>$<hash>`), not in Spring's hex format,

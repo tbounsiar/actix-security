@@ -41,7 +41,7 @@ assert!(!encoder.matches("wrong_password", &encoded));
 
 **Features:**
 - Memory-hard (resistant to GPU attacks)
-- Configurable parameters
+- Fixed parameters, the defaults of the `argon2` crate: Argon2id, 19 MiB of memory, 2 iterations, 1 lane
 - Recommended by OWASP
 
 > Requires the `argon2` feature flag (enabled by default).
@@ -49,8 +49,11 @@ assert!(!encoder.matches("wrong_password", &encoded));
 ### Pbkdf2PasswordEncoder
 
 PBKDF2-HMAC-SHA256 with Spring's `SPRING_SECURITY_v5_8` defaults: 310,000
-iterations, a 16-byte random salt and a 256-bit hash. Use it when a
-FIPS-140 validated algorithm is required; otherwise prefer Argon2.
+iterations, a 16-byte random salt and a 256-bit hash. Use it when a policy
+asks for the password hashing function that NIST approves (SP 800-132);
+otherwise prefer Argon2. The implementation is the `pbkdf2` crate, which is
+not a FIPS 140 validated module: this encoder alone does not make an
+application FIPS 140 compliant.
 
 ```rust
 use actix_security::http::security::{PasswordEncoder, Pbkdf2PasswordEncoder};
@@ -254,5 +257,5 @@ impl PasswordEncoder for MyCustomEncoder {
 1. **Use strong algorithms** - Argon2id is currently recommended
 2. **Use constant-time comparison** - Prevents timing attacks
 3. **Salt passwords** - Argon2 does this automatically
-4. **Tune parameters** - Adjust memory/time cost based on your hardware
+4. **Tune parameters where the encoder has them** - `BCryptPasswordEncoder::with_cost`, `Pbkdf2PasswordEncoder::with_iterations` and `SCryptPasswordEncoder::with_params`. `Argon2PasswordEncoder` has fixed parameters
 5. **Re-hash on login** - Upgrade old hashes when users log in

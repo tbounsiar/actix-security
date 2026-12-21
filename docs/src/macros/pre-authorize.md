@@ -220,16 +220,16 @@ public void authenticated() {}
 **Actix Security:**
 ```rust
 #[pre_authorize("hasRole('ADMIN')")]
-async fn admin_only() {}
+async fn admin_only(user: AuthenticatedUser) {}
 
 #[pre_authorize("hasRole('USER') AND hasAuthority('posts:write')")]
-async fn create_post() {}
+async fn create_post(user: AuthenticatedUser) {}
 
 #[pre_authorize("hasAnyRole('ADMIN', 'MANAGER') OR hasAuthority('reports:view')")]
-async fn view_reports() {}
+async fn view_reports(user: AuthenticatedUser) {}
 
 #[pre_authorize("isAuthenticated()")]
-async fn authenticated() {}
+async fn authenticated(user: AuthenticatedUser) {}
 ```
 
 Key differences:

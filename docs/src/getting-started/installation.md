@@ -64,7 +64,7 @@ The `actix-security` crate provides:
 **Procedural Macros (with `macros` feature):**
 - `#[secured]` - Role-based method security
 - `#[pre_authorize]` - Expression-based method security
-- `#[permit_all]` - Mark endpoints as public
+- `#[permit_all]` - Marker for public handlers (checks nothing)
 - `#[deny_all]` - Block all access
 - `#[roles_allowed]` - Java EE style role checks
 
@@ -88,8 +88,8 @@ fn test_installation() {
     // Test user creation
     let user = User::with_encoded_password("test", encoded)
         .roles(&["USER".into()]);
-    assert_eq!(user.username, "test");
-    assert!(user.roles.contains(&"USER".into()));
+    assert_eq!(user.get_username(), "test");
+    assert!(user.has_role("USER"));
 }
 ```
 

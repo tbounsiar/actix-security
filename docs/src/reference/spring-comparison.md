@@ -9,7 +9,7 @@ A comprehensive mapping between Spring Security and Actix Security concepts.
 | `@Secured("ROLE_ADMIN")` | `#[secured("ADMIN")]` | No ROLE_ prefix in Actix |
 | `@PreAuthorize("...")` | `#[pre_authorize("...")]` | Similar expression syntax |
 | `@PostAuthorize("...")` | `#[post_authorize("...")]` | `returnObject` fields, no `#param` |
-| `@PermitAll` | `#[permit_all]` | Identical purpose |
+| `@PermitAll` | `#[permit_all]` | A marker: it checks nothing, see [@permit_all](../macros/permit-all.md) |
 | `@DenyAll` | `#[deny_all]` | Identical purpose |
 | `@RolesAllowed({"A", "B"})` | `#[roles_allowed("A", "B")]` | Java EE style |
 
@@ -67,7 +67,7 @@ public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
     http.authorizeHttpRequests(auth -> auth
         .requestMatchers("/admin/**").hasRole("ADMIN")
         .requestMatchers("/api/**").authenticated()
-        .anyRequest().permitAll()
+        .anyRequest().authenticated()
     );
     return http.build();
 }
@@ -78,8 +78,10 @@ public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
 AuthorizationManager::request_matcher()
     .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
     .add_matcher("/api/.*", Access::new().authenticated())
-    // No matcher = permit all
+    // No rule for the other paths: any authenticated user
 ```
+
+The rules have no `permitAll()`: an anonymous request is challenged, or redirected to the login URL, whatever its path. Only the login URL itself is let through. A public route is registered outside the scope that `SecurityTransform` wraps, see [Public routes](../authorization/url-based.md#public-routes).
 
 ### Password Encoding
 
@@ -168,11 +170,13 @@ public class CustomAuthenticationProvider implements AuthenticationProvider {
 **Actix Security:**
 ```rust
 impl Authenticator for CustomAuthenticator {
-    fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
+    fn get_user(&self, req: &ServiceRequest) -> Option<User> {
         // Custom logic
     }
 }
 ```
+
+Implement `AsyncAuthenticator` instead when the logic checks a password or does I/O, see [Custom Authenticators](../authentication/custom.md).
 
 ### Custom Authorization
 
@@ -188,12 +192,21 @@ public class CustomAuthorizationManager implements AuthorizationManager<RequestA
 
 **Actix Security:**
 ```rust
-impl Authorizer for CustomAuthorizer {
-    fn authorize(&self, user: Option<&User>, req: &ServiceRequest) -> AuthorizationResult {
-        // Custom logic
+impl<B: 'static> Authorizer<B> for CustomAuthorizer {
+    fn process(
+        &self,
+        req: ServiceRequest,
+        user: Option<&User>,
+        next: impl FnOnce(ServiceRequest) -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>>
+            + 'static,
+    ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>> {
+        // Custom logic: call `next(req)` to let the request through, or
+        // answer it
     }
 }
 ```
+
+See [Custom Authorizers](../authorization/custom.md) for a complete implementation.
 
 ### Custom Expression Functions
 
@@ -208,15 +221,16 @@ public class CustomSecurityExpressionRoot extends SecurityExpressionRoot {
 
 **Actix Security:**
 ```rust
-impl ExpressionRoot for CustomRoot {
-    fn evaluate_function(&self, name: &str, args: &[String], user: Option<&User>) -> Option<bool> {
-        match name {
-            "customFunction" => Some(true),
-            _ => None,
-        }
-    }
+// The user comes first; the other arguments are those of the expression
+pub async fn custom_function(user: &User) -> bool {
+    true
 }
+
+#[pre_authorize("custom_function()")]
+async fn handler(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```
+
+`ExpressionRoot` plays that part only for expressions evaluated at run time with `ExpressionEvaluator`; see [Custom Expressions](../expressions/custom.md).
 
 ## Key Differences
 

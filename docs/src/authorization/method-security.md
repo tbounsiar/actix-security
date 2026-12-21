@@ -16,7 +16,7 @@ Method security complements URL-based authorization by adding checks directly to
 |-------|------------------|----------|
 | `#[secured("ROLE")]` | `@Secured` | Simple role check |
 | `#[pre_authorize(...)]` | `@PreAuthorize` | Expression-based access |
-| `#[permit_all]` | `@PermitAll` | Explicitly public |
+| `#[permit_all]` | `@PermitAll` | Marks a public handler (checks nothing) |
 | `#[deny_all]` | `@DenyAll` | Block all access |
 | `#[roles_allowed("ROLE")]` | `@RolesAllowed` | Java EE style |
 
@@ -92,7 +92,7 @@ async fn health_check() -> impl Responder {
 }
 ```
 
-> **Note**: The handler doesn't receive `AuthenticatedUser` since no auth is required.
+> **Note**: The macro checks nothing. Behind `SecurityTransform`, `RequestMatcherAuthorizer` answers an anonymous request with `401`, or a redirect to the login URL, before it reaches the handler: register public routes outside the secured scope, see [Public routes](./url-based.md#public-routes).
 
 ## @deny_all
 
@@ -137,12 +137,12 @@ async fn management(user: AuthenticatedUser) -> impl Responder {
 // ✓ Correct
 #[secured("ADMIN")]
 #[get("/admin")]
-async fn admin() -> impl Responder { /* ... */ }
+async fn admin(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 
 // ✗ Wrong - won't work
 #[get("/admin")]
 #[secured("ADMIN")]
-async fn admin() -> impl Responder { /* ... */ }
+async fn admin(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```
 
 ## Combining with URL Authorization
@@ -269,11 +269,11 @@ public String management() { return "management"; }
 ```rust
 #[secured("ADMIN")]
 #[get("/admin")]
-async fn admin() -> impl Responder { /* ... */ }
+async fn admin(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 
 #[pre_authorize("hasRole('USER') AND hasAuthority('posts:write')")]
 #[post("/posts")]
-async fn create_post() -> impl Responder { /* ... */ }
+async fn create_post(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 
 #[permit_all]
 #[get("/public")]
@@ -285,5 +285,5 @@ async fn deprecated() -> impl Responder { /* ... */ }
 
 #[roles_allowed("ADMIN", "MANAGER")]
 #[get("/management")]
-async fn management() -> impl Responder { /* ... */ }
+async fn management(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```

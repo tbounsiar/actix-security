@@ -149,7 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - a session written by hand (the user and the flag inserted without
     `SessionAuthenticator::login`) is not authenticated either;
   - reading the session user may write to the session, at most once a
-    minute, and actix-session then sends the session cookie again. Code
+    minute (every tenth of the idle timeout when that is shorter), and
+    actix-session then sends the session cookie again. Code
     that holds the guard returned by `Session::entries` across
     `get_session_user` or `is_authenticated` panics when that write
     happens: drop the guard first;
@@ -448,6 +449,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the origin and is deprecated; the guide used it as the one-line way to
   secure a handshake, which left cookie-authenticated sockets open to
   cross-site WebSocket hijacking.
+- Documentation: the README, the guide and some rustdoc described
+  protections that the code does not provide. An application written from
+  them had less protection than its author believed. Corrected:
+  - a route behind `RequestMatcherAuthorizer` is never public. A request
+    without a user is redirected to the login URL, or answered `401` with
+    `http_basic()` or `bearer_challenge()`, on every path but the login
+    URL, and `#[permit_all]` opens nothing. A public route is registered
+    outside the scope that `SecurityTransform` wraps;
+  - an authenticator refuses nothing: a request with wrong credentials
+    goes on as an anonymous one, and the authorizer answers it;
+  - the middleware does not fill `SecurityContext`, which holds a user
+    only inside `SecurityContext::run_with`;
+  - `#[pre_authorize]` never reads an `ExpressionRoot`. A function that is
+    not built in is a call to a Rust function in scope, and the trait
+    serves `ExpressionEvaluator` only;
+  - the parameters of `Argon2PasswordEncoder` are fixed, and
+    `Pbkdf2PasswordEncoder` is not a FIPS 140 validated module;
+  - the path firewall accepts `;`, unlike Spring's `StrictHttpFirewall`;
+  - the ownership examples compared a field sent by the caller with the
+    user, not the stored object;
+  - the asynchronous API key repository of the guide ignored the `enabled`
+    flag and the expiry of a key;
+  - a trusted proxy is listed by its own address: every address of a
+    listed network is believed.
+
+  Examples that did not compile are rewritten from the API: plain
+  functions for `config_authenticator` and `config_authorizer`, the session
+  middleware registered after `SecurityTransform`, password checks awaited
+  instead of run on the worker thread. The README of the `session_auth`
+  example described another application and is rewritten from its code.
+  New in the guide: "Limits and Responsibilities", for what is left to the
+  application, and "Upgrading from 0.5" in the migration page.
 
 ## [0.5.0] - 2026-12-18
 

@@ -9,7 +9,7 @@ Actix Security is designed to be extensible. This guide covers the main extensio
 | Authentication | Custom user extraction | `Authenticator`, `AsyncAuthenticator` |
 | Authorization | Custom access control | `Authorizer` |
 | Password Encoding | Custom hashing | `PasswordEncoder` |
-| Expressions | Custom functions | `ExpressionRoot` |
+| Expressions | Custom functions | an `async fn` named in `#[pre_authorize]`; `ExpressionRoot` for `ExpressionEvaluator` |
 
 ## Custom Authenticator
 
@@ -80,13 +80,23 @@ For HTTP Basic against a database, `UserDetailsAuthenticator` already does this,
 
 ### Register with SecurityTransform
 
+`config_authenticator` takes a plain function, which the middleware calls once per worker thread. It cannot capture a variable: what the workers share, here the connection pool, comes from a `static`.
+
 ```rust
-let db_authenticator = DatabaseAuthenticator::new(pool, encoder);
+use std::sync::OnceLock;
+
+// Set once in `main`, before the server starts
+static POOL: OnceLock<PgPool> = OnceLock::new();
+
+fn db_authenticator() -> DatabaseAuthenticator {
+    let pool = POOL.get().expect("the pool is set before the server starts");
+    DatabaseAuthenticator::new(pool.clone(), Argon2PasswordEncoder::new())
+}
 
 App::new()
     .wrap(
         SecurityTransform::new()
-            .config_authenticator(move || db_authenticator.clone())
+            .config_authenticator(db_authenticator)
             .config_authorizer(|| /* ... */)
     )
 ```
@@ -132,10 +142,14 @@ impl PasswordEncoder for BcryptEncoder {
 
 Add domain-specific expression functions.
 
+In `#[pre_authorize]`, a function that is not built in is a call to the Rust function of that name: write an `async fn` that takes `&User` first and returns `bool` (see [Custom Expressions](../expressions/custom.md)). The macro does not use `ExpressionRoot`.
+
+`ExpressionRoot` adds functions to `ExpressionEvaluator`, which evaluates an expression given as text at run time.
+
 ### Implement ExpressionRoot
 
 ```rust
-use actix_security::http::security::expression::ExpressionRoot;
+use actix_security::http::security::expression::{DefaultExpressionRoot, ExpressionRoot};
 use actix_security::http::security::User;
 
 #[derive(Clone)]
@@ -154,22 +168,24 @@ impl ExpressionRoot for TenantExpressionRoot {
             "belongsToTenant" => {
                 let tenant_id = args.get(0)?;
                 let user = user?;
-                Some(self.tenant_service.user_belongs_to(&user.username, tenant_id))
+                Some(self.tenant_service.user_belongs_to(user.get_username(), tenant_id))
             }
             "isTenantAdmin" => {
                 let tenant_id = args.get(0)?;
                 let user = user?;
-                Some(self.tenant_service.is_admin(&user.username, tenant_id))
+                Some(self.tenant_service.is_admin(user.get_username(), tenant_id))
             }
             "hasTenantPermission" => {
                 let tenant_id = args.get(0)?;
                 let permission = args.get(1)?;
                 let user = user?;
                 Some(self.tenant_service.has_permission(
-                    &user.username, tenant_id, permission
+                    user.get_username(), tenant_id, permission
                 ))
             }
-            _ => None, // Let default handle unknown functions
+            // The functions of the default root. `None` would make them
+            // unknown, and the evaluation fail
+            _ => DefaultExpressionRoot::new().evaluate_function(name, args, user),
         }
     }
 }
@@ -178,33 +194,38 @@ impl ExpressionRoot for TenantExpressionRoot {
 ### Use in Expressions
 
 ```rust
-#[pre_authorize("belongsToTenant('acme')")]
-async fn tenant_resource() {}
+use actix_security::http::security::expression::ExpressionEvaluator;
 
-#[pre_authorize("isTenantAdmin('acme') OR hasRole('SUPER_ADMIN')")]
-async fn tenant_admin() {}
+let evaluator = ExpressionEvaluator::with_root(tenant_root);
 
-#[pre_authorize("hasTenantPermission('acme', 'billing:manage')")]
-async fn billing() {}
+// `user` is an `Option<&User>`. An error (an expression that does not
+// parse, an unknown function) is a refusal
+let allowed = evaluator
+    .evaluate_str("isTenantAdmin('acme') OR hasRole('SUPER_ADMIN')", user)
+    .unwrap_or(false);
 ```
 
 ## Combining Extensions
 
 ```rust
-// Custom components
-let db_authenticator = DatabaseAuthenticator::new(pool.clone(), encoder.clone());
-let abac_authorizer = AbacAuthorizer::new(policy_engine);
-let tenant_root = TenantExpressionRoot::new(tenant_service);
+// Custom components, each built by a plain function (see above)
+fn db_authenticator() -> DatabaseAuthenticator { /* ... */ }
+fn abac_authorizer() -> AbacAuthorizer { /* ... */ }
+
+// Read by the handlers that evaluate expressions at run time
+let evaluator = ExpressionEvaluator::with_root(TenantExpressionRoot::new(tenant_service));
 
 // Create app
 App::new()
-    .wrap(SecurityHeaders::strict())
     .wrap(
         SecurityTransform::new()
-            .config_authenticator(move || db_authenticator.clone())
-            .config_authorizer(move || abac_authorizer.clone())
+            .config_authenticator(db_authenticator)
+            .config_authorizer(abac_authorizer)
     )
-    .app_data(web::Data::new(tenant_root))
+    // Registered last, so it runs first: the headers also go on the 401
+    // and 403 answers of the security middleware
+    .wrap(SecurityHeaders::strict())
+    .app_data(web::Data::new(evaluator))
     .service(/* ... */)
 ```
 
@@ -227,7 +248,7 @@ pub struct MyAuthenticator {
 Return `None` or default values on error:
 
 ```rust
-fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
+fn get_user(&self, req: &ServiceRequest) -> Option<User> {
     // Return None on any error
     let header = req.headers().get("Authorization")?;
     let token = header.to_str().ok()?;
@@ -260,9 +281,9 @@ mod tests {
         let auth = TestAuthenticator::new();
         let req = test_request_with_header("Authorization", "Basic dGVzdDp0ZXN0");
 
-        let user = auth.authenticate(&req);
+        let user = auth.get_user(&req);
         assert!(user.is_some());
-        assert_eq!(user.unwrap().username, "test");
+        assert_eq!(user.unwrap().get_username(), "test");
     }
 
     #[test]

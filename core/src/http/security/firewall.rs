@@ -19,8 +19,12 @@
 //! ```
 //!
 //! # Spring Security Comparison
-//! Equivalent to `StrictHttpFirewall` with its default settings: a rejected
-//! request gets `400 Bad Request` before any security processing.
+//! The counterpart of `StrictHttpFirewall` for the request path: a rejected
+//! request gets `400 Bad Request` before any security processing. The checks
+//! are not the same list. A semicolon is accepted: Actix has no path
+//! parameters, so `/admin;x` is neither routed nor matched as `/admin`. The
+//! HTTP method, header and host name checks of `StrictHttpFirewall` have no
+//! counterpart here.
 
 use actix_web::http::StatusCode;
 use actix_web::{HttpResponse, ResponseError};

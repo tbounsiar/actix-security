@@ -64,6 +64,7 @@
 - [Architecture](./advanced/architecture.md)
 - [Extending the Framework](./advanced/extending.md)
 - [Testing](./advanced/testing.md)
+- [Limits and Responsibilities](./advanced/limits.md)
 
 # Reference
 

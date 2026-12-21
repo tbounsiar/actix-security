@@ -22,11 +22,21 @@ actix-session = { version = "0.10", features = ["cookie-session"] }
 ## Quick Start
 
 ```rust
+use std::sync::LazyLock;
+
 use actix_session::{SessionMiddleware, storage::CookieSessionStore};
 use actix_session::config::CookieContentSecurity;
 use actix_web::cookie::Key;
 use actix_security::http::security::session::{SessionAuthenticator, SessionConfig};
 use actix_security::http::security::middleware::SecurityTransform;
+
+// One configuration, shared by the authenticator and the handlers
+static SESSION_CONFIG: LazyLock<SessionConfig> = LazyLock::new(SessionConfig::new);
+
+// `config_authenticator` takes a plain function, called once per worker thread
+fn authenticator() -> SessionAuthenticator {
+    SessionAuthenticator::new(SESSION_CONFIG.clone())
+}
 
 // Generate a secure key (in production, load from environment)
 let secret_key = Key::generate();
@@ -40,19 +50,19 @@ let session_middleware = SessionMiddleware::builder(
 .cookie_content_security(CookieContentSecurity::Private)
 .build();
 
-// Session authenticator
-let session_config = SessionConfig::new();
-let authenticator = SessionAuthenticator::new(session_config.clone());
-
 App::new()
-    .wrap(session_middleware)
     .wrap(
         SecurityTransform::new()
-            .config_authenticator(move || authenticator.clone())
+            .config_authenticator(authenticator)
             .config_authorizer(|| AuthorizationManager::request_matcher())
     )
-    .app_data(web::Data::new(session_config))
+    // Registered last, so it runs first: the session has to be loaded
+    // before the authenticator reads it
+    .wrap(session_middleware)
+    .app_data(web::Data::new(SESSION_CONFIG.clone()))
 ```
+
+With the two `wrap` calls the other way round, the authenticator runs before the session is loaded and nobody is ever authenticated.
 
 ## Configuration
 
@@ -170,7 +180,7 @@ With `max_sessions_prevents_login(true)`, a user who closes the browser without 
 ```rust
 use actix_session::Session;
 use actix_security::http::security::session::{SessionAuthenticator, SessionConfig};
-use actix_security::http::security::User;
+use actix_security::http::security::{MemoryAuthenticator, PasswordCheckError};
 
 #[derive(Deserialize)]
 struct LoginForm {
@@ -184,18 +194,20 @@ async fn login(
     form: web::Form<LoginForm>,
     config: web::Data<SessionConfig>,
     users: web::Data<MemoryAuthenticator>,
-    encoder: web::Data<Argon2PasswordEncoder>,
 ) -> impl Responder {
-    // Find user
-    let user = match users.find_user(&form.username) {
-        Some(u) => u,
-        None => return HttpResponse::Unauthorized().body("Invalid credentials"),
+    // Check the credentials. An unknown user and a wrong password get the
+    // same answer, after the same check
+    let user = match users.authenticate(&form.username, &form.password).await {
+        Ok(Some(user)) => user,
+        // Too many password checks at once: this one was not made
+        Err(PasswordCheckError::Overloaded) => {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
+                .finish()
+        }
+        // Wrong credentials, or a check that did not finish
+        Ok(None) | Err(_) => return HttpResponse::Unauthorized().body("Invalid credentials"),
     };
-
-    // Verify password
-    if !encoder.matches(&form.password, user.get_password()) {
-        return HttpResponse::Unauthorized().body("Invalid credentials");
-    }
 
     // Store user in session
     match SessionAuthenticator::login(&session, &user, &config) {
@@ -204,6 +216,8 @@ async fn login(
     }
 }
 ```
+
+`config` and `users` come from the application data, registered as in the [complete example](#complete-example).
 
 ### Logout Handler
 
@@ -245,21 +259,36 @@ Both calls check the session against its [timeouts](#timeouts) and, with [concur
 ## Complete Example
 
 ```rust
+use std::sync::LazyLock;
+
 use actix_web::{get, post, web, App, HttpResponse, HttpServer, Responder};
 use actix_session::{Session, SessionMiddleware, storage::CookieSessionStore};
 use actix_web::cookie::Key;
 use actix_security::secured;
 use actix_security::http::security::{
     AuthenticatedUser, AuthenticationManager, AuthorizationManager,
-    Argon2PasswordEncoder, PasswordEncoder, User,
+    Argon2PasswordEncoder, MemoryAuthenticator, PasswordCheckError,
+    PasswordEncoder, User,
 };
 use actix_security::http::security::session::{SessionAuthenticator, SessionConfig};
 use actix_security::http::security::middleware::SecurityTransform;
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct LoginForm {
     username: String,
     password: String,
+}
+
+// The users, and the check of their passwords
+fn users() -> MemoryAuthenticator {
+    let encoder = Argon2PasswordEncoder::new();
+    AuthenticationManager::in_memory_authentication()
+        .password_encoder(encoder.clone())
+        .with_user(
+            User::with_encoded_password("admin", encoder.encode("admin"))
+                .roles(&["ADMIN".into(), "USER".into()])
+        )
 }
 
 #[get("/")]
@@ -285,19 +314,26 @@ async fn do_login(
     session: Session,
     form: web::Form<LoginForm>,
     config: web::Data<SessionConfig>,
+    users: web::Data<MemoryAuthenticator>,
 ) -> impl Responder {
-    // In real app, validate against database
-    if form.username == "admin" && form.password == "admin" {
-        let user = User::new("admin".to_string(), "".to_string())
-            .roles(&["ADMIN".into(), "USER".into()]);
+    let user = match users.authenticate(&form.username, &form.password).await {
+        Ok(Some(user)) => user,
+        // Too many password checks at once: this one was not made
+        Err(PasswordCheckError::Overloaded) => {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
+                .finish()
+        }
+        // Wrong credentials, or a check that did not finish
+        Ok(None) | Err(_) => return HttpResponse::Unauthorized().body("Invalid credentials"),
+    };
 
-        SessionAuthenticator::login(&session, &user, &config).unwrap();
-        HttpResponse::Found()
-            .insert_header(("Location", "/dashboard"))
-            .finish()
-    } else {
-        HttpResponse::Unauthorized().body("Invalid credentials")
+    if SessionAuthenticator::login(&session, &user, &config).is_err() {
+        return HttpResponse::InternalServerError().finish();
     }
+    HttpResponse::Found()
+        .insert_header(("Location", "/dashboard"))
+        .finish()
 }
 
 #[post("/logout")]
@@ -320,35 +356,47 @@ async fn admin(user: AuthenticatedUser) -> impl Responder {
     HttpResponse::Ok().body(format!("Admin panel for {}", user.get_username()))
 }
 
+// One configuration, shared by the authenticator and the handlers
+static SESSION_CONFIG: LazyLock<SessionConfig> = LazyLock::new(SessionConfig::new);
+
+fn authenticator() -> SessionAuthenticator {
+    SessionAuthenticator::new(SESSION_CONFIG.clone())
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let secret_key = Key::generate();
-    let session_config = SessionConfig::new();
+    // Built once, shared by the workers
+    let users = web::Data::new(users());
 
     HttpServer::new(move || {
-        let config = session_config.clone();
-        let authenticator = SessionAuthenticator::new(config.clone());
-
         App::new()
+            // Loads the session for every route, the secured scope included
             .wrap(
                 SessionMiddleware::builder(CookieSessionStore::default(), secret_key.clone())
                     .build()
             )
-            .wrap(
-                SecurityTransform::new()
-                    .config_authenticator(move || authenticator.clone())
-                    .config_authorizer(|| {
-                        AuthorizationManager::request_matcher()
-                            .login_url("/login")
-                    })
-            )
-            .app_data(web::Data::new(config))
+            .app_data(web::Data::new(SESSION_CONFIG.clone()))
+            .app_data(users.clone())
+            // Public: registered before the secured scope
             .service(index)
-            .service(login_page)
-            .service(do_login)
-            .service(logout)
-            .service(dashboard)
-            .service(admin)
+            .service(
+                web::scope("")
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(authenticator)
+                            .config_authorizer(|| {
+                                AuthorizationManager::request_matcher()
+                                    .login_url("/login")
+                            })
+                    )
+                    // The login URL is let through for anonymous requests
+                    .service(login_page)
+                    .service(do_login)
+                    .service(logout)
+                    .service(dashboard)
+                    .service(admin)
+            )
     })
     .bind("127.0.0.1:8080")?
     .run()

@@ -116,39 +116,46 @@ For Active Directory, use the preset configuration:
 ```rust
 let config = LdapConfig::active_directory(
     "ldap://ad.company.com:389",
-    "dc=company,dc=com"
+    // The domain name, not a DN: the base DN becomes dc=company,dc=com
+    "company.com"
 )
 .bind_dn("cn=service,cn=users,dc=company,dc=com")
 .bind_password("service_password");
 ```
 
 This configures:
+- Base DN: built from the domain name
 - User search filter: `(sAMAccountName={0})`
-- Group membership attribute: `memberOf`
+- Group search filter: `(member:1.2.840.113556.1.4.1941:={0})`, which also finds the groups a user belongs to through other groups
 
-## User Attributes Mapping
+## User Attributes
 
-Configure which LDAP attributes map to user properties:
+The attribute names are public fields of `LdapConfig`. Set them on the value the builder returns:
 
 ```rust
-LdapConfig::new()
-    .username_attribute("uid")           // Default: "uid"
-    .display_name_attribute("cn")        // Display name
-    .email_attribute("mail")             // Email address
-    .group_attribute("memberOf")         // Group membership
+let mut config = LdapConfig::new("ldap://ldap.example.com:389")
+    .base_dn("dc=example,dc=com");
+
+config.email_attribute = "mail".to_string();       // Default: "mail"
+config.group_role_attribute = "cn".to_string();    // Default: "cn"
 ```
+
+The authenticated `User` gets one role per group (see below), an `email:<address>` authority when the entry has the email attribute, and a `dn:<entry DN>` authority. `LdapAuthenticator` does not read `username_attribute`, `display_name_attribute` or the pairs given to `map_attribute()`: they are kept in the configuration for your own `LdapOperations` client.
 
 ## Group to Role Mapping
 
-Map LDAP groups to application roles:
+Each group of the user becomes a role: the value of the leading `cn` of the group DN, in upper case, behind the role prefix. A member of `cn=admins,ou=groups,dc=example,dc=com` gets the role `ROLE_ADMINS`.
 
 ```rust
-let config = LdapConfig::new()
+let config = LdapConfig::new("ldap://ldap.example.com:389")
     // ... base configuration
-    .group_role_mapping("cn=admins,ou=groups,dc=example,dc=com", "ADMIN")
-    .group_role_mapping("cn=users,ou=groups,dc=example,dc=com", "USER")
-    .group_role_mapping("cn=managers,ou=groups,dc=example,dc=com", "MANAGER");
+    .role_prefix("")                // Default: "ROLE_"
+    .convert_to_uppercase(false);   // Default: true
+
+// cn=admins,ou=groups,dc=example,dc=com now gives the role "admins"
 ```
+
+There is no table from group names to role names: name the roles of your access rules after the groups. A group whose DN does not start with the `group_role_attribute` gives no role.
 
 ## Testing with MockLdapClient
 
@@ -198,7 +205,7 @@ match result {
 | `BasicAuthenticationFilter` + LDAP provider | `LdapAuthenticator` in `SecurityTransform` |
 | `LdapContextSource` | `LdapConfig` |
 | `LdapUserSearch` | `.user_search_filter()` |
-| `DefaultLdapAuthoritiesPopulator` | `.group_role_mapping()` |
+| `DefaultLdapAuthoritiesPopulator` | `.group_search_base()`, `.group_search_filter()`, `.role_prefix()` |
 | `ActiveDirectoryLdapAuthenticationProvider` | `LdapConfig::active_directory()` |
 
 ## Best Practices

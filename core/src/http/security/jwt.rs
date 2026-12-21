@@ -454,15 +454,18 @@ impl JwtConfig {
 /// ```rust,ignore
 /// use actix_security_core::http::security::jwt::{JwtAuthenticator, JwtConfig};
 ///
-/// let config = JwtConfig::new("a-random-secret-of-at-least-32-bytes")
-///     .issuer("my-app")
-///     .expiration_hours(24);
+/// // `config_authenticator` takes a plain function
+/// fn authenticator() -> JwtAuthenticator {
+///     let config = JwtConfig::new("a-random-secret-of-at-least-32-bytes")
+///         .issuer("my-app")
+///         .expiration_hours(24);
 ///
-/// let authenticator = JwtAuthenticator::new(config);
+///     JwtAuthenticator::new(config)
+/// }
 ///
 /// // Use with SecurityTransform
 /// SecurityTransform::new()
-///     .config_authenticator(move || authenticator.clone())
+///     .config_authenticator(authenticator)
 ///     .config_authorizer(|| /* ... */)
 /// ```
 #[derive(Clone)]

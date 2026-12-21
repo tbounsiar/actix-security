@@ -30,7 +30,7 @@ cargo doc -p actix-security --open
 | `PasswordCheckLimit` | Bound on the password checks running and waiting |
 | `AuthenticationUnavailable` | How an authenticator reports credentials the server was too busy to check (answered `503`) |
 | `LoginAttemptGuard` | Guard the password authenticators ask about each login attempt (`AccountLockManager` is one) |
-| `ExpressionRoot` | Custom expression trait |
+| `ExpressionRoot` | Functions of the runtime `ExpressionEvaluator` (`#[pre_authorize]` does not use it) |
 | `JwtAuthenticator` | JWT authentication (feature: `jwt`) |
 | `JwtConfig` | JWT configuration (feature: `jwt`) |
 | `SessionAuthenticator` | Session authentication (feature: `session`) |
@@ -49,7 +49,7 @@ Procedural macros are included in `actix-security` when the `macros` feature is 
 | `#[secured]` | Role-based access |
 | `#[pre_authorize]` | Expression-based access |
 | `#[post_authorize]` | Expression checked against the handler's result |
-| `#[permit_all]` | Public endpoints |
+| `#[permit_all]` | Marks a public handler (checks nothing) |
 | `#[deny_all]` | Blocked endpoints |
 | `#[roles_allowed]` | Java EE style |
 

@@ -33,7 +33,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ## Step 1: Define Your Users
 
-First, create a function that configures your user store:
+First, create a function that configures your user store. `SecurityTransform` takes a plain function without parameters and calls it once per worker thread:
 
 ```rust
 use actix_security::http::security::{
@@ -41,7 +41,8 @@ use actix_security::http::security::{
 };
 use actix_security::http::security::web::MemoryAuthenticator;
 
-fn create_authenticator(encoder: Argon2PasswordEncoder) -> MemoryAuthenticator {
+fn create_authenticator() -> MemoryAuthenticator {
+    let encoder = Argon2PasswordEncoder::new();
     AuthenticationManager::in_memory_authentication()
         .password_encoder(encoder.clone())
         // Admin user with full access
@@ -85,14 +86,16 @@ fn create_authorizer() -> RequestMatcherAuthorizer {
         .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
         // API requires authentication
         .add_matcher("/api/.*", Access::new().authenticated())
-        // Everything else is public
+        // No rule for the other paths: any authenticated user
 }
 ```
+
+These rules apply to authenticated users. An anonymous request is answered `401` whatever its path, except `/login`: the authorizer lets its login URL through. No rule makes another route public.
 
 ## Step 3: Create Your Handlers
 
 ```rust
-use actix_web::{get, post, web, HttpResponse, Responder};
+use actix_web::{get, post, HttpResponse, Responder};
 use actix_security::{secured, pre_authorize, permit_all};
 use actix_security::http::security::AuthenticatedUser;
 
@@ -150,44 +153,49 @@ async fn create_user(user: AuthenticatedUser) -> impl Responder {
 }
 ```
 
+`#[permit_all]` documents the intent and checks nothing. What makes `index` and `health` public is where step 4 registers them.
+
 ## Step 4: Wire It All Together
 
 ```rust
-use actix_web::{App, HttpServer};
+use actix_web::{web, App, HttpServer};
 use actix_security::http::security::middleware::SecurityTransform;
 use actix_security::http::security::SecurityHeaders;
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    println!("🚀 Starting secured server at http://127.0.0.1:8080");
+    println!("Starting secured server at http://127.0.0.1:8080");
 
-    let encoder = Argon2PasswordEncoder::new();
-
-    HttpServer::new(move || {
-        let enc = encoder.clone();
+    HttpServer::new(|| {
         App::new()
-            // Add security headers
+            // Security headers on every response, the 401 and 403 included
             .wrap(SecurityHeaders::default())
-            // Add authentication & authorization
-            .wrap(
-                SecurityTransform::new()
-                    .config_authenticator(move || create_authenticator(enc.clone()))
-                    .config_authorizer(create_authorizer)
-            )
-            // Register routes
+            // Public routes: registered before the secured scope, outside
+            // the security middleware
             .service(index)
             .service(health)
-            .service(get_profile)
-            .service(list_posts)
-            .service(create_post)
-            .service(admin_dashboard)
-            .service(create_user)
+            // Everything else requires an authenticated user
+            .service(
+                web::scope("")
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(create_authenticator)
+                            .config_authorizer(create_authorizer)
+                    )
+                    .service(get_profile)
+                    .service(list_posts)
+                    .service(create_post)
+                    .service(admin_dashboard)
+                    .service(create_user)
+            )
     })
     .bind("127.0.0.1:8080")?
     .run()
     .await
 }
 ```
+
+The public routes come first: the empty scope takes every path, so a route registered after it is never reached.
 
 ## Step 5: Test Your Application
 
@@ -246,7 +254,7 @@ curl -u user:user123 http://127.0.0.1:8080/admin/dashboard
 
 ## Complete Source Code
 
-See the full working example in the [test crate](https://github.com/your-org/actix-security/tree/main/test).
+See the full working example in the [test crate](https://github.com/tbounsiar/actix-security/tree/main/test).
 
 ## Next Steps
 

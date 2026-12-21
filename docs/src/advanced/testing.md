@@ -296,7 +296,7 @@ async fn test_security_context() {
         assert!(!SecurityContext::has_role("ADMIN"));
 
         let current = SecurityContext::get_user().unwrap();
-        assert_eq!(current.username, "test");
+        assert_eq!(current.get_username(), "test");
     }).await;
 }
 ```

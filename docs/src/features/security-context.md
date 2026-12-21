@@ -6,6 +6,8 @@ Access the current authenticated user from anywhere in your application.
 
 `SecurityContext` provides thread-safe access to the current user using Tokio's task-local storage. This is useful when you need to access user information outside of handlers.
 
+`SecurityTransform` does not fill the context. It holds a user only inside a [`run_with`](#run_with) scope that your code opens, see [How It Works](#how-it-works). Outside such a scope every accessor answers as for an anonymous request: `get_user()` returns `None`, `has_role` and `has_authority` return `false`.
+
 ## Basic Usage
 
 ```rust
@@ -13,7 +15,7 @@ use actix_security::http::security::SecurityContext;
 
 // Get the current user
 if let Some(user) = SecurityContext::get_user() {
-    println!("Current user: {}", user.username);
+    println!("Current user: {}", user.get_username());
 }
 
 // Check role
@@ -40,7 +42,7 @@ pub fn get_user() -> Option<User>
 **Example:**
 ```rust
 match SecurityContext::get_user() {
-    Some(user) => println!("Logged in as: {}", user.username),
+    Some(user) => println!("Logged in as: {}", user.get_username()),
     None => println!("Not authenticated"),
 }
 ```
@@ -139,17 +141,20 @@ impl PostService {
 ```rust
 pub fn log_action(action: &str, resource: &str) {
     let username = SecurityContext::get_user()
-        .map(|u| u.username.clone())
+        .map(|u| u.get_username().to_string())
         .unwrap_or_else(|| "anonymous".to_string());
 
     log::info!("AUDIT: {} performed {} on {}", username, action, resource);
 }
 
-// In handler
+// In handler: the scope gives `log_action` its user
 #[post("/posts")]
-async fn create_post() -> impl Responder {
-    log_action("CREATE", "post");
-    // ...
+async fn create_post(user: AuthenticatedUser) -> impl Responder {
+    SecurityContext::run_with(Some(user.into_inner()), async {
+        log_action("CREATE", "post");
+        HttpResponse::Created().finish()
+    })
+    .await
 }
 ```
 
@@ -166,7 +171,7 @@ pub async fn get_visible_posts(&self) -> Vec<Post> {
         }
         Some(u) => {
             // Users see their own posts + published posts
-            self.repository.find_visible_for(&u.username).await
+            self.repository.find_visible_for(u.get_username()).await
         }
         None => {
             // Anonymous users see only published posts
@@ -198,21 +203,21 @@ impl TemplateContext {
 
 ## How It Works
 
-The security middleware sets up the context before handling each request:
+The context is a task-local value that exists for the duration of a `run_with` call. Open the scope in the handler, with the user the middleware authenticated, around the code that reads the context:
 
 ```rust
-// Simplified middleware flow
-async fn call(&self, req: ServiceRequest) -> Result<ServiceResponse, Error> {
-    // 1. Authenticate user
-    let user = self.authenticator.authenticate(&req);
-
-    // 2. Run handler with security context
-    SecurityContext::run_with(user, async {
-        // 3. Your handler runs here with access to SecurityContext
-        self.service.call(req).await
-    }).await
+#[get("/posts")]
+async fn list_posts(user: AuthenticatedUser) -> impl Responder {
+    SecurityContext::run_with(Some(user.into_inner()), async {
+        // The service layer called from here can read SecurityContext
+        let posts = post_service::visible_posts().await;
+        HttpResponse::Ok().json(posts)
+    })
+    .await
 }
 ```
+
+A task started with `tokio::spawn` or `actix_web::rt::spawn` inside the scope does not inherit it: pass the user to the task, or open a scope there.
 
 ## Thread Safety
 
@@ -245,7 +250,7 @@ async fn test_with_security_context() {
     SecurityContext::run_with(Some(admin), async {
         assert!(SecurityContext::is_authenticated());
         assert!(SecurityContext::has_role("ADMIN"));
-        assert_eq!(SecurityContext::get_user().unwrap().username, "admin");
+        assert_eq!(SecurityContext::get_user().unwrap().get_username(), "admin");
     }).await;
 }
 
@@ -288,7 +293,7 @@ try {
 ```rust
 // Get current user
 let user = SecurityContext::get_user();
-let username = user.map(|u| u.username.clone());
+let username = user.map(|u| u.get_username().to_string());
 
 // Check role
 if SecurityContext::has_role("ADMIN") {
@@ -303,7 +308,7 @@ SecurityContext::run_with(Some(new_user), async {
 
 ## Limitations
 
-1. **Request scope only** - Context is only available during request handling
+1. **Scope only** - The context holds a user only inside a `run_with` scope that your code opens
 2. **No cross-task sharing** - Each spawned task needs its own context
 3. **Async only** - Uses Tokio's task-local storage
 

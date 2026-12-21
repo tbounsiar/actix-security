@@ -25,19 +25,22 @@ actix-security = { version = "0.5", features = ["jwt"] }
 use actix_security::http::security::jwt::{JwtAuthenticator, JwtConfig};
 use actix_security::http::security::middleware::SecurityTransform;
 
-// Configure JWT
-let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
-    .issuer("my-app")
-    .audience("my-api")
-    .expiration_hours(24);
+// `config_authenticator` takes a plain function, called once per worker thread
+fn authenticator() -> JwtAuthenticator {
+    // Configure JWT
+    let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
+        .issuer("my-app")
+        .audience("my-api")
+        .expiration_hours(24);
 
-let authenticator = JwtAuthenticator::new(config);
+    JwtAuthenticator::new(config)
+}
 
 // Use with SecurityTransform
 App::new()
     .wrap(
         SecurityTransform::new()
-            .config_authenticator(move || authenticator.clone())
+            .config_authenticator(authenticator)
             .config_authorizer(|| AuthorizationManager::request_matcher())
     )
 ```
@@ -277,9 +280,7 @@ try again.
 ```rust
 use actix_web::{post, web, HttpResponse, Responder};
 use actix_security::http::security::jwt::{JwtAuthenticator, JwtConfig};
-use actix_security::http::security::{
-    AuthenticationManager, Argon2PasswordEncoder, PasswordEncoder, User
-};
+use actix_security::http::security::{MemoryAuthenticator, PasswordCheckError};
 
 #[derive(Deserialize)]
 struct LoginRequest {
@@ -300,10 +301,18 @@ async fn login(
     authenticator: web::Data<JwtAuthenticator>,
     users: web::Data<MemoryAuthenticator>,
 ) -> impl Responder {
-    // Validate credentials
-    let user = match users.find_user(&form.username) {
-        Some(u) if encoder.matches(&form.password, u.get_password()) => u,
-        _ => return HttpResponse::Unauthorized().body("Invalid credentials"),
+    // Validate credentials. An unknown user and a wrong password get the
+    // same answer, after the same check
+    let user = match users.authenticate(&form.username, &form.password).await {
+        Ok(Some(user)) => user,
+        // Too many password checks at once: this one was not made
+        Err(PasswordCheckError::Overloaded) => {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
+                .finish()
+        }
+        // Wrong credentials, or a check that did not finish
+        Ok(None) | Err(_) => return HttpResponse::Unauthorized().body("Invalid credentials"),
     };
 
     // Generate token
@@ -317,6 +326,8 @@ async fn login(
     }
 }
 ```
+
+The handler takes both authenticators from the application data: wrap each in `web::Data` once, before `HttpServer::new`, and give every `App` a clone with `.app_data(...)`.
 
 ### Protected Endpoint
 
@@ -411,8 +422,16 @@ let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
     .issuer("my-app")
     .expiration_hours(1);
 
-let authenticator = JwtAuthenticator::new(config);
+fn authenticator() -> JwtAuthenticator {
+    JwtAuthenticator::new(
+        JwtConfig::new("your-256-bit-secret-key-minimum!")
+            .issuer("my-app")
+            .expiration_hours(1),
+    )
+}
 
 SecurityTransform::new()
-    .config_authenticator(move || authenticator.clone())
+    .config_authenticator(authenticator)
+    // `401` with `WWW-Authenticate: Bearer` for a request without a valid token
+    .config_authorizer(|| AuthorizationManager::request_matcher().bearer_challenge())
 ```

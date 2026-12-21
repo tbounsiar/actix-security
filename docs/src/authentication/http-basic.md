@@ -32,7 +32,8 @@ use actix_web::{get, App, HttpServer, HttpResponse, Responder};
 use actix_security::secured;
 use actix_security::http::security::{
     AuthenticatedUser, AuthenticationManager, AuthorizationManager,
-    Argon2PasswordEncoder, PasswordEncoder, User,
+    Argon2PasswordEncoder, MemoryAuthenticator, PasswordEncoder,
+    RequestMatcherAuthorizer, User,
 };
 use actix_security::http::security::middleware::SecurityTransform;
 
@@ -42,27 +43,31 @@ async fn get_data(user: AuthenticatedUser) -> impl Responder {
     HttpResponse::Ok().body(format!("Data for {}", user.get_username()))
 }
 
-#[actix_web::main]
-async fn main() -> std::io::Result<()> {
+fn authenticator() -> MemoryAuthenticator {
     let encoder = Argon2PasswordEncoder::new();
 
-    HttpServer::new(move || {
-        let enc = encoder.clone();
+    AuthenticationManager::in_memory_authentication()
+        .password_encoder(encoder.clone())
+        .with_user(
+            User::with_encoded_password("api_user", encoder.encode("api_secret"))
+                .roles(&["USER".into()])
+        )
+}
+
+fn authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        .http_basic()  // Enable HTTP Basic
+}
+
+#[actix_web::main]
+async fn main() -> std::io::Result<()> {
+    HttpServer::new(|| {
         App::new()
             .wrap(
                 SecurityTransform::new()
-                    .config_authenticator(move || {
-                        AuthenticationManager::in_memory_authentication()
-                            .password_encoder(enc.clone())
-                            .with_user(
-                                User::with_encoded_password("api_user", enc.encode("api_secret"))
-                                    .roles(&["USER".into()])
-                            )
-                    })
-                    .config_authorizer(|| {
-                        AuthorizationManager::request_matcher()
-                            .http_basic()  // Enable HTTP Basic
-                    })
+                    // Plain functions, called once per worker thread
+                    .config_authenticator(authenticator)
+                    .config_authorizer(authorizer)
             )
             .service(get_data)
     })

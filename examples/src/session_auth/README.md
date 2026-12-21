@@ -37,11 +37,10 @@ The server will start at `http://localhost:8080`.
 
 | Endpoint | Method | Authorization | Description |
 |----------|--------|---------------|-------------|
-| `/` | GET | None | Home page with login form |
-| `/login` | POST | None | Create session |
-| `/logout` | POST | Authenticated | Destroy session |
-| `/protected` | GET | Authenticated | Protected resource |
-| `/admin` | GET | Role: ADMIN | Admin-only resource |
+| `/` | GET | None | List of the endpoints, as JSON |
+| `/login` | POST | None | Check the credentials (JSON body) and create the session |
+| `/logout` | POST | None | Destroy the session |
+| `/dashboard` | GET | Session | The user of the session, or `401` |
 
 ## Test Users
 
@@ -57,18 +56,15 @@ The server will start at `http://localhost:8080`.
 ```bash
 # Login and get session cookie
 curl -c cookies.txt -X POST http://localhost:8080/login \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "username=admin&password=admin"
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"admin"}'
 ```
 
 ### Access Protected Resources
 
 ```bash
 # Use the session cookie
-curl -b cookies.txt http://localhost:8080/protected
-
-# Admin endpoint
-curl -b cookies.txt http://localhost:8080/admin
+curl -b cookies.txt http://localhost:8080/dashboard
 ```
 
 ### Logout
@@ -77,35 +73,35 @@ curl -b cookies.txt http://localhost:8080/admin
 curl -b cookies.txt -c cookies.txt -X POST http://localhost:8080/logout
 ```
 
-### Browser Testing
-
-1. Navigate to `http://localhost:8080`
-2. Fill in the login form
-3. Click "Login"
-4. Access protected resources
-5. Click "Logout" when done
-
 ## Code Overview
 
+The example wraps the application in the session middleware only. Its handlers call `SessionAuthenticator` themselves:
+
 ```rust
-// Session configuration
+// Session configuration, kept in the application state for the handlers
 let session_config = SessionConfig::new()
     .user_key("user")
     .fixation_strategy(SessionFixationStrategy::MigrateSession);
 
-// Session authenticator
-let authenticator = SessionAuthenticator::new(session_config);
-
-// Middleware setup
 App::new()
-    .wrap(SessionMiddleware::new(
-        CookieSessionStore::default(),
-        secret_key.clone(),
-    ))
-    .wrap(SecurityTransform::new()
-        .config_authenticator(|| authenticator.clone())
-        .config_authorizer(|| authorizer.clone()))
+    .wrap(
+        SessionMiddleware::builder(CookieSessionStore::default(), secret_key.clone())
+            .cookie_secure(false) // Set to true in production with HTTPS
+            .build(),
+    )
+    .app_data(web::Data::new(state.clone()))
+
+// In `login`, once the password is checked
+SessionAuthenticator::login(&session, user, &data.session_config)
+
+// In `dashboard`: the user of the session, if any
+SessionAuthenticator::get_session_user(&session, &data.session_config)
+
+// In `logout`
+SessionAuthenticator::logout(&session, &data.session_config);
 ```
+
+To have `SecurityTransform` read the user from the session and apply URL rules, see [Session Authentication](../../../docs/src/authentication/session-auth.md) in the guide.
 
 ## Session Fixation Protection
 
@@ -133,8 +129,7 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
                 .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
             .and()
             .authorizeRequests()
-                .antMatchers("/admin/**").hasRole("ADMIN")
-                .antMatchers("/protected/**").authenticated()
+                .antMatchers("/dashboard").authenticated()
                 .anyRequest().permitAll()
             .and()
             .formLogin()

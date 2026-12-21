@@ -31,7 +31,18 @@ impl PermissionEvaluator for PostPermissions {
             let Some(post) = target.downcast_ref::<Post>() else {
                 return Ok(false);
             };
-            Ok(permission == "edit" && post.author == user.get_username())
+            if permission != "edit" {
+                return Ok(false);
+            }
+            // The post comes from the request: its `author` field is what
+            // the client sent. Only its id is trusted, to read the author
+            // of the stored post.
+            let author = self
+                .db
+                .post_author(&post.id.to_string())
+                .await
+                .map_err(|_| PermissionError::new("post lookup failed"))?;
+            Ok(author.as_deref() == Some(user.get_username()))
         })
     }
 
@@ -98,7 +109,7 @@ async fn publish(post: Json<Post>, user: AuthenticatedUser) -> impl Responder {
 ```
 
 - `#name` refers to a handler parameter whose type is `Path<T>`, `Query<T>`, `Json<T>` or `Form<T>`. An unknown name does not compile.
-- In `hasPermission(#post, 'perm')`, the evaluator receives `&T` as `&dyn Any`. `T` must be `Send + Sync + 'static`.
+- In `hasPermission(#post, 'perm')`, the evaluator receives `&T` as `&dyn Any`. `T` must be `Send + Sync + 'static`. That object is built from the request body, query or path: every field of it is what the client sent. Do not decide from an owner or a tenant read there. Use its identifier to load the stored object, as the evaluator above does.
 - In `hasPermission(#id, 'Type', 'perm')`, the evaluator receives `id.to_string()`, so `T` must implement `Display` (`i64`, `Uuid` and `String` do).
 - A quoted literal can replace `#name`: `hasPermission('42', 'Post', 'read')`. In the two-argument form the literal reaches the evaluator as a `String`.
 - The target type and the permission must be quoted. `hasPermission(id, 'Post', 'edit')` (missing `#`) and `hasPermission(#id, 'Post', edit)` do not compile, nor does a call with any other number of arguments.

@@ -50,8 +50,10 @@ let authorizer = AuthorizationManager::request_matcher()
     .add_matcher("/api/.*", Access::new().authenticated())
     // User section
     .add_matcher("/user/.*", Access::new().roles(vec!["USER", "ADMIN"]))
-    // Everything else is public
+    // No rule for the other paths: any authenticated user gets through
 ```
+
+The rules decide what an authenticated user may reach. An anonymous request never gets that far: whatever the path, `RequestMatcherAuthorizer` answers it `401` with a challenge, or redirects it to the login URL. Only the login URL itself is let through. See [Public routes](./url-based.md#public-routes).
 
 ## Method Security
 
@@ -77,23 +79,31 @@ async fn create_post(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 Request → Authenticator → Authorizer
                               ↓
                     ┌─────────────────────┐
-                    │ URL Pattern Match?  │
+                    │    Authenticated?   │
                     └─────────┬───────────┘
                               │
-           ┌──────────────────┼──────────────────┐
-           ↓                  ↓                  ↓
-      [Matched]          [No Match]          [Public]
-           ↓                  ↓                  ↓
-    Check roles/auth    Continue to       Allow request
-           ↓             handler
-    ┌──────┴──────┐
-    ↓             ↓
-[Granted]    [Denied]
-    ↓             ↓
-Handler      403 Forbidden
-    ↓
-Method security
-(if applicable)
+           ┌──────────────────┴──────────────────┐
+           ↓                                     ↓
+         [No]                                  [Yes]
+           ↓                                     ↓
+  401 with a challenge,                ┌───────────────────┐
+  or redirect to the login URL         │ URL Pattern Match?│
+  (the login URL itself passes)        └─────────┬─────────┘
+                                                 │
+                                    ┌────────────┴────────────┐
+                                    ↓                         ↓
+                               [Matched]                 [No Match]
+                                    ↓                         ↓
+                            Check roles/auth             Continue to
+                                    ↓                      handler
+                             ┌──────┴──────┐
+                             ↓             ↓
+                         [Granted]    [Denied]
+                             ↓             ↓
+                         Handler      403 Forbidden
+                             ↓
+                      Method security
+                      (if applicable)
 ```
 
 ## Spring Security Comparison
@@ -105,7 +115,7 @@ Method security
 | `hasAuthority("read")` | `.authorities(vec!["read"])` |
 | `authenticated()` | `.authenticated()` |
 | `AuthorizationManagers.anyOf(...)` | `Access::any_of(vec![...])` |
-| `permitAll()` | No matcher (default allow) |
+| `permitAll()` | No equivalent in the rules: register the route outside the scope that `SecurityTransform` wraps (see [Public routes](./url-based.md#public-routes)) |
 | `denyAll()` | `Access::new().deny_all()` |
 | `@PreAuthorize` | `#[pre_authorize]` |
 | `@Secured` | `#[secured]` |

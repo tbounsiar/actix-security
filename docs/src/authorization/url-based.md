@@ -145,7 +145,8 @@ With this configuration:
 ## Unmatched Paths
 
 Unauthenticated requests are always challenged (401 or a redirect to the
-login page), whatever the path. Authenticated users reach paths that match no
+login page), whatever the path, except on the login URL itself, which is let
+through. Authenticated users reach paths that match no
 pattern, which lets method-level macros such as `#[secured]` protect them.
 To require something for every other path, add a catch-all rule:
 
@@ -176,19 +177,54 @@ what an API protected by bearer tokens should return (see
 [OAuth2 Resource Server](../features/resource-server.md)). With both, the
 response carries both challenges.
 
+## Public Routes
+
+No rule lets an anonymous request through: `RequestMatcherAuthorizer` has no
+equivalent of Spring's `permitAll()`. The only path it leaves open is its
+login URL (`/login` unless `login_url` names another), so that the login
+page and the handler of its form can sit behind the middleware. Any other
+route that everyone may reach is registered outside the scope that
+`SecurityTransform` wraps:
+
+```rust
+App::new()
+    // Public: not behind the security middleware
+    .service(health)
+    .service(
+        web::scope("")
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(authenticator)
+                    .config_authorizer(authorizer),
+            )
+            .service(admin_dashboard)
+            .service(user_profile),
+    )
+```
+
+Register the public routes first: the empty scope takes every path, and a
+route registered after it is never reached. A handler outside the scope never
+sees a user: the `AuthenticatedUser` extractor answers `401` there.
+
 ## Complete Example
 
 ```rust
 use actix_web::{get, web, App, HttpServer, HttpResponse, Responder};
 use actix_security::http::security::{
-    AuthenticatedUser, AuthenticationManager, AuthorizationManager,
-    Argon2PasswordEncoder, PasswordEncoder, User, Access,
+    Access, AuthenticatedUser, AuthenticationManager, AuthorizationManager,
+    Argon2PasswordEncoder, MemoryAuthenticator, PasswordEncoder,
+    RequestMatcherAuthorizer, User,
 };
 use actix_security::http::security::middleware::SecurityTransform;
 
+#[get("/health")]
+async fn health() -> impl Responder {
+    HttpResponse::Ok().body("OK")
+}
+
 #[get("/")]
-async fn index() -> impl Responder {
-    HttpResponse::Ok().body("Home - Public")
+async fn index(user: AuthenticatedUser) -> impl Responder {
+    HttpResponse::Ok().body(format!("Home: {}", user.get_username()))
 }
 
 #[get("/admin/dashboard")]
@@ -210,7 +246,7 @@ fn create_authorizer() -> RequestMatcherAuthorizer {
     AuthorizationManager::request_matcher()
         .login_url("/login")
         .http_basic()
-        // Public paths (no matcher = public)
+        // No rule for `/`: any authenticated user
         // Admin section
         .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
         // API requires authentication + specific authority
@@ -219,34 +255,41 @@ fn create_authorizer() -> RequestMatcherAuthorizer {
         .add_matcher("/user/.*", Access::new().roles(vec!["USER", "ADMIN"]))
 }
 
+// A plain function: `config_authenticator` does not take a closure that
+// captures its environment
+fn authenticator() -> MemoryAuthenticator {
+    let encoder = Argon2PasswordEncoder::new();
+    AuthenticationManager::in_memory_authentication()
+        .password_encoder(encoder.clone())
+        .with_user(
+            User::with_encoded_password("admin", encoder.encode("admin"))
+                .roles(&["ADMIN".into()])
+                .authorities(&["api:access".into()])
+        )
+        .with_user(
+            User::with_encoded_password("user", encoder.encode("user"))
+                .roles(&["USER".into()])
+        )
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    let encoder = Argon2PasswordEncoder::new();
-
-    HttpServer::new(move || {
-        let enc = encoder.clone();
+    HttpServer::new(|| {
         App::new()
-            .wrap(
-                SecurityTransform::new()
-                    .config_authenticator(move || {
-                        AuthenticationManager::in_memory_authentication()
-                            .password_encoder(enc.clone())
-                            .with_user(
-                                User::with_encoded_password("admin", enc.encode("admin"))
-                                    .roles(&["ADMIN".into()])
-                                    .authorities(&["api:access".into()])
-                            )
-                            .with_user(
-                                User::with_encoded_password("user", enc.encode("user"))
-                                    .roles(&["USER".into()])
-                            )
-                    })
-                    .config_authorizer(create_authorizer)
+            // Public: registered before the scope that the middleware wraps
+            .service(health)
+            .service(
+                web::scope("")
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(authenticator)
+                            .config_authorizer(create_authorizer)
+                    )
+                    .service(index)
+                    .service(admin_dashboard)
+                    .service(api_users)
+                    .service(user_profile)
             )
-            .service(index)
-            .service(admin_dashboard)
-            .service(api_users)
-            .service(user_profile)
     })
     .bind("127.0.0.1:8080")?
     .run()
@@ -257,9 +300,16 @@ async fn main() -> std::io::Result<()> {
 ## Testing URL Authorization
 
 ```bash
-# Public - no auth needed
-curl http://127.0.0.1:8080/
-# Output: Home - Public
+# Public - registered outside the secured scope
+curl http://127.0.0.1:8080/health
+# Output: OK
+
+# No rule for / - any authenticated user
+curl -i http://127.0.0.1:8080/
+# Output: 401 Unauthorized, WWW-Authenticate: Basic
+
+curl -u user:user http://127.0.0.1:8080/
+# Output: Home: user
 
 # Admin section - requires ADMIN role
 curl -u admin:admin http://127.0.0.1:8080/admin/dashboard
@@ -288,7 +338,7 @@ http.authorizeHttpRequests(auth -> auth
     .requestMatchers("/admin/**").hasRole("ADMIN")
     .requestMatchers("/api/**").hasAuthority("api:access")
     .requestMatchers("/user/**").hasAnyRole("USER", "ADMIN")
-    .anyRequest().permitAll()
+    .anyRequest().authenticated()
 );
 ```
 
@@ -298,7 +348,7 @@ AuthorizationManager::request_matcher()
     .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
     .add_matcher("/api/.*", Access::new().authorities(vec!["api:access"]))
     .add_matcher("/user/.*", Access::new().roles(vec!["USER", "ADMIN"]))
-    // No matcher = permit all
+    // No rule for the other paths: any authenticated user
 ```
 
 ## Best Practices

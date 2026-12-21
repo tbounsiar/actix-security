@@ -37,22 +37,37 @@ use actix_security::http::security::api_key::{
     ApiKeyAuthenticator, InMemoryApiKeyRepository, ApiKeyConfig, ApiKey,
 };
 use actix_security::http::security::middleware::SecurityTransform;
+use actix_security::http::security::{AuthorizationManager, RequestMatcherAuthorizer};
 
-// Create API key repository
-let repository = InMemoryApiKeyRepository::new()
-    .with_key(ApiKey::new("sk_live_abc123")
-        .name("Production Key")
-        .roles(vec!["API_USER".into()])
-        .authorities(vec!["api:read".into(), "api:write".into()]));
+// `config_authenticator` takes a plain function, called once per worker thread
+fn authenticator() -> ApiKeyAuthenticator<InMemoryApiKeyRepository> {
+    // Create API key repository
+    let repository = InMemoryApiKeyRepository::new()
+        .with_key(ApiKey::new("sk_live_abc123")
+            .name("Production Key")
+            .roles(vec!["API_USER".into()])
+            .authorities(vec!["api:read".into(), "api:write".into()]));
 
-// Create authenticator
-let authenticator = ApiKeyAuthenticator::new(repository);
+    // Create authenticator
+    ApiKeyAuthenticator::new(repository)
+}
+
+// The authorizer is what refuses a request without a key: with `401` here,
+// where the default is a redirect to the login URL
+fn authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher().bearer_challenge()
+}
 
 // Use with middleware
 App::new()
     .wrap(SecurityTransform::new()
-        .config_authenticator(move || authenticator.clone()))
+        .config_authenticator(authenticator)
+        .config_authorizer(authorizer))
 ```
+
+Each worker thread builds its own repository here, which suits a fixed list of keys. To add or revoke keys while the server runs, keep one repository in a `static` and give it to each authenticator with `with_shared_repository`.
+
+`config_authorizer` is required: without it the type of the authorizer cannot be inferred, and the application does not compile. The authenticator alone refuses nothing. A request without a key, or with a wrong one, goes on as an anonymous one, and the authorizer answers it.
 
 ## Configuration Options
 
@@ -210,6 +225,8 @@ impl ApiKeyRepository for DatabaseApiKeyRepository {
 }
 ```
 
+The authenticator refuses a key that is disabled or expired, and it reads both from the `ApiKey` the repository returns. A flag or an expiry date that the repository does not copy from the storage is not checked: set `enabled` and `expires_at` on the key, or filter on them in the query as above.
+
 The bundled `InMemoryApiKeyRepository` keeps keys in clear text in memory and
 compares the presented key against every stored key in constant time; it is
 meant for development and tests.
@@ -241,14 +258,24 @@ impl AsyncApiKeyRepository for PgApiKeyRepository {
     async fn find_by_key(&self, key: &str) -> Option<ApiKey> {
         let digest = hex::encode(Sha256::digest(key.as_bytes()));
         let row = sqlx::query!(
-            "SELECT id, name, roles FROM api_keys WHERE key_sha256 = $1",
+            "SELECT id, name, roles, enabled, expires_at FROM api_keys WHERE key_sha256 = $1",
             digest
         )
         .fetch_optional(&self.pool)
         .await
         .ok()??;
 
-        Some(ApiKey::new(key).id(row.id).name(row.name).roles(row.roles))
+        // The authenticator checks the flag and the expiry of the key
+        // returned here: a column that is not copied is not checked
+        let mut api_key = ApiKey::new(key)
+            .id(row.id)
+            .name(row.name)
+            .roles(row.roles)
+            .enabled(row.enabled);
+        if let Some(expires_at) = row.expires_at {
+            api_key = api_key.expires_at(expires_at.into());
+        }
+        Some(api_key)
     }
 }
 

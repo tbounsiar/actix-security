@@ -82,18 +82,28 @@
 //!
 //! ```ignore
 //! use actix_security::http::security::{
-//!     SecurityTransform, AuthenticationManager,
+//!     middleware::SecurityTransform, AuthorizationManager, RequestMatcherAuthorizer,
 //!     api_key::{ApiKeyAuthenticator, InMemoryApiKeyRepository, ApiKey},
 //! };
 //!
-//! let mut repository = InMemoryApiKeyRepository::new();
-//! repository.add_key(ApiKey::new("sk_test_123").roles(vec!["USER".into()]));
+//! // `config_authenticator` takes a plain function
+//! fn authenticator() -> ApiKeyAuthenticator<InMemoryApiKeyRepository> {
+//!     let mut repository = InMemoryApiKeyRepository::new();
+//!     repository.add_key(ApiKey::new("sk_test_123").roles(vec!["USER".into()]));
 //!
-//! let authenticator = ApiKeyAuthenticator::new(repository);
+//!     ApiKeyAuthenticator::new(repository)
+//! }
+//!
+//! // The authorizer is what refuses a request without a key: with `401`
+//! // here, where the default is a redirect to the login URL
+//! fn authorizer() -> RequestMatcherAuthorizer {
+//!     AuthorizationManager::request_matcher().bearer_challenge()
+//! }
 //!
 //! App::new()
 //!     .wrap(SecurityTransform::new()
-//!         .config_authenticator(move || authenticator.clone()))
+//!         .config_authenticator(authenticator)
+//!         .config_authorizer(authorizer))
 //!     .service(my_api_endpoint)
 //! ```
 

@@ -238,7 +238,7 @@ tokio::task_local! {
 1. **Custom Authenticator** - Implement `Authenticator`, or `AsyncAuthenticator` when authentication needs I/O or a password check
 2. **Custom Authorizer** - Implement `Authorizer` trait
 3. **Custom Password Encoder** - Implement `PasswordEncoder` trait
-4. **Custom Expressions** - Implement `ExpressionRoot` trait
+4. **Custom Expressions** - Write an `async fn` and name it in `#[pre_authorize]`; implement `ExpressionRoot` for expressions evaluated at run time with `ExpressionEvaluator`
 
 ## Design Principles
 

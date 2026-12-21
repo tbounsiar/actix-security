@@ -9,7 +9,7 @@ Actix Security provides attribute macros for declarative method-level security, 
 | `#[secured]` | `@Secured` | - | Role-based access |
 | `#[pre_authorize]` | `@PreAuthorize` | - | Expression-based access |
 | `#[post_authorize]` | `@PostAuthorize` | - | Expression checked against the handler's result |
-| `#[permit_all]` | `@PermitAll` | `@PermitAll` | Public access |
+| `#[permit_all]` | `@PermitAll` | `@PermitAll` | Marks a public handler (checks nothing) |
 | `#[deny_all]` | `@DenyAll` | `@DenyAll` | Block all access |
 | `#[roles_allowed]` | `@Secured` | `@RolesAllowed` | Java EE style roles |
 
@@ -44,7 +44,7 @@ async fn delete_user(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 #[get("/profile")]
 async fn profile(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 
-// Public endpoint
+// Public endpoint: a marker, the route is registered outside the secured scope
 #[permit_all]
 #[get("/health")]
 async fn health() -> impl Responder { /* ... */ }
@@ -95,12 +95,12 @@ async fn admin(user: AuthenticatedUser) -> Result<impl Responder, AuthError> {
 // ✓ Correct
 #[secured("ADMIN")]
 #[get("/admin")]
-async fn admin() -> impl Responder { /* ... */ }
+async fn admin(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 
 // ✗ Wrong - security check won't be applied
 #[get("/admin")]
 #[secured("ADMIN")]
-async fn admin() -> impl Responder { /* ... */ }
+async fn admin(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```
 
 ## Compile-Time Expression Parsing
@@ -128,6 +128,6 @@ Benefits:
 
 - [@secured](./secured.md) - Simple role-based security
 - [@pre_authorize](./pre-authorize.md) - Expression-based security
-- [@permit_all](./permit-all.md) - Public endpoints
+- [@permit_all](./permit-all.md) - Marker for public handlers
 - [@deny_all](./deny-all.md) - Blocked endpoints
 - [@roles_allowed](./roles-allowed.md) - Java EE style

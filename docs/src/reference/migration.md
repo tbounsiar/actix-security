@@ -1,5 +1,81 @@
 # Migration Guide
 
+## Upgrading from 0.5
+
+The release after 0.5 fixes the findings of a security audit. Several fixes change a default, a signature or what a rule means. `CHANGELOG.md` has the full list; this section covers what can break a 0.5 application or change how it behaves.
+
+### URL rules
+
+Everything set on one `Access` has to hold. `Access::new().roles(vec!["ADMIN"]).authorities(vec!["users:write"])` accepted a user with the role or the authority; it now requires both. Read your rules again, and write the old meaning with `Access::any_of`:
+
+```rust
+Access::any_of(vec![
+    Access::new().roles(vec!["ADMIN"]),
+    Access::new().authorities(vec!["users:write"]),
+])
+```
+
+`deny_all()` is final whatever is chained before or after it.
+
+`add_matcher` panics at startup on a pattern that contains `**`, or a `*` right after a `/`. Patterns are regular expressions: `/admin/**` matched `/admin` and `/admin/` only, so the rule protected no handler below it. Write `/admin/.*`.
+
+With an `any_request` rule, a path that has its own rule is no longer held to the catch-all as well.
+
+A custom `Authorizer` has to read the path with `request_path(req)`, the decoded path that the router dispatches on. `req.path()` is the path as the client encoded it: a rule written on it lets `/%61dmin/secret` through to the `/admin/secret` handler.
+
+### Sessions
+
+Sessions end after 30 minutes without a request and 12 hours after the login. `SessionConfig::idle_timeout` and `max_lifetime` change the limits; `SessionConfig::new().no_idle_timeout().no_max_lifetime()` restores the earlier behaviour.
+
+- A session created by 0.5 carries no times and is no longer authenticated: users log in again once.
+- A session written by hand (the user and the flag inserted without `SessionAuthenticator::login`) is not authenticated either.
+- Reading the session user may write to the session, at most once a minute (every tenth of the idle timeout when that is shorter). Code that holds the guard returned by `Session::entries` across `get_session_user` or `is_authenticated` panics when that write happens: drop the guard first.
+- With a session store that keeps the state on the server, each of these writes restarts the TTL of the store. A TTL that ended a session a fixed time after the login now ends one that is not used: set `max_lifetime` when a session has to end sooner than 12 hours after the login.
+- With `CookieSessionStore`, a client has to send back the cookie it last received. One that keeps sending the cookie of the login is ended 30 minutes after it.
+- `SessionAuthenticator::login` on a session that has ended empties it first: nothing the application kept in it is carried into the new one.
+- `is_authenticated` requires the session to hold a user and to pass the checks of `get_session_user`. It went by the flag alone.
+- `SessionConfig::timeout` now sets the idle timeout and panics on a zero duration, and `get_timeout` returns the idle timeout. `timeout` stays deprecated in favour of `idle_timeout`.
+
+### Password authentication
+
+`MemoryAuthenticator` implements `AsyncAuthenticator` and no longer `Authenticator`: the password is checked on the blocking thread pool. `SecurityTransform` and `DelegatingAuthenticator` take it as before. Code that called `get_user` on it, returned it as `impl Authenticator` or required `Authenticator` for it has to use `AsyncAuthenticator`, or `authenticate(username, password)` for a login handler. `MemoryAuthenticator::login` and `logout` are deprecated.
+
+Password checks go through `PasswordCheckLimit`. When the limit is reached, the request is answered `503 Service Unavailable` with `Retry-After: 1`, right credentials included, and `UserDetailsAuthenticator::authenticate` returns `UserDetailsError::Overloaded`. A client has to retry later: the answer does not mean that the credentials are wrong.
+
+`UserDetailsError` is `#[non_exhaustive]`: a `match` on it needs a wildcard arm. `InMemoryUserDetailsService::change_password` has to be awaited inside an Actix or Tokio runtime. It returns `UserDetailsError::Overloaded` when the limit is reached, and `InvalidCredentials` when the stored password changed while it worked.
+
+Account locking is still off unless you turn it on: give an `AccountLockManager` to the authenticator with `login_attempt_guard` (see [Account Locking](../features/account-locking.md)). `AccountLockManager` now removes its oldest records when its table is full, records that hold a lock included, those of `permanent_lock_threshold` too, and `record_failure` no longer answers with a lock that stood for "not tracked". A lock set with `lock_permanently` is never removed to make room: its record does not count toward `max_records`, and `record_count` includes it.
+
+### JWT
+
+A token without the `iss` or `aud` claim is rejected when `JwtConfig::issuer` or `JwtConfig::audience` is set. Tokens issued by the crate carry both: `generate_token_with_claims` now adds the configured ones to claims that have none. A token signed elsewhere with the same key has to carry them too.
+
+A refresh no longer extends the session: the refresh token returned by an exchange expires when the one issued at login would have, so users log in again one refresh token lifetime after the login. Call `JwtTokenService::max_session_lifetime` to let refreshes extend the session up to a given age. A refresh token issued by 0.5 counts from its own issue time. Near the end of a session, `TokenPair::expires_in` and `refresh_expires_in` are shorter than the configured lifetimes: a client has to go by them, not by a constant.
+
+`JwtTokenService::refresh_tokens` is deprecated: it copies the roles out of the refresh token. Load the user again and call `refresh_tokens_for(&refresh_token, &user)`.
+
+`validate_refresh_token` returns `JwtError::Expired` for a refresh token past its expiry (`JwtError::Decoding` before), and for one whose session has ended. With a `RefreshTokenStore`, a refresh token presented past its expiry ends its session in the store. `JwtError` has four new variants and is `#[non_exhaustive]`: a `match` on it needs a wildcard arm. `JwtTokenService` no longer implements `UnwindSafe` and `RefUnwindSafe`: wrap it in `AssertUnwindSafe` where `catch_unwind` asks for them.
+
+### OAuth2
+
+`OAuth2Config::provider` no longer turns PKCE off for GitHub and Facebook, and `OAuth2Client::exchange_code` fails without the verifier when PKCE is enabled. Pass the verifier returned by `authorization_url`, or call `.use_pkce(false)` for a provider that rejects the `code_challenge` parameter.
+
+### SAML
+
+`SamlAuthenticator::process_response` and `initiate_login` are deprecated. `process_response` accepts the response to any pending request, whichever browser started it. Call `start_login`, keep the request ID it returns for the browser, and give it to `process_response_for` (see [SAML](../features/saml.md)).
+
+A response larger than `SamlConfig::max_response_size` (256 KiB by default, in base64) is rejected. So is one with an element that has more than 64 attributes or more than 64 namespace declarations in scope, with a namespace URI longer than 512 bytes or a prefix longer than 64, or whose signed element is more than 16 times the size of the response once canonicalized. `SamlResponse::from_base64` and `from_xml` refuse input over 256 KiB. `SamlConfig` and `SamlAuthResult` each have a new public field: code that builds them with a struct literal has to set it. The `saml` feature requires `roxmltree` 0.21.3.
+
+### Channel security and WebSocket
+
+`ChannelSecurityConfig::allow_http` serves the matched paths on whichever channel the request arrived on. It redirected HTTPS requests to `http://`; `require_http` keeps that behaviour.
+
+`WebSocketUser::extract` and `try_extract` are deprecated: they return the user without checking the `Origin` header. Use `WebSocketUser::extract_with_origin`, with `OriginValidator::allow_any()` where every origin is meant to be accepted.
+
+### API keys
+
+A blank key never authenticates. A repository that looks keys up by digest has to return the key it was given, not `ApiKey::new("")`.
+
 ## Upgrading from 0.4 to 0.5
 
 0.5 adds role hierarchies, `hasPermission`, `hasIpAddress`, `isFullyAuthenticated`, `isRememberMe`, principal access in expressions, `#[post_authorize]`, and the PBKDF2 and scrypt encoders. Most applications only need the version bump. `CHANGELOG.md` has the full list.
@@ -113,7 +189,7 @@ SAML responses must be signed with the configured `idp_certificate`. `NotOnOrAft
 
 - `init_global_logger` returns `Result<(), AuditError>`; the `InMemoryEventStore` accessors are no longer `async`. `SecurityEvent::session_id` is removed. The middleware logs the socket peer address as `ip`, never `X-Forwarded-For`.
 - `LdapAuthenticator::with_config` is removed.
-- `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` are deprecated: they were never enforced. Set the session timeout on actix-session's `SessionMiddleware`.
+- `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` are deprecated: they were never enforced. Set the session timeout on actix-session's `SessionMiddleware`. The release after 0.5 enforces a session timeout itself: see [Upgrading from 0.5](#upgrading-from-05).
 
 ## Migrating from Spring Security
 
@@ -158,7 +234,7 @@ public String publicEndpoint() { ... }
 #[get("/admin")]
 async fn admin(user: AuthenticatedUser) -> impl Responder { ... }
 
-#[pre_authorize("hasRole('USER') AND hasAuthority('posts:write')")]  // AND not and
+#[pre_authorize("hasRole('USER') and hasAuthority('posts:write')")]
 #[post("/posts")]
 async fn create_post(user: AuthenticatedUser) -> impl Responder { ... }
 
@@ -166,6 +242,8 @@ async fn create_post(user: AuthenticatedUser) -> impl Responder { ... }
 #[get("/public")]
 async fn public_endpoint() -> impl Responder { ... }  // No AuthenticatedUser needed
 ```
+
+`#[permit_all]` is a marker: it checks nothing and opens nothing. Behind `SecurityTransform`, `RequestMatcherAuthorizer` answers a request without a user with `401`, or a redirect to the login URL, before it reaches the handler. A route is public when it is registered outside the scope that the middleware wraps: see [Public Routes](../authorization/url-based.md#public-routes).
 
 ### Step 3: Update Configuration
 
@@ -182,7 +260,7 @@ public class SecurityConfig {
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers("/admin/**").hasRole("ADMIN")
                 .requestMatchers("/api/**").authenticated()
-                .anyRequest().permitAll()
+                .anyRequest().authenticated()
             );
         return http.build();
     }
@@ -202,29 +280,42 @@ public class SecurityConfig {
 **After (Rust):**
 ```rust
 use actix_security::http::security::{
-    AuthenticationManager, AuthorizationManager,
-    Argon2PasswordEncoder, PasswordEncoder, User, Access,
+    Access, AuthenticationManager, AuthorizationManager, Argon2PasswordEncoder,
+    MemoryAuthenticator, PasswordEncoder, RequestMatcherAuthorizer, User,
 };
 use actix_security::http::security::middleware::SecurityTransform;
 
-fn configure_security(encoder: Argon2PasswordEncoder) -> SecurityTransform<...> {
-    SecurityTransform::new()
-        .config_authenticator(move || {
-            AuthenticationManager::in_memory_authentication()
-                .password_encoder(encoder.clone())
-                .with_user(
-                    User::with_encoded_password("admin", encoder.encode("admin"))
-                        .roles(&["ADMIN".into()])
-                )
-        })
-        .config_authorizer(|| {
-            AuthorizationManager::request_matcher()
-                .http_basic()
-                .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
-                .add_matcher("/api/.*", Access::new().authenticated())
-        })
+fn authenticator() -> MemoryAuthenticator {
+    let encoder = Argon2PasswordEncoder::new();
+
+    AuthenticationManager::in_memory_authentication()
+        .password_encoder(encoder.clone())
+        .with_user(
+            User::with_encoded_password("admin", encoder.encode("admin"))
+                .roles(&["ADMIN".into()])
+        )
 }
+
+fn authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        .http_basic()
+        .add_matcher("/admin/.*", Access::new().roles(vec!["ADMIN"]))
+        .add_matcher("/api/.*", Access::new().authenticated())
+}
+
+// Plain functions: the middleware calls them once per worker thread, and
+// they cannot capture a variable
+App::new().wrap(
+    SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .config_authorizer(authorizer),
+)
 ```
+
+Two differences with the Java configuration:
+
+- Patterns are regular expressions matched against the whole path, not Ant patterns: `/admin/.*` where Spring writes `/admin/**`. `add_matcher` panics at startup on `**`.
+- A request without a user is answered `401` on every path but the login URL, matched by a rule or not, as with `anyRequest().authenticated()`. Without `http_basic()` or `bearer_challenge()` it is redirected to the login URL instead. There is no `permitAll()` rule: see [Public Routes](../authorization/url-based.md#public-routes).
 
 ### Step 4: Update Expression Syntax
 
@@ -254,23 +345,18 @@ public class CustomSecurityExpressionRoot extends SecurityExpressionRoot
 
 **After (Rust):**
 ```rust
-impl ExpressionRoot for CustomExpressionRoot {
-    fn evaluate_function(
-        &self,
-        name: &str,
-        args: &[String],
-        user: Option<&User>,
-    ) -> Option<bool> {
-        match name {
-            "isPremium" => {
-                let user = user?;
-                Some(self.premium_service.is_premium(&user.username))
-            }
-            _ => None,
-        }
-    }
+// A function in scope of the handler: the user first, then the arguments
+// written in the expression
+pub async fn is_premium(user: &User) -> bool {
+    premium_service().is_premium(user.get_username()).await
 }
+
+#[pre_authorize("is_premium()")]
+#[get("/premium")]
+async fn premium(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```
+
+`#[pre_authorize]` does not read an `ExpressionRoot`. That trait adds functions to `ExpressionEvaluator`, for expressions evaluated at run time: see [Custom Expressions](../expressions/custom.md).
 
 ### Step 6: Update Password Encoding
 
@@ -302,14 +388,18 @@ if (auth.getAuthorities().stream()
 
 **After (Rust):**
 ```rust
-if let Some(user) = SecurityContext::get_user() {
-    let username = &user.username;
+async fn handler(user: AuthenticatedUser) -> impl Responder {
+    let username = user.get_username();
 
-    if SecurityContext::has_role("ADMIN") {
+    if user.has_role("ADMIN") {
         // Admin logic
     }
+
+    HttpResponse::Ok()
 }
 ```
+
+A handler takes the user as a parameter. `SecurityContext` is for code that does not receive it: it holds a user only inside a scope that the handler opens with `SecurityContext::run_with`, and the middleware does not fill it (see [Security Context](../features/security-context.md)).
 
 ## Common Migration Issues
 
@@ -347,7 +437,7 @@ async fn profile(user: AuthenticatedUser) -> impl Responder { ... }
 
 **Problem:** `#[permit_all]` endpoint returns 401.
 
-**Solution:** Check URL-based authorization rules. If your URL matcher requires authentication for that path, remove the matcher or add an exception.
+**Solution:** `#[permit_all]` does not make a route public. Behind `SecurityTransform`, `RequestMatcherAuthorizer` answers `401`, or redirects to the login URL, every request without a user, whether a rule matches the path or not. Only the login URL itself is let through. Register the route outside the scope that the middleware wraps: see [Public Routes](../authorization/url-based.md#public-routes).
 
 ## Testing Migration
 

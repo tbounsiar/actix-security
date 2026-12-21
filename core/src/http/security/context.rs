@@ -7,6 +7,10 @@
 //! The SecurityContext provides access to the current authenticated user
 //! from anywhere in your application, not just from request handlers.
 //!
+//! The security middleware does not fill it. It holds a user only inside a
+//! [`SecurityContext::run_with`] scope that the application opens; outside
+//! one, every accessor answers as for an anonymous request.
+//!
 //! # Usage
 //! ```ignore
 //! use actix_security_core::http::security::context::SecurityContext;
@@ -136,7 +140,8 @@ impl SecurityContext {
     /// # Spring Security Equivalent
     /// `SecurityContextHolder.setContext(context)`
     ///
-    /// This is primarily used internally by the security middleware.
+    /// The security middleware does not call it: open the scope around the
+    /// code that reads the context, with the user of the request.
     ///
     /// # Example
     /// ```ignore

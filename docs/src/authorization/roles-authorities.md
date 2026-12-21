@@ -112,7 +112,7 @@ async fn publish_post(user: AuthenticatedUser) -> impl Responder { /* ... */ }
    ```rust
    #[secured("PREMIUM")]
    #[get("/premium-content")]
-   async fn premium_content() -> impl Responder { /* ... */ }
+   async fn premium_content(user: AuthenticatedUser) -> impl Responder { /* ... */ }
    ```
 
 3. **Simple applications with clear user categories**
@@ -123,7 +123,7 @@ async fn publish_post(user: AuthenticatedUser) -> impl Responder { /* ... */ }
    ```rust
    #[pre_authorize(authority = "users:delete")]
    #[delete("/users/{id}")]
-   async fn delete_user() -> impl Responder { /* ... */ }
+   async fn delete_user(user: AuthenticatedUser) -> impl Responder { /* ... */ }
    ```
 
 2. **Same role needs different capabilities**
@@ -178,12 +178,12 @@ User::with_encoded_password("content_editor", encoded_password)
 // Use authorities for specific operations
 #[pre_authorize(authority = "posts:publish")]
 #[post("/posts/{id}/publish")]
-async fn publish_post() -> impl Responder { /* ... */ }
+async fn publish_post(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 
 // Combine in expressions
 #[pre_authorize("hasRole('ADMIN') OR hasAuthority('posts:delete')")]
 #[delete("/posts/{id}")]
-async fn delete_post() -> impl Responder { /* ... */ }
+async fn delete_post(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```
 
 ## OR and AND Logic
@@ -223,7 +223,7 @@ On handlers, expressions cover both cases:
 
 ```rust
 #[pre_authorize("hasRole('USER') AND hasAuthority('premium')")]
-async fn premium_feature() -> impl Responder { /* ... */ }
+async fn premium_feature(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```
 
 ## Spring Security Comparison

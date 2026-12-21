@@ -20,8 +20,7 @@ Users and password hashes kept in a database need both. Implement `UserDetailsSe
 ## Example: JWT Authentication
 
 ```rust
-use actix_security::http::security::config::Authenticator;
-use actix_security::http::security::User;
+use actix_security::http::security::{Authenticator, User};
 use actix_web::dev::ServiceRequest;
 use jsonwebtoken::{decode, DecodingKey, Validation};
 
@@ -39,7 +38,7 @@ struct Claims {
 }
 
 impl Authenticator for JwtAuthenticator {
-    fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
+    fn get_user(&self, req: &ServiceRequest) -> Option<User> {
         // Extract Bearer token
         let auth_header = req.headers().get("Authorization")?.to_str().ok()?;
         let token = auth_header.strip_prefix("Bearer ")?;
@@ -53,13 +52,12 @@ impl Authenticator for JwtAuthenticator {
 
         let claims = token_data.claims;
 
-        // Build User from claims
-        Some(User {
-            username: claims.sub,
-            password: String::new(),  // Not needed for JWT
-            roles: claims.roles.into_iter().collect(),
-            authorities: claims.authorities.into_iter().collect(),
-        })
+        // Build User from claims. A token carries no password.
+        Some(
+            User::new(claims.sub, String::new())
+                .roles(&claims.roles)
+                .authorities(&claims.authorities),
+        )
     }
 }
 ```
@@ -67,8 +65,7 @@ impl Authenticator for JwtAuthenticator {
 ## Example: API Key Authentication
 
 ```rust
-use actix_security::http::security::config::Authenticator;
-use actix_security::http::security::User;
+use actix_security::http::security::{Authenticator, User};
 use actix_web::dev::ServiceRequest;
 use std::collections::HashMap;
 
@@ -94,7 +91,7 @@ impl ApiKeyAuthenticator {
 }
 
 impl Authenticator for ApiKeyAuthenticator {
-    fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
+    fn get_user(&self, req: &ServiceRequest) -> Option<User> {
         // Check X-API-Key header
         let api_key = req.headers()
             .get("X-API-Key")?
@@ -109,8 +106,7 @@ impl Authenticator for ApiKeyAuthenticator {
 ## Example: Session-Based Authentication
 
 ```rust
-use actix_security::http::security::config::Authenticator;
-use actix_security::http::security::User;
+use actix_security::http::security::{Authenticator, User};
 use actix_session::SessionExt;
 use actix_web::dev::ServiceRequest;
 
@@ -120,14 +116,15 @@ pub struct SessionAuthenticator {
 }
 
 impl Authenticator for SessionAuthenticator {
-    fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
+    fn get_user(&self, req: &ServiceRequest) -> Option<User> {
         // Get session
         let session = req.get_session();
 
         // Get user ID from session
         let user_id: i64 = session.get("user_id").ok()??;
 
-        // Load user from database
+        // Look the user up in memory. A database query belongs in an
+        // async authenticator (see below)
         self.user_service.find_by_id(user_id)
     }
 }
@@ -135,47 +132,35 @@ impl Authenticator for SessionAuthenticator {
 
 ## Combining Multiple Authenticators
 
+`DelegatingAuthenticator` tries several authenticators in the order they were added, and the first user returned wins:
+
 ```rust
-#[derive(Clone)]
-pub struct CompositeAuthenticator {
-    authenticators: Vec<Box<dyn Authenticator>>,
-}
+use actix_security::http::security::DelegatingAuthenticator;
 
-impl Authenticator for CompositeAuthenticator {
-    fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
-        // Try each authenticator in order
-        for auth in &self.authenticators {
-            if let Some(user) = auth.authenticate(req) {
-                return Some(user);
-            }
-        }
-        None
-    }
+fn authenticator() -> DelegatingAuthenticator {
+    DelegatingAuthenticator::new()
+        .add_authenticator(JwtAuthenticator { secret: jwt_secret() })
+        .add_authenticator(ApiKeyAuthenticator::new())
 }
-
-// Usage
-let authenticator = CompositeAuthenticator {
-    authenticators: vec![
-        Box::new(JwtAuthenticator::new()),
-        Box::new(ApiKeyAuthenticator::new()),
-        Box::new(BasicAuthenticator::new()),
-    ],
-};
 ```
 
+See [Combining Authenticators](#combining-authenticators) for what happens when a delegate rejects the credentials.
+
 ## Using with SecurityTransform
+
+`config_authenticator` takes a plain function, which the middleware calls once per worker thread. It cannot capture a variable: read the secret from your configuration inside it.
 
 ```rust
 use actix_security::http::security::middleware::SecurityTransform;
 
-let jwt_auth = JwtAuthenticator {
-    secret: "your-secret-key".to_string(),
-};
+fn authenticator() -> JwtAuthenticator {
+    JwtAuthenticator { secret: jwt_secret() }
+}
 
 App::new()
     .wrap(
         SecurityTransform::new()
-            .config_authenticator(move || jwt_auth.clone())
+            .config_authenticator(authenticator)
             .config_authorizer(|| {
                 AuthorizationManager::request_matcher()
                     // No http_basic() needed for JWT
@@ -261,7 +246,7 @@ The library ships five async authenticators:
 
 Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads, and through a `PasswordCheckLimit`, so it does not start hundreds of checks either: past the limit the request is answered `503` (see [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check)), and while the limit is full the store is not asked for the user. The limit covers the checks, not the lookups: give the store a connection pool with a timeout. Called from a login handler, `authenticate` returns `UserDetailsError::Overloaded` when the check was refused: answer 503, the credentials may be right.
 
-Nothing counts the wrong passwords sent for an account unless the authenticator is given a guard with `login_attempt_guard`, such as an `AccountLockManager` (see [Account Locking](../features/account-locking.md#with-the-built-in-authenticators)). The guard counts by the username of the `User` the store returned: build it from the stored name, not from the argument of `load_user_by_username`, or two spellings that the store takes for one account are counted apart.
+Nothing counts the wrong passwords sent for an account unless the authenticator is given a guard with `login_attempt_guard`, such as an `AccountLockManager` (see [Account Locking](../features/account-locking.md#with-the-built-in-authenticators)). The guard counts by the username of the `User` the store returned: build it from the stored name, not from the argument of `load_user_by_username`, or two spellings that the store takes for one account are counted apart. A login handler calls `authenticate_from` with the [address of the client](../features/account-locking.md#the-address-of-the-client): `authenticate` gives the guard none.
 
 ```rust
 use actix_security::http::security::{
@@ -328,7 +313,7 @@ This is Spring Security's `ProviderManager` (`DelegatingReactiveAuthenticationMa
 ### 1. Handle Errors Gracefully
 
 ```rust
-fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
+fn get_user(&self, req: &ServiceRequest) -> Option<User> {
     // Return None on any error - don't panic
     let header = req.headers().get("Authorization")?;
     let header_str = header.to_str().ok()?;  // Use ok()? for Result
@@ -349,12 +334,14 @@ fn verify_api_key(provided: &str, expected: &str) -> bool {
 ### 3. Log Security Events
 
 ```rust
-fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
+fn get_user(&self, req: &ServiceRequest) -> Option<User> {
     let result = self.do_authenticate(req);
 
+    // `{:?}` escapes line breaks: a value taken from the request cannot
+    // forge a log line
     match &result {
-        Some(user) => log::info!("User {} authenticated", user.username),
-        None => log::warn!("Authentication failed for request to {}", req.path()),
+        Some(user) => log::info!("User {:?} authenticated", user.get_username()),
+        None => log::warn!("Authentication failed for request to {:?}", req.path()),
     }
 
     result
@@ -387,9 +374,9 @@ public class CustomAuthenticationProvider implements AuthenticationProvider {
 **Actix Security:**
 ```rust
 impl Authenticator for CustomAuthenticator {
-    fn authenticate(&self, req: &ServiceRequest) -> Option<User> {
+    fn get_user(&self, req: &ServiceRequest) -> Option<User> {
         // Your authentication logic
-        Some(User { /* ... */ })
+        Some(User::new(/* ... */))
     }
 }
 ```

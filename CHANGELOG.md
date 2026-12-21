@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SamlConfig::max_response_size` (`saml` feature): the largest
   base64-encoded `SAMLResponse` that `process_response` accepts, 256 KiB by
   default.
+- SAML (`saml` feature): `SamlAuthenticator::process_response_for(response,
+  expected_request_id)` accepts only the response to the request the
+  application started for this browser (see Security).
+  `SamlAuthenticator::start_login` creates and stores the request like
+  `initiate_login`, and returns a `SamlLogin` with the redirect URL and the
+  request ID to keep. `SamlAuthResult::in_response_to` is the ID of the
+  request a response answered.
 - `request_path(&ServiceRequest)`: the percent-decoded request path, the
   one the router dispatches on and `RequestMatcherAuthorizer` matches its
   rules against. A custom `Authorizer` has to read the path there, not with
@@ -87,9 +94,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SamlResponse::from_base64` and `from_xml` refuse input over 256 KiB.
 - `SamlConfig` has a new public field, `max_response_size`. Code that builds
   the struct with a literal instead of `SamlConfig::new()` has to set it.
+- `SamlAuthResult` has a new public field, `in_response_to`. Code that
+  builds the struct with a literal has to set it.
 - The `saml` feature requires `roxmltree` 0.21.3 (0.20 before).
 
 ### Deprecated
+- `SamlAuthenticator::process_response`: it accepts the response to any
+  pending request, whichever browser started it. Use
+  `process_response_for` with the request ID kept for the browser.
+- `SamlAuthenticator::initiate_login`: it does not return the request ID.
+  Use `start_login`.
 - `WebSocketUser::extract` and `WebSocketUser::try_extract`: they return the
   user without checking the `Origin` header. Use
   `WebSocketUser::extract_with_origin`, with `OriginValidator::allow_any()`
@@ -107,6 +121,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   although actix-session stores nothing in a purged session.
 
 ### Security
+- SAML: a response was not tied to the browser that started the login.
+  Pending requests are one table for all browsers and `process_response`
+  took the response alone, so someone with an account at the IdP could
+  sign in, keep the response and have another user's browser post it to
+  the ACS: that user was signed in to the attacker's account (login CSRF).
+  `process_response_for` takes the request ID kept for the browser and
+  rejects a response to any other request, before the pending requests
+  are looked at. The guide and the `saml_auth` example carry the ID in a
+  `SameSite=None` cookie with the `__Host-` prefix, a `Lax` session
+  cookie not being sent with the cross-site post of the IdP; the example
+  stored the ID in the session and never compared it.
 - Custom authorizers: the guide decided on `req.path()`, the path as the
   client encoded it, so an authorizer written from it let `/%61dmin/secret`
   through to the `/admin/secret` handler. Its examples also called an

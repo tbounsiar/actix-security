@@ -131,7 +131,7 @@ pub use role_hierarchy::{
 #[cfg(feature = "saml")]
 pub use saml::{
     AuthnContextClass, AuthnRequest, NameIdFormat, SamlAssertion, SamlAuthResult,
-    SamlAuthenticator, SamlBinding, SamlConfig, SamlError, SamlResponse, SamlStatusCode,
+    SamlAuthenticator, SamlBinding, SamlConfig, SamlError, SamlLogin, SamlResponse, SamlStatusCode,
     SubjectConfirmationData,
 };
 #[cfg(feature = "session")]

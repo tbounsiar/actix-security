@@ -2,7 +2,7 @@
 
 SAML 2.0 (Security Assertion Markup Language) enables Single Sign-On (SSO) with enterprise identity providers like Okta, Azure AD, ADFS, and Google Workspace.
 
-`process_response` verifies the XML signature of the assertion (and of the response when present) with the configured `idp_certificate`, then checks status, `InResponseTo`, `Destination`, issuer, time conditions, audience, subject confirmation and replay. See [Assertion Validation](#assertion-validation) for the details and for what is not supported (`EncryptedAssertion`, non-RSA keys).
+`process_response_for` verifies the XML signature of the assertion (and of the response when present) with the configured `idp_certificate`, then checks status, `InResponseTo`, `Destination`, issuer, time conditions, audience, subject confirmation and replay. See [Assertion Validation](#assertion-validation) for the details and for what is not supported (`EncryptedAssertion`, non-RSA keys).
 
 ## Enabling SAML Authentication
 
@@ -125,7 +125,8 @@ You need to set up routes to handle SAML flow:
 
 ```rust
 use actix_security::http::security::SamlAuthenticator;
-use actix_web::{web, HttpResponse};
+use actix_web::cookie::{time::Duration, Cookie, SameSite};
+use actix_web::{web, HttpRequest, HttpResponse};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -134,38 +135,60 @@ struct SamlResponseForm {
     saml_response: String,
 }
 
-// Initiate SAML login
+/// Carries the ID of the pending request from the login to the ACS.
+fn request_cookie(request_id: String) -> Cookie<'static> {
+    Cookie::build("__Host-saml-request", request_id)
+        .path("/")
+        .secure(true)
+        .http_only(true)
+        .same_site(SameSite::None)
+        .max_age(Duration::minutes(10))
+        .finish()
+}
+
+// Start the login
 async fn saml_login(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
-    // initiate_login creates and stores the AuthnRequest, returns redirect URL.
-    // The relay state is handed back by process_response; it must be a
-    // relative path on this application, never a value taken from the request.
-    let redirect_url = saml.initiate_login(Some("/dashboard"));
+    // start_login creates and stores the AuthnRequest. The relay state is
+    // handed back by process_response_for; it must be a relative path on
+    // this application, never a value taken from the request.
+    let login = saml.start_login(Some("/dashboard"));
 
     HttpResponse::Found()
-        .insert_header(("Location", redirect_url))
+        .insert_header(("Location", login.redirect_url))
+        .cookie(request_cookie(login.request_id))
         .finish()
 }
 
 // Handle SAML response (Assertion Consumer Service)
 async fn saml_acs(
+    req: HttpRequest,
     saml: web::Data<SamlAuthenticator>,
     form: web::Form<SamlResponseForm>,
 ) -> HttpResponse {
-    match saml.process_response(&form.saml_response) {
+    let mut cookie = request_cookie(String::new());
+    let sent = req.cookie(cookie.name());
+    let expected_request_id = sent.as_ref().map(|sent| sent.value());
+
+    match saml.process_response_for(&form.saml_response, expected_request_id) {
         Ok(auth_result) => {
             // auth_result contains: user, session_index, name_id, attributes,
-            // relay_state. Store the user in the session, then redirect to
-            // the stored relay state after checking it is a relative path.
+            // relay_state, in_response_to. Store the user in the session,
+            // then redirect to the stored relay state after checking it is a
+            // relative path.
             let target = auth_result
                 .relay_state
                 .filter(|s| s.starts_with('/') && !s.starts_with("//"))
                 .unwrap_or_else(|| "/".to_string());
+            cookie.make_removal();
             HttpResponse::Found()
                 .insert_header(("Location", target))
+                .cookie(cookie)
                 .finish()
         }
         Err(e) => {
             // The error says which check failed: log it, never send it back.
+            // The cookie stays: a forged post must not cancel a login that
+            // is still in progress.
             log::warn!("SAML authentication failed: {}", e);
             HttpResponse::Unauthorized().body("SAML authentication failed")
         }
@@ -178,7 +201,23 @@ App::new()
     .route("/saml/acs", web::post().to(saml_acs))
 ```
 
-`web::Form` rejects a body over its own limit before `process_response` sees it: 32 KiB by default in current Actix Web 4 releases, 16 KiB in older ones. A response with a certificate and a long list of groups can be larger. Raise the limit on the ACS route only, and no further than your IdP needs:
+### Tying the Response to the Browser
+
+`process_response_for` takes the ID of the request this browser started and rejects a response to any other request, pending or not. The pending requests are one table for all browsers. Without the ID, someone with an account at the IdP could sign in, hold the response back and have another user's browser post it to the ACS: that user would be signed in to the attacker's account and leave their data there (login CSRF).
+
+The ID has to come back with the request that the IdP's page sends to the ACS. That request is a cross-site `POST`, and a browser attaches neither `SameSite=Lax` nor `SameSite=Strict` cookies to it. The cookies of `actix-session` are `Lax` by default, so an ID kept in the session does not reach the ACS. Hence the cookie of the example:
+
+- `SameSite=None`, which browsers accept only on a `Secure` cookie, so the ACS has to be served over HTTPS;
+- the `__Host-` prefix, which keeps another subdomain from planting an ID of its own in the browser;
+- `HttpOnly` and a lifetime of 10 minutes, the time a pending request lasts.
+
+Pass `None` when the cookie is missing: a response that names a request is then rejected.
+
+On a development machine without HTTPS, with the IdP on the same site (both on `localhost`), a `Lax` cookie without `Secure` and without the prefix does the job. The `saml_auth` example picks one or the other from the scheme of `acs_url`.
+
+A response without `InResponseTo` (IdP-initiated login) answers no request, so nothing ties it to a browser. It is rejected unless `allow_unsolicited_responses(true)` is set; set it only if you need that flow.
+
+`web::Form` rejects a body over its own limit before `process_response_for` sees it: 32 KiB by default in current Actix Web 4 releases, 16 KiB in older ones. A response with a certificate and a long list of groups can be larger. Raise the limit on the ACS route only, and no further than your IdP needs:
 
 ```rust
 App::new().service(
@@ -188,7 +227,7 @@ App::new().service(
 )
 ```
 
-`process_response` has its own limit, `max_response_size`, on the `SAMLResponse` value: see [Limits on a response](#limits-on-a-response).
+`process_response_for` has its own limit, `max_response_size`, on the `SAMLResponse` value: see [Limits on a response](#limits-on-a-response).
 
 ## SP Metadata Generation
 
@@ -206,10 +245,10 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 
 ## Assertion Validation
 
-`process_response` runs these checks and fails closed on each of them:
+`process_response_for` runs these checks and fails closed on each of them:
 
 - **Signature**: with `want_assertions_signed(true)` (the default) the assertion must carry a valid enveloped XML signature; with `want_response_signed(true)` the response must. Every signature present is verified with the key from `idp_certificate` (`ds:KeyInfo` is ignored). An IdP that signs only the response needs `want_assertions_signed(false).want_response_signed(true)`. See [Signature verification](#signature-verification).
-- **InResponseTo**: must name a request stored by `initiate_login` or `store_pending_request` less than 10 minutes ago. The stored request is removed once the signatures verify, whatever happens next, so a rejected signed response cannot be retried; an unsigned or wrongly signed response leaves it in place. A response without `InResponseTo` is rejected unless `allow_unsolicited_responses(true)` is set.
+- **InResponseTo**: must equal the request ID passed as `expected_request_id` ([Tying the Response to the Browser](#tying-the-response-to-the-browser)) and name a request stored by `start_login` or `store_pending_request` less than 10 minutes ago. The stored request is removed once the signatures verify, whatever happens next, so a rejected signed response cannot be retried; an unsigned or wrongly signed response leaves it in place. A response without `InResponseTo` is rejected unless `allow_unsolicited_responses(true)` is set.
 - **Status**: must be `urn:oasis:names:tc:SAML:2.0:status:Success`.
 - **Destination**: required, must equal `acs_url`.
 - **Issuer**: the response and assertion issuer must equal `idp_entity_id` when it is configured.
@@ -253,7 +292,7 @@ Not supported: `EncryptedAssertion` (rejected with `SamlError::DecryptionFailed`
 
 ## Error Handling
 
-`SamlError` is the error type of `SamlAuthenticator::new` and `process_response`. Its `Display` output describes the failed check in fixed wording and never includes text from the response, so it is safe to log; do not return it to the client.
+`SamlError` is the error type of `SamlAuthenticator::new` and `process_response_for`. Its `Display` output describes the failed check in fixed wording and never includes text from the response, so it is safe to log; do not return it to the client.
 
 ```rust
 use actix_security::http::security::{SamlError, SamlStatusCode};
@@ -312,7 +351,8 @@ async fn saml_logout(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 |-----------------|----------------|
 | `Saml2LoginConfigurer` | `SamlConfig` |
 | `RelyingPartyRegistration` | `SamlConfig` builder methods |
-| `Saml2AuthenticationRequestResolver` | `create_authn_request()` |
+| `Saml2AuthenticationRequestResolver` | `create_authn_request()`, `start_login()` |
+| `Saml2AuthenticationRequestRepository` | the request ID kept by the application and passed to `process_response_for()` |
 | `OpenSaml4AuthenticationProvider` | `SamlAuthenticator` |
 | `Saml2MetadataFilter` | `generate_metadata()` |
 
@@ -320,9 +360,10 @@ async fn saml_logout(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 
 1. **Keep signatures required**: `want_assertions_signed(false)` without `want_response_signed(true)` accepts unsigned responses, so anyone who can post to the ACS URL picks the user. Only use it on a development machine.
 2. **Use HTTPS**: Always use HTTPS for ACS URL in production
-3. **Relay state**: `SamlAuthResult::relay_state` is the value your application stored, not the form field posted by the IdP. Still check it is a relative path before redirecting.
-4. **Error responses**: return a generic 401 and log the `SamlError`; its message names the failed check.
-5. **Certificate Management**: Keep IdP certificates up to date; an IdP key rollover means updating `idp_certificate`
-6. **Clock Synchronization**: Ensure servers have synchronized time
-7. **Secure Storage**: Protect SP private keys if using signed requests
-8. **Rate-limit the ACS URL**: it accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.
+3. **Tie the response to the browser**: call `process_response_for` with the request ID kept for this browser, not the deprecated `process_response`, which accepts the response to anyone's request. See [Tying the Response to the Browser](#tying-the-response-to-the-browser).
+4. **Relay state**: `SamlAuthResult::relay_state` is the value your application stored, not the form field posted by the IdP. Still check it is a relative path before redirecting.
+5. **Error responses**: return a generic 401 and log the `SamlError`; its message names the failed check.
+6. **Certificate Management**: Keep IdP certificates up to date; an IdP key rollover means updating `idp_certificate`
+7. **Clock Synchronization**: Ensure servers have synchronized time
+8. **Secure Storage**: Protect SP private keys if using signed requests
+9. **Rate-limit the ACS URL**: it accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.

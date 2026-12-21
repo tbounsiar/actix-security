@@ -67,10 +67,13 @@
 //! # SAML Flow
 //!
 //! 1. User accesses protected resource
-//! 2. SP generates AuthnRequest and redirects to IdP
+//! 2. SP generates AuthnRequest ([`SamlAuthenticator::start_login`]), keeps
+//!    its ID for this browser and redirects to IdP
 //! 3. User authenticates at IdP
 //! 4. IdP sends SAML Response back to SP's ACS URL
-//! 5. SP validates response and creates session
+//! 5. SP validates response ([`SamlAuthenticator::process_response_for`],
+//!    which takes that ID and rejects a response to another request) and
+//!    creates session
 //!
 //! # Spring Security Comparison
 //!
@@ -94,6 +97,7 @@ use rand::RngCore;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::http::security::constant_time::constant_time_eq_str;
 use crate::http::security::User;
 use signature::IdpVerifyingKey;
 
@@ -1291,18 +1295,53 @@ impl SamlAuthenticator {
         );
     }
 
+    /// Starts a login: creates an `AuthnRequest`, stores it as pending and
+    /// returns its ID with the IdP URL to redirect the browser to.
+    ///
+    /// Keep [`SamlLogin::request_id`] where only this browser sends it back
+    /// (its session, or a cookie) and pass it to [`process_response_for`]
+    /// when the response arrives. That is what ties a response to the
+    /// browser that asked for it.
+    ///
+    /// See [`store_pending_request`] for the constraints on `relay_state`.
+    ///
+    /// [`process_response_for`]: SamlAuthenticator::process_response_for
+    /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
+    pub fn start_login(&self, relay_state: Option<&str>) -> SamlLogin {
+        let request = self.create_authn_request();
+        self.store_pending_request(&request, relay_state.map(|s| s.to_string()));
+        SamlLogin {
+            redirect_url: request.to_redirect_url(relay_state),
+            request_id: request.id,
+        }
+    }
+
     /// Initiate SAML login (returns redirect URL).
     ///
     /// See [`store_pending_request`] for the constraints on `relay_state`.
     ///
     /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
+    #[deprecated(
+        note = "does not return the request ID, so the response cannot be tied to the browser that started the login; use start_login with process_response_for"
+    )]
     pub fn initiate_login(&self, relay_state: Option<&str>) -> String {
-        let request = self.create_authn_request();
-        self.store_pending_request(&request, relay_state.map(|s| s.to_string()));
-        request.to_redirect_url(relay_state)
+        self.start_login(relay_state).redirect_url
     }
 
-    /// Process a SAML Response posted to the ACS URL and extract the user.
+    /// Process a SAML Response posted to the ACS URL and extract the user,
+    /// accepting only the response to the request this browser started.
+    ///
+    /// `expected_request_id` is the [`SamlLogin::request_id`] (or the
+    /// [`AuthnRequest::id`]) the application kept for this browser when the
+    /// login started, `None` when it kept none. A response whose
+    /// `InResponseTo` names another request is rejected, even a pending one.
+    /// Without that, someone could sign in at the IdP, hold the response
+    /// back and have another user's browser post it: that user would be
+    /// signed in to the attacker's account (login CSRF).
+    ///
+    /// A response without `InResponseTo` is accepted only with
+    /// [`SamlConfig::allow_unsolicited_responses`], whatever
+    /// `expected_request_id` is. Nothing ties such a response to a browser.
     ///
     /// Checks, in order: the size of the encoded response
     /// ([`SamlConfig::max_response_size`]), base64 and XML parsing (limits
@@ -1332,12 +1371,57 @@ impl SamlAuthenticator {
     /// the IdP.
     ///
     /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
+    pub fn process_response_for(
+        &self,
+        encoded_response: &str,
+        expected_request_id: Option<&str>,
+    ) -> Result<SamlAuthResult, SamlError> {
+        self.process_encoded(
+            encoded_response,
+            ExpectedRequest::OfBrowser(expected_request_id),
+        )
+    }
+
+    /// Process a SAML Response posted to the ACS URL, whichever pending
+    /// request it answers.
+    ///
+    /// Runs the checks of [`process_response_for`] except the one on the
+    /// expected request: any pending request will do, whoever started it. A
+    /// response obtained by one user is therefore accepted from another
+    /// user's browser.
+    ///
+    /// [`process_response_for`]: SamlAuthenticator::process_response_for
+    #[deprecated(
+        note = "accepts the response to any pending request, whichever browser started it (login CSRF); use process_response_for with the request ID kept for this browser"
+    )]
     pub fn process_response(&self, encoded_response: &str) -> Result<SamlAuthResult, SamlError> {
+        self.process_encoded(encoded_response, ExpectedRequest::Any)
+    }
+
+    fn process_encoded(
+        &self,
+        encoded_response: &str,
+        expected: ExpectedRequest<'_>,
+    ) -> Result<SamlAuthResult, SamlError> {
         check_response_size(encoded_response, self.config.max_response_size)?;
         let xml_text = decode_base64_xml(encoded_response)?;
         let doc = xml::parse_document(&xml_text)?;
         let parsed = xml::ParsedResponse::from_document(&doc)?;
         let response = &parsed.data;
+
+        // Before the pending requests are looked at: a response meant for
+        // another browser must not use up, or even probe, a request.
+        if let (ExpectedRequest::OfBrowser(expected), Some(in_response_to)) =
+            (expected, response.in_response_to.as_deref())
+        {
+            let started_here =
+                expected.is_some_and(|expected| constant_time_eq_str(in_response_to, expected));
+            if !started_here {
+                return Err(SamlError::InvalidResponse(
+                    "InResponseTo does not match the request started by this browser".into(),
+                ));
+            }
+        }
 
         self.check_pending_request(response)?;
 
@@ -1389,6 +1473,7 @@ impl SamlAuthenticator {
             name_id_format: assertion.name_id_format.clone(),
             attributes: assertion.attributes.clone(),
             relay_state: pending.and_then(|p| p.relay_state),
+            in_response_to: response.in_response_to.clone(),
         })
     }
 
@@ -1705,6 +1790,29 @@ pub struct SamlAuthResult {
     /// posted back by the IdP. Still, only redirect to it after checking it
     /// is a relative path.
     pub relay_state: Option<String>,
+    /// ID of the request the response answers, `None` for an unsolicited
+    /// response.
+    pub in_response_to: Option<String>,
+}
+
+/// A login started by [`SamlAuthenticator::start_login`].
+#[derive(Debug, Clone)]
+pub struct SamlLogin {
+    /// ID of the `AuthnRequest`. Keep it where only this browser sends it
+    /// back and pass it to [`SamlAuthenticator::process_response_for`].
+    pub request_id: String,
+    /// IdP URL to redirect the browser to.
+    pub redirect_url: String,
+}
+
+/// Which request a response may answer.
+#[derive(Clone, Copy)]
+enum ExpectedRequest<'a> {
+    /// Any pending request.
+    Any,
+    /// The request the browser posting the response started, if it started
+    /// one.
+    OfBrowser(Option<&'a str>),
 }
 
 // ============================================================================
@@ -1799,7 +1907,11 @@ fn deflate_and_encode(xml: &str) -> String {
 // Tests
 // ============================================================================
 
+// Most tests reach the checks through `process_response`, deprecated for
+// accepting the response to any pending request: the checks are shared with
+// `process_response_for`, which the helpers and the binding tests call.
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::signature::test_signer::{sign_document, SignOptions};
     use super::*;
@@ -2112,7 +2224,7 @@ mod tests {
     ) -> Result<SamlAuthResult, SamlError> {
         let (authenticator, request_id) = authenticator_with_request(config);
         let builder = build(&request_id);
-        authenticator.process_response(&builder.encoded())
+        authenticator.process_response_for(&builder.encoded(), Some(&request_id))
     }
 
     /// Runs already-built XML against `config` with `request_id` pending.
@@ -2130,7 +2242,7 @@ mod tests {
                 relay_state: None,
             },
         );
-        authenticator.process_response(&STANDARD.encode(xml))
+        authenticator.process_response_for(&STANDARD.encode(xml), Some(request_id))
     }
 
     /// The `<open ... </close>` slice of `xml` (first occurrence).
@@ -3438,6 +3550,169 @@ mod tests {
         let result = authenticator.process_response(&ResponseBuilder::new(Some("_old")).encoded());
         assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
         assert!(authenticator.pending_requests.read().unwrap().is_empty());
+    }
+
+    /// Login CSRF: a response the attacker obtained for their own request,
+    /// posted from the browser of someone else.
+    #[test]
+    fn test_response_to_the_request_of_another_browser_rejected() {
+        let authenticator = SamlAuthenticator::new(signed_config()).unwrap();
+        let victim = authenticator.start_login(Some("/dashboard"));
+        let attacker = authenticator.start_login(Some("/"));
+        assert_ne!(victim.request_id, attacker.request_id);
+
+        let attacker_response = ResponseBuilder::signed(&attacker.request_id).encoded();
+        for expected in [Some(victim.request_id.as_str()), Some(""), None] {
+            let result = authenticator.process_response_for(&attacker_response, expected);
+            assert!(
+                matches!(&result, Err(SamlError::InvalidResponse(msg)) if msg.contains("this browser")),
+                "{expected:?}: {result:?}"
+            );
+        }
+
+        // Neither request was used up: each browser still completes its own
+        // login.
+        let mut victim_response = ResponseBuilder::signed(&victim.request_id);
+        victim_response.response_id = "_resp2".into();
+        victim_response.assertion_id = "_assert2".into();
+        let result = authenticator
+            .process_response_for(&victim_response.encoded(), Some(&victim.request_id))
+            .unwrap();
+        assert_eq!(
+            result.in_response_to.as_deref(),
+            Some(victim.request_id.as_str())
+        );
+        assert_eq!(result.relay_state.as_deref(), Some("/dashboard"));
+        assert!(authenticator
+            .process_response_for(&attacker_response, Some(&attacker.request_id))
+            .is_ok());
+    }
+
+    /// An application that also accepts IdP-initiated logins passes `None`
+    /// for a browser that started nothing. A response that names a request
+    /// is then someone else's.
+    #[test]
+    fn test_solicited_response_rejected_when_the_browser_started_no_login() {
+        let config = signed_config().allow_unsolicited_responses(true);
+        let (authenticator, request_id) = authenticator_with_request(config);
+        let encoded = ResponseBuilder::signed(&request_id).encoded();
+
+        assert!(matches!(
+            authenticator.process_response_for(&encoded, None),
+            Err(SamlError::InvalidResponse(_))
+        ));
+        assert!(authenticator
+            .pending_requests
+            .read()
+            .unwrap()
+            .contains_key(&request_id));
+        assert!(authenticator
+            .process_response_for(&encoded, Some(&request_id))
+            .is_ok());
+    }
+
+    #[test]
+    fn test_unsolicited_response_follows_the_configuration_whatever_is_expected() {
+        let mut unsolicited = ResponseBuilder::new(None);
+        unsolicited.sign_assertion = true;
+        let encoded = unsolicited.encoded();
+
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        for expected in [Some(request_id.as_str()), None] {
+            assert!(
+                matches!(
+                    authenticator.process_response_for(&encoded, expected),
+                    Err(SamlError::InvalidResponse(_))
+                ),
+                "{expected:?}"
+            );
+        }
+
+        for expected_a_request in [true, false] {
+            let config = signed_config().allow_unsolicited_responses(true);
+            let (authenticator, request_id) = authenticator_with_request(config);
+            let expected = expected_a_request.then_some(request_id.as_str());
+            let result = authenticator
+                .process_response_for(&encoded, expected)
+                .unwrap();
+            assert!(result.in_response_to.is_none());
+            assert!(result.relay_state.is_none());
+            // The pending request is not the one answered: it stays.
+            assert!(authenticator
+                .pending_requests
+                .read()
+                .unwrap()
+                .contains_key(&request_id));
+        }
+    }
+
+    /// With only the assertion signed, `InResponseTo` on the response is not
+    /// covered by the signature. Rewriting it to the victim's request does
+    /// not help: the signed confirmation still names the attacker's.
+    #[test]
+    fn test_rewritten_in_response_to_does_not_pass_for_the_expected_request() {
+        let authenticator = SamlAuthenticator::new(signed_config()).unwrap();
+        let victim = authenticator.start_login(None);
+        let attacker = authenticator.start_login(None);
+
+        let xml = ResponseBuilder::signed(&attacker.request_id).signed_xml();
+        let response_attribute = format!("InResponseTo=\"{}\"", attacker.request_id);
+        let rewritten = xml.replacen(
+            &response_attribute,
+            &format!("InResponseTo=\"{}\"", victim.request_id),
+            1,
+        );
+        assert_ne!(rewritten, xml);
+        assert_eq!(rewritten.matches(&response_attribute).count(), 1);
+
+        let result = authenticator
+            .process_response_for(&STANDARD.encode(&rewritten), Some(&victim.request_id));
+        assert!(
+            matches!(result, Err(SamlError::AssertionValidationFailed(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_start_login_returns_the_id_of_the_request_it_sends() {
+        use flate2::read::DeflateDecoder;
+        use std::io::Read;
+
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let login = authenticator.start_login(Some("/dashboard"));
+
+        // Scoped: `initiate_login` below takes the write lock.
+        {
+            let pending = authenticator.pending_requests.read().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                pending[&login.request_id].relay_state.as_deref(),
+                Some("/dashboard")
+            );
+        }
+
+        let query = login
+            .redirect_url
+            .strip_prefix("https://idp.example.com/sso?SAMLRequest=")
+            .unwrap();
+        let saml_request = query.split('&').next().unwrap();
+        let deflated = STANDARD
+            .decode(urlencoding::decode(saml_request).unwrap().as_bytes())
+            .unwrap();
+        let mut xml = String::new();
+        DeflateDecoder::new(&deflated[..])
+            .take(1024 * 1024)
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(
+            xml.contains(&format!("ID=\"{}\"", login.request_id)),
+            "{xml}"
+        );
+        assert!(query.contains("RelayState=%2Fdashboard"));
+
+        // The deprecated entry point sends a request of the same kind.
+        let url = authenticator.initiate_login(None);
+        assert!(url.starts_with("https://idp.example.com/sso?SAMLRequest="));
     }
 
     #[test]

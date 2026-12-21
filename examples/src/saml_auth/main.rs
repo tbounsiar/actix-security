@@ -15,7 +15,8 @@
 //! 2. SP generates AuthnRequest and redirects to IdP (Identity Provider)
 //! 3. User authenticates at IdP
 //! 4. IdP sends SAML Response back to SP's ACS (Assertion Consumer Service) URL
-//! 5. SP validates response and creates session
+//! 5. SP validates response, checks that it answers the request this browser
+//!    started, and creates session
 //!
 //! ## Testing with a SAML IdP
 //!
@@ -44,7 +45,8 @@ use actix_security::http::security::{
     is_safe_redirect, AuthnContextClass, NameIdFormat, SamlAuthenticator, SamlBinding, SamlConfig,
 };
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
-use actix_web::{cookie::Key, get, post, web, App, HttpResponse, HttpServer, Responder};
+use actix_web::cookie::{time::Duration, Cookie, Key, SameSite};
+use actix_web::{get, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::sync::Arc;
@@ -173,18 +175,45 @@ async fn metadata(data: web::Data<Arc<AppState>>) -> impl Responder {
         .body(metadata_xml)
 }
 
+/// The cookie that carries the ID of the pending request to the ACS, where
+/// `process_response_for` compares it with the response.
+///
+/// The IdP posts the response from its own site, and a browser attaches only
+/// `SameSite=None` cookies to such a request, which it accepts only with
+/// `Secure`. The `__Host-` prefix keeps another subdomain from planting an
+/// ID of its own. Over plain HTTP, as with the local Keycloak on the same
+/// site, neither is possible and a `Lax` cookie is enough.
+fn request_cookie(request_id: String, config: &SamlConfig) -> Cookie<'static> {
+    let secure = config.acs_url.starts_with("https://");
+    let (name, same_site) = if secure {
+        ("__Host-saml-request", SameSite::None)
+    } else {
+        ("saml-request", SameSite::Lax)
+    };
+    Cookie::build(name, request_id)
+        .path("/")
+        .secure(secure)
+        .http_only(true)
+        .same_site(same_site)
+        .max_age(Duration::minutes(10))
+        .finish()
+}
+
 /// Initiate SAML SSO
 #[get("/saml/login")]
-async fn saml_login(session: Session, data: web::Data<Arc<AppState>>) -> impl Responder {
+async fn saml_login(data: web::Data<Arc<AppState>>) -> impl Responder {
     // Generate AuthnRequest
     let authn_request = data.saml_authenticator.create_authn_request();
 
-    // Remember the request so the response's InResponseTo can be checked.
+    // Remember the request: the authenticator keeps it as pending, and its
+    // ID goes into a cookie so that the ACS accepts only the response to the
+    // request this browser started. `start_login` does the first half in one
+    // call; the steps are spelled out here to show the request.
     // The relay state is where to send the user afterwards; it must be a
     // relative path, never a value taken from the request.
     data.saml_authenticator
         .store_pending_request(&authn_request, Some("/".to_string()));
-    session.insert("saml_request_id", &authn_request.id).ok();
+    let cookie = request_cookie(authn_request.id.clone(), &data.saml_config);
 
     // Get redirect URL with encoded AuthnRequest
     let redirect_url = authn_request.to_redirect_url(Some("/"));
@@ -243,28 +272,40 @@ async fn saml_login(session: Session, data: web::Data<Arc<AppState>>) -> impl Re
             redirect_url,
             redirect_url
         );
-        return HttpResponse::Ok().content_type("text/html").body(html);
+        return HttpResponse::Ok()
+            .content_type("text/html")
+            .cookie(cookie)
+            .body(html);
     }
 
     // Redirect to IdP
     HttpResponse::Found()
         .append_header(("Location", redirect_url))
+        .cookie(cookie)
         .finish()
 }
 
 /// Assertion Consumer Service (receives SAML Response from IdP)
 #[post("/saml/acs")]
 async fn acs(
+    req: HttpRequest,
     session: Session,
     data: web::Data<Arc<AppState>>,
     form: web::Form<AcsForm>,
 ) -> impl Responder {
     println!("SAML Response received at ACS");
 
-    // Process and validate the SAML response
+    // The ID of the request this browser started, if it started one.
+    let mut cookie = request_cookie(String::new(), &data.saml_config);
+    let sent = req.cookie(cookie.name());
+    let expected_request_id = sent.as_ref().map(|sent| sent.value());
+
+    // Process and validate the SAML response. A response to another
+    // request, even a pending one, is rejected: it was obtained by someone
+    // else and posted from this browser.
     match data
         .saml_authenticator
-        .process_response(&form.saml_response)
+        .process_response_for(&form.saml_response, expected_request_id)
     {
         Ok(auth_result) => {
             // Extract user information
@@ -287,12 +328,16 @@ async fn acs(
                 .filter(|s| is_safe_redirect(s))
                 .unwrap_or_else(|| "/".to_string());
 
+            cookie.make_removal();
             HttpResponse::Found()
                 .append_header(("Location", target))
+                .cookie(cookie)
                 .finish()
         }
         Err(e) => {
             // The error names the failed check: log it, never return it.
+            // The cookie stays: a forged post must not cancel a login that
+            // is still in progress.
             log::warn!("SAML validation error: {}", e);
             HttpResponse::Unauthorized().body("SAML authentication failed")
         }
@@ -437,7 +482,9 @@ async fn main() -> std::io::Result<()> {
     let secret_key = Key::generate();
 
     println!("=== SAML 2.0 Authentication Example ===");
-    println!("Server running at http://127.0.0.1:8080");
+    println!("Server running at http://localhost:8080");
+    println!("Open it on the host of SAML_ACS_URL: the cookie that ties a response");
+    println!("to the browser that asked for it is set for that host.");
     println!();
     println!("SAML Configuration:");
     println!("  Entity ID (SP): {}", saml_config.entity_id);
@@ -454,7 +501,7 @@ async fn main() -> std::io::Result<()> {
     println!("  GET  /saml/demo-response - Simulate SAML response (for testing)");
     println!();
     println!("For testing without a real IdP, visit:");
-    println!("  http://127.0.0.1:8080/saml/demo-response");
+    println!("  http://localhost:8080/saml/demo-response");
     println!();
 
     HttpServer::new(move || {

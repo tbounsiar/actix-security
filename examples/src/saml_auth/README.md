@@ -2,7 +2,7 @@
 
 This example demonstrates SAML 2.0 Single Sign-On (SSO) authentication.
 
-Every response posted to `/saml/acs` must carry an assertion signed by the IdP: the example runs with `want_assertions_signed(true)` and verifies the XML signature with the certificate in `SAML_IDP_CERTIFICATE`. It refuses to start without that variable. The `/saml/demo-response` endpoint only writes a fake user into the session so the home page can be seen without an IdP; it does not go through `process_response`.
+Every response posted to `/saml/acs` must carry an assertion signed by the IdP: the example runs with `want_assertions_signed(true)` and verifies the XML signature with the certificate in `SAML_IDP_CERTIFICATE`. It refuses to start without that variable. The `/saml/demo-response` endpoint only writes a fake user into the session so the home page can be seen without an IdP; it does not go through `process_response_for`.
 
 ## Quick Start
 
@@ -68,7 +68,7 @@ The server will start at `http://localhost:8080`.
 2. SP generates AuthnRequest and redirects to IdP
 3. User authenticates at IdP
 4. IdP sends SAML Response to SP's ACS URL
-5. SP validates response and creates session
+5. SP validates response, checks that it answers the request this browser started, and creates session
 
 ```text
 User                    SP                      IdP
@@ -153,12 +153,15 @@ let saml_config = SamlConfig::new()
 // Create authenticator
 let saml_authenticator = SamlAuthenticator::new(saml_config.clone())?;
 
-// Generate and remember the AuthnRequest; the relay state is a relative path
+// Generate and remember the AuthnRequest; the relay state is a relative path.
+// Its ID goes to the browser in a cookie (see `request_cookie` in main.rs).
 let authn_request = saml_authenticator.create_authn_request();
 saml_authenticator.store_pending_request(&authn_request, Some("/".to_string()));
 
-// Validate the base64 SAMLResponse form field at the ACS
-match saml_authenticator.process_response(&form.saml_response) {
+// Validate the base64 SAMLResponse form field at the ACS. The second argument
+// is the ID read back from the cookie: a response to a request started by
+// another browser is rejected.
+match saml_authenticator.process_response_for(&form.saml_response, expected_request_id) {
     Ok(result) => {
         let user = SamlUser {
             name_id: result.name_id,
@@ -186,10 +189,11 @@ match saml_authenticator.process_response(&form.saml_response) {
 
 1. **Keep `want_assertions_signed(true)`** - the assertion signature is the only proof that the IdP issued it
 2. **Use HTTPS** - Always in production
-3. **Check assertion validity** - NotBefore/NotOnOrAfter (done by `process_response`)
-4. **Validate audience** - Ensure assertion is for your SP (done by `process_response`)
+3. **Check assertion validity** - NotBefore/NotOnOrAfter (done by `process_response_for`)
+4. **Validate audience** - Ensure assertion is for your SP (done by `process_response_for`)
 5. **Generic error responses** - log the `SamlError`, return a plain 401
 6. **Use secure bindings** - Prefer HTTP-POST over HTTP-Redirect
+7. **Tie the response to the browser** - keep the request ID in a cookie and pass it to `process_response_for`; the deprecated `process_response` accepts the response to anyone's request
 
 ## Related Examples
 

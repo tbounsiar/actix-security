@@ -2486,8 +2486,11 @@ mod tests {
                 INSTALL.call_once(|| {
                     tracing::subscriber::set_global_default(Recorder)
                         .expect("one audit capture per test binary: share this one");
-                    tracing::callsite::rebuild_interest_cache();
                 });
+                // Asked again by each capture: a callsite that another
+                // thread was registering while the subscriber was being
+                // installed may have kept the answer of before.
+                tracing::callsite::rebuild_interest_cache();
                 EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
                 Captured
             }

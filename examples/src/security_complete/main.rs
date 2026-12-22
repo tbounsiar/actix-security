@@ -23,7 +23,8 @@ use actix_security::http::security::{
     audit::{AuditLogger, SecurityEvent, SecurityEventType, StdoutHandler},
     client_address,
     rate_limit::{RateLimitConfig, RateLimiter},
-    Argon2PasswordEncoder, PasswordEncoder, SecurityHeaders, User,
+    Argon2PasswordEncoder, PasswordCheckError, PasswordCheckLimit, PasswordEncoder,
+    SecurityHeaders, User,
 };
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{
@@ -150,6 +151,16 @@ fn account_locked() -> HttpResponse {
     HttpResponse::Forbidden().body("Account is locked. Please try again later.")
 }
 
+/// The answer to a wrong name or password.
+async fn invalid_credentials(lock_manager: &AccountLockManager, username: &str) -> HttpResponse {
+    let remaining = lock_manager.get_remaining_attempts(username).await;
+
+    HttpResponse::Unauthorized().body(format!(
+        "Invalid credentials. {} attempts remaining before account lock.",
+        remaining
+    ))
+}
+
 /// Login handler
 #[post("/login")]
 async fn login(
@@ -174,8 +185,9 @@ async fn login(
 
     // Find user and verify password. An unknown name is checked as well,
     // against a hash that stands for no account: answered at once, it would
-    // tell which names exist. Argon2 is slow on purpose, so the check runs
-    // on the blocking pool and not on a thread that serves requests
+    // tell which names exist. Argon2 is slow on purpose and any client can
+    // ask for a check: the limit runs it off the threads that serve
+    // requests, and refuses it when too many are running or waiting
     let user = data
         .users
         .iter()
@@ -183,12 +195,30 @@ async fn login(
     let hash = user.map_or_else(|| data.dummy_hash.clone(), |u| u.get_password().to_string());
     let encoder = data.encoder.clone();
     let password = form.password.clone();
-    let Ok(matched) = web::block(move || encoder.matches(&password, &hash)).await else {
-        // The check did not run: neither a wrong password nor a right one
-        return HttpResponse::ServiceUnavailable().finish();
+    let matched = match PasswordCheckLimit::shared()
+        .run(move || encoder.matches(&password, &hash))
+        .await
+    {
+        Ok(matched) => matched,
+        // Refused by the limit: the password was not checked and may be
+        // right, so this is neither a failure nor a success
+        Err(PasswordCheckError::Overloaded) => {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
+                .finish();
+        }
+        // The check did not finish. Answered like a wrong password, since
+        // it may have failed on the stored hash of this account alone, but
+        // not counted as one
+        Err(error) => {
+            log::error!("the password check of a login did not finish: {error}");
+            return invalid_credentials(&data.lock_manager, &form.username).await;
+        }
     };
 
     match user {
+        // `matched` alone would not do: it is also true for the password
+        // the dummy hash was made from, whatever the name
         Some(_) if matched => {
             // Wrong passwords sent alongside this one may have locked the
             // account while it was being checked: the login then does not
@@ -222,15 +252,7 @@ async fn login(
                 return account_locked();
             }
 
-            let remaining = data
-                .lock_manager
-                .get_remaining_attempts(&form.username)
-                .await;
-
-            HttpResponse::Unauthorized().body(format!(
-                "Invalid credentials. {} attempts remaining before account lock.",
-                remaining
-            ))
+            invalid_credentials(&data.lock_manager, &form.username).await
         }
     }
 }

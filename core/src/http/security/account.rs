@@ -199,7 +199,8 @@ pub struct LockConfig {
     /// every request, would never be locked. Clients that share an address
     /// clear each other's failures: behind one NAT, behind a reverse proxy
     /// that is not among the trusted ones, and all the logins that come
-    /// without an address.
+    /// without an address, which are those of a handler that gives none and
+    /// every login received on a Unix domain socket listener.
     ///
     /// `false` keeps every failure for the whole `attempt_window`.
     pub reset_on_success: bool,

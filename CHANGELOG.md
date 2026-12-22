@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wrong passwords sent between the logins of the owner still add up to a
   lock. `authenticate(username, password)` gives the guard no address: its
   logins count as coming from one client, and a right password then clears
-  every failure of the account.
+  every failure recorded without an address. The same goes for the clients
+  of a Unix domain socket listener, whose requests have no peer address.
 - `AccountLockManager::record_success_unless_locked(identifier,
   ip_address)`: records a successful login unless the account is locked,
   and tells whether the login stands, in one step. `record_success` after a

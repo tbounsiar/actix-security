@@ -669,9 +669,9 @@ where
     /// The [`login_attempt_guard`](Self::login_attempt_guard) is given no
     /// client address. Every login made this way then counts as coming
     /// from one client: with `AccountLockManager`, a right password clears
-    /// all the failures of the account, wherever they came from. A handler
-    /// that can tell the address calls
-    /// [`authenticate_from`](Self::authenticate_from).
+    /// the failures recorded without an address, whoever sent the wrong
+    /// passwords, and leaves those recorded with one. A handler that can
+    /// tell the address calls [`authenticate_from`](Self::authenticate_from).
     ///
     /// The password check runs on the runtime's blocking thread pool, so it
     /// must be awaited inside a Tokio (Actix) runtime.

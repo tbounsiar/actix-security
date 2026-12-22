@@ -45,6 +45,12 @@
 //! forgets the header on one route would otherwise make every client behind it
 //! look like it is on the proxy's network.
 //!
+//! A request without a peer address has an unknown client address too,
+//! whatever the list holds: there is no peer to look up in it. On a Unix
+//! domain socket listener (`HttpServer::bind_uds`) that is every request:
+//! `hasIpAddress` denies them all, and a login attempt guard gets no
+//! address.
+//!
 //! Every address of the list is believed. List the addresses of the proxies
 //! themselves rather than the network they are in: another host of that
 //! network that reaches the application directly would choose the address
@@ -299,7 +305,8 @@ pub(crate) fn remember_client_address(req: &ServiceRequest, address: Option<IpAd
 /// socket peer, or the one read from `X-Forwarded-For` when the peer is one
 /// of the `trusted_proxies` of the middleware. `None` stands for a client
 /// that could not be told, as with a trusted proxy that sent no such header:
-/// do not take the address of the proxy for it.
+/// do not take the address of the proxy for it. On a Unix domain socket
+/// listener no request has a peer address, and every client is in that case.
 ///
 /// A request that did not come through a `SecurityTransform` has the address
 /// of its socket peer. Behind a reverse proxy that is the proxy: a handler
@@ -332,8 +339,9 @@ pub fn client_address(req: &HttpRequest) -> Option<IpAddr> {
 /// [module documentation](self#trusted-proxies)): the socket peer, unless
 /// it is one of `trusted_proxies`, in which case `X-Forwarded-For` is read
 /// from the right, past the trusted proxies. `None` when the client cannot
-/// be told. With no trusted proxy it is the socket peer, whatever the
-/// headers say.
+/// be told, which is the case of every request of a Unix domain socket
+/// listener: it has no peer address. With no trusted proxy it is the socket
+/// peer, whatever the headers say.
 ///
 /// # Example
 ///

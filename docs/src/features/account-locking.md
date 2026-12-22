@@ -59,7 +59,7 @@ What a lock costs:
 
 - Anyone who knows a username can lock its account with a few wrong passwords, and keep it locked by coming back. With HTTP Basic every request is a login: the clients of a locked account are refused until the lock ends, not only the new logins.
 - Progressive lockout is on by default. Each lockout of an account lasts twice as long as the one before, up to `max_lockout_duration` (24 hours by default), and a successful login does not reset that progression. Set `max_lockout_duration` to the outage you accept for one user, or turn `progressive_lockout` off.
-- A successful login clears the failures that came from its own address (`reset_on_success`), not those of other addresses: wrong passwords sent from elsewhere between the logins of the owner still add up to a lock. If they were cleared too, an account that logs in often, with HTTP Basic at every request, would never be locked. Clients that share an address clear each other's failures: several users behind one NAT, every client behind a reverse proxy that is missing from `trusted_proxies`, and the logins of a handler that gives no address. `reset_on_success(false)` keeps every failure for the whole attempt window.
+- A successful login clears the failures that came from its own address (`reset_on_success`), not those of other addresses: wrong passwords sent from elsewhere between the logins of the owner still add up to a lock. If they were cleared too, an account that logs in often, with HTTP Basic at every request, would never be locked. Clients that share an address clear each other's failures: several users behind one NAT, every client behind a reverse proxy that is missing from `trusted_proxies`, the logins of a handler that gives no address, and every client of a Unix domain socket listener. `reset_on_success(false)` keeps every failure for the whole attempt window.
 - A lock does nothing against a client that tries one password on many accounts. Put a [rate limiter](./rate-limiting.md) in front of the application.
 
 `LdapAuthenticator` takes no guard. A directory decides which spellings name one entry (case, spaces, accents in Active Directory), and a count kept by the name the client sent could be escaped with another spelling. Use the lockout policy of the directory.
@@ -96,9 +96,11 @@ async fn login(
 }
 ```
 
-`authenticate(username, password)` gives no address. All its logins count as coming from one client, and a right password then clears every failure of the account.
+`authenticate(username, password)` gives no address. All its logins count as coming from one client: a right password clears the failures recorded without an address, whoever sent the wrong passwords. The failures recorded with an address, by `authenticate_from` or through `SecurityTransform`, stay.
 
 `client_address(&req)` is the address the middleware resolved when `SecurityTransform` wraps the route. On a route registered outside it, as a public login route often is, it is the socket peer. Behind a reverse proxy that peer is the proxy, for every client: call `resolve_client_address(&req, &proxies)` there, with the addresses of the proxies. `ConnectionInfo::realip_remote_addr()` of actix-web returns what the `X-Forwarded-For` header says, whoever wrote it.
+
+A Unix domain socket listener (`HttpServer::bind_uds`) gives a request no peer address, and `trusted_proxies` does not change that: `client_address` and `resolve_client_address` return `None` for every client. All the logins then count as coming from one client, as with `authenticate`, and each login of the owner of an account clears the failures of everyone else. Set `reset_on_success(false)` there.
 
 ## In a Login Handler
 

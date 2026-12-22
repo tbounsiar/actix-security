@@ -188,9 +188,10 @@ List the addresses of the proxies, not the network they are in. Every
 address of the list is believed: another host of a trusted network that
 reaches the application directly chooses the address it is seen under.
 
-When the address is unknown (no socket peer, a request from a trusted proxy
-without `X-Forwarded-For`, or an entry from a trusted proxy that is not an IP
-address), the request is refused with 403, even under `not`. The socket peer's
+When the address is unknown (no socket peer, which is every request of a Unix
+domain socket listener; a request from a trusted proxy without
+`X-Forwarded-For`; an entry from a trusted proxy that is not an IP address),
+the request is refused with 403, even under `not`. The socket peer's
 address is never taken as the client address when the peer is a trusted proxy. IPv4-mapped IPv6 addresses (`::ffff:192.168.1.20`) are compared as
 IPv4.
 

@@ -120,6 +120,10 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
     /// without `X-Forwarded-For` (a health check, for example) has an unknown
     /// client address, so `hasIpAddress` denies it.
     ///
+    /// The list is looked up with the address of the socket peer. A Unix
+    /// domain socket listener (`HttpServer::bind_uds`) gives none: every
+    /// client address is unknown there, whatever is listed.
+    ///
     /// # Spring Security Equivalent
     /// Tomcat's `RemoteIpValve` `internalProxies`, or Spring's
     /// `ForwardedHeaderFilter`

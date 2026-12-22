@@ -365,7 +365,10 @@ pub fn resolve_client_address(
 
 /// One `X-Forwarded-For` entry: `ip`, `ipv4:port` or `[ipv6]:port`.
 fn parse_forwarded_entry(entry: &str) -> Option<IpAddr> {
-    let entry = entry.trim();
+    // What a header list allows around an entry: spaces and tabs. `trim`
+    // also drops what Unicode calls a space, and would make an address of
+    // an entry that is none.
+    let entry = entry.trim_matches([' ', '\t']);
     IpAddr::from_str(entry)
         .ok()
         .or_else(|| SocketAddr::from_str(entry).ok().map(|s| s.ip()))
@@ -601,6 +604,26 @@ mod tests {
         ] {
             assert_eq!(
                 resolve_remote_address(Some(ip("10.0.0.5")), [forwarded], &trusted),
+                None,
+                "{forwarded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_spaces_and_tabs_are_dropped_around_an_entry() {
+        assert_eq!(
+            resolve(
+                Some("10.0.0.5"),
+                &[" \t203.0.113.7\t , 10.0.0.6"],
+                &["10.0.0.0/8"]
+            ),
+            Some(ip("203.0.113.7"))
+        );
+        // A no-break space, an ideographic space, a line feed.
+        for forwarded in ["\u{a0}203.0.113.7", "203.0.113.7\u{3000}", "203.0.113.7\n"] {
+            assert_eq!(
+                resolve(Some("10.0.0.5"), &[forwarded], &["10.0.0.0/8"]),
                 None,
                 "{forwarded:?}"
             );

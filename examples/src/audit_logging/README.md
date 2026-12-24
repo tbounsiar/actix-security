@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.5", features = ["audit", "http-basic", "argon2"] }
+actix-security = { version = "0.6", features = ["audit", "http-basic", "argon2"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```

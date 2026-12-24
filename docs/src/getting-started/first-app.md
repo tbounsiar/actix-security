@@ -27,7 +27,7 @@ edition = "2021"
 
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.5", features = ["argon2", "http-basic"] }
+actix-security = { version = "0.6", features = ["argon2", "http-basic"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

@@ -8,7 +8,7 @@ Add the `rate-limit` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.5", features = ["rate-limit"] }
+actix-security = { version = "0.6", features = ["rate-limit"] }
 ```
 
 ## Basic Usage

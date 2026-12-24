@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
 ### Added
 - Login attempt guard. `MemoryAuthenticator` and `UserDetailsAuthenticator`
   take a `LoginAttemptGuard` with `login_attempt_guard(...)`: it is asked
@@ -481,7 +483,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of run on the worker thread. The README of the `session_auth`
   example described another application and is rewritten from its code.
   New in the guide: "Limits and Responsibilities", for what is left to the
-  application, and "Upgrading from 0.5" in the migration page.
+  application, and "Upgrading from 0.5 to 0.6" in the migration page.
 
 ## [0.5.0] - 2026-12-18
 
@@ -1098,7 +1100,8 @@ async fn get_settings(tenant_id: Path<i64>, user: AuthenticatedUser) -> impl Res
 - Security headers middleware
 - Security context for accessing current user
 
-[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/tbounsiar/actix-security/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/tbounsiar/actix-security/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/tbounsiar/actix-security/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/tbounsiar/actix-security/compare/v0.2.3...v0.3.0

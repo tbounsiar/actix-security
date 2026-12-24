@@ -16,7 +16,7 @@ Enable JWT support in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.5", features = ["jwt"] }
+actix-security = { version = "0.6", features = ["jwt"] }
 ```
 
 ## Quick Start

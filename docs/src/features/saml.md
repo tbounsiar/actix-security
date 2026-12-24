@@ -10,7 +10,7 @@ Add the `saml` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.5", features = ["saml"] }
+actix-security = { version = "0.6", features = ["saml"] }
 ```
 
 ## Basic Usage

@@ -15,7 +15,7 @@ Enable session support in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.5", features = ["session"] }
+actix-security = { version = "0.6", features = ["session"] }
 actix-session = { version = "0.10", features = ["cookie-session"] }
 ```
 

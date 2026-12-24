@@ -8,7 +8,7 @@ Add the `audit` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.5", features = ["audit"] }
+actix-security = { version = "0.6", features = ["audit"] }
 ```
 
 ## Basic Usage

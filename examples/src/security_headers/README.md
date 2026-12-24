@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = "0.5"  # Security headers are always available (no feature flag needed)
+actix-security = "0.6"  # Security headers are always available (no feature flag needed)
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

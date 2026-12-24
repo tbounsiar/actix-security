@@ -1,6 +1,6 @@
 [package]
 name = "actix-security-core"
-version = "0.5.0"
+version = "0.6.0"
 authors = ["tahar.bounsiar <tbounsiar@gmail.com>"]
 edition = "2021"
 rust-version = "1.89"
@@ -23,11 +23,11 @@ name = "actix_security_core"
 # =============================================================================
 # Feature Flags
 # =============================================================================
-# Usage: actix-security-core = { version = "0.5", features = ["argon2"] }
+# Usage: actix-security-core = { version = "0.6", features = ["argon2"] }
 #
 # Default features include the most common security components.
 # Disable default features for minimal builds:
-#   actix-security-core = { version = "0.5", default-features = false }
+#   actix-security-core = { version = "0.6", default-features = false }
 
 [features]
 default = ["argon2", "http-basic"]

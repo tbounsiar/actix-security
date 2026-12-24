@@ -1,8 +1,13 @@
 # Migration Guide
 
-## Upgrading from 0.5
+## Upgrading from 0.5 to 0.6
 
-The release after 0.5 fixes the findings of a security audit. Several fixes change a default, a signature or what a rule means. `CHANGELOG.md` has the full list; this section covers what can break a 0.5 application or change how it behaves.
+0.6 fixes the findings of a security audit. Several fixes change a default, a signature or what a rule means. `CHANGELOG.md` has the full list; this section covers what can break a 0.5 application or change how it behaves.
+
+```toml
+[dependencies]
+actix-security = "0.6"
+```
 
 ### URL rules
 
@@ -189,7 +194,7 @@ SAML responses must be signed with the configured `idp_certificate`. `NotOnOrAft
 
 - `init_global_logger` returns `Result<(), AuditError>`; the `InMemoryEventStore` accessors are no longer `async`. `SecurityEvent::session_id` is removed. The middleware logs the socket peer address as `ip`, never `X-Forwarded-For`.
 - `LdapAuthenticator::with_config` is removed.
-- `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` are deprecated: they were never enforced. Set the session timeout on actix-session's `SessionMiddleware`. The release after 0.5 enforces a session timeout itself: see [Upgrading from 0.5](#upgrading-from-05).
+- `SessionConfig::{maximum_sessions, timeout, expire_oldest_session}` are deprecated: they were never enforced. Set the session timeout on actix-session's `SessionMiddleware`. 0.6 enforces a session timeout itself: see [Upgrading from 0.5 to 0.6](#upgrading-from-05-to-06).
 
 ## Migrating from Spring Security
 
@@ -208,7 +213,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = "0.5"
+actix-security = "0.6"
 ```
 
 ### Step 2: Update Annotations

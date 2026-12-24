@@ -1,6 +1,6 @@
 # Actix Security - Roadmap
 
-Where the project stands against Spring Security, and what comes next. The last release is 0.6.0, which fixes the findings of a security audit and adds session timeouts and a login attempt guard (see the 0.5 to 0.6 migration guide).
+Where the project stands against Spring Security, and what comes next. The last release is 0.6.0, which fixes the most serious findings of a security audit and adds session timeouts and a login attempt guard (see the 0.5 to 0.6 migration guide).
 
 ## Implemented
 

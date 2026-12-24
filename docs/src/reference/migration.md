@@ -2,7 +2,7 @@
 
 ## Upgrading from 0.5 to 0.6
 
-0.6 fixes the findings of a security audit. Several fixes change a default, a signature or what a rule means. `CHANGELOG.md` has the full list; this section covers what can break a 0.5 application or change how it behaves.
+0.6 fixes the most serious findings of a security audit; work on the others continues. Several fixes change a default, a signature or what a rule means. `CHANGELOG.md` has the full list; this section covers what can break a 0.5 application or change how it behaves.
 
 ```toml
 [dependencies]

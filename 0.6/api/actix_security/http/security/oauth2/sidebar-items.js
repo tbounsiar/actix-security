@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ClientAuthenticationMethod","OAuth2Error","OAuth2Provider"],"fn":["generate_state","validate_state"],"mod":["client_credentials"],"struct":["AuthorizationRequestState","ClientCredentialsConfig","ClientCredentialsManager","ClientCredentialsToken","IdTokenClaims","OAuth2Client","OAuth2ClientRepository","OAuth2Config","OAuth2User","OidcUser"]};

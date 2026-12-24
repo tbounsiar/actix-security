@@ -1,0 +1,43 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Checks a security expression against the value the handler returned."><title>post_authorize in actix_security_codegen - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../static.files/rustdoc-020b02a2.css"><meta name="rustdoc-vars" data-root-path="../" data-static-root-path="../static.files/" data-current-crate="actix_security_codegen" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../static.files/storage-41dd4d93.js"></script><script defer src="sidebar-items.js"></script><script defer src="../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../static.files/favicon-044be391.svg"></head><body class="rustdoc attr"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">post_authorize</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../actix_security_codegen/index.html">actix_<wbr>security_<wbr>codegen</a><span class="version">0.6.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">post_<wbr>authorize</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#spring-security-equivalent" title="Spring Security Equivalent">Spring Security Equivalent</a></li><li><a href="#the-handler-has-already-run" title="The handler has already run">The handler has already run</a></li><li><a href="#rules" title="Rules">Rules</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="index.html">In crate actix_<wbr>security_<wbr>codegen</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="index.html">actix_security_codegen</a></div><h1>Attribute Macro <span class="attr">post_<wbr>authorize</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/actix_security_codegen/lib.rs.html#203-205">Source</a> </span></div><pre class="rust item-decl"><code>#[post_authorize]</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Checks a security expression against the value the handler returned.</p>
+<h2 id="spring-security-equivalent"><a class="doc-anchor" href="#spring-security-equivalent">§</a>Spring Security Equivalent</h2>
+<p><code>@PostAuthorize("returnObject.owner == authentication.name")</code></p>
+<p>The handler runs first. Its result is then available as <code>returnObject</code>,
+whose fields can be compared with <code>==</code> / <code>!=</code> to <code>authentication.name</code>,
+<code>principal.username</code> or a quoted string. Every built-in function of
+<code>#[pre_authorize]</code> (<code>hasRole</code>, <code>hasIpAddress</code>, …) and custom
+authorization functions with literal arguments work too. When the
+expression is false the response is replaced by 403 Forbidden.</p>
+
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security::http::security::AuthenticatedUser;
+<span class="kw">use </span>actix_security::post_authorize;
+
+<span class="attr">#[post_authorize(<span class="string">"returnObject.owner == authentication.name or hasRole('ADMIN')"</span>)]
+#[get(<span class="string">"/documents/{id}"</span>)]
+</span><span class="kw">async fn </span>get_document(id: Path&lt;u64&gt;, user: AuthenticatedUser) -&gt; Json&lt;Document&gt; {
+    Json(load_document(<span class="kw-2">*</span>id).<span class="kw">await</span>)
+}</code></pre></div><h2 id="the-handler-has-already-run"><a class="doc-anchor" href="#the-handler-has-already-run">§</a>The handler has already run</h2>
+<p>As in Spring, the check happens after the handler: anything it did
+(database writes, emails, calls to other services) is not undone when the
+result is denied. Use <code>#[post_authorize]</code> on handlers that only read, and
+<code>#[pre_authorize]</code> for checks that can be made before.</p>
+<h2 id="rules"><a class="doc-anchor" href="#rules">§</a>Rules</h2>
+<ul>
+<li>The handler must be <code>async</code> and take an <code>AuthenticatedUser</code>.</li>
+<li>If the declared return type is a <code>Result</code> (<code>Result&lt;T, E&gt;</code>,
+<code>actix_web::Result&lt;T&gt;</code>), only the <code>Ok</code> value is checked; an <code>Err</code> is
+returned unchanged. The type must be written as a <code>Result</code>: an alias
+or <code>impl Responder</code> is checked as a whole value.</li>
+<li><code>returnObject.field</code> uses Rust field access, so it reaches through
+<code>Json&lt;T&gt;</code> and other <code>Deref</code> wrappers, and is checked by the compiler.
+Compared values are converted with <code>Display</code>.</li>
+<li><code>#param</code> references are a compile error: the handler has consumed its
+parameters by the time the check runs. Check them with
+<code>#[pre_authorize]</code> on the same handler, written below
+<code>#[post_authorize]</code> (the other order is a compile error).</li>
+<li><code>returnObject</code> cannot be passed to a function (<code>hasPermission</code>, custom
+functions).</li>
+<li>With a return type written as <code>impl Responder</code>, the handler body’s
+result type is inferred; <code>?</code> in the body may then need a type
+annotation.</li>
+</ul>
+</div></details></section></div></main></body></html>

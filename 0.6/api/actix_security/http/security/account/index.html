@@ -1,0 +1,65 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Account locking and login attempt tracking."><title>actix_security::http::security::account - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-020b02a2.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="actix_security" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module account</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../../actix_security/index.html">actix_<wbr>security</a><span class="version">0.6.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module account</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#spring-security-equivalent" title="Spring Security Equivalent">Spring Security Equivalent</a></li><li><a href="#with-the-password-authenticators" title="With the password authenticators">With the password authenticators</a></li><li><a href="#in-a-login-handler" title="In a login handler">In a login handler</a></li><li><a href="#lockout-semantics" title="Lockout semantics">Lockout semantics</a></li><li><a href="#bounded-memory" title="Bounded memory">Bounded memory</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In actix_<wbr>security::<wbr>http::<wbr>security</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../../index.html">actix_security</a>::<wbr><a href="../../index.html">http</a>::<wbr><a href="../index.html">security</a></div><h1>Module <span>account</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../../src/actix_security_core/http/security/mod.rs.html#169">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Account locking and login attempt tracking.</p>
+<p>Provides protection against brute-force attacks by tracking failed login
+attempts and temporarily locking accounts.</p>
+<h2 id="spring-security-equivalent"><a class="doc-anchor" href="#spring-security-equivalent">§</a>Spring Security Equivalent</h2>
+<p>Similar to Spring Security’s <code>AuthenticationFailureHandler</code> with
+<code>LockoutPolicy</code> and <code>AccountStatusUserDetailsChecker</code>.</p>
+<h2 id="with-the-password-authenticators"><a class="doc-anchor" href="#with-the-password-authenticators">§</a>With the password authenticators</h2>
+<p><a href="../struct.AccountLockManager.html" title="struct actix_security::http::security::AccountLockManager"><code>AccountLockManager</code></a> is a <a href="../trait.LoginAttemptGuard.html" title="trait actix_security::http::security::LoginAttemptGuard"><code>LoginAttemptGuard</code></a>. Given to
+<code>MemoryAuthenticator</code> or <code>UserDetailsAuthenticator</code> with
+<code>login_attempt_guard</code>, it is asked about every login attempt and told how
+it ended, HTTP Basic included (see
+<a href="../login_attempt/index.html" title="mod actix_security::http::security::login_attempt"><code>login_attempt</code></a>).</p>
+<h2 id="in-a-login-handler"><a class="doc-anchor" href="#in-a-login-handler">§</a>In a login handler</h2>
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security::http::security::account::{AccountLockManager, LockConfig};
+
+<span class="kw">let </span>lock_manager = AccountLockManager::new(
+    LockConfig::new()
+        .max_attempts(<span class="number">5</span>)
+        .lockout_duration(Duration::from_secs(<span class="number">900</span>)) <span class="comment">// 15 minutes
+</span>);
+
+<span class="comment">// On login attempt
+</span><span class="kw">if </span>lock_manager.is_locked(username).<span class="kw">await </span>{
+    <span class="kw">return </span><span class="prelude-val">Err</span>(AuthError::AccountLocked);
+}
+
+<span class="comment">// On failed login. A failure that finds or sets a lock gets the answer
+// of the refused login below: another answer would tell which of the
+// passwords sent together was the right one.
+</span><span class="kw">if </span>lock_manager.record_failure_with_ip(username, address).<span class="kw">await</span>.is_locked() {
+    <span class="kw">return </span><span class="prelude-val">Err</span>(AuthError::AccountLocked);
+}
+
+<span class="comment">// On successful login. Failures recorded while this password was being
+// checked may have locked the account: the login then does not stand.
+</span><span class="kw">if </span>!lock_manager.record_success_unless_locked(username, address).<span class="kw">await </span>{
+    <span class="kw">return </span><span class="prelude-val">Err</span>(AuthError::AccountLocked);
+}</code></pre></div>
+<p><code>address</code> is the text of the client address, the same for a failure and
+for a success: a success clears the failures of its own address only
+(see <a href="../struct.LockConfig.html#method.reset_on_success" title="method actix_security::http::security::LockConfig::reset_on_success"><code>LockConfig::reset_on_success</code></a>). Read it with
+<a href="../fn.client_address.html" title="fn actix_security::http::security::client_address"><code>client_address</code></a>, not from a header the client
+writes.</p>
+<h2 id="lockout-semantics"><a class="doc-anchor" href="#lockout-semantics">§</a>Lockout semantics</h2>
+<p>Failures recorded while a temporary lock is active are ignored: an
+attacker cannot escalate a lock by hammering the login endpoint. A new
+lockout can only start after the previous one has expired, and permanent
+locking is opt-in (<a href="../struct.LockConfig.html#method.permanent_lock_threshold" title="method actix_security::http::security::LockConfig::permanent_lock_threshold"><code>LockConfig::permanent_lock_threshold</code></a>, <code>None</code> by
+default) because every lock an attacker can trigger with nothing but a
+username is a denial of service against that user.</p>
+<h2 id="bounded-memory"><a class="doc-anchor" href="#bounded-memory">§</a>Bounded memory</h2>
+<p>At most <a href="../struct.LockConfig.html#method.max_records" title="method actix_security::http::security::LockConfig::max_records"><code>LockConfig::max_records</code></a> identifiers are followed at once. The
+bans set with <a href="../struct.AccountLockManager.html#method.lock_permanently" title="method actix_security::http::security::AccountLockManager::lock_permanently"><code>AccountLockManager::lock_permanently</code></a> come on top: they
+do not count toward the bound and stay until
+<a href="../struct.AccountLockManager.html#method.unlock" title="method actix_security::http::security::AccountLockManager::unlock"><code>AccountLockManager::unlock</code></a>. An identifier longer than 256 bytes is
+followed under its first 256 bytes and a keyed hash of the whole.</p>
+<p>A full table makes room by dropping its least recently updated records,
+idle ones first, so every failure is counted. When no record is idle,
+records in use go. Failed logins on other identifiers, about nine tenths
+of the table, then give a fresh record to every account whose record is
+older than they are: all those counts and locks are forgotten together.
+Keep <code>max_records</code> above the number of identifiers that can fail, which
+is the number of accounts when failures are recorded for existing
+accounts only.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.AccountLockManager.html" title="struct actix_security::http::security::account::AccountLockManager">Account<wbr>Lock<wbr>Manager</a></dt><dd>Account lock manager for tracking failed attempts and locking accounts.</dd><dt><a class="struct" href="struct.AccountStats.html" title="struct actix_security::http::security::account::AccountStats">Account<wbr>Stats</a></dt><dd>Account statistics.</dd><dt><a class="struct" href="struct.LockConfig.html" title="struct actix_security::http::security::account::LockConfig">Lock<wbr>Config</a></dt><dd>Account lock configuration.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.LockStatus.html" title="enum actix_security::http::security::account::LockStatus">Lock<wbr>Status</a></dt><dd>Account lock status.</dd><dt><a class="enum" href="enum.LoginCheckResult.html" title="enum actix_security::http::security::account::LoginCheckResult">Login<wbr>Check<wbr>Result</a></dt><dd>Result of a login check.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.check_login.html" title="fn actix_security::http::security::account::check_login">check_<wbr>login</a></dt><dd>Helper function to check login and return detailed result.</dd></dl></section></div></main></body></html>

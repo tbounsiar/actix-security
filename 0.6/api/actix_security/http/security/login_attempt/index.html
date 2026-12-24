@@ -1,0 +1,55 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Guard asked about each login attempt of the password authenticators."><title>actix_security::http::security::login_attempt - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-020b02a2.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="actix_security" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module login_attempt</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../../actix_security/index.html">actix_<wbr>security</a><span class="version">0.6.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module login_<wbr>attempt</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#usage" title="Usage">Usage</a></li><li><a href="#one-guard-for-the-process" title="One guard for the process">One guard for the process</a></li><li><a href="#what-the-client-sees" title="What the client sees">What the client sees</a></li><li><a href="#which-name-is-counted" title="Which name is counted">Which name is counted</a></li><li><a href="#spring-security-comparison" title="Spring Security Comparison">Spring Security Comparison</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#traits" title="Traits">Traits</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In actix_<wbr>security::<wbr>http::<wbr>security</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../../index.html">actix_security</a>::<wbr><a href="../../index.html">http</a>::<wbr><a href="../index.html">security</a></div><h1>Module <span>login_<wbr>attempt</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../../src/actix_security_core/http/security/mod.rs.html#195">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Guard asked about each login attempt of the password authenticators.</p>
+<p><a href="../struct.MemoryAuthenticator.html" title="struct actix_security::http::security::MemoryAuthenticator"><code>MemoryAuthenticator</code></a> and
+<code>UserDetailsAuthenticator</code> count nothing by themselves: a client may try
+as many passwords as the server can check. Given a <a href="../trait.LoginAttemptGuard.html" title="trait actix_security::http::security::LoginAttemptGuard"><code>LoginAttemptGuard</code></a>,
+an authenticator asks it before it checks a password, tells it about a
+wrong one, and asks it again before it accepts a right one.
+<code>AccountLockManager</code> (feature <code>account-lock</code>) is such a guard: it locks an
+account after too many wrong passwords.</p>
+<h2 id="usage"><a class="doc-anchor" href="#usage">§</a>Usage</h2>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>std::sync::LazyLock;
+
+<span class="kw">use </span>actix_security_core::http::security::{
+    AccountLockManager, AuthenticationManager, LockConfig, MemoryAuthenticator, User,
+};
+
+<span class="comment">// One table of failed attempts for the process, whatever the number of
+// worker threads.
+</span><span class="kw">static </span>LOCKS: LazyLock&lt;AccountLockManager&gt; =
+    LazyLock::new(|| AccountLockManager::new(LockConfig::new().max_attempts(<span class="number">5</span>)));
+
+<span class="kw">fn </span>authenticator() -&gt; MemoryAuthenticator {
+    AuthenticationManager::in_memory_authentication()
+        .with_user(User::with_encoded_password(<span class="string">"admin"</span>, stored_hash()))
+        .login_attempt_guard(LOCKS.clone())
+}</code></pre></div><h2 id="one-guard-for-the-process"><a class="doc-anchor" href="#one-guard-for-the-process">§</a>One guard for the process</h2>
+<p><code>SecurityTransform</code> calls the function it is given once per worker thread.
+A guard built there is one guard per worker, and a client gets as many
+times its attempts as there are workers. Keep the guard in a <code>static</code> and
+give each authenticator a clone of it, as above.</p>
+<h2 id="what-the-client-sees"><a class="doc-anchor" href="#what-the-client-sees">§</a>What the client sees</h2>
+<p>An attempt the guard refuses is answered like wrong credentials: the same
+status, after the same password check, so that neither the answer nor the
+time it takes tells a locked account from a wrong password.</p>
+<h2 id="which-name-is-counted"><a class="doc-anchor" href="#which-name-is-counted">§</a>Which name is counted</h2>
+<p><code>MemoryAuthenticator</code> knows a user by one exact name.
+<code>UserDetailsAuthenticator</code> gives the guard the name its store returned the
+user under: a store that takes <code>Alice</code> and <code>alice</code> for one account has to
+return one name for both, or each spelling gets its own count.</p>
+<p><code>LdapAuthenticator</code> takes no guard. A directory decides which spellings
+name one entry (case, spaces, accents in Active Directory) and says
+nothing about the entry when a bind fails: a count kept by the name the
+client sent is escaped with another spelling. Use the lockout policy of
+the directory.</p>
+<p>The token and API key authenticators take none either: limit their
+clients by rate.</p>
+<h2 id="spring-security-comparison"><a class="doc-anchor" href="#spring-security-comparison">§</a>Spring Security Comparison</h2><div class="table"><table><thead><tr><th>Spring Security</th><th>actix-security</th></tr></thead><tbody>
+<tr><td><code>UserDetailsChecker</code> run before the password check</td><td><a href="../trait.LoginAttemptGuard.html#tymethod.permits" title="method actix_security::http::security::LoginAttemptGuard::permits"><code>LoginAttemptGuard::permits</code></a></td></tr>
+<tr><td>listener of <code>AuthenticationFailureBadCredentialsEvent</code></td><td><a href="../trait.LoginAttemptGuard.html#tymethod.failed" title="method actix_security::http::security::LoginAttemptGuard::failed"><code>LoginAttemptGuard::failed</code></a></td></tr>
+<tr><td>listener of <code>AuthenticationSuccessEvent</code></td><td><a href="../trait.LoginAttemptGuard.html#tymethod.succeeded" title="method actix_security::http::security::LoginAttemptGuard::succeeded"><code>LoginAttemptGuard::succeeded</code></a></td></tr>
+</tbody></table>
+</div>
+<p>Spring leaves the counting to the application and answers a locked
+account with its own <code>LockedException</code>. Here the authenticators do the
+calls, and a refusal is not told apart from wrong credentials.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.LoginAttempt.html" title="struct actix_security::http::security::login_attempt::LoginAttempt">Login<wbr>Attempt</a></dt><dd>One attempt to log in with a username and a password.</dd></dl><h2 id="traits" class="section-header">Traits<a href="#traits" class="anchor">§</a></h2><dl class="item-table"><dt><a class="trait" href="trait.LoginAttemptGuard.html" title="trait actix_security::http::security::login_attempt::LoginAttemptGuard">Login<wbr>Attempt<wbr>Guard</a></dt><dd>Decides whether a login attempt may go on, and is told how it ended.</dd></dl></section></div></main></body></html>

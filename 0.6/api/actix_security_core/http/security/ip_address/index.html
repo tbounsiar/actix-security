@@ -1,0 +1,72 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="IP address matching for `hasIpAddress(...)`."><title>actix_security_core::http::security::ip_address - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-020b02a2.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="actix_security_core" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module ip_address</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../../actix_security_core/index.html">actix_<wbr>security_<wbr>core</a><span class="version">0.6.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module ip_<wbr>address</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#usage" title="Usage">Usage</a></li><li><a href="#trusted-proxies" title="Trusted proxies">Trusted proxies</a></li><li><a href="#in-a-login-handler" title="In a login handler">In a login handler</a></li><li><a href="#spring-security-comparison" title="Spring Security Comparison">Spring Security Comparison</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In actix_<wbr>security_<wbr>core::<wbr>http::<wbr>security</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../../index.html">actix_security_core</a>::<wbr><a href="../../index.html">http</a>::<wbr><a href="../index.html">security</a></div><h1>Module <span>ip_<wbr>address</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../../src/actix_security_core/http/security/ip_address.rs.html#1-821">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>IP address matching for <code>hasIpAddress(...)</code>.</p>
+<p><a href="struct.IpAddressMatcher.html" title="struct actix_security_core::http::security::ip_address::IpAddressMatcher"><code>IpAddressMatcher</code></a> matches an address against an IPv4 or IPv6 network
+written in CIDR notation (<code>10.0.0.0/8</code>, <code>2001:db8::/32</code>) or a single
+address (<code>192.168.1.10</code>, <code>::1</code>).</p>
+<p>The address checked by <code>hasIpAddress</code> is the client address recorded on the
+<a href="../struct.User.html" title="struct actix_security_core::http::security::User"><code>User</code></a> by the security middleware. By default it is the
+socket peer address. <code>X-Forwarded-For</code> is ignored because any client can
+set it, unless the peer is one of the proxies passed to
+<code>SecurityTransform::trusted_proxies</code>.</p>
+<h2 id="usage"><a class="doc-anchor" href="#usage">§</a>Usage</h2>
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security::http::security::{middleware::SecurityTransform, IpAddressMatcher};
+<span class="kw">use </span>actix_security::pre_authorize;
+
+<span class="comment">// Behind a load balancer at 10.0.0.5 that appends to X-Forwarded-For
+</span>App::new().wrap(
+    SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .config_authorizer(authorizer)
+        .trusted_proxies([IpAddressMatcher::new(<span class="string">"10.0.0.5"</span>)<span class="question-mark">?</span>]),
+);
+
+<span class="attr">#[pre_authorize(<span class="string">"hasRole('ADMIN') and hasIpAddress('192.168.1.0/24')"</span>)]
+#[get(<span class="string">"/admin"</span>)]
+</span><span class="kw">async fn </span>admin(user: AuthenticatedUser) -&gt; <span class="kw">impl </span>Responder {
+    HttpResponse::Ok()
+}</code></pre></div><h2 id="trusted-proxies"><a class="doc-anchor" href="#trusted-proxies">§</a>Trusted proxies</h2>
+<p>When the peer address matches a trusted proxy, <code>X-Forwarded-For</code> is read
+from right to left, skipping addresses of trusted proxies; the first other
+address is the client, and nothing left of it is read, since the client
+may have written it. If every address belongs to a trusted proxy the
+leftmost one is used. A request from a trusted proxy without
+<code>X-Forwarded-For</code>, or where that reading meets an entry that is not an IP
+address (or <code>ip:port</code>), has an unknown client address, and <code>hasIpAddress</code>
+then denies.
+The socket peer’s address is never used as the client address: a proxy that
+forgets the header on one route would otherwise make every client behind it
+look like it is on the proxy’s network.</p>
+<p>A request without a peer address has an unknown client address too,
+whatever the list holds: there is no peer to look up in it. On a Unix
+domain socket listener (<code>HttpServer::bind_uds</code>) that is every request:
+<code>hasIpAddress</code> denies them all, and a login attempt guard gets no
+address.</p>
+<p>Every address of the list is believed. List the addresses of the proxies
+themselves rather than the network they are in: another host of that
+network that reaches the application directly would choose the address
+it is seen under.</p>
+<p>IPv4-mapped IPv6 addresses (<code>::ffff:10.0.0.1</code>) are compared as the IPv4
+address they carry, so a dual-stack listener does not let them slip past an
+IPv4 network.</p>
+<h2 id="in-a-login-handler"><a class="doc-anchor" href="#in-a-login-handler">§</a>In a login handler</h2>
+<p>A handler that counts failed logins by address, or gives one to
+<code>authenticate_from</code>, reads it with <a href="fn.client_address.html" title="fn actix_security_core::http::security::ip_address::client_address"><code>client_address</code></a>: the address
+<code>SecurityTransform</code> resolved for the request. A handler that the
+middleware does not wrap, as a public login route often is, has the
+socket peer there. Behind a reverse proxy it resolves the address with
+<a href="fn.resolve_client_address.html" title="fn actix_security_core::http::security::ip_address::resolve_client_address"><code>resolve_client_address</code></a> and its own list of proxies.</p>
+<p><code>ConnectionInfo::realip_remote_addr()</code> of actix-web is not a substitute:
+it returns what the <code>Forwarded</code> and <code>X-Forwarded-For</code> headers say, whoever
+wrote them, so a client chooses the address it is counted under.</p>
+<h2 id="spring-security-comparison"><a class="doc-anchor" href="#spring-security-comparison">§</a>Spring Security Comparison</h2><div class="table"><table><thead><tr><th>Spring Security</th><th>actix-security</th></tr></thead><tbody>
+<tr><td><code>IpAddressMatcher</code></td><td><a href="struct.IpAddressMatcher.html" title="struct actix_security_core::http::security::ip_address::IpAddressMatcher"><code>IpAddressMatcher</code></a></td></tr>
+<tr><td><code>hasIpAddress('10.0.0.0/8')</code></td><td><code>hasIpAddress('10.0.0.0/8')</code></td></tr>
+<tr><td><code>HttpServletRequest.getRemoteAddr()</code></td><td><a href="../struct.User.html#method.get_remote_address" title="method actix_security_core::http::security::User::get_remote_address"><code>User::get_remote_address</code></a></td></tr>
+<tr><td><code>RemoteIpValve</code> / <code>ForwardedHeaderFilter</code></td><td><code>SecurityTransform::trusted_proxies</code></td></tr>
+</tbody></table>
+</div>
+<p>Spring only offers <code>hasIpAddress</code> in web (URL) expressions, where the
+request is at hand. Here the middleware stores the address on the user so
+that <code>#[pre_authorize]</code> can use it too. Spring treats an IPv4 network and
+an IPv4-mapped IPv6 address as different families; this module does not.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.IpAddressMatcher.html" title="struct actix_security_core::http::security::ip_address::IpAddressMatcher">IpAddress<wbr>Matcher</a></dt><dd>Matches IP addresses against an IPv4 or IPv6 network.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.IpAddressError.html" title="enum actix_security_core::http::security::ip_address::IpAddressError">IpAddress<wbr>Error</a></dt><dd>Errors raised by <a href="struct.IpAddressMatcher.html#method.new" title="associated function actix_security_core::http::security::ip_address::IpAddressMatcher::new"><code>IpAddressMatcher::new</code></a> and <code>User::check_ip_address</code>.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.client_address.html" title="fn actix_security_core::http::security::ip_address::client_address">client_<wbr>address</a></dt><dd>The client address of a request, as <code>SecurityTransform</code> resolved it.</dd><dt><a class="fn" href="fn.resolve_client_address.html" title="fn actix_security_core::http::security::ip_address::resolve_client_address">resolve_<wbr>client_<wbr>address</a></dt><dd>The client address of a request received behind <code>trusted_proxies</code>, for a
+handler that <code>SecurityTransform</code> does not wrap.</dd></dl></section></div></main></body></html>

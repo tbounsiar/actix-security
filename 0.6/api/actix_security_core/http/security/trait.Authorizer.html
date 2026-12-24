@@ -1,0 +1,76 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Trait for deciding whether an authenticated user can access a resource."><title>Authorizer in actix_security_core::http::security - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-020b02a2.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="actix_security_core" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="sidebar-items.js"></script><script defer src="../../../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc trait"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Authorizer</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../actix_security_core/index.html">actix_<wbr>security_<wbr>core</a><span class="version">0.6.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Authorizer</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#spring-equivalent" title="Spring Equivalent">Spring Equivalent</a></li><li><a href="#writing-an-authorizer" title="Writing an authorizer">Writing an authorizer</a></li></ul><h3><a href="#required-methods">Required Methods</a></h3><ul class="block"><li><a href="#tymethod.process" title="process">process</a></li></ul><h3><a href="#dyn-compatibility">Dyn Compatibility</a></h3><h3><a href="#implementors">Implementors</a></h3></section><div id="rustdoc-modnav"><h2><a href="index.html">In actix_<wbr>security_<wbr>core::<wbr>http::<wbr>security</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../index.html">actix_security_core</a>::<wbr><a href="../index.html">http</a>::<wbr><a href="index.html">security</a></div><h1>Trait <span class="trait">Authorizer</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../src/actix_security_core/http/security/config.rs.html#283-297">Source</a> </span></div><pre class="rust item-decl"><code>pub trait Authorizer&lt;B&gt; {
+    // Required method
+    fn <a href="#tymethod.process" class="fn">process</a>(
+        &amp;self,
+        req: ServiceRequest,
+        user: <a class="enum" href="https://doc.rust-lang.org/1.101.0/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;&amp;<a class="struct" href="struct.User.html" title="struct actix_security_core::http::security::User">User</a>&gt;,
+        next: impl <a class="trait" href="https://doc.rust-lang.org/1.101.0/core/ops/function/trait.FnOnce.html" title="trait core::ops::function::FnOnce">FnOnce</a>(ServiceRequest) -&gt; LocalBoxFuture&lt;'static, <a class="enum" href="https://doc.rust-lang.org/1.101.0/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;ServiceResponse&lt;B&gt;, Error&gt;&gt; + 'static,
+    ) -&gt; LocalBoxFuture&lt;'static, <a class="enum" href="https://doc.rust-lang.org/1.101.0/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;ServiceResponse&lt;EitherBody&lt;B&gt;&gt;, Error&gt;&gt;;
+}</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Trait for deciding whether an authenticated user can access a resource.</p>
+<h2 id="spring-equivalent"><a class="doc-anchor" href="#spring-equivalent">§</a>Spring Equivalent</h2>
+<p><code>AccessDecisionManager</code> / <code>AuthorizationManager</code></p>
+<p>The <code>process</code> method returns a boxed future that resolves to:</p>
+<ul>
+<li><code>EitherBody::left()</code> when forwarding to the inner service</li>
+<li><code>EitherBody::right()</code> for custom responses (redirects, forbidden, etc.)</li>
+</ul>
+<h2 id="writing-an-authorizer"><a class="doc-anchor" href="#writing-an-authorizer">§</a>Writing an authorizer</h2>
+<p><code>process</code> answers the request. It lets it through by calling <code>next(req)</code>
+and mapping the response with <code>map_into_left_body</code>, refuses it with
+<code>req.into_response(..)</code> and <code>map_into_right_body</code>, or hands it to another
+authorizer.</p>
+<p>Read the path with <a href="authorizer/fn.request_path.html" title="fn actix_security_core::http::security::authorizer::request_path"><code>request_path</code></a>,
+never with <code>req.path()</code>: the latter is the path as the client encoded it,
+and <code>/%61dmin/users</code> reaches the <code>/admin/users</code> handler without starting
+with <code>/admin/</code>. Refuse whatever the code cannot decide.</p>
+
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security_core::http::security::{
+    request_path, Authorizer, RequestMatcherAuthorizer, User,
+};
+<span class="kw">use </span>actix_web::body::EitherBody;
+<span class="kw">use </span>actix_web::dev::{ServiceRequest, ServiceResponse};
+<span class="kw">use </span>actix_web::{Error, HttpResponse};
+<span class="kw">use </span>futures_util::future::LocalBoxFuture;
+<span class="kw">use </span>std::net::IpAddr;
+
+<span class="doccomment">/// Serves `/admin` to the listed addresses only, then applies the URL
+/// rules of `inner`.
+</span><span class="kw">struct </span>AdminNetworkAuthorizer {
+    inner: RequestMatcherAuthorizer,
+    admin_addresses: Vec&lt;IpAddr&gt;,
+}
+
+<span class="kw">impl</span>&lt;B: <span class="lifetime">'static</span>&gt; Authorizer&lt;B&gt; <span class="kw">for </span>AdminNetworkAuthorizer {
+    <span class="kw">fn </span>process(
+        <span class="kw-2">&amp;</span><span class="self">self</span>,
+        req: ServiceRequest,
+        user: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>User&gt;,
+        next: <span class="kw">impl </span>FnOnce(ServiceRequest) -&gt; LocalBoxFuture&lt;<span class="lifetime">'static</span>, <span class="prelude-ty">Result</span>&lt;ServiceResponse&lt;B&gt;, Error&gt;&gt;
+            + <span class="lifetime">'static</span>,
+    ) -&gt; LocalBoxFuture&lt;<span class="lifetime">'static</span>, <span class="prelude-ty">Result</span>&lt;ServiceResponse&lt;EitherBody&lt;B&gt;&gt;, Error&gt;&gt; {
+        <span class="kw">let </span>path = request_path(<span class="kw-2">&amp;</span>req);
+        <span class="kw">if </span>path == <span class="string">"/admin" </span>|| path.starts_with(<span class="string">"/admin/"</span>) {
+            <span class="kw">let </span>from_admin_network = req
+                .peer_addr()
+                .is_some_and(|peer| <span class="self">self</span>.admin_addresses.contains(<span class="kw-2">&amp;</span>peer.ip()));
+            <span class="kw">if </span>!from_admin_network {
+                <span class="kw">return </span>Box::pin(<span class="kw">async move </span>{
+                    <span class="prelude-val">Ok</span>(req.into_response(HttpResponse::Forbidden().finish().map_into_right_body()))
+                });
+            }
+        }
+        <span class="self">self</span>.inner.process(req, user, next)
+    }
+}</code></pre></div></div></details><h2 id="required-methods" class="section-header">Required Methods<a href="#required-methods" class="anchor">§</a></h2><div class="methods"><details class="toggle method-toggle" open><summary><section id="tymethod.process" class="method"><a class="src rightside" href="../../../src/actix_security_core/http/security/config.rs.html#290-296">Source</a><h4 class="code-header">fn <a href="#tymethod.process" class="fn">process</a>(
+    &amp;self,
+    req: ServiceRequest,
+    user: <a class="enum" href="https://doc.rust-lang.org/1.101.0/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;&amp;<a class="struct" href="struct.User.html" title="struct actix_security_core::http::security::User">User</a>&gt;,
+    next: impl <a class="trait" href="https://doc.rust-lang.org/1.101.0/core/ops/function/trait.FnOnce.html" title="trait core::ops::function::FnOnce">FnOnce</a>(ServiceRequest) -&gt; LocalBoxFuture&lt;'static, <a class="enum" href="https://doc.rust-lang.org/1.101.0/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;ServiceResponse&lt;B&gt;, Error&gt;&gt; + 'static,
+) -&gt; LocalBoxFuture&lt;'static, <a class="enum" href="https://doc.rust-lang.org/1.101.0/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;ServiceResponse&lt;EitherBody&lt;B&gt;&gt;, Error&gt;&gt;</h4></section></summary><div class="docblock"><p>Processes the authorization decision.</p>
+<h5 id="arguments"><a class="doc-anchor" href="#arguments">§</a>Arguments</h5>
+<ul>
+<li><code>req</code> - The incoming request</li>
+<li><code>user</code> - The authenticated user (if any)</li>
+<li><code>next</code> - Closure to call the next service in the chain</li>
+</ul>
+</div></details></div><h2 id="dyn-compatibility" class="section-header">Dyn Compatibility<a href="#dyn-compatibility" class="anchor">§</a></h2><div class="dyn-compatibility-info"><p>This trait is <b>not</b> <a href="https://doc.rust-lang.org/1.101.0/reference/items/traits.html#dyn-compatibility">dyn compatible</a>.</p><p><i>In older versions of Rust, dyn compatibility was called "object safety".</i></p></div><h2 id="implementors" class="section-header">Implementors<a href="#implementors" class="anchor">§</a></h2><div id="implementors-list"><div class="negative-marker"></div><section id="impl-Authorizer%3CB%3E-for-RequestMatcherAuthorizer" class="impl"><a class="src rightside" href="../../../src/actix_security_core/http/security/authorizer.rs.html#290-436">Source</a><a href="#impl-Authorizer%3CB%3E-for-RequestMatcherAuthorizer" class="anchor">§</a><h3 class="code-header">impl&lt;B: 'static&gt; <a class="trait" href="trait.Authorizer.html" title="trait actix_security_core::http::security::Authorizer">Authorizer</a>&lt;B&gt; for <a class="struct" href="authorizer/struct.RequestMatcherAuthorizer.html" title="struct actix_security_core::http::security::authorizer::RequestMatcherAuthorizer">RequestMatcherAuthorizer</a></h3></section></div><script src="../../../trait.impl/actix_security_core/http/security/config/trait.Authorizer.js" async></script></section></div></main></body></html>

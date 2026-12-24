@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["authenticator","authorizer","ldap_config","main","mock_client"],"struct":["admin","health","index","profile"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["main"],"struct":["AppState","LoginRequest","TokenResponse","index","login","me","refresh"]};
+window.SIDEBAR_ITEMS = {"fn":["main","refresh_failed","refresh_token_refused"],"struct":["AppState","LoginRequest","TokenResponse","index","login","logout","me","refresh"]};

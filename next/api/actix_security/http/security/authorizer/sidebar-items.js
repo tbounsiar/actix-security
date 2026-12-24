@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["Access","RequestMatcherAuthorizer"]};
+window.SIDEBAR_ITEMS = {"fn":["request_path"],"struct":["Access","RequestMatcherAuthorizer"]};

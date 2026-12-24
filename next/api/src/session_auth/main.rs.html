@@ -153,36 +153,35 @@
 <a href=#153 id=153 data-nosnippet>153</a>    <span class="macro">println!</span>();
 <a href=#154 id=154 data-nosnippet>154</a>    <span class="macro">println!</span>(<span class="string">"Session features:"</span>);
 <a href=#155 id=155 data-nosnippet>155</a>    <span class="macro">println!</span>(<span class="string">"  - Session fixation protection (MigrateSession)"</span>);
-<a href=#156 id=156 data-nosnippet>156</a>    <span class="macro">println!</span>(<span class="string">"  - 30-minute session timeout"</span>);
-<a href=#157 id=157 data-nosnippet>157</a>    <span class="macro">println!</span>(<span class="string">"  - Secure cookie-based sessions"</span>);
-<a href=#158 id=158 data-nosnippet>158</a>    <span class="macro">println!</span>();
-<a href=#159 id=159 data-nosnippet>159</a>    <span class="macro">println!</span>(<span class="string">"Test users: admin:admin, user:user"</span>);
-<a href=#160 id=160 data-nosnippet>160</a>    <span class="macro">println!</span>();
-<a href=#161 id=161 data-nosnippet>161</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
-<a href=#162 id=162 data-nosnippet>162</a>    <span class="macro">println!</span>(<span class="string">"  # Login"</span>);
-<a href=#163 id=163 data-nosnippet>163</a>    <span class="macro">println!</span>(<span class="string">"  curl -c cookies.txt -X POST http://localhost:8080/login \\"</span>);
-<a href=#164 id=164 data-nosnippet>164</a>    <span class="macro">println!</span>(<span class="string">"    -H 'Content-Type: application/json' \\"</span>);
-<a href=#165 id=165 data-nosnippet>165</a>    <span class="macro">println!</span>(<span class="string">"    -d '{{\"username\":\"admin\",\"password\":\"admin\"}}'"</span>);
-<a href=#166 id=166 data-nosnippet>166</a>    <span class="macro">println!</span>();
-<a href=#167 id=167 data-nosnippet>167</a>    <span class="macro">println!</span>(<span class="string">"  # Access dashboard"</span>);
-<a href=#168 id=168 data-nosnippet>168</a>    <span class="macro">println!</span>(<span class="string">"  curl -b cookies.txt http://localhost:8080/dashboard"</span>);
-<a href=#169 id=169 data-nosnippet>169</a>    <span class="macro">println!</span>();
-<a href=#170 id=170 data-nosnippet>170</a>
-<a href=#171 id=171 data-nosnippet>171</a>    HttpServer::new(<span class="kw">move </span>|| {
-<a href=#172 id=172 data-nosnippet>172</a>        App::new()
-<a href=#173 id=173 data-nosnippet>173</a>            .wrap(
-<a href=#174 id=174 data-nosnippet>174</a>                SessionMiddleware::builder(CookieSessionStore::default(), secret_key.clone())
-<a href=#175 id=175 data-nosnippet>175</a>                    .cookie_secure(<span class="bool-val">false</span>) <span class="comment">// Set to true in production with HTTPS
-<a href=#176 id=176 data-nosnippet>176</a>                    </span>.build(),
-<a href=#177 id=177 data-nosnippet>177</a>            )
-<a href=#178 id=178 data-nosnippet>178</a>            .app_data(web::Data::new(state.clone()))
-<a href=#179 id=179 data-nosnippet>179</a>            .service(index)
-<a href=#180 id=180 data-nosnippet>180</a>            .service(login)
-<a href=#181 id=181 data-nosnippet>181</a>            .service(logout)
-<a href=#182 id=182 data-nosnippet>182</a>            .service(dashboard)
-<a href=#183 id=183 data-nosnippet>183</a>    })
-<a href=#184 id=184 data-nosnippet>184</a>    .bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?
-<a href=#185 id=185 data-nosnippet>185</a>    </span>.run()
-<a href=#186 id=186 data-nosnippet>186</a>    .<span class="kw">await
-<a href=#187 id=187 data-nosnippet>187</a></span>}
+<a href=#156 id=156 data-nosnippet>156</a>    <span class="macro">println!</span>(<span class="string">"  - Secure cookie-based sessions"</span>);
+<a href=#157 id=157 data-nosnippet>157</a>    <span class="macro">println!</span>();
+<a href=#158 id=158 data-nosnippet>158</a>    <span class="macro">println!</span>(<span class="string">"Test users: admin:admin, user:user"</span>);
+<a href=#159 id=159 data-nosnippet>159</a>    <span class="macro">println!</span>();
+<a href=#160 id=160 data-nosnippet>160</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
+<a href=#161 id=161 data-nosnippet>161</a>    <span class="macro">println!</span>(<span class="string">"  # Login"</span>);
+<a href=#162 id=162 data-nosnippet>162</a>    <span class="macro">println!</span>(<span class="string">"  curl -c cookies.txt -X POST http://localhost:8080/login \\"</span>);
+<a href=#163 id=163 data-nosnippet>163</a>    <span class="macro">println!</span>(<span class="string">"    -H 'Content-Type: application/json' \\"</span>);
+<a href=#164 id=164 data-nosnippet>164</a>    <span class="macro">println!</span>(<span class="string">"    -d '{{\"username\":\"admin\",\"password\":\"admin\"}}'"</span>);
+<a href=#165 id=165 data-nosnippet>165</a>    <span class="macro">println!</span>();
+<a href=#166 id=166 data-nosnippet>166</a>    <span class="macro">println!</span>(<span class="string">"  # Access dashboard"</span>);
+<a href=#167 id=167 data-nosnippet>167</a>    <span class="macro">println!</span>(<span class="string">"  curl -b cookies.txt http://localhost:8080/dashboard"</span>);
+<a href=#168 id=168 data-nosnippet>168</a>    <span class="macro">println!</span>();
+<a href=#169 id=169 data-nosnippet>169</a>
+<a href=#170 id=170 data-nosnippet>170</a>    HttpServer::new(<span class="kw">move </span>|| {
+<a href=#171 id=171 data-nosnippet>171</a>        App::new()
+<a href=#172 id=172 data-nosnippet>172</a>            .wrap(
+<a href=#173 id=173 data-nosnippet>173</a>                SessionMiddleware::builder(CookieSessionStore::default(), secret_key.clone())
+<a href=#174 id=174 data-nosnippet>174</a>                    .cookie_secure(<span class="bool-val">false</span>) <span class="comment">// Set to true in production with HTTPS
+<a href=#175 id=175 data-nosnippet>175</a>                    </span>.build(),
+<a href=#176 id=176 data-nosnippet>176</a>            )
+<a href=#177 id=177 data-nosnippet>177</a>            .app_data(web::Data::new(state.clone()))
+<a href=#178 id=178 data-nosnippet>178</a>            .service(index)
+<a href=#179 id=179 data-nosnippet>179</a>            .service(login)
+<a href=#180 id=180 data-nosnippet>180</a>            .service(logout)
+<a href=#181 id=181 data-nosnippet>181</a>            .service(dashboard)
+<a href=#182 id=182 data-nosnippet>182</a>    })
+<a href=#183 id=183 data-nosnippet>183</a>    .bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?
+<a href=#184 id=184 data-nosnippet>184</a>    </span>.run()
+<a href=#185 id=185 data-nosnippet>185</a>    .<span class="kw">await
+<a href=#186 id=186 data-nosnippet>186</a></span>}
 </code></pre></div></section></main></body></html>

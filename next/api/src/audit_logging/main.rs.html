@@ -28,7 +28,7 @@
 <a href=#28 id=28 data-nosnippet>28</a>//! ```
 <a href=#29 id=29 data-nosnippet>29</a>
 <a href=#30 id=30 data-nosnippet>30</a></span><span class="kw">use </span>actix_security::http::security::middleware::SecurityTransform;
-<a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span>actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
+<a href=#31 id=31 data-nosnippet>31</a><span class="kw">use </span>actix_security::http::security::web::{Access, MemoryAuthenticator, RequestMatcherAuthorizer};
 <a href=#32 id=32 data-nosnippet>32</a><span class="kw">use </span>actix_security::http::security::{
 <a href=#33 id=33 data-nosnippet>33</a>    Argon2PasswordEncoder, AuditLogger, AuthenticatedUser, AuthenticationManager,
 <a href=#34 id=34 data-nosnippet>34</a>    AuthorizationManager, PasswordEncoder, SecurityEvent, SecurityEventType, StdoutHandler,
@@ -94,7 +94,7 @@
 <a href=#94 id=94 data-nosnippet>94</a>    </span>}))
 <a href=#95 id=95 data-nosnippet>95</a>}
 <a href=#96 id=96 data-nosnippet>96</a>
-<a href=#97 id=97 data-nosnippet>97</a><span class="kw">fn </span>authenticator() -&gt; <span class="kw">impl </span>actix_security::http::security::Authenticator {
+<a href=#97 id=97 data-nosnippet>97</a><span class="kw">fn </span>authenticator() -&gt; MemoryAuthenticator {
 <a href=#98 id=98 data-nosnippet>98</a>    <span class="kw">let </span>encoder = Argon2PasswordEncoder::new();
 <a href=#99 id=99 data-nosnippet>99</a>
 <a href=#100 id=100 data-nosnippet>100</a>    AuthenticationManager::in_memory_authentication()

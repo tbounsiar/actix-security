@@ -7,6 +7,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `RateLimiter::trusted_proxies(..)`: the address of the client is read from
+  `X-Forwarded-For` as `SecurityTransform::trusted_proxies` does. Prefer it
+  to `trust_proxy_headers`, which is only safe behind a proxy that
+  overwrites the header.
+- `RateLimiter::ipv6_prefix_length(n)`: the network IPv6 clients are grouped
+  by, 64 by default.
+- `ChannelSecurityConfig::trusted_proxies(..)`: `X-Forwarded-Proto` and
+  `X-Forwarded-Host` count only when the peer is one of these proxies.
+- `SecurityHeaders::validate()` returns an error when a configured value
+  cannot be sent as a header.
+- `FormLoginConfig::remember_me_cookie_domain(..)`, the domain of the
+  remember-me cookie to remove on logout.
+- `JwkSetConfig::required_typ(..)`: the resource server can require the
+  `typ` header of the tokens, such as `at+jwt` (RFC 9068). Not checked by
+  default.
+
+### Changed
+- Requires actix-web 4.15 or later.
+
+### Fixed
+- `SecurityTransform` fills `SecurityContext` for the service it wraps:
+  `get_user`, `has_role` and the others answer for the user of the request
+  in handlers and in the code they call. They used to answer as for an
+  anonymous request, so a check such as `!has_role("BANNED")` let everyone
+  through. A spawned task or a streamed response body still has to be given
+  the user.
+- `SecurityHeaders` adds its headers to the responses made from the error of
+  an inner middleware, such as the `429` of `RateLimiter`. The error, its
+  status and its body do not change.
+- `SecurityHeaders` prints a warning at startup for a value that cannot be
+  sent as a header, instead of dropping it in silence.
+- The form logout handler can remove a remember-me cookie issued with a
+  `Domain`: give the domain to `remember_me_cookie_domain`. The browser kept
+  the cookie and the next visit logged the user in again.
+- SAML: the generated metadata no longer says `AuthnRequestsSigned="true"`
+  with `sign_authn_request(true)`. Requests are not signed.
+
+### Security
+- `AntMatcher` matches in a time bounded by the length of the pattern times
+  the length of the path. It used to backtrack over every wildcard, so a
+  pattern with several `**`, or several `*` in one segment, could hold a
+  worker for minutes on a path of a few kilobytes. It is used by channel
+  security and by the paths excluded from rate limiting. Matches and
+  extracted variables are unchanged.
+- A URL rule that names a `+` also applies to a request sent with `%2B`. The
+  router keeps `%2B` in the path while `web::Path` decodes it, so
+  `/files/a%2Bb` missed the rule of `/files/a\+b` and reached the handler
+  with the same name. Such a request must now satisfy the rules of both
+  forms. A custom authorizer that names a `+` has to check `%2B` and `%2b`
+  itself.
+- A `SecurityTransform` nested in another one, without `trusted_proxies` of
+  its own, keeps the client address the outer one resolved. It used to
+  replace it with the address of the reverse proxy, which `hasIpAddress`
+  then checked.
+- `RateLimiter` counts IPv6 clients by /64 network. A client could use a new
+  address of its own network for each request and never reach the limit. An
+  IPv4-mapped IPv6 address counts as its IPv4 address. With
+  `trust_proxy_headers(true)`, a forwarded value that is not an IP address
+  is ignored and the peer address is used.
+- `ChannelSecurity` ignores the scheme of the request target. `GET
+  https://host/path HTTP/1.1` on a plain connection was served as if it had
+  arrived over TLS.
+- `SecurityEvent::to_log_line` and `TracingHandler` escape the name of a
+  `Custom` event, which could hold a line break or forge fields. U+2028,
+  U+2029 and the bidirectional formatting characters are escaped in every
+  value of the log line.
+- JWT: `JwtAuthenticator::new` and `JwtTokenService::new` panic when the key
+  does not fit the algorithm: a PEM key with HS256, HS384 or HS512, or an
+  HMAC secret with any other algorithm.
+  `with_rsa_public_key(..).algorithm(HS256)` used the public key as an HMAC
+  secret, so anyone holding it could sign tokens.
+- Resource server: a JWT with a `cnf` claim (bound to a client certificate
+  or a DPoP key) or a `crit` header is refused. The binding and the
+  extensions were ignored.
+- OAuth2: the discovery, token and userinfo requests of the authorization
+  code flow end after 10 seconds and refuse a response over 512 KiB. They
+  had no limit.
+- SAML: while unsolicited responses are refused, a signature must cover the
+  request a response answers: the response is signed, or the signed
+  assertion carries `InResponseTo` on a `SubjectConfirmationData`. An IdP
+  that signs only the assertion and leaves the attribute out is refused.
+- SAML: at most 100,000 requests wait for their response, and the oldest is
+  dropped when the table is full. The table had no limit and was scanned at
+  each login.
+- SAML: the `Debug` output of `SamlConfig` no longer shows `sp_private_key`.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added

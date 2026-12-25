@@ -243,6 +243,56 @@ async fn trailing_slash_does_not_escape_an_exact_rule() {
     }
 }
 
+#[get("/files/{name}")]
+async fn file(name: web::Path<String>) -> impl Responder {
+    HttpResponse::Ok().body(name.into_inner())
+}
+
+#[actix_web::test]
+async fn encoded_plus_does_not_escape_a_rule_naming_it() {
+    let app = test::init_service(
+        App::new().service(
+            web::scope("")
+                .wrap(NormalizePath::trim())
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(test_authenticator)
+                        .config_authorizer(|| {
+                            AuthorizationManager::request_matcher()
+                                .http_basic()
+                                .add_matcher(
+                                    r"/files/secret\+plan",
+                                    Access::new().roles(vec!["ADMIN"]),
+                                )
+                        }),
+                )
+                .service(file),
+        ),
+    )
+    .await;
+
+    // The extractor gives the handler the same name for each of them.
+    for uri in [
+        "/files/secret+plan",
+        "/files/secret%2Bplan",
+        "/files/secret%2bplan",
+        "/files/%73ecret%2Bplan",
+        "/files/secret%2Bplan/",
+    ] {
+        assert_eq!(status_as(&app, "user", uri).await, 403, "{uri}");
+        assert_eq!(status_as(&app, "admin", uri).await, 200, "{uri}");
+        let req = test::TestRequest::get()
+            .uri(uri)
+            .insert_header((header::AUTHORIZATION, basic_auth("admin", "admin")))
+            .to_request();
+        assert_eq!(test::call_and_read_body(&app, req).await, "secret+plan");
+    }
+
+    // An encoded plus stays usable where no rule names it.
+    let uri = "/files/bob%2Btest@example.com";
+    assert_eq!(status_as(&app, "user", uri).await, 200);
+}
+
 #[get("/health")]
 async fn health() -> impl Responder {
     HttpResponse::Ok().body("ok")

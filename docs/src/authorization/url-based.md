@@ -168,6 +168,12 @@ too. A pattern without a wildcard still covers one spelling only. With
 it gets the catch-all as well as the rule of `/health`. Write `/health/?` to
 allow both spellings.
 
+The same goes for a plus sign sent as `%2B`. The router keeps `%2B` in the path
+it matches, while the `web::Path` extractor decodes it, so a handler gets the
+same name for `/files/a+b` and `/files/a%2Bb`. A request sent with `%2B` has to
+satisfy the rule for the path as sent and the pattern that matches it with `+`.
+Write `\+` in the pattern: `/files/a\+b` protects both spellings.
+
 ## Unauthenticated Requests
 
 By default an unauthenticated request is redirected to the login URL.

@@ -36,7 +36,7 @@ Read the path with `request_path(&req)`, never with `req.path()`.
 
 `req.path()` is the path as the client sent it, and a client may percent-encode any character. Actix Web decodes the path before it picks the handler, so `/%61dmin/secret` is served by the `/admin/secret` handler, but as a string it does not start with `/admin/`. An authorizer that tests `req.path().starts_with("/admin/")` lets that request through. `request_path` returns the decoded path, the one the router reads.
 
-Behind `SecurityTransform`, the firewall has already answered 400 to the encodings the router does not decode (`%2F`, `%2E`, `%5C`, `%25`), to control characters and to `//`, `/./` and `/../`. The decoded path is therefore the only spelling to check.
+Behind `SecurityTransform`, the firewall has already answered 400 to the encodings the router does not decode (`%2F`, `%2E`, `%5C`, `%25`), to control characters and to `//`, `/./` and `/../`. The decoded path is therefore the only spelling to check, with one exception: `%2B`. The router does not decode it, the firewall lets it through because it is common in e-mail addresses, and `web::Path` gives the handler a `+`. An authorizer that names a resource containing a `+` compares with the `%2B` and `%2b` spellings too, or leaves it to `RequestMatcherAuthorizer`, which does it for its patterns.
 
 A prefix has its own trap: `starts_with("/admin")` also matches `/administrators`. Compare with `/admin` and `/admin/` as below, or use a pattern.
 

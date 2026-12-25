@@ -229,6 +229,10 @@ App::new().service(
 
 `process_response_for` has its own limit, `max_response_size`, on the `SAMLResponse` value: see [Limits on a response](#limits-on-a-response).
 
+### Pending Requests
+
+The requests that wait for a response are kept in memory by the `SamlAuthenticator`, for 10 minutes at most and up to 100,000 of them. When the table is full, a new login takes the place of the oldest one, whose response is then rejected: that user has to log in again. Anyone can start logins, so limit the rate of the login route like that of the ACS (see [Security Considerations](#security-considerations)). The relay state is stored with the request: keep it short.
+
 ## SP Metadata Generation
 
 Generate SAML metadata for your IdP:
@@ -366,4 +370,4 @@ async fn saml_logout(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 6. **Certificate Management**: Keep IdP certificates up to date; an IdP key rollover means updating `idp_certificate`
 7. **Clock Synchronization**: Ensure servers have synchronized time
 8. **Secure Storage**: Protect SP private keys if using signed requests
-9. **Rate-limit the ACS URL**: it accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.
+9. **Rate-limit the login route and the ACS URL**: logins started fast enough push out those of other users ([Pending Requests](#pending-requests)). The ACS accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.

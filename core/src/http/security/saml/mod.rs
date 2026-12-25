@@ -49,6 +49,9 @@
 //! a signed element may reach 16 times the size of the response. Limiting
 //! the rate of requests is left to the application.
 //!
+//! Anyone can start logins too. At most 100 000 of them wait for their
+//! response at a time: see [`SamlAuthenticator::store_pending_request`].
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -87,7 +90,7 @@ mod c14n;
 mod signature;
 mod xml;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, RwLock};
@@ -103,6 +106,10 @@ use signature::IdpVerifyingKey;
 
 /// How long a stored AuthnRequest may wait for its response.
 const PENDING_REQUEST_TTL: Duration = Duration::from_secs(600);
+
+/// Maximum number of AuthnRequests waiting for their response; when it is
+/// reached, a new one replaces the oldest.
+const PENDING_REQUEST_CAPACITY: usize = 100_000;
 
 /// Maximum number of unexpired response and assertion IDs kept for replay
 /// detection; when it is reached, responses are rejected until entries
@@ -1177,7 +1184,7 @@ impl SamlResponse {
 pub struct SamlAuthenticator {
     config: Arc<SamlConfig>,
     idp_key: Option<IdpVerifyingKey>,
-    pending_requests: Arc<RwLock<HashMap<String, PendingRequest>>>,
+    pending_requests: Arc<RwLock<PendingRequests>>,
     consumed_ids: Arc<Mutex<ConsumedIds>>,
 }
 
@@ -1188,6 +1195,89 @@ struct PendingRequest {
     created_at: Instant,
     /// Relay state (redirect path after auth)
     relay_state: Option<String>,
+    /// Key of the request in [`PendingRequests::by_arrival`]
+    arrival: u64,
+}
+
+impl PendingRequest {
+    fn is_expired(&self) -> bool {
+        self.created_at.elapsed() > PENDING_REQUEST_TTL
+    }
+}
+
+/// Requests waiting for their response, with the order they were stored in.
+/// They all wait for the same time, so it is also the order they expire in:
+/// expired ones are found without going through the others.
+#[derive(Debug)]
+struct PendingRequests {
+    capacity: usize,
+    by_id: HashMap<String, PendingRequest>,
+    by_arrival: BTreeMap<u64, String>,
+    next_arrival: u64,
+}
+
+impl Default for PendingRequests {
+    fn default() -> Self {
+        Self::with_capacity(PENDING_REQUEST_CAPACITY)
+    }
+}
+
+impl PendingRequests {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            by_id: HashMap::new(),
+            by_arrival: BTreeMap::new(),
+            next_arrival: 0,
+        }
+    }
+
+    /// Stores a request created at `created_at`, no earlier than the ones
+    /// already there.
+    fn insert(&mut self, id: String, created_at: Instant, relay_state: Option<String>) {
+        self.remove(&id);
+        while self.oldest().is_some_and(PendingRequest::is_expired) {
+            self.remove_oldest();
+        }
+        // Refusing the new request instead would let whoever fills the table
+        // once block every login until the entries expire. This way they
+        // have to fill it again in the time a user takes to sign in.
+        while self.by_id.len() >= self.capacity && self.remove_oldest() {}
+
+        let arrival = self.next_arrival;
+        self.next_arrival += 1;
+        self.by_arrival.insert(arrival, id.clone());
+        self.by_id.insert(
+            id,
+            PendingRequest {
+                created_at,
+                relay_state,
+                arrival,
+            },
+        );
+    }
+
+    fn get(&self, id: &str) -> Option<&PendingRequest> {
+        self.by_id.get(id)
+    }
+
+    fn remove(&mut self, id: &str) -> Option<PendingRequest> {
+        let request = self.by_id.remove(id)?;
+        self.by_arrival.remove(&request.arrival);
+        Some(request)
+    }
+
+    fn oldest(&self) -> Option<&PendingRequest> {
+        let (_, id) = self.by_arrival.first_key_value()?;
+        self.by_id.get(id)
+    }
+
+    fn remove_oldest(&mut self) -> bool {
+        match self.by_arrival.pop_first() {
+            Some((_, id)) => self.by_id.remove(&id).is_some(),
+            None => false,
+        }
+    }
 }
 
 /// Consumed response and assertion IDs, each kept until the Unix time after
@@ -1264,7 +1354,7 @@ impl SamlAuthenticator {
         Ok(Self {
             config: Arc::new(config),
             idp_key,
-            pending_requests: Arc::new(RwLock::new(HashMap::new())),
+            pending_requests: Arc::new(RwLock::new(PendingRequests::default())),
             consumed_ids: Arc::new(Mutex::new(ConsumedIds::default())),
         })
     }
@@ -1286,20 +1376,21 @@ impl SamlAuthenticator {
     /// `/dashboard`); never store a value taken from the request without
     /// checking it, or the ACS becomes an open redirect.
     ///
+    /// A request waits 10 minutes for its response. At most 100 000 wait at
+    /// a time, in memory with their relay state: past that, the oldest is
+    /// dropped, its response is rejected and the user has to log in again.
+    /// Whoever sends requests to the login endpoint fast enough can cause
+    /// this, so limit their rate.
+    ///
     /// [`process_response`]: SamlAuthenticator::process_response
     pub fn store_pending_request(&self, request: &AuthnRequest, relay_state: Option<String>) {
         let mut pending = self
             .pending_requests
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        pending.retain(|_, req| req.created_at.elapsed() <= PENDING_REQUEST_TTL);
-        pending.insert(
-            request.id.clone(),
-            PendingRequest {
-                created_at: Instant::now(),
-                relay_state,
-            },
-        );
+        // Read under the lock, so that requests are stored in the order of
+        // their dates.
+        pending.insert(request.id.clone(), Instant::now(), relay_state);
     }
 
     /// Starts a login: creates an `AuthnRequest`, stores it as pending and
@@ -1563,16 +1654,16 @@ impl SamlAuthenticator {
             ));
         };
 
-        let created_at = self
+        let expired = self
             .pending_requests
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(in_response_to)
-            .map(|request| request.created_at);
+            .map(PendingRequest::is_expired);
 
-        match created_at {
-            Some(created_at) if created_at.elapsed() <= PENDING_REQUEST_TTL => Ok(()),
-            Some(_) => {
+        match expired {
+            Some(false) => Ok(()),
+            Some(true) => {
                 self.pending_requests
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1613,9 +1704,7 @@ impl SamlAuthenticator {
             .remove(in_response_to);
 
         match removed {
-            Some(request) if request.created_at.elapsed() <= PENDING_REQUEST_TTL => {
-                Ok(Some(request))
-            }
+            Some(request) if !request.is_expired() => Ok(Some(request)),
             Some(_) => Err(SamlError::InvalidResponse(
                 "InResponseTo refers to an expired request".into(),
             )),
@@ -2265,10 +2354,8 @@ mod tests {
             .unwrap();
         authenticator.pending_requests.write().unwrap().insert(
             request_id.to_string(),
-            PendingRequest {
-                created_at: Instant::now(),
-                relay_state: None,
-            },
+            Instant::now(),
+            None,
         );
         authenticator.process_response_for(&STANDARD.encode(xml), Some(request_id))
     }
@@ -3567,17 +3654,98 @@ mod tests {
         else {
             return;
         };
-        authenticator.pending_requests.write().unwrap().insert(
-            "_old".into(),
-            PendingRequest {
-                created_at,
-                relay_state: None,
-            },
-        );
+        authenticator
+            .pending_requests
+            .write()
+            .unwrap()
+            .insert("_old".into(), created_at, None);
 
         let result = authenticator.process_response(&ResponseBuilder::new(Some("_old")).encoded());
         assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
-        assert!(authenticator.pending_requests.read().unwrap().is_empty());
+        let pending = authenticator.pending_requests.read().unwrap();
+        assert!(pending.by_id.is_empty());
+        assert!(pending.by_arrival.is_empty());
+    }
+
+    #[test]
+    fn test_full_pending_table_drops_the_oldest_request() {
+        let mut authenticator = SamlAuthenticator::new(signed_config()).unwrap();
+        authenticator.pending_requests = Arc::new(RwLock::new(PendingRequests::with_capacity(3)));
+
+        let logins: Vec<_> = (0..5).map(|_| authenticator.start_login(None)).collect();
+        {
+            let pending = authenticator.pending_requests.read().unwrap();
+            assert_eq!(pending.by_id.len(), 3);
+            assert_eq!(pending.by_arrival.len(), 3);
+        }
+
+        let respond = |login: &SamlLogin| {
+            let mut builder = ResponseBuilder::signed(&login.request_id);
+            builder.response_id = format!("_r{}", login.request_id);
+            builder.assertion_id = format!("_a{}", login.request_id);
+            authenticator.process_response_for(&builder.encoded(), Some(&login.request_id))
+        };
+        for dropped in &logins[..2] {
+            assert!(matches!(
+                respond(dropped),
+                Err(SamlError::InvalidResponse(_))
+            ));
+        }
+        for kept in &logins[2..] {
+            assert!(respond(kept).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_default_pending_table_is_bounded() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let mut pending = authenticator.pending_requests.write().unwrap();
+        let now = Instant::now();
+        for i in 0..PENDING_REQUEST_CAPACITY + 10 {
+            pending.insert(format!("_{i}"), now, None);
+        }
+        assert_eq!(pending.by_id.len(), PENDING_REQUEST_CAPACITY);
+        assert_eq!(pending.by_arrival.len(), PENDING_REQUEST_CAPACITY);
+        assert!(pending.get("_9").is_none());
+        assert!(pending.get("_10").is_some());
+    }
+
+    #[test]
+    fn test_pending_table_makes_room_for_new_requests_only_when_needed() {
+        let mut pending = PendingRequests::with_capacity(3);
+        let now = Instant::now();
+        let ids = |pending: &PendingRequests| {
+            // Both views hold the same requests.
+            assert_eq!(pending.by_id.len(), pending.by_arrival.len());
+            pending.by_arrival.values().cloned().collect::<Vec<_>>()
+        };
+
+        for id in ["_a", "_b", "_c"] {
+            pending.insert(id.into(), now, None);
+        }
+        // An answered request leaves its place to the next one.
+        assert!(pending.remove("_b").is_some());
+        assert!(pending.remove("_b").is_none());
+        pending.insert("_d".into(), now, None);
+        assert_eq!(ids(&pending), ["_a", "_c", "_d"]);
+
+        // A request stored again counts from then, and takes no other place.
+        pending.insert("_a".into(), now, Some("/again".into()));
+        assert_eq!(ids(&pending), ["_c", "_d", "_a"]);
+        assert_eq!(
+            pending.get("_a").unwrap().relay_state.as_deref(),
+            Some("/again")
+        );
+
+        let Some(long_ago) = now.checked_sub(PENDING_REQUEST_TTL + Duration::from_secs(1)) else {
+            return;
+        };
+        let mut pending = PendingRequests::with_capacity(10);
+        for id in ["_a", "_b"] {
+            pending.insert(id.into(), long_ago, None);
+        }
+        pending.insert("_c".into(), now, None);
+        assert_eq!(ids(&pending), ["_c"]);
     }
 
     /// Login CSRF: a response the attacker obtained for their own request,
@@ -3633,7 +3801,8 @@ mod tests {
             .pending_requests
             .read()
             .unwrap()
-            .contains_key(&request_id));
+            .get(&request_id)
+            .is_some());
         assert!(authenticator
             .process_response_for(&encoded, Some(&request_id))
             .is_ok());
@@ -3670,7 +3839,8 @@ mod tests {
                 .pending_requests
                 .read()
                 .unwrap()
-                .contains_key(&request_id));
+                .get(&request_id)
+                .is_some());
         }
     }
 
@@ -3762,9 +3932,9 @@ mod tests {
         // Scoped: `initiate_login` below takes the write lock.
         {
             let pending = authenticator.pending_requests.read().unwrap();
-            assert_eq!(pending.len(), 1);
+            assert_eq!(pending.by_id.len(), 1);
             assert_eq!(
-                pending[&login.request_id].relay_state.as_deref(),
+                pending.by_id[&login.request_id].relay_state.as_deref(),
                 Some("/dashboard")
             );
         }

@@ -61,7 +61,6 @@
 //!     .entity_id("https://myapp.example.com/saml/metadata")
 //!     .idp_sso_url("https://idp.example.com/saml/sso")
 //!     .idp_certificate(include_str!("../idp-cert.pem"))
-//!     .sp_private_key(include_str!("../sp-key.pem"))
 //!     .assertion_consumer_service_url("https://myapp.example.com/saml/acs");
 //!
 //! let authenticator = SamlAuthenticator::new(config);
@@ -290,7 +289,7 @@ impl SamlStatusCode {
 }
 
 /// SAML Service Provider configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SamlConfig {
     /// SP Entity ID (unique identifier)
     pub entity_id: String,
@@ -306,7 +305,8 @@ pub struct SamlConfig {
     /// base64 DER found in IdP metadata. Must hold an RSA key of at least
     /// 2048 bits; see [`SamlConfig::idp_certificate`].
     pub idp_certificate: Option<String>,
-    /// SP private key for signing requests (PEM format)
+    /// SP private key (PEM format). Nothing is signed with it yet; see
+    /// [`SamlConfig::sign_authn_request`].
     pub sp_private_key: Option<String>,
     /// SP certificate (PEM format)
     pub sp_certificate: Option<String>,
@@ -320,9 +320,11 @@ pub struct SamlConfig {
     pub slo_binding: SamlBinding,
     /// Name ID format to request
     pub name_id_format: NameIdFormat,
-    /// Authentication context class to request
+    /// Authentication context class to request. The one the IdP reports is
+    /// not checked; see [`SamlConfig::authn_context_class`].
     pub authn_context_class: Option<AuthnContextClass>,
-    /// Whether to sign AuthnRequest
+    /// Not implemented: requests are sent unsigned. See
+    /// [`SamlConfig::sign_authn_request`].
     pub sign_authn_request: bool,
     /// Whether the assertion must carry a valid signature (default `true`).
     /// See [`SamlConfig::want_assertions_signed`].
@@ -351,8 +353,73 @@ pub struct SamlConfig {
     pub default_roles: Vec<String>,
     /// Allow unsolicited responses (IdP-initiated SSO)
     pub allow_unsolicited_responses: bool,
-    /// Session timeout
+    /// Has no effect; see [`SamlConfig::session_timeout`].
     pub session_timeout: Duration,
+}
+
+impl std::fmt::Debug for SamlConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured without `..`: a new field has to be considered here.
+        let Self {
+            entity_id,
+            idp_sso_url,
+            idp_slo_url,
+            idp_entity_id,
+            idp_certificate,
+            sp_private_key,
+            sp_certificate,
+            acs_url,
+            sls_url,
+            sso_binding,
+            slo_binding,
+            name_id_format,
+            authn_context_class,
+            sign_authn_request,
+            want_assertions_signed,
+            want_response_signed,
+            allow_sha1,
+            want_assertions_encrypted,
+            max_clock_skew,
+            max_response_size,
+            attribute_mapping,
+            role_attribute,
+            authority_attribute,
+            default_roles,
+            allow_unsolicited_responses,
+            session_timeout,
+        } = self;
+        f.debug_struct("SamlConfig")
+            .field("entity_id", entity_id)
+            .field("idp_sso_url", idp_sso_url)
+            .field("idp_slo_url", idp_slo_url)
+            .field("idp_entity_id", idp_entity_id)
+            .field("idp_certificate", idp_certificate)
+            .field(
+                "sp_private_key",
+                &sp_private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("sp_certificate", sp_certificate)
+            .field("acs_url", acs_url)
+            .field("sls_url", sls_url)
+            .field("sso_binding", sso_binding)
+            .field("slo_binding", slo_binding)
+            .field("name_id_format", name_id_format)
+            .field("authn_context_class", authn_context_class)
+            .field("sign_authn_request", sign_authn_request)
+            .field("want_assertions_signed", want_assertions_signed)
+            .field("want_response_signed", want_response_signed)
+            .field("allow_sha1", allow_sha1)
+            .field("want_assertions_encrypted", want_assertions_encrypted)
+            .field("max_clock_skew", max_clock_skew)
+            .field("max_response_size", max_response_size)
+            .field("attribute_mapping", attribute_mapping)
+            .field("role_attribute", role_attribute)
+            .field("authority_attribute", authority_attribute)
+            .field("default_roles", default_roles)
+            .field("allow_unsolicited_responses", allow_unsolicited_responses)
+            .field("session_timeout", session_timeout)
+            .finish()
+    }
 }
 
 impl SamlConfig {
@@ -424,7 +491,10 @@ impl SamlConfig {
         self
     }
 
-    /// Set the SP private key (PEM format)
+    /// Set the SP private key (PEM format).
+    ///
+    /// Nothing is signed or decrypted with it yet, so there is no reason to
+    /// load it. `Debug` output does not show it.
     pub fn sp_private_key(mut self, key: impl Into<String>) -> Self {
         self.sp_private_key = Some(key.into());
         self
@@ -471,13 +541,26 @@ impl SamlConfig {
         self
     }
 
-    /// Set the authentication context class
+    /// Set the authentication context class to ask the IdP for.
+    ///
+    /// This only fills `RequestedAuthnContext` in the `AuthnRequest`. The
+    /// class the IdP reports is not compared to it: an accepted response does
+    /// not prove that the user went through this kind of authentication, MFA
+    /// for instance. To enforce it, parse the response with
+    /// [`SamlResponse::from_base64`] once
+    /// [`SamlAuthenticator::process_response_for`] has accepted it, and check
+    /// [`SamlAssertion::authn_context_class`].
     pub fn authn_context_class(mut self, class: AuthnContextClass) -> Self {
         self.authn_context_class = Some(class);
         self
     }
 
-    /// Set whether to sign AuthnRequest
+    /// Not implemented: requests are sent unsigned whatever the value, and
+    /// the generated metadata says so.
+    ///
+    /// `true` only makes [`SamlConfig::validate`] require
+    /// [`sp_private_key`](SamlConfig::sp_private_key), without reading it. An
+    /// IdP that insists on signed requests will refuse the login.
     pub fn sign_authn_request(mut self, sign: bool) -> Self {
         self.sign_authn_request = sign;
         self
@@ -605,7 +688,9 @@ impl SamlConfig {
         self
     }
 
-    /// Set session timeout
+    /// Has no effect: the library reads this value nowhere. Set the lifetime
+    /// of the session where the application creates it, in the
+    /// `SessionMiddleware` for instance.
     pub fn session_timeout(mut self, timeout: Duration) -> Self {
         self.session_timeout = timeout;
         self
@@ -1799,13 +1884,9 @@ impl SamlAuthenticator {
             escape_xml(&self.config.entity_id)
         ));
 
-        xml.push_str(r#"<md:SPSSODescriptor AuthnRequestsSigned=""#);
-        xml.push_str(if self.config.sign_authn_request {
-            "true"
-        } else {
-            "false"
-        });
-        xml.push_str(r#"" WantAssertionsSigned=""#);
+        // Always `false`, whatever `sign_authn_request` says: no request is
+        // signed, and an IdP told otherwise refuses them.
+        xml.push_str(r#"<md:SPSSODescriptor AuthnRequestsSigned="false" WantAssertionsSigned=""#);
         xml.push_str(if self.config.want_assertions_signed {
             "true"
         } else {
@@ -2656,6 +2737,23 @@ mod tests {
                 "{bad:?}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_debug_output_redacts_the_private_key() {
+        let config = unsigned_config()
+            .sp_private_key("the key material")
+            .sp_certificate("the certificate");
+        for output in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!output.contains("the key material"), "{output}");
+            assert!(output.contains("<redacted>"), "{output}");
+            assert!(output.contains("the certificate"), "{output}");
+            assert!(output.contains(SP), "{output}");
+        }
+
+        // Whether a key is set at all stays visible.
+        let output = format!("{:?}", unsigned_config());
+        assert!(output.contains("sp_private_key: None"), "{output}");
     }
 
     #[test]
@@ -4105,6 +4203,21 @@ mod tests {
         assert!(metadata.contains("https://sp.example.com"));
         assert!(metadata.contains("AssertionConsumerService"));
         assert!(metadata.contains("SingleLogoutService"));
+    }
+
+    #[test]
+    fn test_metadata_does_not_announce_signed_requests() {
+        let config = unsigned_config()
+            .sign_authn_request(true)
+            .sp_private_key("unused");
+        let authenticator = SamlAuthenticator::new(config).unwrap();
+
+        // To be changed together, once requests are signed.
+        let login = authenticator.start_login(None);
+        assert!(!login.redirect_url.contains("Signature="));
+        assert!(authenticator
+            .generate_metadata()
+            .contains(r#"AuthnRequestsSigned="false""#));
     }
 
     #[test]

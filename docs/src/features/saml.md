@@ -108,8 +108,7 @@ SamlConfig::new()
 
     // Request settings
     .name_id_format(NameIdFormat::EmailAddress)
-    .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
-    .sign_authn_request(false)              // Sign outgoing AuthnRequest
+    .authn_context_class(AuthnContextClass::PasswordProtectedTransport) // Asked for, not checked (see below)
     .want_assertions_signed(true)           // Default: the assertion must carry a valid signature
     .want_response_signed(false)            // Default: a response signature is verified when present
     .allow_sha1(false)                      // Default: only rsa-sha256 / sha256
@@ -118,6 +117,13 @@ SamlConfig::new()
     // Attribute mapping
     .role_attribute("groups")               // Attribute containing roles
 ```
+
+### Options with a limited effect
+
+- `authn_context_class` is sent to the IdP in the `AuthnRequest`. The class the IdP reports is not compared to it, so an accepted response does not prove that the user went through, say, MFA. To enforce a class, call `SamlResponse::from_base64` on the value that `process_response_for` has just accepted and check `authn_context_class` on its assertion.
+- `sign_authn_request` is not implemented: requests are sent unsigned, and the SP metadata says `AuthnRequestsSigned="false"` whatever the value. `true` only makes `sp_private_key` mandatory. An IdP that requires signed requests cannot be used.
+- `sp_private_key` and `sp_certificate` are not used for anything else, so leave them out. `Debug` output of the configuration hides the key.
+- `session_timeout` has no effect. Set the lifetime of the session where you create it, for instance on the `SessionMiddleware` of `actix-session`.
 
 ## SAML Routes
 
@@ -369,5 +375,5 @@ async fn saml_logout(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 5. **Error responses**: return a generic 401 and log the `SamlError`; its message names the failed check.
 6. **Certificate Management**: Keep IdP certificates up to date; an IdP key rollover means updating `idp_certificate`
 7. **Clock Synchronization**: Ensure servers have synchronized time
-8. **Secure Storage**: Protect SP private keys if using signed requests
+8. **Authentication level**: requesting an `authn_context_class` does not enforce it. See [Options with a limited effect](#options-with-a-limited-effect).
 9. **Rate-limit the login route and the ACS URL**: logins started fast enough push out those of other users ([Pending Requests](#pending-requests)). The ACS accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.

@@ -61,13 +61,13 @@ RememberMeConfig::new(&remember_me_key)
     .cookie_path("/")
 
     // Secure cookie (HTTPS only)
-    .secure(true)
+    .cookie_secure(true)
 
     // HttpOnly cookie (not accessible via JavaScript)
-    .http_only(true)
+    .cookie_http_only(true)
 
     // SameSite policy
-    .same_site(SameSite::Lax)
+    .cookie_same_site(SameSite::Lax)
 ```
 
 ## Login with Remember-Me
@@ -177,7 +177,7 @@ async fn logout(
     session.purge();
 
     // Clear remember-me cookie
-    let removal_cookie = remember_me.logout_cookie();
+    let removal_cookie = remember_me.logout();
 
     HttpResponse::Found()
         .cookie(removal_cookie)

@@ -184,7 +184,7 @@ SAML responses must be signed with the configured `idp_certificate`. `NotOnOrAft
 
 ### Channel security, rate limiting, WebSocket
 
-`X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For` are ignored unless you opt in with `trust_proxy_headers(true)` on `ChannelSecurityConfig` or `RateLimitConfig`. Enable it only behind a proxy that overwrites these headers.
+`X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For` are ignored unless you opt in with `trust_proxy_headers(true)` on `ChannelSecurityConfig` or `RateLimitConfig`. Enable it only behind a proxy that overwrites these headers. Since 0.6.1, prefer `trusted_proxies` on `RateLimiter` and `ChannelSecurityConfig`, which names the proxies to believe.
 
 `KeyExtractor::extract` takes the `trust_proxy_headers` flag and returns a `String`. `RateLimitBuilder` is removed. `KeyExtractor::User` and `KeyExtractor::Header` key unauthenticated requests on the client IP, not on a hash of the header.
 

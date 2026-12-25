@@ -30,7 +30,7 @@ Put a [rate limiter](../features/rate-limiting.md) keyed on the client address o
 
 ## Client Address
 
-`hasIpAddress`, the address given to a login attempt guard and the rate limiter go by the address of the TCP peer. Behind a reverse proxy, that is the proxy. Name the proxies to believe with `SecurityTransform::trusted_proxies`: their addresses, not a network, and proxies that append the address of their peer to `X-Forwarded-For`. Turn on `trust_proxy_headers` on `RateLimitConfig` and `ChannelSecurityConfig` only when the proxy overwrites `X-Forwarded-For` and the headers that go with it. A client can send these headers itself.
+`hasIpAddress`, the address given to a login attempt guard and the rate limiter go by the address of the TCP peer. Behind a reverse proxy, that is the proxy. Name the proxies to believe with `trusted_proxies`, on `SecurityTransform`, `RateLimiter` and `ChannelSecurityConfig`: their addresses, not a network, and proxies that append the address of their peer to `X-Forwarded-For`. The older `trust_proxy_headers` of `RateLimitConfig` and `ChannelSecurityConfig` is only safe when the proxy overwrites `X-Forwarded-For` and the headers that go with it. A client can send these headers itself.
 
 In a handler, read the address with `client_address(&req)`: it is the one `SecurityTransform` resolved. For a handler the middleware does not wrap, such as a public login route, it is the TCP peer: behind a reverse proxy, call `resolve_client_address(&req, &proxies)` with the addresses of the proxy. `ConnectionInfo::realip_remote_addr()` of actix-web believes `X-Forwarded-For` whoever sent it: do not count failed logins, lock accounts or limit rates by it.
 

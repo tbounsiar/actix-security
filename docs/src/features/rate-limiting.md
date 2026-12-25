@@ -149,7 +149,7 @@ When `add_headers` is enabled, the following headers are added:
 
 - `X-RateLimit-Limit`: Maximum requests allowed
 - `X-RateLimit-Remaining`: Requests remaining in current window
-- `X-RateLimit-Reset`: Unix timestamp when the window resets
+- `X-RateLimit-Reset`: Seconds until the window resets
 
 ## Preset Configurations
 

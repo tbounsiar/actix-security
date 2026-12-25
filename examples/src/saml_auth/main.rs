@@ -444,7 +444,7 @@ fn create_saml_config() -> Result<SamlConfig, String> {
         .name_id_format(NameIdFormat::EmailAddress)
         .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
         .sso_binding(SamlBinding::HttpRedirect)
-        .sign_authn_request(false); // Set to true in production with proper certificates
+        .sign_authn_request(false); // Signing requests is not implemented
 
     if let Ok(idp_entity_id) = env::var("SAML_IDP_ENTITY_ID") {
         config = config.idp_entity_id(idp_entity_id);

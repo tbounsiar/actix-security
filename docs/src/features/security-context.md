@@ -6,7 +6,7 @@ Access the current authenticated user from anywhere in your application.
 
 `SecurityContext` provides thread-safe access to the current user using Tokio's task-local storage. This is useful when you need to access user information outside of handlers.
 
-`SecurityTransform` does not fill the context. It holds a user only inside a [`run_with`](#run_with) scope that your code opens, see [How It Works](#how-it-works). Outside such a scope every accessor answers as for an anonymous request: `get_user()` returns `None`, `has_role` and `has_authority` return `false`.
+`SecurityTransform` fills the context for everything it wraps: handlers, inner middlewares and the functions they call. Outside the middleware and outside a [`run_with`](#run_with) scope, every accessor answers as for an anonymous request: `get_user()` returns `None`, `has_role` and `has_authority` return `false`. Check there that a user is present before relying on a negative test such as `!has_role("BANNED")`. See [How It Works](#how-it-works).
 
 ## Basic Usage
 
@@ -147,14 +147,11 @@ pub fn log_action(action: &str, resource: &str) {
     log::info!("AUDIT: {} performed {} on {}", username, action, resource);
 }
 
-// In handler: the scope gives `log_action` its user
+// In a handler behind `SecurityTransform`
 #[post("/posts")]
-async fn create_post(user: AuthenticatedUser) -> impl Responder {
-    SecurityContext::run_with(Some(user.into_inner()), async {
-        log_action("CREATE", "post");
-        HttpResponse::Created().finish()
-    })
-    .await
+async fn create_post() -> impl Responder {
+    log_action("CREATE", "post");
+    HttpResponse::Created().finish()
 }
 ```
 
@@ -203,21 +200,25 @@ impl TemplateContext {
 
 ## How It Works
 
-The context is a task-local value that exists for the duration of a `run_with` call. Open the scope in the handler, with the user the middleware authenticated, around the code that reads the context:
+The context is a task-local value that exists for the duration of a `run_with` call. `SecurityTransform` makes that call around the service it wraps, with the user it authenticated:
 
 ```rust
 #[get("/posts")]
-async fn list_posts(user: AuthenticatedUser) -> impl Responder {
-    SecurityContext::run_with(Some(user.into_inner()), async {
-        // The service layer called from here can read SecurityContext
-        let posts = post_service::visible_posts().await;
-        HttpResponse::Ok().json(posts)
-    })
-    .await
+async fn list_posts() -> impl Responder {
+    // The service layer called from here can read SecurityContext
+    let posts = post_service::visible_posts().await;
+    HttpResponse::Ok().json(posts)
 }
 ```
 
-A task started with `tokio::spawn` or `actix_web::rt::spawn` inside the scope does not inherit it: pass the user to the task, or open a scope there.
+The context holds the user that the `AuthenticatedUser` extractor gives:
+
+- an anonymous request that the authorizer lets through has no user;
+- with nested `SecurityTransform`s, the inner one's user is read inside it, and the outer one's again once it has returned. An inner one that authenticates nobody leaves the user of the outer one.
+
+A `run_with` call in a handler takes over for the code it runs.
+
+A task started with `tokio::spawn` or `actix_web::rt::spawn` does not inherit the context: pass the user to the task, or open a scope there. A streamed response body is produced after the handler has returned, outside the scope: read the user before building the stream. An [`Authorizer`](../authorization/custom.md) runs before the scope opens and gets the user as a parameter.
 
 ## Thread Safety
 
@@ -308,7 +309,7 @@ SecurityContext::run_with(Some(new_user), async {
 
 ## Limitations
 
-1. **Scope only** - The context holds a user only inside a `run_with` scope that your code opens
+1. **Scope only** - The context holds a user only behind `SecurityTransform` and inside a `run_with` scope
 2. **No cross-task sharing** - Each spawned task needs its own context
 3. **Async only** - Uses Tokio's task-local storage
 

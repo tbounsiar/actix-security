@@ -51,7 +51,7 @@ X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 X-XSS-Protection: 0
 Content-Security-Policy: default-src 'self'
-Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+Strict-Transport-Security: max-age=31536000; includeSubDomains
 Referrer-Policy: no-referrer
 Permissions-Policy: geolocation=(), microphone=(), camera=()
 Cache-Control: no-cache, no-store, must-revalidate
@@ -171,6 +171,18 @@ SecurityHeaders::new()
     .cache_control("private, max-age=3600")
 ```
 
+### Invalid Values
+
+A header value cannot hold a line break or another control character. The middleware does not send such a header and prints a warning on standard error when the application starts. To stop there instead, check the configuration first:
+
+```rust
+let headers = SecurityHeaders::new()
+    .content_security_policy(policy_from_configuration);
+headers.validate().expect("security headers");
+```
+
+`validate` checks the form of the values, not what the policies say.
+
 ## Complete Example
 
 ```rust
@@ -207,16 +219,19 @@ async fn main() -> std::io::Result<()> {
 
 ## Middleware Order
 
-Place `SecurityHeaders` after authentication middleware but before your routes:
+Actix runs the last registered middleware first. Register `SecurityHeaders` last, so that the responses of the other middlewares (a 401, a redirect to the login page, a 429) go through it:
 
 ```rust
 App::new()
-    .wrap(SecurityHeaders::default())  // Adds security headers
     .wrap(SecurityTransform::new()     // Handles auth
         .config_authenticator(/* ... */)
         .config_authorizer(/* ... */))
+    .wrap(RateLimiter::for_api())
+    .wrap(SecurityHeaders::default())  // Outermost: sees every response
     .service(/* ... */)
 ```
+
+Some middlewares, `RateLimiter` among them, answer with an error rather than a response. `SecurityHeaders` leaves the error, its status and its body unchanged and adds the headers when the response is made from it. A middleware registered after `SecurityHeaders` still receives the same error.
 
 ## Testing
 

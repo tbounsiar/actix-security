@@ -102,15 +102,21 @@ ChannelSecurityConfig::require_https_everywhere()
 
 A request counts as HTTPS when the server accepted it on a TLS listener. The scheme of the request target (`GET https://example.com/login HTTP/1.1`) is ignored, since the client writes it.
 
-When TLS ends at a proxy or a load balancer, the application only sees plain HTTP. `trust_proxy_headers(true)` makes the middleware read the scheme and the host from `Forwarded`, `X-Forwarded-Proto` and `X-Forwarded-Host`:
+When TLS ends at a proxy or a load balancer, the application only sees plain HTTP. Give the middleware the addresses of your proxies, so that it reads the scheme and the host from their `X-Forwarded-Proto` and `X-Forwarded-Host`:
 
 ```rust
+use actix_security::http::security::{ChannelSecurityConfig, IpAddressMatcher};
+
 ChannelSecurityConfig::require_https_everywhere()
-    .trust_proxy_headers(true)
+    .trusted_proxies([IpAddressMatcher::new("10.0.0.5").expect("valid address")])
     .canonical_host("app.example.com")
 ```
 
-These headers are ignored by default, because a client can send them itself: `X-Forwarded-Proto: https` would skip the HTTPS requirement, and `X-Forwarded-Host` would make the redirect point to another host. Enable the option only when every request goes through a proxy that overwrites them, and keep `canonical_host` set so that the redirect host never comes from a header.
+These headers are ignored for any other peer, because a client can send them itself: `X-Forwarded-Proto: https` would skip the HTTPS requirement, and `X-Forwarded-Host` would make the redirect point to another host.
+
+The proxy has to set `X-Forwarded-Proto` on every request. If the header has several values, the request counts as HTTPS only when all of them are `https`, so a proxy must replace the header rather than append `http` to it. The redirect goes to the last value of `X-Forwarded-Host`; keep `canonical_host` set, since many proxies pass on the `X-Forwarded-Host` of the client. `Forwarded` is not read.
+
+`trust_proxy_headers(true)` is the older option. It reads the first value of `Forwarded`, `X-Forwarded-Proto` and `X-Forwarded-Host` whoever sent them. Use it only when every request goes through a proxy that overwrites these headers, and always with `canonical_host`. It has no effect when `trusted_proxies` is set.
 
 ## Conditional Channel Security
 
@@ -168,5 +174,5 @@ ChannelSecurityConfig::new()
 1. Require HTTPS for every path in production and list the exceptions.
 2. Use `allow_http` for exceptions such as health checks. `require_http` downgrades HTTPS requests.
 3. Send HSTS and mark session cookies `Secure`: a redirect does not protect the request that triggered it.
-4. Set `canonical_host`, and enable `trust_proxy_headers` only behind a proxy that overwrites the forwarded headers.
+4. Set `canonical_host`, and name your reverse proxies with `trusted_proxies`.
 5. Give API clients `https://` URLs. A client that follows the redirect has already sent its credentials in clear.

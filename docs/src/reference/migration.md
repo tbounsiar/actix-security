@@ -404,7 +404,7 @@ async fn handler(user: AuthenticatedUser) -> impl Responder {
 }
 ```
 
-A handler takes the user as a parameter. `SecurityContext` is for code that does not receive it: it holds a user only inside a scope that the handler opens with `SecurityContext::run_with`, and the middleware does not fill it (see [Security Context](../features/security-context.md)).
+A handler takes the user as a parameter. `SecurityContext` is for code that does not receive it: since 0.6.1 `SecurityTransform` fills it for everything it wraps (see [Security Context](../features/security-context.md)).
 
 ## Common Migration Issues
 

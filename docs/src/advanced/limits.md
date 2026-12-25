@@ -78,7 +78,7 @@ The crate has no LDAP client. `LdapAuthenticator` calls an implementation of `Ld
 
 ## Security Context
 
-`SecurityContext` holds a user only inside a `SecurityContext::run_with` scope that the application opens. The middleware does not fill it: see [Security Context](../features/security-context.md).
+`SecurityTransform` fills `SecurityContext` for the service it wraps. A spawned task, a streamed response body and an authorizer are outside that scope: see [Security Context](../features/security-context.md).
 
 ## Cryptography
 

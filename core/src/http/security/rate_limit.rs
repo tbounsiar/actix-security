@@ -29,9 +29,16 @@
 //!
 //! By default the client is identified by the TCP peer address. Headers such
 //! as `X-Forwarded-For` and `Forwarded` are ignored because any client can set
-//! them and would otherwise get a fresh quota per request. Enable
-//! [`RateLimitConfig::trust_proxy_headers`] only when the application sits
-//! behind a reverse proxy that overwrites those headers.
+//! them and would otherwise get a fresh quota per request. Behind a reverse
+//! proxy, name the proxies with [`RateLimiter::trusted_proxies`]: the client
+//! is then the last address of `X-Forwarded-For` that is not one of them,
+//! which the client cannot choose. [`RateLimitConfig::trust_proxy_headers`]
+//! believes these headers whoever sent them, and is only safe behind a proxy
+//! that overwrites them.
+//!
+//! IPv6 clients are grouped by /64 network, since a single client usually
+//! holds a whole one; see [`RateLimiter::ipv6_prefix_length`]. An IPv4-mapped
+//! IPv6 address counts as its IPv4 address.
 //!
 //! A request that carries no usable key (missing header, anonymous user) is
 //! never exempt from limiting: it falls back to the client IP. Header values
@@ -51,6 +58,7 @@
 
 use crate::http::security::ant_matcher::AntMatcher;
 use crate::http::security::firewall::check_path;
+use crate::http::security::ip_address::{canonical, resolve_client_address, IpAddressMatcher};
 use crate::http::security::user::User;
 use actix_web::dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::http::header::{HeaderName, HeaderValue};
@@ -59,7 +67,7 @@ use actix_web::{Error, HttpMessage, HttpResponse};
 use futures_util::future::{ok, LocalBoxFuture, Ready};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -71,6 +79,9 @@ const CLEANUP_INTERVAL: u64 = 1_000;
 
 /// Key used when neither a peer address nor a proxy header is available.
 const UNKNOWN_CLIENT_KEY: &str = "ip:unknown";
+
+/// Prefix length of the network IPv6 clients are grouped by.
+const DEFAULT_IPV6_PREFIX_LENGTH: u8 = 64;
 
 /// Rate limit exceeded error response.
 #[derive(Debug, Clone)]
@@ -145,20 +156,50 @@ impl std::fmt::Debug for KeyExtractor {
 /// Returns the client IP for `req`.
 ///
 /// Proxy headers (`X-Forwarded-For`, `Forwarded`) are only consulted when
-/// `trust_proxy_headers` is set; otherwise the TCP peer address is used.
+/// `trust_proxy_headers` is set; otherwise, or when they do not hold an IP
+/// address, the TCP peer address is used.
+///
+/// The leftmost address of the headers is returned, which a client can choose
+/// unless the proxy overwrites them. Prefer
+/// [`resolve_client_address`] with the addresses of
+/// the proxies.
 pub fn client_ip(req: &ServiceRequest, trust_proxy_headers: bool) -> Option<String> {
-    if trust_proxy_headers {
-        if let Some(addr) = req.connection_info().realip_remote_addr() {
-            return Some(strip_port(addr));
-        }
-    }
-    req.peer_addr().map(|addr| addr.ip().to_string())
+    client_address(req, trust_proxy_headers).map(|ip| ip.to_string())
 }
 
-fn strip_port(addr: &str) -> String {
-    match addr.parse::<SocketAddr>() {
-        Ok(socket) => socket.ip().to_string(),
-        Err(_) => addr.to_string(),
+fn client_address(req: &ServiceRequest, trust_proxy_headers: bool) -> Option<IpAddr> {
+    if trust_proxy_headers {
+        let forwarded = req
+            .connection_info()
+            .realip_remote_addr()
+            .and_then(parse_address);
+        if forwarded.is_some() {
+            return forwarded;
+        }
+    }
+    req.peer_addr().map(|addr| addr.ip())
+}
+
+/// `ip`, `[ipv6]`, `ipv4:port` or `[ipv6]:port`.
+fn parse_address(value: &str) -> Option<IpAddr> {
+    let bare = value
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(value);
+    bare.parse()
+        .ok()
+        .or_else(|| value.parse::<SocketAddr>().ok().map(|s| s.ip()))
+}
+
+fn ip_key(address: Option<IpAddr>, ipv6_prefix_length: u8) -> String {
+    match address.map(canonical) {
+        None => UNKNOWN_CLIENT_KEY.to_string(),
+        Some(IpAddr::V6(ip)) if ipv6_prefix_length < 128 => {
+            let mask = !(u128::MAX >> ipv6_prefix_length);
+            let network = Ipv6Addr::from(u128::from(ip) & mask);
+            format!("ip:{}/{}", network, ipv6_prefix_length)
+        }
+        Some(ip) => format!("ip:{}", ip),
     }
 }
 
@@ -178,13 +219,21 @@ impl KeyExtractor {
     /// [`RateLimitConfig::trust_proxy_headers`]. The result is never empty:
     /// when the strategy cannot identify the client, the IP is used, and when
     /// even the peer address is unknown all such requests share one key.
+    ///
+    /// IPv6 addresses are grouped by /64. The [`RateLimiter`] middleware also
+    /// applies its own [`trusted_proxies`](RateLimiter::trusted_proxies) and
+    /// [`ipv6_prefix_length`](RateLimiter::ipv6_prefix_length), which are not
+    /// known here.
     pub fn extract(&self, req: &ServiceRequest, trust_proxy_headers: bool) -> String {
-        let ip_key = || {
-            client_ip(req, trust_proxy_headers)
-                .map(|ip| format!("ip:{}", ip))
-                .unwrap_or_else(|| UNKNOWN_CLIENT_KEY.to_string())
-        };
+        self.extract_or(req, || {
+            ip_key(
+                client_address(req, trust_proxy_headers),
+                DEFAULT_IPV6_PREFIX_LENGTH,
+            )
+        })
+    }
 
+    fn extract_or(&self, req: &ServiceRequest, ip_key: impl Fn() -> String) -> String {
         match self {
             KeyExtractor::IpAddress => ip_key(),
             KeyExtractor::User => match req.extensions().get::<User>() {
@@ -255,7 +304,8 @@ pub struct RateLimitConfig {
     ///
     /// Defaults to `false`. Only enable it behind a reverse proxy that
     /// overwrites those headers; otherwise any client can bypass the limit
-    /// by sending a different value on each request.
+    /// by sending a different value on each request. Has no effect once
+    /// [`RateLimiter::trusted_proxies`] is set, which is the safer choice.
     pub trust_proxy_headers: bool,
     /// Maximum number of tracked keys kept in memory (must not be zero).
     ///
@@ -387,6 +437,12 @@ impl RateLimitConfig {
     /// Only enable this behind a reverse proxy that overwrites those headers
     /// on every request. With this option off (the default) the TCP peer
     /// address is used, which a client cannot forge.
+    ///
+    /// Most proxies append to `X-Forwarded-For` instead, and the client then
+    /// chooses the address this option reads. Prefer
+    /// [`RateLimiter::trusted_proxies`], which is safe with both kinds and
+    /// makes this option have no effect. A value that is not an IP address is
+    /// ignored and the TCP peer address is used.
     pub fn trust_proxy_headers(mut self, trust: bool) -> Self {
         self.trust_proxy_headers = trust;
         self
@@ -470,6 +526,10 @@ pub struct RateLimiterState {
     config: RateLimitConfig,
     excluded: Arc<Vec<AntMatcher>>,
     calls: Arc<AtomicU64>,
+    /// `None` until `RateLimiter::trusted_proxies` is called; an empty list
+    /// trusts nobody.
+    trusted_proxies: Option<Arc<[IpAddressMatcher]>>,
+    ipv6_prefix_length: u8,
 }
 
 impl RateLimiterState {
@@ -489,7 +549,21 @@ impl RateLimiterState {
             config,
             excluded: Arc::new(excluded),
             calls: Arc::new(AtomicU64::new(0)),
+            trusted_proxies: None,
+            ipv6_prefix_length: DEFAULT_IPV6_PREFIX_LENGTH,
         }
+    }
+
+    fn key(&self, req: &ServiceRequest) -> String {
+        self.config.key_extractor.extract_or(req, || {
+            let address = match &self.trusted_proxies {
+                // The clients a proxy did not name share one quota.
+                Some(proxies) => resolve_client_address(req.request(), proxies)
+                    .or_else(|| req.peer_addr().map(|peer| peer.ip())),
+                None => client_address(req, self.config.trust_proxy_headers),
+            };
+            ip_key(address, self.ipv6_prefix_length)
+        })
     }
 
     /// Returns the configuration this state was built from.
@@ -719,6 +793,47 @@ impl RateLimiter {
         Self::new(RateLimitConfig::lenient_api())
     }
 
+    /// Addresses of the reverse proxies whose `X-Forwarded-For` is believed.
+    ///
+    /// When the TCP peer is one of them, the header is read from right to
+    /// left, skipping these proxies, and the first other address is the
+    /// client: the same reading as
+    /// [`SecurityTransform::trusted_proxies`](crate::http::security::middleware::SecurityTransform::trusted_proxies)
+    /// (see [`ip_address`](crate::http::security::ip_address)). For any other
+    /// peer the header is ignored. A request from a proxy that did not name
+    /// the client is limited on the address of the proxy.
+    ///
+    /// Once set, [`RateLimitConfig::trust_proxy_headers`] has no effect.
+    ///
+    /// # Example
+    /// ```
+    /// use actix_security_core::http::security::{IpAddressMatcher, RateLimiter};
+    ///
+    /// let limiter = RateLimiter::for_login()
+    ///     .trusted_proxies([IpAddressMatcher::new("10.0.0.5").expect("valid address")]);
+    /// ```
+    pub fn trusted_proxies(mut self, proxies: impl IntoIterator<Item = IpAddressMatcher>) -> Self {
+        self.state.trusted_proxies = Some(proxies.into_iter().collect());
+        self
+    }
+
+    /// Prefix length of the network IPv6 clients are grouped by (default: 64).
+    ///
+    /// A provider usually gives each customer a /64 or more, so an address of
+    /// its own per request would otherwise escape the limit. Use 56 or 48 to
+    /// group wider allocations, 128 to count every address apart.
+    ///
+    /// # Panics
+    /// Panics if `length` is zero or greater than 128.
+    pub fn ipv6_prefix_length(mut self, length: u8) -> Self {
+        assert!(
+            (1..=128).contains(&length),
+            "RateLimiter::ipv6_prefix_length must be between 1 and 128"
+        );
+        self.state.ipv6_prefix_length = length;
+        self
+    }
+
     /// Get the underlying state for manual operations.
     pub fn state(&self) -> &RateLimiterState {
         &self.state
@@ -770,9 +885,7 @@ where
             return Box::pin(fut);
         }
 
-        let key = config
-            .key_extractor
-            .extract(&req, config.trust_proxy_headers);
+        let key = state.key(&req);
 
         let service = Rc::clone(&self.service);
         let add_headers = config.add_headers;
@@ -977,6 +1090,165 @@ mod tests {
             .to_srv_request();
 
         assert_eq!(KeyExtractor::IpAddress.extract(&req, true), "ip:10.0.0.1");
+    }
+
+    fn peer_v6(ip: &str) -> SocketAddr {
+        format!("[{}]:12345", ip).parse().unwrap()
+    }
+
+    fn proxy(spec: &str) -> IpAddressMatcher {
+        IpAddressMatcher::new(spec).unwrap()
+    }
+
+    /// Key the middleware uses for a request from `peer` with these headers.
+    fn key_of(limiter: &RateLimiter, peer: SocketAddr, headers: &[(&str, &str)]) -> String {
+        let mut req = TestRequest::default().peer_addr(peer);
+        for header in headers {
+            req = req.append_header(*header);
+        }
+        limiter.state.key(&req.to_srv_request())
+    }
+
+    #[test]
+    fn ipv6_clients_are_grouped_by_64_by_default() {
+        let limiter = RateLimiter::new(RateLimitConfig::new());
+        let key = |ip| key_of(&limiter, peer_v6(ip), &[]);
+
+        assert_eq!(key("2001:db8:1:2::1"), "ip:2001:db8:1:2::/64");
+        assert_eq!(
+            key("2001:db8:1:2:ffff:ffff:ffff:ffff"),
+            key("2001:db8:1:2::1")
+        );
+        assert_ne!(key("2001:db8:1:3::1"), key("2001:db8:1:2::1"));
+
+        let req = TestRequest::default()
+            .peer_addr(peer_v6("2001:db8:1:2::1"))
+            .to_srv_request();
+        assert_eq!(
+            KeyExtractor::IpAddress.extract(&req, false),
+            "ip:2001:db8:1:2::/64"
+        );
+        assert_eq!(client_ip(&req, false).as_deref(), Some("2001:db8:1:2::1"));
+    }
+
+    #[test]
+    fn ipv6_prefix_length_is_configurable() {
+        let key = |length, ip| {
+            let limiter = RateLimiter::new(RateLimitConfig::new()).ipv6_prefix_length(length);
+            key_of(&limiter, peer_v6(ip), &[])
+        };
+
+        assert_eq!(key(48, "2001:db8:1:2::1"), "ip:2001:db8:1::/48");
+        assert_eq!(key(128, "2001:db8:1:2::1"), "ip:2001:db8:1:2::1");
+        assert_eq!(key(1, "ffff::1"), "ip:8000::/1");
+    }
+
+    #[test]
+    #[should_panic(expected = "ipv6_prefix_length must be between 1 and 128")]
+    fn zero_ipv6_prefix_length_panics() {
+        let _ = RateLimiter::new(RateLimitConfig::new()).ipv6_prefix_length(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "ipv6_prefix_length must be between 1 and 128")]
+    fn too_long_ipv6_prefix_length_panics() {
+        let _ = RateLimiter::new(RateLimitConfig::new()).ipv6_prefix_length(129);
+    }
+
+    #[test]
+    fn ipv4_mapped_address_counts_as_ipv4() {
+        let limiter = RateLimiter::new(RateLimitConfig::new());
+        assert_eq!(
+            key_of(&limiter, peer_v6("::ffff:192.0.2.1"), &[]),
+            "ip:192.0.2.1"
+        );
+        assert_eq!(
+            key_of(&limiter, peer_v6("::ffff:192.0.2.2"), &[]),
+            "ip:192.0.2.2"
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_read_the_last_address_that_is_not_a_proxy() {
+        let limiter = RateLimiter::new(RateLimitConfig::new())
+            .trusted_proxies([proxy("10.0.0.5"), proxy("10.0.0.6")]);
+        let key = |headers: &[(&str, &str)]| key_of(&limiter, peer("10.0.0.5"), headers);
+
+        assert_eq!(
+            key(&[("X-Forwarded-For", "1.1.1.1, 203.0.113.7")]),
+            "ip:203.0.113.7"
+        );
+        assert_eq!(
+            key(&[("X-Forwarded-For", "203.0.113.7, 10.0.0.6")]),
+            "ip:203.0.113.7"
+        );
+        assert_eq!(
+            key(&[
+                ("X-Forwarded-For", "1.1.1.1"),
+                ("X-Forwarded-For", "2001:db8:1:2::9"),
+                ("Forwarded", "for=2.2.2.2"),
+            ]),
+            "ip:2001:db8:1:2::/64"
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_ignore_the_headers_of_other_peers() {
+        // The older option must not reopen what the list closes.
+        let config = || RateLimitConfig::new().trust_proxy_headers(true);
+        let headers = [("X-Forwarded-For", "1.1.1.1"), ("Forwarded", "for=1.1.1.1")];
+
+        let limiter = RateLimiter::new(config()).trusted_proxies([proxy("10.0.0.5")]);
+        assert_eq!(
+            key_of(&limiter, peer("203.0.113.7"), &headers),
+            "ip:203.0.113.7"
+        );
+
+        let limiter = RateLimiter::new(config()).trusted_proxies([]);
+        assert_eq!(
+            key_of(&limiter, peer("203.0.113.7"), &headers),
+            "ip:203.0.113.7"
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_that_names_no_client_is_keyed_on_its_address() {
+        let limiter = RateLimiter::new(RateLimitConfig::new()).trusted_proxies([proxy("10.0.0.5")]);
+        assert_eq!(key_of(&limiter, peer("10.0.0.5"), &[]), "ip:10.0.0.5");
+        assert_eq!(
+            key_of(
+                &limiter,
+                peer("10.0.0.5"),
+                &[("X-Forwarded-For", "not-an-address")]
+            ),
+            "ip:10.0.0.5"
+        );
+    }
+
+    #[test]
+    fn trusted_header_that_is_not_an_address_falls_back_to_the_peer() {
+        let key = |name: &str, value: &str| {
+            let req = TestRequest::default()
+                .peer_addr(peer("10.0.0.1"))
+                .insert_header((name, value))
+                .to_srv_request();
+            KeyExtractor::IpAddress.extract(&req, true)
+        };
+
+        for value in ["anything-1", "_hidden", "unknown", "", "1.1.1"] {
+            assert_eq!(key("X-Forwarded-For", value), "ip:10.0.0.1", "{value:?}");
+        }
+        assert_eq!(key("Forwarded", "for=anything-1"), "ip:10.0.0.1");
+
+        assert_eq!(key("X-Forwarded-For", "1.1.1.1:4711"), "ip:1.1.1.1");
+        assert_eq!(key("Forwarded", "for=1.1.1.1"), "ip:1.1.1.1");
+        for value in ["2001:db8::1", "[2001:db8::1]", "[2001:db8::1]:4711"] {
+            assert_eq!(key("X-Forwarded-For", value), "ip:2001:db8::/64", "{value}");
+        }
+        assert_eq!(
+            key("Forwarded", "for=\"[2001:db8::1]:4711\""),
+            "ip:2001:db8::/64"
+        );
     }
 
     #[test]
@@ -1200,6 +1472,54 @@ mod tests {
                 .to_request();
             assert_eq!(status_of(&app, req).await, StatusCode::OK);
         }
+    }
+
+    #[actix_web::test]
+    async fn rotating_what_a_client_controls_does_not_bypass_the_limit() {
+        // Number of requests served out of 20 that differ by address or by
+        // the X-Forwarded-For entry the client wrote itself.
+        async fn served(
+            limiter: RateLimiter,
+            request: impl Fn(usize) -> (SocketAddr, String),
+        ) -> usize {
+            let app = init_service(
+                App::new()
+                    .wrap(limiter)
+                    .route("/", web::get().to(ok_handler)),
+            )
+            .await;
+            let mut served = 0;
+            for i in 0..20 {
+                let (peer, forwarded_for) = request(i);
+                let req = TestRequest::get()
+                    .uri("/")
+                    .peer_addr(peer)
+                    .insert_header(("X-Forwarded-For", forwarded_for))
+                    .to_request();
+                if status_of(&app, req).await == StatusCode::OK {
+                    served += 1;
+                }
+            }
+            served
+        }
+        let config = || RateLimitConfig::new().max_requests(1);
+
+        let addresses_of_one_network = served(RateLimiter::new(config()), |i| {
+            (peer_v6(&format!("2001:db8::{i:x}")), String::new())
+        });
+        assert_eq!(addresses_of_one_network.await, 1);
+
+        let entries_before_the_one_of_the_proxy = served(
+            RateLimiter::new(config()).trusted_proxies([proxy("10.0.0.5")]),
+            |i| (peer("10.0.0.5"), format!("1.1.1.{i}, 203.0.113.7")),
+        );
+        assert_eq!(entries_before_the_one_of_the_proxy.await, 1);
+
+        let values_that_are_not_addresses =
+            served(RateLimiter::new(config().trust_proxy_headers(true)), |i| {
+                (peer("10.0.0.5"), format!("anything-{i}"))
+            });
+        assert_eq!(values_that_are_not_addresses.await, 1);
     }
 
     #[actix_web::test]

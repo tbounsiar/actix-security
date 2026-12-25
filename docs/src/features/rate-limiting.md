@@ -60,9 +60,6 @@ RateLimitConfig::new()
     // Exclude paths (Ant patterns: "/health" is exact, "/static/**" a subtree)
     .exclude_paths(vec!["/health", "/static/**"])
 
-    // Read the client IP from X-Forwarded-For / Forwarded (default: false)
-    .trust_proxy_headers(false)
-
     // Maximum number of keys kept in memory (default: 100_000)
     .max_entries(100_000)
 ```
@@ -71,7 +68,33 @@ RateLimitConfig::new()
 
 ## Client IP and proxies
 
-By default the client is identified by the TCP peer address. `X-Forwarded-For` and `Forwarded` are ignored, because any client can set them and would get a fresh quota on every request. Call `.trust_proxy_headers(true)` only when the application runs behind a reverse proxy that overwrites those headers on every request; the proxy's own address is then never the key.
+By default the client is identified by the TCP peer address. `X-Forwarded-For` and `Forwarded` are ignored, because any client can set them and would get a fresh quota on every request.
+
+Behind a reverse proxy every request has the address of the proxy, and all clients share one quota. Give the limiter the addresses of your proxies:
+
+```rust
+use actix_security::http::security::{IpAddressMatcher, RateLimiter};
+
+let rate_limiter = RateLimiter::for_login()
+    .trusted_proxies([IpAddressMatcher::new("10.0.0.5").expect("valid address")]);
+```
+
+When the peer is one of them, `X-Forwarded-For` is read from the right and the first address that is not a listed proxy is the client, as with `SecurityTransform::trusted_proxies`. This works with proxies that append to the header, which is what most do, and with those that replace it. The header is ignored for any other peer. A request from a proxy that sends no usable `X-Forwarded-For` is counted under the address of the proxy.
+
+List the proxies themselves, not the network they are in: another host of that network could choose the address it is counted under.
+
+`RateLimitConfig::trust_proxy_headers(true)` is the older option. It takes the leftmost address of `Forwarded` or `X-Forwarded-For` whoever sent it, so it is only safe behind a proxy that overwrites both headers on every request. A value that is not an IP address is ignored and the peer address is used. The option has no effect when `trusted_proxies` is set.
+
+### IPv6
+
+IPv6 clients are counted by /64 network: a client usually has a whole /64 to itself and could otherwise use a new address for each request. Change the prefix length if your clients get larger allocations:
+
+```rust
+let rate_limiter = RateLimiter::new(RateLimitConfig::new().requests_per_minute(60))
+    .ipv6_prefix_length(56);
+```
+
+128 counts each address apart. An IPv4-mapped IPv6 address (`::ffff:192.0.2.1`) counts as the IPv4 address.
 
 ## Memory
 

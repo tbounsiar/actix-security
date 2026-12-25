@@ -69,6 +69,9 @@ jobs:
     name: Publish to crates.io
     needs: wait-for-ci
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -92,10 +95,16 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-features
 
+      # The token lasts 30 minutes and is revoked when the job ends, so it
+      # is requested only once the build and the tests have passed.
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: Publish actix-security-core
         run: cargo publish -p actix-security-core
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
       - name: Wait for crates.io index update
         run: sleep 30
@@ -103,7 +112,7 @@ jobs:
       - name: Publish actix-security-codegen
         run: cargo publish -p actix-security-codegen
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
       - name: Wait for crates.io index update
         run: sleep 30
@@ -111,7 +120,7 @@ jobs:
       - name: Publish actix-security
         run: cargo publish -p actix-security
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   github-release:
     name: Create GitHub Release

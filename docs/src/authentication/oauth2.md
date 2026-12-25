@@ -176,6 +176,18 @@ browsers can reach and token and JWKS endpoints the application can reach
 (Keycloak 25 and later do this with `KC_HOSTNAME` set to the public URL and
 `KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true`).
 
+### Requests to the provider
+
+Each discovery, token and userinfo request ends after 10 seconds, the
+connection included, and a response over 512 KiB is refused: a provider that
+stops answering fails the login instead of holding it. Redirects are not
+followed.
+
+`http://` endpoints are accepted, so that a provider on the development
+machine works. Nothing warns about one in production: use `https://` for every
+endpoint there, because the client secret, the authorization codes and the
+tokens go through these requests.
+
 ## Authorization Code Flow
 
 ### Step 1: Generate Authorization URL

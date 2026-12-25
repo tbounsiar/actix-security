@@ -60,10 +60,11 @@ use std::time::{Duration, Instant};
 
 use oauth2::basic::{BasicClient, BasicErrorResponseType};
 use oauth2::{
-    AuthType, ClientId, ClientSecret, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse,
-    RequestTokenError, Scope, TokenResponse, TokenUrl,
+    AuthType, ClientId, ClientSecret, EndpointNotSet, EndpointSet, RequestTokenError, Scope,
+    TokenResponse, TokenUrl,
 };
 
+use super::http::HttpClient;
 use super::{OAuth2Error, REDACTED};
 
 type TokenClient =
@@ -246,8 +247,7 @@ struct Inner {
     client_id: String,
     scopes: Vec<String>,
     clock_skew: Duration,
-    max_response_bytes: usize,
-    http: reqwest::Client,
+    http: HttpClient,
     state: tokio::sync::Mutex<TokenState>,
     // Incremented, under `state`, each time a token request completes, so a
     // caller that waited for the lock knows whether a request ran meanwhile.
@@ -282,43 +282,8 @@ impl fmt::Debug for ClientCredentialsManager {
     }
 }
 
-#[derive(Debug)]
-struct TransportError;
-
-impl fmt::Display for TransportError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("token request failed")
-    }
-}
-
-impl std::error::Error for TransportError {}
-
 fn token_error(message: &str) -> OAuth2Error {
     OAuth2Error::TokenExchange(message.to_string())
-}
-
-/// Sends a token request built by the `oauth2` crate and reads at most `max`
-/// bytes of the answer.
-async fn send_capped(
-    http: reqwest::Client,
-    request: HttpRequest,
-    max: usize,
-) -> Result<HttpResponse, TransportError> {
-    let request = reqwest::Request::try_from(request).map_err(|_| TransportError)?;
-    let mut response = http.execute(request).await.map_err(|_| TransportError)?;
-    let status = response.status();
-    let headers = std::mem::take(response.headers_mut());
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| TransportError)? {
-        if body.len() + chunk.len() > max {
-            return Err(TransportError);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    let mut out = HttpResponse::new(body);
-    *out.status_mut() = status;
-    *out.headers_mut() = headers;
-    Ok(out)
 }
 
 impl ClientCredentialsManager {
@@ -351,17 +316,7 @@ impl ClientCredentialsManager {
             .set_auth_type(auth_type)
             .set_token_uri(TokenUrl::from_url(url));
 
-        let http = reqwest::ClientBuilder::new()
-            // Following a redirect would send the client credentials to a host
-            // the configuration never named.
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(config.http_timeout)
-            // The manager is shared by Actix workers, each with its own
-            // runtime; a pooled connection is bound to the runtime that
-            // opened it, so don't keep any.
-            .pool_max_idle_per_host(0)
-            .build()
-            .map_err(|_| OAuth2Error::Configuration("failed to build HTTP client".to_string()))?;
+        let http = HttpClient::new(config.http_timeout, config.max_response_bytes)?;
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -370,7 +325,6 @@ impl ClientCredentialsManager {
                 client_id: config.client_id,
                 scopes: config.scopes,
                 clock_skew: config.clock_skew,
-                max_response_bytes: config.max_response_bytes,
                 http,
                 state: tokio::sync::Mutex::new(TokenState {
                     token: None,
@@ -454,16 +408,13 @@ impl ClientCredentialsManager {
 
     async fn fetch(&self) -> Result<ClientCredentialsToken, OAuth2Error> {
         let inner = &*self.inner;
-        let http = inner.http.clone();
-        let max = inner.max_response_bytes;
-        let send = move |request: HttpRequest| send_capped(http.clone(), request, max);
 
         let requested_at = Instant::now();
         let response = inner
             .client
             .exchange_client_credentials()
             .add_scopes(inner.scopes.iter().cloned().map(Scope::new))
-            .request_async(&send)
+            .request_async(&inner.http)
             .await
             .map_err(|error| match error {
                 RequestTokenError::ServerResponse(response) => {

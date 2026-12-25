@@ -195,7 +195,7 @@ global_logger().log_login_success("admin", "127.0.0.1");
 
 ## Log Line Format
 
-`SecurityEvent::to_log_line()` (used by `StdoutHandler`) writes one line per event: `[ERROR] [AUTHENTICATION_FAILURE] user=admin ip=192.168.1.1 error="Invalid password"`. Values come from untrusted input, so anything that is not a plain token (spaces, `=`, quotes, control characters) is quoted and escaped: a username containing a line break is rendered as `user="admin\n..."` and can not forge a second log line. `TracingHandler` formats the same fields with `Debug`, which escapes them too.
+`SecurityEvent::to_log_line()` (used by `StdoutHandler`) writes one line per event: `[ERROR] [AUTHENTICATION_FAILURE] user=admin ip=192.168.1.1 error="Invalid password"`. Values come from untrusted input, so anything that is not a plain token (spaces, `=`, quotes, control characters) is quoted and escaped: a username containing a line break is rendered as `user="admin\n..."` and can not forge a second log line. The Unicode line separators (U+2028, U+2029) and the characters that change the direction of the text are escaped too. The name of a `Custom` event follows the same rule when it holds one of these characters, a quote, a backslash, `=` or a square bracket: `[INFO] ["CUSTOM_BACKUP\nDONE"]`. `TracingHandler` formats the same fields with `Debug`, which escapes them too.
 
 ## JSON Output
 

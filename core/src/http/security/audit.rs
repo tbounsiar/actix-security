@@ -357,11 +357,17 @@ impl SecurityEvent {
     /// Values are taken from untrusted input (a username is whatever the
     /// client typed), so they are escaped: control characters, quotes,
     /// spaces and `=` cause the value to be quoted with `\n`, `\"`, `\u{..}`
-    /// style escapes. The output never contains a line break.
+    /// style escapes. The Unicode line and paragraph separators and the
+    /// bidirectional formatting characters are escaped too. The output never
+    /// contains a line break.
+    ///
+    /// The name of a [`Custom`](SecurityEventType::Custom) event is written as
+    /// it is unless it holds one of these characters, a quote, a backslash,
+    /// `=` or a square bracket; it is then quoted and escaped as well.
     pub fn to_log_line(&self) -> String {
         let mut parts = vec![
             format!("[{}]", self.severity),
-            format!("[{}]", self.event_type),
+            format!("[{}]", log_event_type(&self.event_type)),
         ];
 
         if let Some(ref username) = self.username {
@@ -449,8 +455,40 @@ fn log_value(value: &str) -> String {
     }
 }
 
+/// Renders an event type for a log. Only a `Custom` name can need quoting.
+/// Brackets are escaped as well: they delimit the event type in the line.
+fn log_event_type(event_type: &SecurityEventType) -> String {
+    let name = event_type.to_string();
+    if name
+        .chars()
+        .any(|c| matches!(c, '[' | ']' | '=' | '"' | '\\') || is_unsafe_log_char(c))
+    {
+        log_quoted(&name)
+            .replace('[', "\\u{5b}")
+            .replace(']', "\\u{5d}")
+    } else {
+        name
+    }
+}
+
+/// Characters that end a line, move the cursor or reorder the text around
+/// them for whoever reads the log.
+fn is_unsafe_log_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// Quotes a value and escapes everything that could break the line or the
-/// quoting: backslash, double quote and all control characters.
+/// quoting: backslash, double quote and the unsafe characters.
 fn log_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -461,7 +499,7 @@ fn log_quoted(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if is_unsafe_log_char(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
             c => out.push(c),
         }
     }
@@ -540,7 +578,7 @@ impl SecurityEventHandler for TracingHandler {
         let ip = event.ip_address.as_deref().unwrap_or("-");
         let path = event.path.as_deref().unwrap_or("-");
         let method = event.method.as_deref().unwrap_or("-");
-        let event_type = event.event_type.to_string();
+        let event_type = log_event_type(&event.event_type);
         let error_msg = event.error.as_deref().unwrap_or("");
 
         match event.severity {
@@ -898,6 +936,97 @@ mod tests {
         let line = event.to_log_line();
         assert!(line.contains("user=\"john doe\""));
         assert!(line.contains("\"k=v\"=\"a=b\""));
+    }
+
+    #[test]
+    fn log_line_escapes_a_custom_event_name() {
+        let line = |name: &str| {
+            SecurityEvent::new(SecurityEventType::Custom(name.to_string())).to_log_line()
+        };
+
+        assert_eq!(
+            line("backup\n[CRITICAL] [LOGIN_SUCCESS] user=admin"),
+            "[INFO] [\"CUSTOM_BACKUP\\n\\u{5b}CRITICAL\\u{5d} \
+             \\u{5b}LOGIN_SUCCESS\\u{5d} USER=ADMIN\"]"
+        );
+        assert_eq!(
+            line("a] user=admin"),
+            "[INFO] [\"CUSTOM_A\\u{5d} USER=ADMIN\"]"
+        );
+        assert_eq!(line("a\"\\"), "[INFO] [\"CUSTOM_A\\\"\\\\\"]");
+
+        // Names that cannot be mistaken for something else stay as they were
+        assert_eq!(line("password_changed"), "[INFO] [CUSTOM_PASSWORD_CHANGED]");
+        assert_eq!(line("clé changée"), "[INFO] [CUSTOM_CLÉ CHANGÉE]");
+    }
+
+    #[test]
+    fn log_line_escapes_unicode_separators_and_bidi_formatting() {
+        for c in [
+            '\u{85}', '\u{2028}', '\u{2029}', '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}',
+            '\u{202e}', '\u{2066}', '\u{2069}',
+        ] {
+            let hostile = format!("a{c}b");
+            let mut event = SecurityEvent::new(SecurityEventType::Custom(hostile.clone()))
+                .username(hostile.clone())
+                .ip_address(hostile.clone())
+                .path(hostile.clone())
+                .error(hostile.clone());
+            event = event.detail(hostile.clone(), hostile);
+
+            let line = event.to_log_line();
+            assert!(!line.contains(c), "{line:?}");
+            let escaped = format!("\\u{{{:x}}}", c as u32);
+            assert_eq!(line.matches(&escaped).count(), 7, "{line}");
+        }
+
+        let event = SecurityEvent::login_success("josé", "::1");
+        assert_eq!(
+            event.to_log_line(),
+            "[INFO] [AUTHENTICATION_SUCCESS] user=\"josé\" ip=::1"
+        );
+    }
+
+    #[test]
+    fn tracing_handler_escapes_a_custom_event_name() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<String>>);
+
+        impl Visit for Capture {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                if field.name() == "event_type" {
+                    *self.0.lock().unwrap() = format!("{value:?}");
+                }
+            }
+        }
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                event.record(&mut self.clone());
+            }
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let capture = Capture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            TracingHandler::new().handle(&SecurityEvent::new(SecurityEventType::Custom(
+                "a\nb".to_string(),
+            )));
+        });
+        assert_eq!(*capture.0.lock().unwrap(), "\"CUSTOM_A\\nB\"");
     }
 
     #[test]

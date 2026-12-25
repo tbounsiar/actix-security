@@ -186,6 +186,15 @@ async fn logout(
 }
 ```
 
+With form login, `FormLoginHandler::on_logout` removes the cookie once it knows its name. Give it the name, path and domain set on `RememberMeConfig`: a browser keeps the cookie when the domain or the path differ.
+
+```rust
+FormLoginConfig::new()
+    .remember_me_cookie_name("remember-me")
+    .remember_me_cookie_path("/")
+    .remember_me_cookie_domain("example.com") // only if cookie_domain is set
+```
+
 ## Token Format
 
 The remember-me token contains:

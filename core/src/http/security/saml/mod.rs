@@ -585,7 +585,14 @@ impl SamlConfig {
         self
     }
 
-    /// Set whether to allow unsolicited responses
+    /// Set whether to allow unsolicited responses.
+    ///
+    /// Default `false`: a response must answer a pending request, and a
+    /// signature has to cover the request it names. Either the response is
+    /// signed, or the signed assertion repeats `InResponseTo` on a
+    /// `SubjectConfirmationData`, as the Web Browser SSO profile requires of
+    /// the IdP. On an unsigned response the attribute alone proves nothing:
+    /// anyone can add it to an assertion issued without a request.
     pub fn allow_unsolicited_responses(mut self, allow: bool) -> Self {
         self.allow_unsolicited_responses = allow;
         self
@@ -1352,7 +1359,9 @@ impl SamlAuthenticator {
     /// [`SamlConfig::want_response_signed`] (every signature present is
     /// verified). Once the signatures verify, the pending request is removed
     /// whatever the outcome of the remaining checks: `Destination`, issuer,
-    /// the assertion's conditions and bearer subject confirmation, and that
+    /// the assertion's conditions and bearer subject confirmation, that a
+    /// signature covers `InResponseTo` (see
+    /// [`SamlConfig::allow_unsolicited_responses`]), and that
     /// neither the response ID nor the assertion ID was consumed before. A
     /// forged or unsigned response therefore cannot use up a user's pending
     /// request, and a signed response that fails cannot be retried.
@@ -1453,6 +1462,25 @@ impl SamlAuthenticator {
                     "SubjectConfirmationData/InResponseTo does not match the response".into(),
                 ));
             }
+        }
+
+        // `Response/@InResponseTo` is outside the assertion's signature. If
+        // nothing signed names the request, any fresh assertion could be
+        // passed off as the answer to a pending one. The loop above made
+        // sure that a confirmation that names a request names this one.
+        let request_is_signed = parsed.response_signature.is_some()
+            || assertion
+                .subject_confirmations
+                .iter()
+                .any(|confirmation| confirmation.in_response_to.is_some());
+        if self.config.wants_signature()
+            && !self.config.allow_unsolicited_responses
+            && !request_is_signed
+        {
+            return Err(SamlError::AssertionValidationFailed(
+                "SubjectConfirmationData/InResponseTo is missing and the response is not signed"
+                    .into(),
+            ));
         }
 
         self.consumed_ids
@@ -3671,6 +3699,56 @@ mod tests {
             matches!(result, Err(SamlError::AssertionValidationFailed(_))),
             "{result:?}"
         );
+    }
+
+    /// An assertion the IdP issued without a request, in an envelope made up
+    /// to answer a pending one.
+    #[test]
+    fn test_in_response_to_must_be_covered_by_a_signature() {
+        let unbound = |id: &str| {
+            let mut builder = ResponseBuilder::signed(id);
+            builder.subject_confirmation = Some(bearer_confirmation(None));
+            builder
+        };
+        let result = process(signed_config(), unbound);
+        assert!(
+            matches!(
+                &result,
+                Err(SamlError::AssertionValidationFailed(msg)) if msg.contains("InResponseTo is missing")
+            ),
+            "{result:?}"
+        );
+
+        // The signature of the response covers the attribute.
+        let result = process(signed_config(), |id| {
+            let mut builder = unbound(id);
+            builder.sign_response = true;
+            builder
+        });
+        assert!(result.is_ok(), "{result:?}");
+        let response_only = signed_config()
+            .want_assertions_signed(false)
+            .want_response_signed(true);
+        let result = process(response_only, |id| {
+            let mut builder = unbound(id);
+            builder.sign_assertion = false;
+            builder.sign_response = true;
+            builder
+        });
+        assert!(result.is_ok(), "{result:?}");
+
+        // With unsolicited responses allowed, the same assertion is accepted
+        // without the attribute anyway.
+        let result = process(signed_config().allow_unsolicited_responses(true), unbound);
+        assert!(result.is_ok(), "{result:?}");
+
+        // Nothing is authenticated once signatures are turned off.
+        let result = process(unsigned_config(), |id| {
+            let mut builder = unbound(id);
+            builder.sign_assertion = false;
+            builder
+        });
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

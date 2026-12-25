@@ -100,6 +100,8 @@ ChannelSecurityConfig::require_https_everywhere()
 
 ## Behind a Reverse Proxy
 
+A request counts as HTTPS when the server accepted it on a TLS listener. The scheme of the request target (`GET https://example.com/login HTTP/1.1`) is ignored, since the client writes it.
+
 When TLS ends at a proxy or a load balancer, the application only sees plain HTTP. `trust_proxy_headers(true)` makes the middleware read the scheme and the host from `Forwarded`, `X-Forwarded-Proto` and `X-Forwarded-Host`:
 
 ```rust

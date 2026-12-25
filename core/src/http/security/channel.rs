@@ -268,6 +268,31 @@ impl ChannelSecurityConfig {
         }
         self.default_requirement
     }
+
+    /// Whether the client reached the application over HTTPS.
+    fn is_secure(&self, req: &ServiceRequest) -> bool {
+        // `ConnectionInfo::scheme` falls back to the scheme of the request
+        // target, which is the client's word (`GET https://host/ HTTP/1.1`
+        // on a plain connection): only ask it when a header decides.
+        if self.trust_proxy_headers && has_forwarded_scheme(req) {
+            return req.connection_info().scheme() == "https";
+        }
+        req.app_config().secure()
+    }
+}
+
+/// Whether `ConnectionInfo` takes the scheme of `req` from a proxy header.
+fn has_forwarded_scheme(req: &ServiceRequest) -> bool {
+    let headers = req.headers();
+    headers
+        .get("x-forwarded-proto")
+        .is_some_and(|value| value.to_str().is_ok())
+        || headers
+            .get_all(header::FORWARDED)
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split([';', ',']))
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(name, _)| name.trim().eq_ignore_ascii_case("proto"))
 }
 
 /// Channel security middleware
@@ -346,11 +371,7 @@ where
         let path = req.match_info().get_ref().path().to_string();
         let requirement = self.config.get_requirement(&path);
 
-        let is_secure = if self.config.trust_proxy_headers {
-            req.connection_info().scheme() == "https"
-        } else {
-            req.app_config().secure() || req.uri().scheme().map(|s| s.as_str()) == Some("https")
-        };
+        let is_secure = self.config.is_secure(&req);
 
         // Check if redirect is needed
         let redirect_url = match requirement {
@@ -673,6 +694,54 @@ mod tests {
                 .insert_header(("X-Forwarded-Proto", "https"));
             let (status, _) = call(require_https().trust_proxy_headers(true), req).await;
             assert_eq!(status, 200);
+        }
+
+        #[actix_web::test]
+        async fn scheme_of_the_request_target_is_ignored() {
+            for config in [require_https(), require_https().trust_proxy_headers(true)] {
+                let req = test::TestRequest::get()
+                    .uri("https://example.com/admin")
+                    .insert_header((header::HOST, "example.com"))
+                    // Names no scheme, so it does not decide either
+                    .insert_header((header::FORWARDED, "for=192.0.2.1"));
+                let (status, location) = call(config, req).await;
+                assert_eq!(status, 301);
+                assert_eq!(location.as_deref(), Some("https://example.com/admin"));
+            }
+        }
+
+        #[actix_web::test]
+        async fn forwarded_scheme_decides_whatever_the_request_target_says() {
+            let status = |name: &'static str, value: &'static str| async move {
+                let req = test::TestRequest::get()
+                    .uri("https://example.com/admin")
+                    .insert_header((header::HOST, "example.com"))
+                    .insert_header((name, value));
+                call(require_https().trust_proxy_headers(true), req).await.0
+            };
+            assert_eq!(status("X-Forwarded-Proto", "https").await, 200);
+            assert_eq!(status("X-Forwarded-Proto", "http").await, 301);
+            assert_eq!(status("Forwarded", "for=192.0.2.1; Proto=https").await, 200);
+            assert_eq!(status("Forwarded", "for=192.0.2.1;proto=http").await, 301);
+        }
+
+        #[actix_web::test]
+        async fn tls_connection_is_secure_without_any_header() {
+            let app = test::init_service(actix_service::map_config(
+                App::new()
+                    .wrap(ChannelSecurity::new(require_https()))
+                    .route("/admin", web::get().to(HttpResponse::Ok)),
+                |_| {
+                    actix_web::dev::AppConfig::__priv_test_new(
+                        true,
+                        "example.com".into(),
+                        "127.0.0.1:443".parse().unwrap(),
+                    )
+                },
+            ))
+            .await;
+            let req = test::TestRequest::get().uri("/admin").to_request();
+            assert_eq!(test::call_service(&app, req).await.status(), 200);
         }
 
         #[actix_web::test]

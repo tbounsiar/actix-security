@@ -27,6 +27,9 @@
 //! # Security
 //! - HMAC secrets must be at least [`MIN_SECRET_LEN`] bytes; `JwtConfig::new`
 //!   panics otherwise, since a short secret is a startup misconfiguration.
+//! - The key has to fit the algorithm: [`JwtAuthenticator::new`] and
+//!   [`JwtTokenService::new`] panic on a PEM key used with HS256, HS384 or
+//!   HS512, and on an HMAC secret used with any other algorithm.
 //! - Tokens carry a `token_type` claim. The middleware and `validate_token`
 //!   accept only `"access"` tokens; `JwtTokenService::refresh_tokens_for`
 //!   accepts only `"refresh"` tokens, so a long-lived refresh token can never
@@ -61,6 +64,10 @@ pub const TOKEN_TYPE_ACCESS: &str = "access";
 
 /// `token_type` claim value of a refresh token.
 pub const TOKEN_TYPE_REFRESH: &str = "refresh";
+
+/// What a PEM block starts with, the only key encoding `jsonwebtoken` is given
+/// for an asymmetric algorithm.
+const PEM_PREFIX: &str = "-----BEGIN ";
 
 /// Claim of a refresh token that names the login it belongs to.
 const CLAIM_SESSION_ID: &str = "sid";
@@ -252,10 +259,15 @@ pub struct JwtConfig {
     header_name: String,
     /// Validate expiration
     validate_exp: bool,
+    /// Whether `secret` is meant for an asymmetric algorithm
+    asymmetric_key: bool,
 }
 
 impl JwtConfig {
     /// Create a new JWT configuration with HMAC secret.
+    ///
+    /// The default algorithm is HS256. To sign with a private key, pass its
+    /// PEM text here and set the matching [`algorithm`](Self::algorithm).
     ///
     /// # Arguments
     /// * `secret` - Secret key for signing/verifying tokens, at least
@@ -282,10 +294,15 @@ impl JwtConfig {
             header_prefix: "Bearer ".to_string(),
             header_name: "Authorization".to_string(),
             validate_exp: true,
+            asymmetric_key: secret.contains(PEM_PREFIX),
         }
     }
 
     /// Set the signing algorithm.
+    ///
+    /// It has to fit the key: HS256, HS384 and HS512 take a secret, the
+    /// others a PEM key. [`JwtAuthenticator::new`] and
+    /// [`JwtTokenService::new`] panic otherwise.
     pub fn algorithm(mut self, algorithm: Algorithm) -> Self {
         self.algorithm = algorithm;
         self
@@ -376,6 +393,26 @@ impl JwtConfig {
             claims.aud = self.audience.clone();
         }
         claims
+    }
+
+    /// Panics when the key does not fit the algorithm.
+    ///
+    /// Not done in [`algorithm`](Self::algorithm): a PEM key given to
+    /// [`new`](Self::new) without any call to it is a mismatch too.
+    fn assert_key_fits_algorithm(&self) {
+        // A public key is no secret: as an HMAC key, it lets anyone who has
+        // it forge tokens.
+        assert!(
+            !(self.is_hmac() && self.asymmetric_key),
+            "JwtConfig: a public or private key cannot be used with {:?}, \
+             which takes an HMAC secret",
+            self.algorithm
+        );
+        assert!(
+            self.is_hmac() || self.asymmetric_key,
+            "JwtConfig: an HMAC secret cannot be used with {:?}, which takes a PEM key",
+            self.algorithm
+        );
     }
 
     fn encoding_key(&self) -> Result<EncodingKey, JwtError> {
@@ -475,7 +512,13 @@ pub struct JwtAuthenticator {
 
 impl JwtAuthenticator {
     /// Create a new JWT authenticator.
+    ///
+    /// # Panics
+    /// If the key of `config` does not fit its algorithm: a PEM key with
+    /// HS256, HS384 or HS512, or an HMAC secret with any other algorithm.
+    /// Like a short secret, this is a startup misconfiguration.
     pub fn new(config: JwtConfig) -> Self {
+        config.assert_key_fits_algorithm();
         Self { config }
     }
 
@@ -680,7 +723,12 @@ pub struct JwtTokenService {
 
 impl JwtTokenService {
     /// Create a new token service.
+    ///
+    /// # Panics
+    /// If the key of `config` does not fit its algorithm, as
+    /// [`JwtAuthenticator::new`] does.
     pub fn new(config: JwtConfig) -> Self {
+        config.assert_key_fits_algorithm();
         Self {
             refresh_expiration_secs: config.expiration_secs.saturating_mul(24),
             config,
@@ -1206,6 +1254,9 @@ impl JwtConfig {
     /// Create a JWT configuration for RS256 with PEM-encoded public key.
     ///
     /// Use this for token verification when you only have the public key.
+    /// For another RSA, EC or EdDSA public key, set the matching
+    /// [`algorithm`](Self::algorithm). An HMAC algorithm is refused, whatever
+    /// the text of the key.
     ///
     /// # Example
     /// ```rust,ignore
@@ -1222,6 +1273,7 @@ impl JwtConfig {
             header_prefix: "Bearer ".to_string(),
             header_name: "Authorization".to_string(),
             validate_exp: true,
+            asymmetric_key: true,
         }
     }
 
@@ -2575,5 +2627,132 @@ mod tests {
         let rsa = JwtAuthenticator::new(JwtConfig::with_rsa_public_key("not a pem"));
         assert!(rsa.config().is_rsa());
         assert!(rsa.validate_token(&token).is_err());
+    }
+
+    mod key_and_algorithm {
+        use super::*;
+        use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
+        use rsa::pkcs8::{EncodePublicKey, LineEnding};
+        use rsa::RsaPrivateKey;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::OnceLock;
+
+        const SECRET: &str = "super-secret-key-that-is-long-enough";
+        const HMAC: [Algorithm; 3] = [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];
+        const ASYMMETRIC: [Algorithm; 9] = [
+            Algorithm::RS256,
+            Algorithm::RS384,
+            Algorithm::RS512,
+            Algorithm::PS256,
+            Algorithm::PS384,
+            Algorithm::PS512,
+            Algorithm::ES256,
+            Algorithm::ES384,
+            Algorithm::EdDSA,
+        ];
+
+        fn rsa_key() -> &'static RsaPrivateKey {
+            static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+            KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+        }
+
+        fn private_pem() -> String {
+            rsa_key().to_pkcs1_pem(LineEnding::LF).unwrap().to_string()
+        }
+
+        fn public_pem() -> String {
+            rsa_key()
+                .to_public_key()
+                .to_public_key_pem(LineEnding::LF)
+                .unwrap()
+        }
+
+        /// Asserts that neither an authenticator nor a token service can be
+        /// built, so no token is validated or issued.
+        fn assert_refused(config: JwtConfig) {
+            let algorithm = config.algorithm;
+            let authenticator =
+                catch_unwind(AssertUnwindSafe(|| JwtAuthenticator::new(config.clone())));
+            assert!(authenticator.is_err(), "authenticator with {algorithm:?}");
+            let service = catch_unwind(AssertUnwindSafe(|| JwtTokenService::new(config)));
+            assert!(service.is_err(), "token service with {algorithm:?}");
+        }
+
+        #[test]
+        fn public_key_is_never_an_hmac_secret() {
+            let pkcs1 = rsa_key()
+                .to_public_key()
+                .to_pkcs1_pem(LineEnding::CRLF)
+                .unwrap();
+            for pem in [public_pem(), pkcs1] {
+                for algorithm in HMAC {
+                    assert_refused(JwtConfig::with_rsa_public_key(&pem).algorithm(algorithm));
+                    assert_refused(JwtConfig::new(&pem).algorithm(algorithm));
+                }
+                // HS256 is the default: nothing has to be set wrong.
+                assert_refused(JwtConfig::new(&pem));
+            }
+            assert_refused(JwtConfig::new(&private_pem()));
+        }
+
+        #[test]
+        fn key_text_given_as_a_public_key_is_never_an_hmac_secret() {
+            // Also the way around the minimum length of `JwtConfig::new`.
+            for text in ["short", SECRET] {
+                for algorithm in HMAC {
+                    assert_refused(JwtConfig::with_rsa_public_key(text).algorithm(algorithm));
+                }
+            }
+        }
+
+        #[test]
+        fn hmac_secret_is_refused_with_an_asymmetric_algorithm() {
+            for algorithm in ASYMMETRIC {
+                assert_refused(JwtConfig::new(SECRET).algorithm(algorithm));
+            }
+        }
+
+        #[test]
+        fn hmac_secret_works_with_every_hmac_algorithm() {
+            for algorithm in HMAC {
+                let service = JwtTokenService::new(JwtConfig::new(SECRET).algorithm(algorithm));
+                let token = service.generate_token(&test_user()).unwrap();
+                assert_eq!(service.validate_token(&token).unwrap().sub, "testuser");
+            }
+        }
+
+        #[test]
+        fn rsa_keys_sign_and_verify_with_rsa_algorithms() {
+            for algorithm in [Algorithm::RS256, Algorithm::RS512, Algorithm::PS256] {
+                let signer =
+                    JwtAuthenticator::new(JwtConfig::new(&private_pem()).algorithm(algorithm));
+                let token = signer.generate_token(&test_user()).unwrap();
+
+                let verifier = JwtAuthenticator::new(
+                    JwtConfig::with_rsa_public_key(&public_pem()).algorithm(algorithm),
+                );
+                let claims = verifier.validate_token(&token).unwrap().claims;
+                assert_eq!(claims.sub, "testuser");
+            }
+        }
+
+        #[test]
+        fn rsa_key_does_not_sign_or_verify_with_another_asymmetric_family() {
+            for algorithm in [Algorithm::ES256, Algorithm::ES384, Algorithm::EdDSA] {
+                let signer =
+                    JwtAuthenticator::new(JwtConfig::new(&private_pem()).algorithm(algorithm));
+                assert!(signer.generate_token(&test_user()).is_err());
+
+                let token = JwtAuthenticator::new(
+                    JwtConfig::new(&private_pem()).algorithm(Algorithm::RS256),
+                )
+                .generate_token(&test_user())
+                .unwrap();
+                let verifier = JwtAuthenticator::new(
+                    JwtConfig::with_rsa_public_key(&public_pem()).algorithm(algorithm),
+                );
+                assert!(verifier.validate_token(&token).is_err());
+            }
+        }
     }
 }

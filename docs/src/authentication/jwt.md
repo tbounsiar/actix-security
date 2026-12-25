@@ -80,6 +80,25 @@ let config = JwtConfig::new("your-256-bit-secret-key-minimum!")
 treated as a startup misconfiguration. Load the secret from the environment
 or a secret store rather than hard-coding it.
 
+### Asymmetric keys
+
+RSA, EC and EdDSA keys are given as PEM text. A service that only verifies
+tokens uses the public key; one that signs them uses the private key:
+
+```rust
+// Verify RS256 tokens
+let verifier = JwtConfig::with_rsa_public_key(&public_key_pem);
+
+// Sign with the private key
+let signer = JwtConfig::new(&private_key_pem).algorithm(Algorithm::RS256);
+```
+
+The key has to fit the algorithm. `JwtAuthenticator::new` and
+`JwtTokenService::new` panic on a PEM key used with HS256, HS384 or HS512, and
+on a secret used with any other algorithm. A public key used as an HMAC secret
+would let anyone who has it sign tokens. HS256 is the default of
+`JwtConfig::new`, so a PEM key passed to it needs a call to `algorithm`.
+
 ### Expiration validation
 
 `exp` is required and `nbf` is enforced when present. The

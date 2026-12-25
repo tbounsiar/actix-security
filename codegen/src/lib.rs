@@ -42,6 +42,8 @@
 //! }
 //! ```
 
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 
 // Internal modules

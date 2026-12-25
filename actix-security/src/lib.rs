@@ -63,6 +63,8 @@
 //! - [`http::security`] - Authentication, authorization, and middleware
 //! - [`http::error`] - Error types
 
+#![forbid(unsafe_code)]
+
 // Re-export everything from actix-security-core
 pub use actix_security_core::*;
 

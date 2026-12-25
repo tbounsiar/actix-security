@@ -32,6 +32,12 @@
 //! assert!(!matcher.matches("/file12.txt"));
 //! ```
 //!
+//! # Cost
+//!
+//! Matching never backtracks over more than one wildcard: its time is at most
+//! proportional to the length of the pattern times the length of the path,
+//! so a client cannot pick a path that is slow to match.
+//!
 //! # Spring Equivalent
 //!
 //! `org.springframework.util.AntPathMatcher`
@@ -138,7 +144,7 @@ impl AntMatcher {
     /// assert!(!matcher.matches("/users/profile"));
     /// ```
     pub fn matches(&self, path: &str) -> bool {
-        self.do_match(path, &mut None)
+        self.do_match(path, |_, _| {})
     }
 
     /// Check if the path matches and extract path variables
@@ -157,196 +163,131 @@ impl AntMatcher {
     /// ```
     pub fn extract_variables(&self, path: &str) -> Option<HashMap<String, String>> {
         let mut variables = HashMap::new();
-        if self.do_match(path, &mut Some(&mut variables)) {
-            Some(variables)
-        } else {
-            None
-        }
+        let matches = self.do_match(path, |name, value| {
+            variables.insert(name, value);
+        });
+        matches.then(|| {
+            variables
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        })
     }
 
-    /// Internal matching function
-    fn do_match(&self, path: &str, variables: &mut Option<&mut HashMap<String, String>>) -> bool {
+    /// Internal matching function. `bind` receives the name and value of each
+    /// variable; on a match, the last value given for a name is the right one.
+    fn do_match<'a>(&'a self, path: &'a str, bind: impl FnMut(&'a str, &'a str)) -> bool {
         let path_segments: Vec<&str> = path
             .trim_start_matches('/')
             .split('/')
             .filter(|s| !s.is_empty())
             .collect();
 
-        self.match_segments(&self.segments, &path_segments, 0, 0, variables)
+        self.match_segments(&path_segments, bind)
     }
 
-    /// Recursively match pattern segments against path segments
-    fn match_segments(
-        &self,
-        pattern_segments: &[PatternSegment],
-        path_segments: &[&str],
-        pattern_idx: usize,
-        path_idx: usize,
-        variables: &mut Option<&mut HashMap<String, String>>,
+    /// Match the pattern segments against the path segments.
+    ///
+    /// Only the last `**` met is ever widened: the segments before it already
+    /// matched as early as they could, and matching them later would leave
+    /// less path to the rest of the pattern. Each pattern segment is thus
+    /// compared at most once with each path segment, whatever the number of
+    /// wildcards.
+    fn match_segments<'a>(
+        &'a self,
+        path_segments: &[&'a str],
+        mut bind: impl FnMut(&'a str, &'a str),
     ) -> bool {
-        // Both exhausted - success
-        if pattern_idx >= pattern_segments.len() && path_idx >= path_segments.len() {
-            return true;
-        }
+        let mut pattern_idx = 0;
+        let mut path_idx = 0;
+        // The pattern index after the last `**`, and the path index from
+        // which the rest of the pattern is being tried.
+        let mut last_wildcard: Option<(usize, usize)> = None;
 
-        // Pattern exhausted but path remains - fail
-        if pattern_idx >= pattern_segments.len() {
-            return false;
-        }
-
-        let pattern_segment = &pattern_segments[pattern_idx];
-
-        match pattern_segment {
-            PatternSegment::DoubleWildcard => {
-                // ** matches zero or more path segments
-                // Try matching 0, 1, 2, ... path segments
-                for skip in 0..=(path_segments.len() - path_idx) {
-                    if self.match_segments(
-                        pattern_segments,
-                        path_segments,
-                        pattern_idx + 1,
-                        path_idx + skip,
-                        variables,
-                    ) {
-                        return true;
+        while path_idx < path_segments.len() {
+            let path_segment = path_segments[path_idx];
+            let matches = match self.segments.get(pattern_idx) {
+                Some(PatternSegment::DoubleWildcard) => {
+                    pattern_idx += 1;
+                    last_wildcard = Some((pattern_idx, path_idx));
+                    continue;
+                }
+                Some(PatternSegment::SingleWildcard) => true,
+                Some(PatternSegment::Variable(name)) => {
+                    bind(name, path_segment);
+                    true
+                }
+                Some(PatternSegment::Pattern(pattern)) => self.match_pattern(pattern, path_segment),
+                Some(PatternSegment::Literal(literal)) => {
+                    if self.case_sensitive {
+                        literal == path_segment
+                    } else {
+                        literal.eq_ignore_ascii_case(path_segment)
                     }
                 }
-                false
-            }
+                None => false,
+            };
 
-            PatternSegment::SingleWildcard | PatternSegment::Variable(_) => {
-                // * or {var} matches exactly one segment
-                if path_idx >= path_segments.len() {
-                    return false;
-                }
-
-                // Store variable if capturing
-                if let PatternSegment::Variable(name) = pattern_segment {
-                    if let Some(ref mut vars) = variables {
-                        vars.insert(name.clone(), path_segments[path_idx].to_string());
-                    }
-                }
-
-                self.match_segments(
-                    pattern_segments,
-                    path_segments,
-                    pattern_idx + 1,
-                    path_idx + 1,
-                    variables,
-                )
-            }
-
-            PatternSegment::Pattern(pattern) => {
-                // Pattern with wildcards
-                if path_idx >= path_segments.len() {
-                    return false;
-                }
-
-                if self.match_pattern(pattern, path_segments[path_idx]) {
-                    self.match_segments(
-                        pattern_segments,
-                        path_segments,
-                        pattern_idx + 1,
-                        path_idx + 1,
-                        variables,
-                    )
-                } else {
-                    false
-                }
-            }
-
-            PatternSegment::Literal(literal) => {
-                if path_idx >= path_segments.len() {
-                    // Check for empty literal (matches root)
-                    return literal.is_empty() && pattern_idx + 1 >= pattern_segments.len();
-                }
-
-                let path_segment = path_segments[path_idx];
-                let matches = if self.case_sensitive {
-                    literal == path_segment
-                } else {
-                    literal.eq_ignore_ascii_case(path_segment)
-                };
-
-                if matches {
-                    self.match_segments(
-                        pattern_segments,
-                        path_segments,
-                        pattern_idx + 1,
-                        path_idx + 1,
-                        variables,
-                    )
-                } else {
-                    false
-                }
+            if matches {
+                pattern_idx += 1;
+                path_idx += 1;
+            } else if let Some((after_wildcard, tried_from)) = &mut last_wildcard {
+                *tried_from += 1;
+                pattern_idx = *after_wildcard;
+                path_idx = *tried_from;
+            } else {
+                return false;
             }
         }
+
+        // What is left of the pattern must match no segment at all: `**`, or
+        // the empty literal of `/` and of a pattern with a trailing slash.
+        let rest = &self.segments[pattern_idx..];
+        rest.iter().enumerate().all(|(i, segment)| match segment {
+            PatternSegment::DoubleWildcard => true,
+            PatternSegment::Literal(literal) => literal.is_empty() && i + 1 == rest.len(),
+            _ => false,
+        })
     }
 
     /// Match a pattern segment containing * or ? against a path segment
     fn match_pattern(&self, pattern: &str, text: &str) -> bool {
-        let pattern_chars: Vec<char> = pattern.chars().collect();
-        let text_chars: Vec<char> = if self.case_sensitive {
-            text.chars().collect()
+        if self.case_sensitive {
+            Self::match_pattern_chars(pattern, text)
         } else {
-            text.to_lowercase().chars().collect()
-        };
-
-        let pattern_lower: Vec<char> = if self.case_sensitive {
-            pattern_chars.clone()
-        } else {
-            pattern.to_lowercase().chars().collect()
-        };
-
-        self.match_pattern_chars(&pattern_lower, &text_chars, 0, 0)
+            Self::match_pattern_chars(&pattern.to_lowercase(), &text.to_lowercase())
+        }
     }
 
-    /// Recursively match pattern characters against text characters
-    fn match_pattern_chars(
-        &self,
-        pattern: &[char],
-        text: &[char],
-        p_idx: usize,
-        t_idx: usize,
-    ) -> bool {
-        // Both exhausted - success
-        if p_idx >= pattern.len() && t_idx >= text.len() {
-            return true;
-        }
+    /// Match pattern characters against text characters, widening only the
+    /// last `*` met, as `match_segments` does for `**`
+    fn match_pattern_chars(pattern: &str, text: &str) -> bool {
+        let mut pattern = pattern.chars();
+        let mut text = text.chars();
+        let mut last_wildcard = None;
 
-        // Pattern exhausted but text remains - fail
-        if p_idx >= pattern.len() {
-            return false;
-        }
-
-        let p_char = pattern[p_idx];
-
-        match p_char {
-            '*' => {
-                // * matches zero or more characters
-                for skip in 0..=(text.len() - t_idx) {
-                    if self.match_pattern_chars(pattern, text, p_idx + 1, t_idx + skip) {
-                        return true;
-                    }
+        loop {
+            let mut next_pattern = pattern.clone();
+            let mut next_text = text.clone();
+            match (next_pattern.next(), next_text.next()) {
+                (None, None) => return true,
+                (Some('*'), _) => {
+                    last_wildcard = Some((next_pattern.clone(), text.clone()));
+                    pattern = next_pattern;
                 }
-                false
-            }
-            '?' => {
-                // ? matches exactly one character
-                if t_idx >= text.len() {
-                    return false;
+                // A wider `*` would leave even less text to the pattern.
+                (Some(_), None) => return false,
+                (Some(p_char), Some(t_char)) if p_char == '?' || p_char == t_char => {
+                    pattern = next_pattern;
+                    text = next_text;
                 }
-                self.match_pattern_chars(pattern, text, p_idx + 1, t_idx + 1)
-            }
-            _ => {
-                // Literal character
-                if t_idx >= text.len() {
-                    return false;
-                }
-                if p_char == text[t_idx] {
-                    self.match_pattern_chars(pattern, text, p_idx + 1, t_idx + 1)
-                } else {
-                    false
+                _ => {
+                    let Some((after_wildcard, tried_from)) = &mut last_wildcard else {
+                        return false;
+                    };
+                    tried_from.next();
+                    pattern = after_wildcard.clone();
+                    text = tried_from.clone();
                 }
             }
         }
@@ -635,5 +576,329 @@ mod tests {
             PatternSegment::Literal("test".to_string()),
             PatternSegment::Literal("test".to_string())
         );
+    }
+
+    /// The former backtracking algorithm, against which the current one is
+    /// checked.
+    struct Backtracking<'m>(&'m AntMatcher);
+
+    impl Backtracking<'_> {
+        fn extract_variables(&self, path: &str) -> Option<HashMap<String, String>> {
+            let mut variables = HashMap::new();
+            self.matches_with(path, &mut Some(&mut variables))
+                .then_some(variables)
+        }
+
+        fn matches_with(
+            &self,
+            path: &str,
+            variables: &mut Option<&mut HashMap<String, String>>,
+        ) -> bool {
+            let path_segments: Vec<&str> = path
+                .trim_start_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            self.match_segments(&self.0.segments, &path_segments, 0, 0, variables)
+        }
+
+        /// Recursively match pattern segments against path segments
+        fn match_segments(
+            &self,
+            pattern_segments: &[PatternSegment],
+            path_segments: &[&str],
+            pattern_idx: usize,
+            path_idx: usize,
+            variables: &mut Option<&mut HashMap<String, String>>,
+        ) -> bool {
+            // Both exhausted - success
+            if pattern_idx >= pattern_segments.len() && path_idx >= path_segments.len() {
+                return true;
+            }
+
+            // Pattern exhausted but path remains - fail
+            if pattern_idx >= pattern_segments.len() {
+                return false;
+            }
+
+            let pattern_segment = &pattern_segments[pattern_idx];
+
+            match pattern_segment {
+                PatternSegment::DoubleWildcard => {
+                    // ** matches zero or more path segments
+                    // Try matching 0, 1, 2, ... path segments
+                    for skip in 0..=(path_segments.len() - path_idx) {
+                        if self.match_segments(
+                            pattern_segments,
+                            path_segments,
+                            pattern_idx + 1,
+                            path_idx + skip,
+                            variables,
+                        ) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+
+                PatternSegment::SingleWildcard | PatternSegment::Variable(_) => {
+                    // * or {var} matches exactly one segment
+                    if path_idx >= path_segments.len() {
+                        return false;
+                    }
+
+                    // Store variable if capturing
+                    if let PatternSegment::Variable(name) = pattern_segment {
+                        if let Some(ref mut vars) = variables {
+                            vars.insert(name.clone(), path_segments[path_idx].to_string());
+                        }
+                    }
+
+                    self.match_segments(
+                        pattern_segments,
+                        path_segments,
+                        pattern_idx + 1,
+                        path_idx + 1,
+                        variables,
+                    )
+                }
+
+                PatternSegment::Pattern(pattern) => {
+                    // Pattern with wildcards
+                    if path_idx >= path_segments.len() {
+                        return false;
+                    }
+
+                    if self.match_pattern(pattern, path_segments[path_idx]) {
+                        self.match_segments(
+                            pattern_segments,
+                            path_segments,
+                            pattern_idx + 1,
+                            path_idx + 1,
+                            variables,
+                        )
+                    } else {
+                        false
+                    }
+                }
+
+                PatternSegment::Literal(literal) => {
+                    if path_idx >= path_segments.len() {
+                        // Check for empty literal (matches root)
+                        return literal.is_empty() && pattern_idx + 1 >= pattern_segments.len();
+                    }
+
+                    let path_segment = path_segments[path_idx];
+                    let matches = if self.0.case_sensitive {
+                        literal == path_segment
+                    } else {
+                        literal.eq_ignore_ascii_case(path_segment)
+                    };
+
+                    if matches {
+                        self.match_segments(
+                            pattern_segments,
+                            path_segments,
+                            pattern_idx + 1,
+                            path_idx + 1,
+                            variables,
+                        )
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+
+        /// Match a pattern segment containing * or ? against a path segment
+        fn match_pattern(&self, pattern: &str, text: &str) -> bool {
+            let pattern_chars: Vec<char> = pattern.chars().collect();
+            let text_chars: Vec<char> = if self.0.case_sensitive {
+                text.chars().collect()
+            } else {
+                text.to_lowercase().chars().collect()
+            };
+
+            let pattern_lower: Vec<char> = if self.0.case_sensitive {
+                pattern_chars.clone()
+            } else {
+                pattern.to_lowercase().chars().collect()
+            };
+
+            self.match_pattern_chars(&pattern_lower, &text_chars, 0, 0)
+        }
+
+        /// Recursively match pattern characters against text characters
+        fn match_pattern_chars(
+            &self,
+            pattern: &[char],
+            text: &[char],
+            p_idx: usize,
+            t_idx: usize,
+        ) -> bool {
+            // Both exhausted - success
+            if p_idx >= pattern.len() && t_idx >= text.len() {
+                return true;
+            }
+
+            // Pattern exhausted but text remains - fail
+            if p_idx >= pattern.len() {
+                return false;
+            }
+
+            let p_char = pattern[p_idx];
+
+            match p_char {
+                '*' => {
+                    // * matches zero or more characters
+                    for skip in 0..=(text.len() - t_idx) {
+                        if self.match_pattern_chars(pattern, text, p_idx + 1, t_idx + skip) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                '?' => {
+                    // ? matches exactly one character
+                    if t_idx >= text.len() {
+                        return false;
+                    }
+                    self.match_pattern_chars(pattern, text, p_idx + 1, t_idx + 1)
+                }
+                _ => {
+                    // Literal character
+                    if t_idx >= text.len() {
+                        return false;
+                    }
+                    if p_char == text[t_idx] {
+                        self.match_pattern_chars(pattern, text, p_idx + 1, t_idx + 1)
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_same_result(matcher: &AntMatcher, path: &str) {
+        let expected = Backtracking(matcher).extract_variables(path);
+        assert_eq!(
+            matcher.extract_variables(path),
+            expected,
+            "{matcher:?} on {path:?}"
+        );
+        assert_eq!(
+            matcher.matches(path),
+            expected.is_some(),
+            "{matcher:?} on {path:?}"
+        );
+    }
+
+    /// Every sequence of up to `max_len` items of `alphabet`.
+    fn sequences<'a>(alphabet: &[&'a str], max_len: usize) -> Vec<Vec<&'a str>> {
+        let mut all = vec![Vec::new()];
+        let mut first_of_len = 0;
+        for _ in 0..max_len {
+            let end = all.len();
+            for i in first_of_len..end {
+                for item in alphabet {
+                    let mut longer = all[i].clone();
+                    longer.push(*item);
+                    all.push(longer);
+                }
+            }
+            first_of_len = end;
+        }
+        all
+    }
+
+    #[test]
+    fn segments_match_as_with_backtracking() {
+        let patterns = sequences(&["**", "*", "{x}", "{y}", "a", "a*", "?b", ""], 4);
+        let paths: Vec<String> = sequences(&["a", "b", "ab"], 4)
+            .into_iter()
+            .map(|path| format!("/{}", path.join("/")))
+            .collect();
+        for pattern in patterns {
+            let matcher = AntMatcher::new(&format!("/{}", pattern.join("/")));
+            for path in &paths {
+                assert_same_result(&matcher, path);
+            }
+        }
+    }
+
+    #[test]
+    fn characters_match_as_with_backtracking() {
+        let texts = sequences(&["a", "b", "\u{e9}"], 5);
+        for pattern in sequences(&["*", "?", "a", "b", "\u{e9}"], 5) {
+            let matcher = AntMatcher::new(&format!("/{}", pattern.concat()));
+            for text in &texts {
+                assert_same_result(&matcher, &format!("/{}", text.concat()));
+            }
+        }
+    }
+
+    #[test]
+    fn long_random_patterns_match_as_with_backtracking() {
+        // xorshift64: the same patterns and paths on every run.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut pick = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let pattern_parts = [
+            "**", "**", "*", "{x}", "{y}", "{z}", "a", "B", "a*b", "*A*", "a?*b", "\u{130}*", "?",
+            "",
+        ];
+        let path_parts = [
+            "a", "b", "ab", "AAb", "abab", "\u{130}", "i\u{307}", "\u{e9}", "",
+        ];
+        let mut matched = 0;
+        for _ in 0..40_000 {
+            let pattern: Vec<&str> = (0..pick(8))
+                .map(|_| pattern_parts[pick(pattern_parts.len())])
+                .collect();
+            let path: Vec<&str> = (0..pick(12))
+                .map(|_| path_parts[pick(path_parts.len())])
+                .collect();
+            let matcher = AntMatcherBuilder::new()
+                .case_sensitive(pick(2) == 0)
+                .build(&pattern.join("/"));
+            let path = path.join("/");
+            assert_same_result(&matcher, &path);
+            matched += usize::from(matcher.matches(&path));
+        }
+        assert!(matched > 1_000, "only {matched} matches compared");
+    }
+
+    #[test]
+    fn matching_time_does_not_explode_with_the_number_of_wildcards() {
+        // As long as the request head actix accepts by default.
+        const PATH_LEN: usize = 128 * 1024;
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let segments = "/a".repeat(PATH_LEN / 2);
+            let characters = format!("/{}", "a".repeat(PATH_LEN));
+            for (pattern, path) in [
+                ("/**/a/**/b", &segments),
+                ("/**/a/**/a/**/b", &segments),
+                ("/**/a/**/a/**/a/**/b", &segments),
+                ("/**/{x}/**/a*a/**/{y}/b", &segments),
+                ("/*a*a*a*a*b", &characters),
+                ("/**/*a*a*a*a*b", &characters),
+            ] {
+                let matcher = AntMatcher::new(pattern);
+                assert!(!matcher.matches(path), "{pattern}");
+                assert!(matcher.extract_variables(path).is_none(), "{pattern}");
+            }
+            let _ = done.send(());
+        });
+        // It takes milliseconds; with backtracking it takes hours.
+        result
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("matching failed or did not finish in time");
     }
 }

@@ -68,7 +68,7 @@ full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", 
 
 [dependencies]
 # Actix Web 4.x
-actix-web = "4"
+actix-web = "4.15"
 actix-service = "2"
 
 time = { version = "0.3.47", features = ["parsing", "formatting"] }

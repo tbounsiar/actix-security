@@ -16,7 +16,7 @@ use futures_util::future::{ok, LocalBoxFuture, Ready};
 use crate::http::security::config::{AsyncAuthenticator, AuthenticationUnavailable, Authorizer};
 use crate::http::security::firewall::check_path;
 use crate::http::security::ip_address::{
-    remember_client_address, resolve_client_address, IpAddressMatcher,
+    remember_client_address, remembered_client_address, resolve_client_address, IpAddressMatcher,
 };
 use crate::http::security::permission::PermissionEvaluator;
 use crate::http::security::role_hierarchy::RoleHierarchy;
@@ -124,6 +124,10 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
     /// domain socket listener (`HttpServer::bind_uds`) gives none: every
     /// client address is unknown there, whatever is listed.
     ///
+    /// A `SecurityTransform` nested in another one keeps the address that
+    /// one resolved, unknown included, unless it has a list of its own: it
+    /// then resolves the address again with that list only.
+    ///
     /// # Spring Security Equivalent
     /// Tomcat's `RemoteIpValve` `internalProxies`, or Spring's
     /// `ForwardedHeaderFilter`
@@ -205,9 +209,16 @@ where
             return Box::pin(async move { Ok(req.into_response(response)) });
         }
 
-        let remote_address = resolve_client_address(req.request(), &self.trusted_proxies);
-        // For the authenticator, which may hand it to a login attempt
-        // guard. Always overwritten: an outer transform has its own proxies.
+        // Without proxies of its own, a nested transform would take the
+        // proxy the outer one saw through for the client.
+        let inherited = if self.trusted_proxies.is_empty() {
+            remembered_client_address(&req)
+        } else {
+            None
+        };
+        let remote_address = inherited
+            .unwrap_or_else(|| resolve_client_address(req.request(), &self.trusted_proxies));
+        // For the authenticator, which may hand it to a login attempt guard.
         remember_client_address(&req, remote_address);
 
         // Step 1: Authenticate - extract user from request

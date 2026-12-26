@@ -240,52 +240,79 @@ clones share the keys.
 
 ## Authorization Code Flow
 
-### Step 1: Generate Authorization URL
+The handlers below need the `session` and `csrf` features next to `oauth2`.
+
+### Step 1: Start the login
+
+`authorization_url` returns what the callback needs to check that it answers this login. Keep it in the session:
 
 ```rust
-use actix_web::{get, web, HttpResponse};
+use actix_security::http::security::oauth2::OAuth2ClientRepository;
 use actix_session::Session;
+use actix_web::http::header::LOCATION;
+use actix_web::{post, web, HttpResponse};
+use serde::{Deserialize, Serialize};
 
-#[get("/oauth2/authorize/{provider}")]
+const PENDING_LOGIN: &str = "pending_login";
+
+#[derive(Serialize, Deserialize)]
+struct PendingLogin {
+    provider: String,
+    state: String,
+    pkce_verifier: Option<String>,
+    nonce: Option<String>,
+}
+
+#[post("/oauth2/authorize/{provider}")]
 async fn authorize(
     provider: web::Path<String>,
     session: Session,
     clients: web::Data<OAuth2ClientRepository>,
 ) -> HttpResponse {
-    let client = clients.get_client(&provider).unwrap();
-
-    // Generate authorization URL with PKCE and nonce
-    let (auth_url, state, pkce_verifier, nonce) = client.authorization_url();
-
-    // Store state in session for CSRF protection
-    session.insert("oauth2_state", state.secret()).unwrap();
-
-    // Store PKCE verifier for token exchange
-    if let Some(verifier) = pkce_verifier {
-        session.insert("oauth2_pkce", verifier.secret()).unwrap();
+    let Some(client) = clients.get_client(&provider) else {
+        return HttpResponse::NotFound().finish();
+    };
+    let (url, state, pkce_verifier, nonce) = client.authorization_url();
+    let pending = PendingLogin {
+        provider: provider.into_inner(),
+        state: state.secret().clone(),
+        pkce_verifier: pkce_verifier.map(|verifier| verifier.secret().clone()),
+        nonce: nonce.map(|nonce| nonce.secret().clone()),
+    };
+    if session.insert(PENDING_LOGIN, pending).is_err() {
+        return HttpResponse::InternalServerError().finish();
     }
+    see_other(url.as_str())
+}
 
-    // Store nonce for OIDC token validation
-    if let Some(n) = nonce {
-        session.insert("oauth2_nonce", n.secret()).unwrap();
-    }
-
-    HttpResponse::Found()
-        .append_header(("Location", auth_url.to_string()))
+fn see_other(location: &str) -> HttpResponse {
+    HttpResponse::SeeOther()
+        .insert_header((LOCATION, location))
         .finish()
 }
 ```
 
-### Step 2: Handle Callback
+### Step 2: Handle the callback
+
+The callback takes the pending login out of the session before it checks anything, so that it serves once, whatever becomes of it. `SessionAuthenticator::login` then stores the user:
 
 ```rust
-use actix_security::http::security::oauth2::validate_state;
-use oauth2::{CsrfToken, PkceCodeVerifier};
-use openidconnect::Nonce;
+use std::sync::LazyLock;
+
+use actix_security::http::security::oauth2::{validate_state, Nonce, PkceCodeVerifier};
+use actix_security::http::security::{
+    SessionAuthenticator, SessionConfig, SessionFixationStrategy,
+};
+use actix_web::get;
+
+/// Shared by the handlers and the authenticator. `NewSession`: a login starts
+/// from an empty session, with a new CSRF token.
+static SESSION_CONFIG: LazyLock<SessionConfig> =
+    LazyLock::new(|| SessionConfig::new().fixation_strategy(SessionFixationStrategy::NewSession));
 
 #[derive(Deserialize)]
 struct CallbackQuery {
-    code: String,
+    code: Option<String>,
     state: Option<String>,
 }
 
@@ -296,45 +323,43 @@ async fn callback(
     session: Session,
     clients: web::Data<OAuth2ClientRepository>,
 ) -> HttpResponse {
-    let client = clients.get_client(&provider).unwrap();
-
-    // Verify state (CSRF protection): both sides must be present and are
-    // compared in constant time
-    let stored_state: Option<String> = session.get("oauth2_state").ok().flatten();
-    session.remove("oauth2_state");
-    if !validate_state(stored_state.as_deref(), query.state.as_deref()) {
-        return HttpResponse::BadRequest().body("Invalid state");
+    let pending = session
+        .remove_as::<PendingLogin>(PENDING_LOGIN)
+        .and_then(Result::ok)
+        // The code of one provider must not be sent to another.
+        .filter(|pending| pending.provider == *provider);
+    let expected_state = pending.as_ref().map(|pending| pending.state.as_str());
+    if !validate_state(expected_state, query.state.as_deref()) {
+        return HttpResponse::BadRequest().body("No login in progress, or not this one");
     }
+    let (Some(pending), Some(client), Some(code)) = (
+        pending,
+        clients.get_client(&provider),
+        query.code.as_deref(),
+    ) else {
+        // The provider sends an `error` instead of a code when the user refuses.
+        return HttpResponse::Unauthorized().body("Login refused");
+    };
 
-    // Retrieve PKCE verifier
-    let pkce_verifier = session
-        .get::<String>("oauth2_pkce")
-        .unwrap()
-        .map(|s| PkceCodeVerifier::new(s));
-
-    // Retrieve nonce for OIDC: required by exchange_code on the OIDC path
-    let nonce = session
-        .get::<String>("oauth2_nonce")
-        .unwrap()
-        .map(|s| Nonce::new(s));
-
-    // Exchange code for tokens
-    let (oauth2_user, oidc_user) = client
-        .exchange_code(&query.code, pkce_verifier, nonce.as_ref())
-        .await
-        .map_err(|e| HttpResponse::InternalServerError().body(e.to_string()))?;
-
-    // Convert to authenticated user
-    let user = oauth2_user.to_user();
-
-    // Store user in session
-    session.insert("user", serde_json::to_string(&oauth2_user).unwrap()).unwrap();
-
-    HttpResponse::Found()
-        .append_header(("Location", "/"))
-        .finish()
+    let result = client
+        .exchange_code(
+            code,
+            pending.pkce_verifier.map(PkceCodeVerifier::new),
+            pending.nonce.map(Nonce::new).as_ref(),
+        )
+        .await;
+    // The second value is the `OidcUser`, with the claims of the ID token.
+    let Ok((user, _)) = result else {
+        return HttpResponse::Unauthorized().body("Login failed");
+    };
+    if SessionAuthenticator::login(&session, &user.to_user(), &SESSION_CONFIG).is_err() {
+        return HttpResponse::InternalServerError().finish();
+    }
+    see_other("/profile")
 }
 ```
+
+`PkceCodeVerifier` and `Nonce` are the types of the `oauth2` and `openidconnect` crates, exported by the module: the application does not depend on these crates.
 
 ## OAuth2User
 
@@ -487,65 +512,91 @@ let client = OAuth2Client::new_basic(config)?;
 
 ## Complete Example
 
+The rest of the application around the two handlers above:
+
 ```rust
-use actix_web::{get, web, App, HttpServer, HttpResponse};
-use actix_session::{Session, SessionMiddleware, storage::CookieSessionStore};
+use actix_security::http::security::middleware::SecurityTransform;
+use actix_security::http::security::oauth2::{OAuth2Config, OAuth2Provider};
+use actix_security::http::security::{AuthenticatedUser, CsrfConfig, CsrfProtection, CsrfToken};
+use actix_session::{storage::CookieSessionStore, SessionMiddleware};
 use actix_web::cookie::Key;
-use actix_security::http::security::oauth2::{
-    OAuth2Config, OAuth2Provider, OAuth2Client, OAuth2ClientRepository
-};
+use actix_web::{App, HttpServer};
+
+#[get("/")]
+async fn index(csrf: web::ReqData<CsrfToken>) -> HttpResponse {
+    let token = csrf.value();
+    HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .body(format!(
+            r#"<form method="post" action="/oauth2/authorize/google">
+    <input type="hidden" name="_csrf" value="{token}">
+    <button type="submit">Sign in with Google</button>
+</form>
+<form method="post" action="/logout">
+    <input type="hidden" name="_csrf" value="{token}">
+    <button type="submit">Logout</button>
+</form>"#
+        ))
+}
+
+/// The `AuthenticatedUser` extractor answers 401 when nobody is signed in.
+#[get("/profile")]
+async fn profile(user: AuthenticatedUser) -> String {
+    format!("Signed in as {}", user.get_username())
+}
+
+/// Ends the session of this application. The user stays signed in at Google.
+#[post("/logout")]
+async fn logout(session: Session) -> HttpResponse {
+    SessionAuthenticator::logout(&session, &SESSION_CONFIG);
+    see_other("/")
+}
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    // Configure OAuth2 providers
-    let google_config = OAuth2Config::new(
-        std::env::var("GOOGLE_CLIENT_ID").unwrap(),
-        std::env::var("GOOGLE_CLIENT_SECRET").unwrap(),
-        "http://localhost:8080/oauth2/callback/google"
+    let google = OAuth2Config::new(
+        std::env::var("GOOGLE_CLIENT_ID").expect("GOOGLE_CLIENT_ID"),
+        std::env::var("GOOGLE_CLIENT_SECRET").expect("GOOGLE_CLIENT_SECRET"),
+        "http://localhost:8080/oauth2/callback/google",
     )
     .provider(OAuth2Provider::Google);
 
-    let repository = OAuth2ClientRepository::from_configs(vec![google_config])
+    let clients = OAuth2ClientRepository::from_configs(vec![google])
         .await
-        .expect("Failed to create OAuth2 repository");
+        .expect("OAuth2 clients");
 
-    let secret_key = Key::generate();
+    // Load it from your secret store: with a new key at each start, a restart
+    // ends every session.
+    let session_key = Key::generate();
 
     HttpServer::new(move || {
         App::new()
+            .app_data(web::Data::new(clients.clone()))
+            // The last middleware registered runs first: the CSRF check and
+            // the authenticator read the session.
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(|| SessionAuthenticator::new(SESSION_CONFIG.clone()))
+                    .method_security_only(),
+            )
+            .wrap(CsrfProtection::new(CsrfConfig::new()))
             .wrap(SessionMiddleware::new(
                 CookieSessionStore::default(),
-                secret_key.clone()
+                session_key.clone(),
             ))
-            .app_data(web::Data::new(repository.clone()))
-            .service(login_page)
+            .service(index)
             .service(authorize)
             .service(callback)
             .service(profile)
+            .service(logout)
     })
     .bind("127.0.0.1:8080")?
     .run()
     .await
 }
-
-#[get("/login")]
-async fn login_page() -> HttpResponse {
-    HttpResponse::Ok().body(r#"
-        <a href="/oauth2/authorize/google">Login with Google</a>
-    "#)
-}
-
-#[get("/profile")]
-async fn profile(session: Session) -> HttpResponse {
-    if let Some(user_json) = session.get::<String>("user").unwrap() {
-        HttpResponse::Ok().body(format!("Logged in as: {}", user_json))
-    } else {
-        HttpResponse::Found()
-            .append_header(("Location", "/login"))
-            .finish()
-    }
-}
 ```
+
+`examples/src/oauth2_google` and `examples/src/oidc_keycloak` are complete programs built this way. The second one also takes roles from the access token and signs the user out of Keycloak.
 
 ## Client Credentials (service-to-service)
 

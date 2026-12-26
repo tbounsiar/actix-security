@@ -2274,7 +2274,10 @@ impl SamlAuthenticator {
 /// Result of successful SAML authentication
 #[derive(Debug, Clone)]
 pub struct SamlAuthResult {
-    /// Authenticated user
+    /// Authenticated user. The username is the bare [`name_id`]: with several
+    /// IdPs, or other logins next to SAML, two people can have the same one.
+    ///
+    /// [`name_id`]: Self::name_id
     pub user: User,
     /// Session index from IdP
     pub session_index: Option<String>,

@@ -13,6 +13,8 @@ Add the `saml` feature to your `Cargo.toml`:
 actix-security = { version = "0.6", features = ["saml"] }
 ```
 
+The [route example](#saml-routes) below also uses `is_safe_redirect`, which comes with the `form-login` feature.
+
 ## Basic Usage
 
 ```rust
@@ -150,6 +152,30 @@ Its response must report that class, and no other. The classes given to `accept_
 
 The user of the browser decides which login to complete. Before an operation that needs the stronger one, look at `authn_context_class` in the result, not at the fact that a login was started for it.
 
+### The Username
+
+The username of the signed-in user is the `NameID`, as the IdP wrote it and with nothing about where it comes from. Two sources can therefore give one name to two people: two IdPs, each with its `alice`, or an IdP next to local accounts, LDAP or another login. Whatever your application keeps under the username, such as data, an account lock, a remember-me token or roles looked up in your own database, is then shared between them. Whoever chooses names at one IdP can also pick the name of a local administrator.
+
+With a single IdP and no other login there is nothing to do. Otherwise, put the source in the name before the user goes into the session. Use one `SamlConfig` and one `SamlAuthenticator` per IdP, each with its own ACS route, so that the route knows which IdP signed the response:
+
+```rust
+use actix_security::http::security::User;
+
+let result = saml.process_response_for(&form.saml_response, expected_request_id)?;
+
+// SAML users have no local password: `{null}` matches none
+let user = User::with_encoded_password(
+    &format!("saml-corp:{}", result.name_id),
+    "{null}".to_string(),
+)
+.roles(result.user.get_roles())
+.authorities(result.user.get_authorities());
+```
+
+Choose a prefix that no other login can produce: a local sign-up form must refuse names that start with it. Or look up `(IdP, NameID)` in a table of linked accounts and sign in the account it names. Do not link an account because the email address is the same, unless you trust that IdP for the addresses of that domain.
+
+An email address can be given to someone else one day. `NameIdFormat::Persistent` asks for an identifier that is not reused. `NameIdFormat::Transient` gives a new one at each login, so it cannot name an account.
+
 ### Forcing a New Authentication
 
 An IdP reuses the session it has with the user, so a login says that they signed in there at some point, maybe hours ago. `force_authn` asks the IdP to authenticate them again, before a sensitive operation for example:
@@ -194,7 +220,7 @@ A format set on one request (`request.name_id_format`) follows the rule of `auth
 You need to set up routes to handle SAML flow:
 
 ```rust
-use actix_security::http::security::SamlAuthenticator;
+use actix_security::http::security::{is_safe_redirect, SamlAuthenticator}; // is_safe_redirect: feature form-login
 use actix_web::cookie::{time::Duration, Cookie, SameSite};
 use actix_web::{web, HttpRequest, HttpResponse};
 use serde::Deserialize;
@@ -249,12 +275,13 @@ async fn saml_acs(
     match saml.process_response_for(&form.saml_response, expected_request_id) {
         Ok(auth_result) => {
             // auth_result contains: user, session_index, session_not_on_or_after,
-            // name_id, attributes, relay_state, in_response_to. Store the user in the session,
+            // authn_context_class, authn_instant, name_id, name_id_format,
+            // attributes, relay_state, in_response_to. Store the user in the session,
             // then redirect to the stored relay state after checking it is a
-            // relative path.
+            // local path.
             let target = auth_result
                 .relay_state
-                .filter(|s| s.starts_with('/') && !s.starts_with("//"))
+                .filter(|s| is_safe_redirect(s))
                 .unwrap_or_else(|| "/".to_string());
             cookie.make_removal();
             HttpResponse::Found()
@@ -464,9 +491,10 @@ async fn saml_logout(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 1. **Keep signatures required**: `want_assertions_signed(false)` without `want_response_signed(true)` accepts unsigned responses, so anyone who can post to the ACS URL picks the user. Only use it on a development machine.
 2. **Use HTTPS**: Always use HTTPS for ACS URL in production
 3. **Tie the response to the browser**: call `process_response_for` with the request ID kept for this browser, not the deprecated `process_response`, which accepts the response to anyone's request. See [Tying the Response to the Browser](#tying-the-response-to-the-browser).
-4. **Relay state**: `SamlAuthResult::relay_state` is the value your application stored, not the form field posted by the IdP. Still check it is a relative path before redirecting.
+4. **Relay state**: `SamlAuthResult::relay_state` is the value your application stored, not the form field posted by the IdP. Still check it with `is_safe_redirect` before redirecting: a filter on `//` alone lets `/\evil.example` through, which browsers read as another host.
 5. **Error responses**: return a generic 401 and log the `SamlError`; its message names the failed check.
 6. **Certificate Management**: Keep IdP certificates up to date; an IdP key rollover means updating `idp_certificate`
 7. **Clock Synchronization**: Ensure servers have synchronized time
 8. **Authentication level**: set `authn_context_class` when the application depends on MFA or another kind of authentication. Without it any class is accepted. See [Authentication Level](#authentication-level).
-9. **Rate-limit the login route and the ACS URL**: logins started fast enough push out those of other users ([Pending Requests](#pending-requests)). The ACS accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.
+9. **Usernames**: with more than one IdP, or other logins next to SAML, put the source in the username. See [The Username](#the-username).
+10. **Rate-limit the login route and the ACS URL**: logins started fast enough push out those of other users ([Pending Requests](#pending-requests)). The ACS accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.

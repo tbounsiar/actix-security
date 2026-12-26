@@ -303,7 +303,8 @@ pub struct LdapConfig {
     pub role_prefix: String,
     /// Convert roles to uppercase
     pub convert_to_uppercase: bool,
-    /// Username attribute in LDAP
+    /// Attribute whose value names the user. See
+    /// [`LdapConfig::username_attribute`].
     pub username_attribute: String,
     /// Email attribute in LDAP
     pub email_attribute: String,
@@ -439,6 +440,18 @@ impl LdapConfig {
         self
     }
 
+    /// Set the attribute of the entry whose value becomes the username, `uid`
+    /// by default and `sAMAccountName` with
+    /// [`active_directory`](Self::active_directory).
+    ///
+    /// The client must return it with the entry. A login fails when the entry
+    /// has no value for it, or several. Pick one that is unique in the
+    /// directory and that users cannot change.
+    pub fn username_attribute(mut self, attribute: impl Into<String>) -> Self {
+        self.username_attribute = attribute.into();
+        self
+    }
+
     /// Give `role` to the members of the group whose DN is `group_dn`.
     ///
     /// Call it once per pair; a group may give several roles. The whole DN
@@ -528,6 +541,7 @@ impl LdapConfig {
     /// - it is `ldap://` without [`use_starttls`](Self::use_starttls) or
     ///   [`dangerous_allow_cleartext`](Self::dangerous_allow_cleartext);
     /// - [`operation_timeout`](Self::operation_timeout) is zero;
+    /// - [`username_attribute`](Self::username_attribute) is empty;
     /// - a DN of [`group_role_mapping`](Self::group_role_mapping), or the
     ///   group search base when there is no mapping, is not a valid DN.
     pub fn validate(&self) -> Result<(), LdapError> {
@@ -552,6 +566,11 @@ impl LdapConfig {
         if self.operation_timeout.is_zero() {
             return Err(LdapError::ConfigurationError(
                 "operation_timeout must not be zero".into(),
+            ));
+        }
+        if self.username_attribute.is_empty() {
+            return Err(LdapError::ConfigurationError(
+                "username_attribute must not be empty".into(),
             ));
         }
         for (group, _) in &self.group_role_mappings {
@@ -700,6 +719,28 @@ impl LdapAuthResult {
             .map(|s| s.as_str())
     }
 
+    /// The name the directory gives to the user: the value of
+    /// [`LdapConfig::username_attribute`], whose name is compared without
+    /// case, as directories do.
+    ///
+    /// # Errors
+    /// [`LdapError::SearchFailed`] when the entry has no value for it, an
+    /// empty one, or several.
+    pub fn username(&self, config: &LdapConfig) -> Result<&str, LdapError> {
+        let mut values = self
+            .attributes
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(&config.username_attribute))
+            .flat_map(|(_, values)| values);
+        match (values.next(), values.next()) {
+            (Some(username), None) if !username.is_empty() => Ok(username),
+            _ => Err(LdapError::SearchFailed(format!(
+                "the entry does not have exactly one value for {}",
+                config.username_attribute
+            ))),
+        }
+    }
+
     /// Get all values for an attribute.
     pub fn get_attribute_values(&self, name: &str) -> Option<&Vec<String>> {
         self.attributes.get(name)
@@ -766,6 +807,9 @@ impl std::error::Error for LdapError {}
 ///   result only when that bind succeeds;
 /// - find the entry with the filter of the configuration and refuse a search
 ///   that returns several;
+/// - return the attributes of the entry with
+///   [`LdapConfig::username_attribute`] among them, as read from the
+///   directory and never filled in from the name the user typed;
 /// - expect the future of `authenticate` to be dropped when the time is up:
 ///   a connection in the middle of an exchange must be closed, not returned
 ///   to a pool, where the late answer would be read as the one of the next
@@ -868,6 +912,11 @@ impl LdapAuthenticator {
 
     /// Authenticate a user and return a User object.
     ///
+    /// The username of the `User` is the one of the directory
+    /// ([`LdapConfig::username_attribute`]), not `username`: a directory
+    /// accepts several spellings of one name, and each would otherwise be
+    /// another user for the application.
+    ///
     /// Empty usernames and passwords are rejected before the client is called,
     /// and an unknown user is reported as [`LdapError::AuthenticationFailed`]
     /// so that the response does not reveal whether the account exists.
@@ -905,6 +954,7 @@ impl LdapAuthenticator {
             ));
         }
 
+        let username = result.username(&self.config)?;
         Ok(self.build_user_from_result(username, &result))
     }
 
@@ -983,6 +1033,10 @@ impl MockLdapClient {
     }
 
     /// Add a test user.
+    ///
+    /// The entry gets `username` as its `uid`, as its DN says, unless
+    /// `attributes` has one. The name is looked up without case, as in a
+    /// directory.
     pub fn add_user(
         &self,
         username: &str,
@@ -990,9 +1044,13 @@ impl MockLdapClient {
         attributes: HashMap<String, Vec<String>>,
         groups: Vec<String>,
     ) {
+        let mut attributes = attributes;
+        attributes
+            .entry("uid".to_string())
+            .or_insert_with(|| vec![username.to_string()]);
         let mut users = self.users.write().unwrap();
         users.insert(
-            username.to_string(),
+            username.to_lowercase(),
             (password.to_string(), attributes, groups),
         );
     }
@@ -1037,12 +1095,16 @@ impl LdapOperations for MockLdapClient {
 
         let users = self.users.read().unwrap();
 
-        match users.get(username) {
+        match users.get(&username.to_lowercase()) {
             Some((stored_password, attributes, groups))
                 if constant_time_eq_str(stored_password, password) =>
             {
+                let uid = attributes
+                    .get("uid")
+                    .and_then(|values| values.first())
+                    .map_or(username, String::as_str);
                 Ok(LdapAuthResult::success(
-                    format!("uid={},ou=users,dc=example,dc=com", escape_dn(username)),
+                    format!("uid={},ou=users,dc=example,dc=com", escape_dn(uid)),
                     attributes.clone(),
                 )
                 .with_groups(groups.clone()))
@@ -1057,7 +1119,8 @@ impl LdapOperations for MockLdapClient {
 
 /// LDAP context mapper for custom user creation.
 pub trait LdapContextMapper: Send + Sync {
-    /// Map LDAP result to a User.
+    /// Map LDAP result to a User. Pass the name of
+    /// [`LdapAuthResult::username`], not the one the user typed.
     fn map_user(&self, username: &str, result: &LdapAuthResult, config: &LdapConfig) -> User;
 }
 
@@ -1299,6 +1362,48 @@ mod tests {
         assert_eq!(user.get_roles().len(), 2);
         assert!(user.has_authority("email:test@example.com"));
         assert!(user.has_authority("dn:uid=john,ou=users,dc=example,dc=com"));
+    }
+
+    #[tokio::test]
+    async fn test_principal_is_the_name_of_the_directory() {
+        let login = |attribute: &str, values: &[&str], config_attribute: &str| {
+            let client = MockLdapClient::new();
+            let values = values.iter().map(|value| value.to_string()).collect();
+            client.add_user(
+                "john",
+                "password123",
+                HashMap::from([(attribute.to_string(), values)]),
+                Vec::new(),
+            );
+            let config = LdapConfig::new("ldaps://localhost").username_attribute(config_attribute);
+            let authenticator = LdapAuthenticator::new(config, client).unwrap();
+            async move { authenticator.authenticate("JOHN", "password123").await }
+        };
+
+        for (attribute, config_attribute) in [("uid", "uid"), ("employeeNumber", "employeenumber")]
+        {
+            let user = login(attribute, &["John"], config_attribute).await;
+            let user = user.unwrap();
+            assert_eq!(user.get_username(), "John");
+            assert!(!format!("{:?}", user.get_authorities()).contains("JOHN"));
+        }
+        // One attribute under two spellings has two values.
+        let twice = login("UID", &["John"], "uid").await;
+        assert!(matches!(twice, Err(LdapError::SearchFailed(_))));
+
+        for values in [&[][..], &[""][..], &["john", "jsmith"][..]] {
+            let result = login("employeeNumber", values, "employeeNumber").await;
+            assert!(
+                matches!(result, Err(LdapError::SearchFailed(ref message))
+                    if !message.to_lowercase().contains("john")),
+                "{values:?}"
+            );
+        }
+        let missing = login("mail", &["john@example.com"], "employeeNumber").await;
+        assert!(matches!(missing, Err(LdapError::SearchFailed(_))));
+
+        let unset = LdapConfig::new("ldaps://localhost").username_attribute("");
+        assert!(unset.validate().is_err());
     }
 
     #[tokio::test]

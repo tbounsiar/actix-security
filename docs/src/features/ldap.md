@@ -102,6 +102,7 @@ impl LdapOperations for DirectoryClient {
         // 1. connect to self.config.url within self.config.connect_timeout
         // 2. bind with the service account, search self.config.full_user_search_base()
         //    with self.config.build_user_filter(username), expect exactly one entry
+        //    and read its attributes, self.config.username_attribute included
         // 3. bind as that entry with `password`
         // 4. search self.config.full_group_search_base()
         //    with self.config.build_group_filter(&user_dn)
@@ -193,6 +194,7 @@ let config = LdapConfig::active_directory(
 This configures:
 - Base DN: built from the domain name
 - User search filter: `(sAMAccountName={0})`
+- Username attribute: `sAMAccountName`
 - Group search filter: `(member:1.2.840.113556.1.4.1941:={0})`, which also finds the groups a user belongs to through other groups
 
 The group search base stays `ou=groups`. Groups are often elsewhere in Active Directory (`cn=Users`, or a unit per department): name them with `group_role_mapping`, or set `group_search_base`.
@@ -205,11 +207,14 @@ The attribute names are public fields of `LdapConfig`. Set them on the value the
 let mut config = LdapConfig::new("ldaps://ldap.example.com")
     .base_dn("dc=example,dc=com");
 
+config.username_attribute = "uid".to_string();     // Default: "uid", "sAMAccountName" with active_directory()
 config.email_attribute = "mail".to_string();       // Default: "mail"
 config.group_role_attribute = "cn".to_string();    // Default: "cn"
 ```
 
-The authenticated `User` gets one role per group (see below), an `email:<address>` authority when the entry has the email attribute, and a `dn:<entry DN>` authority. `LdapAuthenticator` does not read `username_attribute`, `display_name_attribute` or the pairs given to `map_attribute()`: they are kept in the configuration for your own `LdapOperations` client.
+The username of the `User` is the value of `username_attribute` in the entry, not what the user typed. A directory accepts several spellings of one name (`Alice`, `alice`, an email address if the filter allows it), and an application that keys data or audit logs by username would see as many users. The login fails with `LdapError::SearchFailed` when the entry has no value for the attribute, or several. Pick an attribute that is unique and that users cannot change, and make sure your client asks for it in its search. The builder method `username_attribute()` sets it too.
+
+The `User` also gets the roles of its groups (see below), an `email:<address>` authority when the entry has the email attribute, and a `dn:<entry DN>` authority. `LdapAuthenticator` does not read `display_name_attribute` or the pairs given to `map_attribute()`: they are kept in the configuration for your own `LdapOperations` client.
 
 ## Group to Role Mapping
 

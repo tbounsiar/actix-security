@@ -10,12 +10,13 @@ Add these dependencies to your `Cargo.toml`:
 [dependencies]
 actix-web = "4"
 actix-security = { version = "0.6", features = ["api-key"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde_json = "1"
+env_logger = "0.11"
 ```
 
 ## Features
 
-- API Key authentication from multiple locations (header, query, Authorization)
+- API Key authentication from two headers (`X-API-Key`, then `Authorization: ApiKey`)
 - In-memory API key repository
 - Role and authority-based access control
 - Key metadata, expiration, and enabled/disabled state
@@ -23,10 +24,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ## Running the Example
 
 ```bash
-# From the project root
-cargo run --bin api_key_auth
-
-# Or from the examples directory
 cargo run -p actix-security-examples --bin api_key_auth
 ```
 
@@ -68,8 +65,8 @@ curl -H "X-API-Key: sk_live_abc123" http://127.0.0.1:8080/api/data
 # With API key in Authorization header
 curl -H "Authorization: ApiKey sk_live_abc123" http://127.0.0.1:8080/api/data
 
-# With API key in query parameter
-curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
+# Without a key (401 Unauthorized)
+curl -i http://127.0.0.1:8080/api/data
 
 # Admin endpoint (requires ADMIN role)
 curl -H "X-API-Key: sk_live_admin_key" http://127.0.0.1:8080/api/admin
@@ -84,23 +81,53 @@ curl -H "X-API-Key: sk_disabled_key" http://127.0.0.1:8080/api/data
 ## Code Overview
 
 ```rust
-// Create API key repository
-let repository = InMemoryApiKeyRepository::new()
-    .with_key(ApiKey::new("sk_live_abc123")
-        .name("Production Key")
-        .owner("service-a@example.com")
-        .roles(vec!["API_USER".into()])
-        .authorities(vec!["api:read".into()]));
+// One repository for all the worker threads
+static REPOSITORY: LazyLock<Arc<InMemoryApiKeyRepository>> = LazyLock::new(|| {
+    Arc::new(InMemoryApiKeyRepository::new()
+        .with_key(ApiKey::new("sk_live_abc123")
+            .name("Production API Key")
+            .owner("service-a@example.com")
+            .roles(vec!["API_USER".into()])
+            .authorities(vec!["api:read".into()])))
+});
 
-// Configure API key locations
-let config = ApiKeyConfig::new()
-    .add_location(ApiKeyLocation::header("X-API-Key"))
-    .add_location(ApiKeyLocation::authorization("ApiKey"))
-    .add_location(ApiKeyLocation::query("api_key"));
+fn authenticator() -> ApiKeyAuthenticator<InMemoryApiKeyRepository> {
+    ApiKeyAuthenticator::with_shared_repository(REPOSITORY.clone()).config(
+        ApiKeyConfig::new()
+            .add_location(ApiKeyLocation::header("X-API-Key"))
+            .add_location(ApiKeyLocation::authorization("ApiKey")),
+    )
+}
 
-// Create authenticator
-let authenticator = ApiKeyAuthenticator::new(repository).config(config);
+fn authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        // 401 for a request without a valid key
+        .bearer_challenge()
+        .add_matcher("/api/admin(/.*)?", Access::new().roles(vec!["ADMIN"]))
+        .add_matcher("/api/.*", Access::new().roles(vec!["API_USER"]))
+}
+
+App::new()
+    // Public routes: outside the scope, and before it
+    .service(public_endpoint)
+    .service(health)
+    .service(
+        web::scope("")
+            .wrap(SecurityTransform::new()
+                .config_authenticator(authenticator)
+                .config_authorizer(authorizer))
+            .service(api_data)
+            .service(api_admin)
+            .service(api_me),
+    )
 ```
+
+`ApiKeyLocation::query("api_key")` reads a key from the query string. The example does not enable it: URLs end up in access logs, browser histories and `Referer` headers.
+
+## Before Production
+
+- The keys of the example are written in the source. Generate yours with a cryptographic random generator, give each to its client once, and keep a hash in a store behind your own `ApiKeyRepository`.
+- Serve the API over HTTPS: a key travels with every request.
 
 ## Spring Security Comparison
 

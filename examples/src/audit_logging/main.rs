@@ -11,16 +11,16 @@
 //! ## Testing with curl
 //!
 //! ```bash
-//! # Public endpoint (no logging for successful auth)
+//! # Public endpoint (outside the middleware: no event)
 //! curl http://127.0.0.1:8080/public
 //!
-//! # Successful authentication (watch the console for INFO logs)
+//! # Successful authentication (watch the console for an INFO line)
 //! curl -u admin:admin http://127.0.0.1:8080/api/data
 //!
-//! # Failed authentication (watch for WARNING logs)
+//! # Failed authentication (DEBUG lines: an anonymous request, refused)
 //! curl -u admin:wrong http://127.0.0.1:8080/api/data
 //!
-//! # Access denied (watch for WARNING logs)
+//! # Access denied (a WARN line)
 //! curl -u user:user http://127.0.0.1:8080/admin
 //!
 //! # Admin access (successful)
@@ -34,7 +34,8 @@ use actix_security::http::security::{
     AuthorizationManager, PasswordEncoder, SecurityEvent, SecurityEventType, StdoutHandler,
     TracingHandler, User,
 };
-use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
+use actix_web::{dev::Server, get, web, App, HttpResponse, HttpServer, Responder};
+use std::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 /// Public endpoint - no authentication required
@@ -94,6 +95,7 @@ async fn health() -> impl Responder {
     }))
 }
 
+/// Demo accounts: a real application loads its users from a store.
 fn authenticator() -> MemoryAuthenticator {
     let encoder = Argon2PasswordEncoder::new();
 
@@ -111,30 +113,55 @@ fn authenticator() -> MemoryAuthenticator {
 fn authorizer() -> RequestMatcherAuthorizer {
     AuthorizationManager::request_matcher()
         .http_basic()
-        .add_matcher("/admin.*", Access::new().roles(vec!["ADMIN"]))
+        .add_matcher("/admin(/.*)?", Access::new().roles(vec!["ADMIN"]))
         .add_matcher("/api/.*", Access::new().roles(vec!["USER"]))
+}
+
+/// Builds the server on a listener, so that the tests can pick a free port.
+pub fn run(listener: TcpListener) -> std::io::Result<Server> {
+    // Create audit logger with multiple handlers
+    let audit_logger = web::Data::new(
+        AuditLogger::new()
+            // TracingHandler emits events through the tracing crate
+            .add_handler(TracingHandler::new())
+            // StdoutHandler prints formatted events (optional, for demo)
+            .add_handler(StdoutHandler::new()),
+    );
+
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(audit_logger.clone())
+            // Public routes: outside the scope below, and before it
+            .service(public_endpoint)
+            .service(health)
+            .service(
+                web::scope("")
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(authenticator)
+                            .config_authorizer(authorizer),
+                    )
+                    .service(api_data)
+                    .service(admin_endpoint)
+                    .service(perform_action),
+            )
+    })
+    .listen(listener)?
+    .run();
+    Ok(server)
 }
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    // Initialize tracing subscriber with environment filter
-    // You can set RUST_LOG=actix_security::audit=debug for more verbose output
+    // The library logs to the target `actix_security::audit`: successes at
+    // INFO, refusals of a known user at WARN, the rest at DEBUG. RUST_LOG
+    // replaces this filter.
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::from_default_env()
-                .add_directive("actix_security::audit=info".parse().unwrap())
-                .add_directive("actix_web=info".parse().unwrap()),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,actix_security::audit=debug")),
         )
         .init();
-
-    // Create audit logger with multiple handlers
-    let audit_logger = AuditLogger::new()
-        // TracingHandler emits events through the tracing crate
-        .add_handler(TracingHandler::new())
-        // StdoutHandler prints formatted events (optional, for demo)
-        .add_handler(StdoutHandler::new());
-
-    let audit_logger_data = web::Data::new(audit_logger);
 
     println!("=== Audit Logging Example ===");
     println!("Server running at http://127.0.0.1:8080");
@@ -154,21 +181,5 @@ async fn main() -> std::io::Result<()> {
     println!("  curl -u admin:admin http://127.0.0.1:8080/api/action # Custom event");
     println!();
 
-    HttpServer::new(move || {
-        App::new()
-            .app_data(audit_logger_data.clone())
-            .wrap(
-                SecurityTransform::new()
-                    .config_authenticator(authenticator)
-                    .config_authorizer(authorizer),
-            )
-            .service(public_endpoint)
-            .service(api_data)
-            .service(admin_endpoint)
-            .service(perform_action)
-            .service(health)
-    })
-    .bind("127.0.0.1:8080")?
-    .run()
-    .await
+    run(TcpListener::bind("127.0.0.1:8080")?)?.await
 }

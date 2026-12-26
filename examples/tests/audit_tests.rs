@@ -209,3 +209,35 @@ fn test_in_memory_store_without_runtime() {
         1
     );
 }
+
+// =============================================================================
+// The example itself
+// =============================================================================
+
+#[path = "../src/audit_logging/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
+#[actix_web::test]
+async fn example_answers_as_documented() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    for (path, credentials, expected) in [
+        ("/public", None, 200),
+        ("/health", None, 200),
+        ("/api/data", None, 401),
+        ("/api/data", Some(("admin", "wrong")), 401),
+        ("/api/action", Some(("user", "user")), 200),
+        ("/admin", Some(("user", "user")), 403),
+        ("/admin", Some(("admin", "admin")), 200),
+    ] {
+        let mut request = client.get(format!("{url}{path}"));
+        if let Some((username, password)) = credentials {
+            request = request.basic_auth(username, Some(password));
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), expected, "{path} {credentials:?}");
+    }
+}

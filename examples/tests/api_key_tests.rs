@@ -491,3 +491,38 @@ async fn test_repository_get_all_keys() {
     let all_keys = repo.get_all_keys();
     assert_eq!(all_keys.len(), 3);
 }
+
+// =============================================================================
+// The example itself
+// =============================================================================
+
+#[path = "../src/api_key_auth/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
+#[actix_web::test]
+async fn example_answers_as_documented() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    for (path, key, expected) in [
+        ("/public", None, 200),
+        ("/health", None, 200),
+        ("/api/data", None, 401),
+        ("/api/data", Some("sk_unknown"), 401),
+        ("/api/data", Some("sk_disabled_key"), 401),
+        ("/api/data", Some("sk_live_abc123"), 200),
+        ("/api/admin", Some("sk_live_abc123"), 403),
+        ("/api/admin", Some("sk_live_admin_key"), 200),
+        // A key in the query string is not read
+        ("/api/data?api_key=sk_live_abc123", None, 401),
+    ] {
+        let mut request = client.get(format!("{url}{path}"));
+        if let Some(key) = key {
+            request = request.header("X-API-Key", key);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), expected, "{path} {key:?}");
+    }
+}

@@ -172,7 +172,14 @@ async fn saml_login(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
     // start_login creates and stores the AuthnRequest. The relay state is
     // handed back by process_response_for; it must be a relative path on
     // this application, never a value taken from the request.
-    let login = saml.start_login(Some("/dashboard"));
+    let login = match saml.start_login(Some("/dashboard")) {
+        Ok(login) => login,
+        Err(e) => {
+            // The relay state is too long.
+            log::warn!("SAML login refused: {}", e);
+            return HttpResponse::BadRequest().finish();
+        }
+    };
 
     HttpResponse::Found()
         .insert_header(("Location", login.redirect_url))
@@ -252,7 +259,7 @@ App::new().service(
 
 ### Pending Requests
 
-The requests that wait for a response are kept in memory by the `SamlAuthenticator`, for 10 minutes at most and up to 100,000 of them. When the table is full, a new login takes the place of the oldest one, whose response is then rejected: that user has to log in again. Anyone can start logins, so limit the rate of the login route like that of the ACS (see [Security Considerations](#security-considerations)). The relay state is stored with the request: keep it short.
+The requests that wait for a response are kept in memory by the `SamlAuthenticator`, for 10 minutes at most and up to 100,000 of them. When the table is full, a new login takes the place of the oldest one, whose response is then rejected: that user has to log in again. Anyone can start logins, so limit the rate of the login route like that of the ACS (see [Security Considerations](#security-considerations)). The relay state is stored with the request and may take 1024 bytes: `start_login` and `store_pending_request` return `SamlError::RelayStateTooLong` for a longer one. It also travels through the IdP. The SAML bindings specification allows 80 bytes there, so an IdP may refuse more: for a long return path, keep the path in your session and pass a short key.
 
 ## SP Metadata Generation
 
@@ -334,6 +341,7 @@ match result {
     Err(SamlError::AudienceRestrictionNotMet(msg)) => {}   // entity_id not an audience
     Err(SamlError::AssertionValidationFailed(msg)) => {}   // missing NotOnOrAfter or NameID, issuer mismatch
     Err(SamlError::IdpError(SamlStatusCode::AuthnFailed, message)) => {} // IdP status
+    // Err(SamlError::RelayStateTooLong) comes from start_login
     Err(other) => {}
     Ok(auth_result) => {}
 }

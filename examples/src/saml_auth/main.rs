@@ -211,8 +211,13 @@ async fn saml_login(data: web::Data<Arc<AppState>>) -> impl Responder {
     // call; the steps are spelled out here to show the request.
     // The relay state is where to send the user afterwards; it must be a
     // relative path, never a value taken from the request.
-    data.saml_authenticator
-        .store_pending_request(&authn_request, Some("/".to_string()));
+    if let Err(e) = data
+        .saml_authenticator
+        .store_pending_request(&authn_request, Some("/".to_string()))
+    {
+        log::warn!("SAML login refused: {}", e);
+        return HttpResponse::BadRequest().finish();
+    }
     let cookie = request_cookie(authn_request.id.clone(), &data.saml_config);
 
     // Get redirect URL with encoded AuthnRequest

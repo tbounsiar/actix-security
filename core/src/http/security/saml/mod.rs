@@ -111,6 +111,14 @@ const PENDING_REQUEST_TTL: Duration = Duration::from_secs(600);
 /// reached, a new one replaces the oldest.
 const PENDING_REQUEST_CAPACITY: usize = 100_000;
 
+/// Longest relay state stored with a request, in bytes.
+///
+/// The bindings specification allows 80 bytes on the wire, less than many
+/// return paths with a query string, and IdPs carry longer ones. The value
+/// the application gets back is the stored one, so what has to be bounded is
+/// the memory of a full table: about 100 MB with this limit.
+const MAX_RELAY_STATE_LEN: usize = 1024;
+
 /// Maximum number of unexpired response and assertion IDs kept for replay
 /// detection; when it is reached, responses are rejected until entries
 /// expire.
@@ -813,6 +821,8 @@ pub enum SamlError {
     XmlParsingError(String),
     /// Network error
     NetworkError(String),
+    /// The relay state given to a login is too long
+    RelayStateTooLong,
 }
 
 impl std::fmt::Display for SamlError {
@@ -843,6 +853,11 @@ impl std::fmt::Display for SamlError {
             SamlError::DecryptionFailed(msg) => write!(f, "SAML decryption failed: {}", msg),
             SamlError::XmlParsingError(msg) => write!(f, "XML parsing error: {}", msg),
             SamlError::NetworkError(msg) => write!(f, "Network error: {}", msg),
+            SamlError::RelayStateTooLong => write!(
+                f,
+                "SAML relay state is longer than {} bytes",
+                MAX_RELAY_STATE_LEN
+            ),
         }
     }
 }
@@ -1472,8 +1487,23 @@ impl SamlAuthenticator {
     /// Whoever sends requests to the login endpoint fast enough can cause
     /// this, so limit their rate.
     ///
+    /// # Errors
+    /// [`SamlError::RelayStateTooLong`] when `relay_state` is over 1024
+    /// bytes: nothing is stored. The bindings specification sets the limit at
+    /// 80 bytes, and an IdP may refuse more.
+    ///
     /// [`process_response`]: SamlAuthenticator::process_response
-    pub fn store_pending_request(&self, request: &AuthnRequest, relay_state: Option<String>) {
+    pub fn store_pending_request(
+        &self,
+        request: &AuthnRequest,
+        relay_state: Option<String>,
+    ) -> Result<(), SamlError> {
+        if relay_state
+            .as_ref()
+            .is_some_and(|state| state.len() > MAX_RELAY_STATE_LEN)
+        {
+            return Err(SamlError::RelayStateTooLong);
+        }
         let mut pending = self
             .pending_requests
             .write()
@@ -1486,6 +1516,7 @@ impl SamlAuthenticator {
             relay_state,
             request.authn_context.clone(),
         );
+        Ok(())
     }
 
     /// Starts a login: creates an `AuthnRequest`, stores it as pending and
@@ -1496,29 +1527,32 @@ impl SamlAuthenticator {
     /// when the response arrives. That is what ties a response to the
     /// browser that asked for it.
     ///
-    /// See [`store_pending_request`] for the constraints on `relay_state`.
+    /// See [`store_pending_request`] for the constraints on `relay_state` and
+    /// the error of a value that is too long.
     ///
     /// [`process_response_for`]: SamlAuthenticator::process_response_for
     /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
-    pub fn start_login(&self, relay_state: Option<&str>) -> SamlLogin {
+    pub fn start_login(&self, relay_state: Option<&str>) -> Result<SamlLogin, SamlError> {
         let request = self.create_authn_request();
-        self.store_pending_request(&request, relay_state.map(|s| s.to_string()));
-        SamlLogin {
+        self.store_pending_request(&request, relay_state.map(|s| s.to_string()))?;
+        Ok(SamlLogin {
             redirect_url: request.to_redirect_url(relay_state),
             request_id: request.id,
-        }
+        })
     }
 
     /// Initiate SAML login (returns redirect URL).
     ///
-    /// See [`store_pending_request`] for the constraints on `relay_state`.
+    /// See [`store_pending_request`] for the constraints on `relay_state` and
+    /// the error of a value that is too long.
     ///
     /// [`store_pending_request`]: SamlAuthenticator::store_pending_request
     #[deprecated(
         note = "does not return the request ID, so the response cannot be tied to the browser that started the login; use start_login with process_response_for"
     )]
-    pub fn initiate_login(&self, relay_state: Option<&str>) -> String {
-        self.start_login(relay_state).redirect_url
+    pub fn initiate_login(&self, relay_state: Option<&str>) -> Result<String, SamlError> {
+        self.start_login(relay_state)
+            .map(|login| login.redirect_url)
     }
 
     /// Process a SAML Response posted to the ACS URL and extract the user,
@@ -2415,7 +2449,9 @@ mod tests {
     fn authenticator_with_request(config: SamlConfig) -> (SamlAuthenticator, String) {
         let authenticator = SamlAuthenticator::new(config).unwrap();
         let request = authenticator.create_authn_request();
-        authenticator.store_pending_request(&request, Some("/dashboard".into()));
+        authenticator
+            .store_pending_request(&request, Some("/dashboard".into()))
+            .unwrap();
         (authenticator, request.id)
     }
 
@@ -3689,7 +3725,7 @@ mod tests {
     fn test_replayed_assertion_id_rejected() {
         let (authenticator, first_id) = authenticator_with_request(signed_config());
         let second = authenticator.create_authn_request();
-        authenticator.store_pending_request(&second, None);
+        authenticator.store_pending_request(&second, None).unwrap();
 
         assert!(authenticator
             .process_response(&ResponseBuilder::signed(&first_id).encoded())
@@ -3786,7 +3822,9 @@ mod tests {
         let mut authenticator = SamlAuthenticator::new(signed_config()).unwrap();
         authenticator.pending_requests = Arc::new(RwLock::new(PendingRequests::with_capacity(3)));
 
-        let logins: Vec<_> = (0..5).map(|_| authenticator.start_login(None)).collect();
+        let logins: Vec<_> = (0..5)
+            .map(|_| authenticator.start_login(None).unwrap())
+            .collect();
         {
             let pending = authenticator.pending_requests.read().unwrap();
             assert_eq!(pending.by_id.len(), 3);
@@ -3867,8 +3905,8 @@ mod tests {
     #[test]
     fn test_response_to_the_request_of_another_browser_rejected() {
         let authenticator = SamlAuthenticator::new(signed_config()).unwrap();
-        let victim = authenticator.start_login(Some("/dashboard"));
-        let attacker = authenticator.start_login(Some("/"));
+        let victim = authenticator.start_login(Some("/dashboard")).unwrap();
+        let attacker = authenticator.start_login(Some("/")).unwrap();
         assert_ne!(victim.request_id, attacker.request_id);
 
         let attacker_response = ResponseBuilder::signed(&attacker.request_id).encoded();
@@ -3964,8 +4002,8 @@ mod tests {
     #[test]
     fn test_rewritten_in_response_to_does_not_pass_for_the_expected_request() {
         let authenticator = SamlAuthenticator::new(signed_config()).unwrap();
-        let victim = authenticator.start_login(None);
-        let attacker = authenticator.start_login(None);
+        let victim = authenticator.start_login(None).unwrap();
+        let attacker = authenticator.start_login(None).unwrap();
 
         let xml = ResponseBuilder::signed(&attacker.request_id).signed_xml();
         let response_attribute = format!("InResponseTo=\"{}\"", attacker.request_id);
@@ -4041,7 +4079,7 @@ mod tests {
         use std::io::Read;
 
         let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
-        let login = authenticator.start_login(Some("/dashboard"));
+        let login = authenticator.start_login(Some("/dashboard")).unwrap();
 
         // Scoped: `initiate_login` below takes the write lock.
         {
@@ -4073,7 +4111,7 @@ mod tests {
         assert!(query.contains("RelayState=%2Fdashboard"));
 
         // The deprecated entry point sends a request of the same kind.
-        let url = authenticator.initiate_login(None);
+        let url = authenticator.initiate_login(None).unwrap();
         assert!(url.starts_with("https://idp.example.com/sso?SAMLRequest="));
     }
 
@@ -4246,7 +4284,7 @@ mod tests {
             let authenticator = SamlAuthenticator::new(config).unwrap();
             let mut request = authenticator.create_authn_request();
             request.authn_context = class;
-            authenticator.store_pending_request(&request, None);
+            authenticator.store_pending_request(&request, None).unwrap();
             let response = ResponseBuilder::signed(&request.id).encoded();
             authenticator.process_response_for(&response, Some(&request.id))
         };
@@ -4258,6 +4296,29 @@ mod tests {
         // Clearing it on the request does not lift the configured one.
         let config = signed_config().authn_context_class(AuthnContextClass::MultiFactor);
         assert!(respond(config, None).is_err());
+    }
+
+    #[test]
+    fn test_relay_state_is_bounded() {
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+        let longest = format!("/{}", "a".repeat(MAX_RELAY_STATE_LEN - 1));
+        let too_long = format!("{longest}a");
+
+        assert!(matches!(
+            authenticator.start_login(Some(&too_long)),
+            Err(SamlError::RelayStateTooLong)
+        ));
+        assert!(authenticator.initiate_login(Some(&too_long)).is_err());
+        let request = authenticator.create_authn_request();
+        assert!(authenticator
+            .store_pending_request(&request, Some(too_long))
+            .is_err());
+        assert_eq!(
+            authenticator.pending_requests.read().unwrap().by_id.len(),
+            0
+        );
+
+        assert!(authenticator.start_login(Some(&longest)).is_ok());
     }
 
     #[test]
@@ -4284,7 +4345,7 @@ mod tests {
         let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
 
         // To be changed together, once requests are signed.
-        let login = authenticator.start_login(None);
+        let login = authenticator.start_login(None).unwrap();
         assert!(!login.redirect_url.contains("Signature="));
         assert!(authenticator
             .generate_metadata()

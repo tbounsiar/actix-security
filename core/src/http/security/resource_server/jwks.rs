@@ -170,8 +170,11 @@ impl JwkSetDecoder {
     /// # Errors
     ///
     /// [`ResourceServerError::Configuration`] if the URI is invalid or not
-    /// HTTPS (unless [`JwkSetConfig::dangerous_allow_http`]), or if the
-    /// algorithm list is empty or contains an HMAC algorithm.
+    /// HTTPS (unless [`JwkSetConfig::dangerous_allow_http`]), if the issuer
+    /// or the audience is missing and was not given up with
+    /// [`JwkSetConfig::allow_any_issuer`] or
+    /// [`JwkSetConfig::allow_any_audience`], or if the algorithm list is
+    /// empty or contains an HMAC algorithm.
     pub fn new(config: JwkSetConfig) -> Result<Self, ResourceServerError> {
         let url = super::http::endpoint_url(&config.jwk_set_uri, config.allow_http, "JWK Set URI")?;
         let client = super::http::client(config.http_timeout)?;
@@ -187,6 +190,7 @@ impl JwkSetDecoder {
         config: JwkSetConfig,
         fetcher: Box<dyn JwkSetFetcher>,
     ) -> Result<Self, ResourceServerError> {
+        config.check_token_origin()?;
         if config.algorithms.is_empty() {
             return Err(ResourceServerError::Configuration(
                 "at least one algorithm is required".into(),

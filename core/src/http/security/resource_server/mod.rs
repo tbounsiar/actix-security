@@ -28,9 +28,12 @@
 //! - Only the algorithms listed in the configuration are accepted (default
 //!   `RS256`); the token header cannot pick another one. HMAC algorithms and
 //!   symmetric (`oct`) keys are refused.
-//! - `exp` is required and checked, as is `nbf` when present. Configure
-//!   [`JwkSetConfig::issuer`] and [`JwkSetConfig::audience`]: without an
-//!   audience, any token the provider issued for another client is accepted.
+//! - `exp` is required and checked, as is `nbf` when present.
+//! - [`JwkSetConfig::issuer`] and [`JwkSetConfig::audience`] have to be set:
+//!   without an audience, any token the provider issued for another client is
+//!   accepted. [`JwkSetDecoder::new`] fails otherwise, unless
+//!   [`JwkSetConfig::allow_any_issuer`] or
+//!   [`JwkSetConfig::allow_any_audience`] gives the check up.
 //! - RSA keys of less than 2048 bits are ignored.
 //! - The JWK Set URI must be HTTPS, redirects are not followed, and the
 //!   response size is capped.

@@ -76,14 +76,26 @@ A missing, malformed, expired or forged token leaves the request anonymous, so t
 - its header names an algorithm from `JwkSetConfig::algorithms` (default `RS256`);
 - a key of the JWK Set matches its `kid` (a token without `kid` is accepted only when exactly one key fits) and verifies its signature;
 - `exp` is present and in the future, and `nbf`, when present, is in the past, give or take the leeway;
-- `iss` equals the configured issuer and `aud` contains a configured audience, when they are set;
+- `iss` equals the configured issuer and `aud` contains a configured audience;
 - its header has the `typ` given to `required_typ`, when it is set;
 - its header has no `crit` parameter: it names extensions the recipient has to implement (RFC 7515), and none is implemented here;
 - it has no `cnf` claim: a token bound to a client certificate (RFC 8705) or a DPoP key (RFC 9449) is refused, since the binding cannot be checked here.
 
 HMAC algorithms cannot be configured, and symmetric (`oct`) keys in the JWK Set are ignored: a JWK Set is public, so such a key would let anyone sign tokens. Keys marked for encryption (`"use": "enc"`) are ignored too, as are RSA keys of less than 2048 bits.
 
-Set the issuer and the audience. Without an audience, a token the provider issued for any other client of the same realm is accepted, ID tokens included.
+### Issuer and audience
+
+Both have to be set: `JwkSetDecoder::new` returns a `Configuration` error otherwise. Without an audience, a token the provider issued for any other client of the same realm would be accepted, ID tokens included.
+
+Some providers put no `aud` in their access tokens, or publish one JWK Set for several issuers. Give up the check explicitly then:
+
+```rust
+let config = JwkSetConfig::new("https://idp.example.com/jwks")
+    .issuer("https://idp.example.com")
+    .allow_any_audience();
+```
+
+Look at a token of your provider before doing so. With `allow_any_audience()`, whoever receives a token of your users, another API of the same provider for instance, can replay it on yours; check a claim such as `client_id`, `azp` or `scope` in the application. With `allow_any_issuer()`, any token signed by a key of the set is accepted, those of other tenants included.
 
 If the provider marks access tokens with `"typ": "at+jwt"` (RFC 9068), set `required_typ("at+jwt")` too: other tokens it signs with the same keys are then refused. The comparison ignores case and an `application/` prefix. It is not required by default because many providers write `JWT` in every token.
 
@@ -98,8 +110,10 @@ Fetches are spaced by at least `refresh_cooldown`, so clients sending made-up ke
 | Method | Default | Description |
 |--------|---------|-------------|
 | `JwkSetConfig::new(uri)` | | JWK Set URI; must be HTTPS |
-| `issuer(iss)` | none | Required `iss` value |
-| `audience(aud)` | none | Accepted `aud` value; call again to accept several |
+| `issuer(iss)` | mandatory | Required `iss` value |
+| `allow_any_issuer()` | off | Do not check `iss` |
+| `audience(aud)` | mandatory | Accepted `aud` value; call again to accept several |
+| `allow_any_audience()` | off | Do not check `aud` |
 | `required_typ(typ)` | none | Required `typ` header, e.g. `at+jwt` |
 | `algorithms(vec)` | `[RS256]` | Accepted signature algorithms (RSA, RSA-PSS, ECDSA, EdDSA) |
 | `leeway_secs(n)` | 60 | Clock skew tolerated on `exp` and `nbf` |
@@ -163,6 +177,8 @@ The response members are mapped like JWT claims (see [Claim Mapping](#claim-mapp
 - it has no `cnf` member: a token bound to a client certificate (RFC 8705) or a DPoP key (RFC 9449) is refused, since the binding cannot be checked here;
 - `exp` and `nbf`, when present, pass the same checks as for a JWT;
 - `iss` and `aud` match the configured issuer and audience, when they are set.
+
+The issuer and the audience are not mandatory here. The endpoint you configured is the issuer, and RFC 7662 lets a provider leave `iss` and `aud` out of the response. When it does send `aud`, set `audience`: a token issued for another API is active too.
 
 If the endpoint cannot be reached, rejects the client credentials or returns something other than JSON, the request stays anonymous and, with the `audit` feature, `AUTHENTICATION_BACKEND_ERROR` is logged.
 

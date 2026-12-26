@@ -18,6 +18,7 @@ const AUDIENCE: &str = "orders-api";
 
 static KEY_A: OnceLock<RsaPrivateKey> = OnceLock::new();
 static KEY_B: OnceLock<RsaPrivateKey> = OnceLock::new();
+const URI: &str = "https://idp.example.com/jwks";
 
 fn key_a() -> &'static RsaPrivateKey {
     KEY_A.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
@@ -139,9 +140,11 @@ impl std::future::Future for YieldOnce {
 }
 
 fn config() -> JwkSetConfig {
-    JwkSetConfig::new("https://idp.example.com/jwks")
-        .issuer(ISSUER)
-        .audience(AUDIENCE)
+    config_for(URI)
+}
+
+fn config_for(uri: &str) -> JwkSetConfig {
+    JwkSetConfig::new(uri).issuer(ISSUER).audience(AUDIENCE)
 }
 
 fn decoder(config: JwkSetConfig, fetcher: &FakeFetcher) -> JwkSetDecoder {
@@ -153,19 +156,54 @@ mod configuration {
 
     #[test]
     fn requires_https() {
-        let err = JwkSetDecoder::new(JwkSetConfig::new("http://idp.example.com/jwks")).unwrap_err();
+        let err = JwkSetDecoder::new(config_for("http://idp.example.com/jwks")).unwrap_err();
         assert!(matches!(err, ResourceServerError::Configuration(_)));
-        assert!(JwkSetDecoder::new(JwkSetConfig::new("https://idp.example.com/jwks")).is_ok());
+        assert!(JwkSetDecoder::new(config()).is_ok());
         assert!(JwkSetDecoder::new(
-            JwkSetConfig::new("http://localhost:8080/jwks").dangerous_allow_http()
+            config_for("http://localhost:8080/jwks").dangerous_allow_http()
         )
         .is_ok());
     }
 
     #[test]
     fn rejects_invalid_uri() {
-        assert!(JwkSetDecoder::new(JwkSetConfig::new("not a uri")).is_err());
-        assert!(JwkSetDecoder::new(JwkSetConfig::new("file:///etc/jwks.json")).is_err());
+        assert!(JwkSetDecoder::new(config_for("not a uri")).is_err());
+        assert!(JwkSetDecoder::new(config_for("file:///etc/jwks.json")).is_err());
+    }
+
+    fn refusal(config: JwkSetConfig) -> String {
+        match JwkSetDecoder::new(config) {
+            Err(ResourceServerError::Configuration(message)) => message,
+            other => panic!("built or failed otherwise: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issuer_and_audience_are_required_unless_given_up() {
+        let bare = || JwkSetConfig::new(URI);
+
+        assert!(refusal(bare()).contains("allow_any_issuer"));
+        assert!(refusal(bare().audience(AUDIENCE)).contains("allow_any_issuer"));
+        assert!(refusal(bare().allow_any_audience()).contains("allow_any_issuer"));
+        assert!(refusal(bare().issuer(ISSUER)).contains("allow_any_audience"));
+        assert!(refusal(bare().allow_any_issuer()).contains("allow_any_audience"));
+
+        for config in [
+            bare().issuer(ISSUER).audience(AUDIENCE),
+            bare().issuer(ISSUER).allow_any_audience(),
+            bare().allow_any_issuer().audience(AUDIENCE),
+            bare().allow_any_issuer().allow_any_audience(),
+        ] {
+            assert!(JwkSetDecoder::new(config).is_ok());
+        }
+    }
+
+    #[test]
+    fn contradictory_or_blank_issuer_and_audience_are_refused() {
+        assert!(refusal(config().allow_any_issuer()).contains("contradict"));
+        assert!(refusal(config().allow_any_audience()).contains("contradict"));
+        assert!(refusal(config().issuer(" ")).contains("blank"));
+        assert!(refusal(config().audience("")).contains("blank"));
     }
 
     #[test]
@@ -271,13 +309,35 @@ mod decoding {
     }
 
     #[actix_web::test]
-    async fn audience_is_not_checked_unless_configured() {
+    async fn each_opt_out_gives_up_its_own_check_only() {
         let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
-        let decoder = decoder(JwkSetConfig::new("https://idp.example.com/jwks"), &fetcher);
-        let mut other = claims();
-        other["aud"] = json!("other-api");
-        other["iss"] = json!("https://other.example.com");
-        assert!(decoder.decode(&sign(key_a(), "a", &other)).await.is_ok());
+        let any_audience = decoder(
+            JwkSetConfig::new(URI).issuer(ISSUER).allow_any_audience(),
+            &fetcher,
+        );
+        let any_issuer = decoder(
+            JwkSetConfig::new(URI).allow_any_issuer().audience(AUDIENCE),
+            &fetcher,
+        );
+        let mut other_aud = claims();
+        other_aud["aud"] = json!("other-api");
+        let mut no_aud = claims();
+        no_aud.as_object_mut().unwrap().remove("aud");
+        let mut other_iss = claims();
+        other_iss["iss"] = json!("https://other.example.com");
+        let mut no_iss = claims();
+        no_iss.as_object_mut().unwrap().remove("iss");
+
+        for claims in [other_aud, no_aud] {
+            let token = sign(key_a(), "a", &claims);
+            assert!(any_audience.decode(&token).await.is_ok(), "{claims}");
+            assert!(any_issuer.decode(&token).await.is_err(), "{claims}");
+        }
+        for claims in [other_iss, no_iss] {
+            let token = sign(key_a(), "a", &claims);
+            assert!(any_issuer.decode(&token).await.is_ok(), "{claims}");
+            assert!(any_audience.decode(&token).await.is_err(), "{claims}");
+        }
     }
 
     #[actix_web::test]

@@ -28,6 +28,12 @@ use crate::http::security::http_basic::HttpBasicConfig;
 /// [firewall](crate::http::security::firewall) has answered 400 to the
 /// encodings the router leaves alone (`%2F`, `%2E`, `%5C`, `%25`), to control
 /// characters and to `//`, `/./` and `/../`.
+///
+/// One encoding is left in the returned path: `%2B`, which the router does
+/// not decode but the `web::Path` extractor does. A handler gets the same
+/// parameter for `/files/a%2Bb` and `/files/a+b`, so an authorizer that
+/// looks for a name containing a `+` has to look for its `%2B` and `%2b`
+/// spellings too. [`RequestMatcherAuthorizer`] does it for its patterns.
 pub fn request_path(req: &ServiceRequest) -> &str {
     req.match_info().get_ref().path()
 }
@@ -87,6 +93,11 @@ impl RequestMatcherAuthorizer {
     /// form: a path with its own rule is not held to the
     /// [`any_request`](Self::any_request) rule because its other form falls
     /// to it. `.` in a pattern matches any character, newlines included.
+    ///
+    /// In the same way, a path sent with `%2B` must also satisfy the rule of
+    /// the pattern matching it with a `+` instead, which is what the
+    /// `web::Path` extractor gives the handler. Write `\+` in the pattern: it
+    /// covers both spellings.
     ///
     /// # Panics
     /// Panics when the pattern is not a valid regex: a rule that cannot be
@@ -209,30 +220,24 @@ impl RequestMatcherAuthorizer {
             .map(|(_, access)| access)
     }
 
-    /// Rules a request must satisfy: the one for `path`, and the one of the
-    /// pattern matching `path` with its trailing slash toggled, if any.
+    /// Rules a request must satisfy: the one for `path`, and those of the
+    /// patterns matching its other forms, if any: the trailing slash toggled,
+    /// `%2B` read as `+`, or both.
     fn required_access(&self, path: &str) -> Vec<&Access> {
         // `NormalizePath` inside the security middleware routes `/x` and `/x/`
         // to the same handler, so the stricter of the two rules has to hold.
-        let toggled = if path == "/" {
-            None
-        } else if path.ends_with('/') {
-            let trimmed = path.trim_end_matches('/');
-            Some(if trimmed.is_empty() {
-                "/".to_string()
-            } else {
-                trimmed.to_string()
-            })
-        } else {
-            Some(format!("{path}/"))
-        };
+        let mut other_forms: Vec<String> = toggle_trailing_slash(path).into_iter().collect();
+        // The router leaves `%2B` in the path it matches, and `web::Path`
+        // decodes it: the handler is given the `+` a rule may name.
+        if let Some(decoded) = decode_plus(path) {
+            other_forms.extend(toggle_trailing_slash(&decoded));
+            other_forms.push(decoded);
+        }
         let mut rules: Vec<&Access> = self.matches(path).into_iter().collect();
-        // Only a pattern counts for the other form. The `any_request` rule
+        // Only a pattern counts for the other forms. The `any_request` rule
         // stands for paths that match no pattern: taking it here would hold
         // `/health`, which has its own rule, to what `/health/` falls to.
-        if let Some(other) = toggled.as_deref().and_then(|p| self.pattern_rule(p)) {
-            rules.push(other);
-        }
+        rules.extend(other_forms.iter().filter_map(|p| self.pattern_rule(p)));
         rules
     }
 
@@ -245,6 +250,28 @@ impl Default for RequestMatcherAuthorizer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// `path` with its trailing slash added or removed; `None` for the root.
+fn toggle_trailing_slash(path: &str) -> Option<String> {
+    if path == "/" {
+        None
+    } else if path.ends_with('/') {
+        let trimmed = path.trim_end_matches('/');
+        Some(if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        })
+    } else {
+        Some(format!("{path}/"))
+    }
+}
+
+/// `path` with its encoded plus signs decoded; `None` when it has none.
+fn decode_plus(path: &str) -> Option<String> {
+    (path.contains("%2B") || path.contains("%2b"))
+        .then(|| path.replace("%2B", "+").replace("%2b", "+"))
 }
 
 /// The Ant-style wildcard that `pattern` contains, if any: `**`, or a `*`
@@ -881,6 +908,59 @@ mod tests {
         assert!(rules.iter().any(|a| !authorizer.check_access(&user, a)));
         let admin = User::new("root".to_string(), String::new()).roles(&["ADMIN".into()]);
         assert!(rules.iter().all(|a| authorizer.check_access(&admin, a)));
+    }
+
+    #[test]
+    fn encoded_plus_does_not_escape_a_rule_naming_it() {
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher(r"/files/a\+b\+c", Access::new().roles(vec!["ADMIN"]));
+        for path in [
+            "/files/a+b+c",
+            "/files/a%2Bb%2Bc",
+            "/files/a%2bb%2bc",
+            "/files/a+b%2Bc",
+            "/files/a%2Bb%2bc/",
+        ] {
+            assert_eq!(
+                required_roles(&authorizer, path),
+                vec![vec!["ADMIN".to_string()]],
+                "{path}"
+            );
+        }
+        for path in ["/files/abc", "/files/a%2Bb", "/files/a b c", "/files/a%2Cb"] {
+            assert!(authorizer.required_access(path).is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn encoded_plus_never_replaces_the_rule_of_the_path_as_sent() {
+        let bob = user(&["USER"], &[]);
+        let root = user(&["ADMIN"], &[]);
+        let allows = |authorizer: &RequestMatcherAuthorizer, who: &User, path: &str| {
+            let rules = authorizer.required_access(path);
+            assert!(!rules.is_empty(), "{path}");
+            rules.iter().all(|a| authorizer.check_access(who, a))
+        };
+
+        // The stricter rule is the one of the path as sent.
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher(r"/files/a\+b", Access::new().authenticated())
+            .add_matcher("/files/[^/]*", Access::new().roles(vec!["ADMIN"]));
+        assert!(allows(&authorizer, &bob, "/files/a+b"));
+        assert!(!allows(&authorizer, &bob, "/files/a%2Bb"));
+        assert!(allows(&authorizer, &root, "/files/a%2Bb"));
+
+        // So is the catch-all for a path that matches no pattern as sent.
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher(r"/files/a\+b", Access::new().authenticated())
+            .any_request(Access::new().deny_all());
+        assert!(!allows(&authorizer, &root, "/files/a%2Bb"));
+
+        // The catch-all is not added to a path that has its own rule.
+        let authorizer = RequestMatcherAuthorizer::new()
+            .add_matcher(r"/users/[\w.@%]+", Access::new().authenticated())
+            .any_request(Access::new().deny_all());
+        assert!(allows(&authorizer, &bob, "/users/bob%2Btest@example.com"));
     }
 
     fn user(roles: &[&str], authorities: &[&str]) -> User {

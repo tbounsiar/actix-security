@@ -55,6 +55,7 @@ use futures_util::future::LocalBoxFuture;
 
 use super::ant_matcher::AntMatcher;
 use super::firewall::check_path;
+use super::ip_address::IpAddressMatcher;
 
 /// Channel security requirement
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,6 +121,8 @@ pub struct ChannelSecurityConfig {
     redirect_status: StatusCode,
     preserve_host: bool,
     trust_proxy_headers: bool,
+    /// `None` until `trusted_proxies` is called; an empty list trusts nobody.
+    trusted_proxies: Option<Arc<[IpAddressMatcher]>>,
     canonical_host: Option<String>,
 }
 
@@ -139,6 +142,7 @@ impl ChannelSecurityConfig {
             redirect_status: StatusCode::MOVED_PERMANENTLY,
             preserve_host: true,
             trust_proxy_headers: false,
+            trusted_proxies: None,
             canonical_host: None,
         }
     }
@@ -246,9 +250,45 @@ impl ChannelSecurityConfig {
     /// # Security
     /// Off by default: a client can send these headers itself, which would
     /// let it skip the HTTPS requirement or redirect users to another host.
-    /// Enable only behind a reverse proxy that overwrites them.
+    /// Enable only behind a reverse proxy that overwrites them, on every
+    /// request, and together with [`canonical_host`](Self::canonical_host):
+    /// a proxy that sets `X-Forwarded-Proto` often passes on the
+    /// `X-Forwarded-Host` of the client.
+    ///
+    /// Prefer [`trusted_proxies`](Self::trusted_proxies), which also checks
+    /// who sent the headers. Once it is set, this option has no effect.
     pub fn trust_proxy_headers(mut self, trust: bool) -> Self {
         self.trust_proxy_headers = trust;
+        self
+    }
+
+    /// Addresses of the reverse proxies whose `X-Forwarded-Proto` and
+    /// `X-Forwarded-Host` are believed.
+    ///
+    /// The headers count only when the TCP peer is one of these proxies. For
+    /// any other peer, the scheme is the one of the connection and the
+    /// redirect host is the `Host` header.
+    ///
+    /// When `X-Forwarded-Proto` has several values, the request is secure
+    /// only if all of them are `https`. The last value of
+    /// `X-Forwarded-Host`, the one of the closest proxy, is the redirect
+    /// host. `Forwarded` is not read: a proxy that does not know this header
+    /// passes on the one of the client.
+    ///
+    /// The proxies must still set `X-Forwarded-Proto` themselves. Set
+    /// [`canonical_host`](Self::canonical_host) unless they set
+    /// `X-Forwarded-Host` too.
+    ///
+    /// # Example
+    /// ```
+    /// use actix_security_core::http::security::{ChannelSecurityConfig, IpAddressMatcher};
+    ///
+    /// let config = ChannelSecurityConfig::require_https_everywhere()
+    ///     .trusted_proxies([IpAddressMatcher::new("10.0.0.5").expect("valid address")])
+    ///     .canonical_host("app.example.com");
+    /// ```
+    pub fn trusted_proxies(mut self, proxies: impl IntoIterator<Item = IpAddressMatcher>) -> Self {
+        self.trusted_proxies = Some(proxies.into_iter().collect());
         self
     }
 
@@ -268,6 +308,64 @@ impl ChannelSecurityConfig {
         }
         self.default_requirement
     }
+
+    /// Whether the client reached the application over HTTPS.
+    fn is_secure(&self, req: &ServiceRequest) -> bool {
+        if let Some(proxies) = &self.trusted_proxies {
+            return from_trusted_proxy(req, proxies)
+                .then(|| forwarded_proto_is_https(req))
+                .flatten()
+                .unwrap_or_else(|| req.app_config().secure());
+        }
+        // `ConnectionInfo::scheme` falls back to the scheme of the request
+        // target, which is the client's word (`GET https://host/ HTTP/1.1`
+        // on a plain connection): only ask it when a header decides.
+        if self.trust_proxy_headers && has_forwarded_scheme(req) {
+            return req.connection_info().scheme() == "https";
+        }
+        req.app_config().secure()
+    }
+}
+
+fn from_trusted_proxy(req: &ServiceRequest, proxies: &[IpAddressMatcher]) -> bool {
+    req.peer_addr()
+        .is_some_and(|peer| proxies.iter().any(|proxy| proxy.matches(peer.ip())))
+}
+
+/// Whether every `X-Forwarded-Proto` value is `https`; `None` without the
+/// header. A proxy that appends leaves the value of the client in front of
+/// its own, so a single plain hop is enough to count as plain HTTP.
+fn forwarded_proto_is_https(req: &ServiceRequest) -> Option<bool> {
+    let mut values = req.headers().get_all("x-forwarded-proto").peekable();
+    values.peek()?;
+    Some(values.all(|value| {
+        value.to_str().is_ok_and(|value| {
+            value
+                .split(',')
+                .all(|proto| proto.trim().eq_ignore_ascii_case("https"))
+        })
+    }))
+}
+
+/// The host written by the closest proxy: the last `X-Forwarded-Host` value.
+fn forwarded_host(req: &ServiceRequest) -> Option<&str> {
+    let value = req.headers().get_all("x-forwarded-host").last()?;
+    let host = value.to_str().ok()?.rsplit(',').next()?.trim();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether `ConnectionInfo` takes the scheme of `req` from a proxy header.
+fn has_forwarded_scheme(req: &ServiceRequest) -> bool {
+    let headers = req.headers();
+    headers
+        .get("x-forwarded-proto")
+        .is_some_and(|value| value.to_str().is_ok())
+        || headers
+            .get_all(header::FORWARDED)
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split([';', ',']))
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(name, _)| name.trim().eq_ignore_ascii_case("proto"))
 }
 
 /// Channel security middleware
@@ -346,11 +444,7 @@ where
         let path = req.match_info().get_ref().path().to_string();
         let requirement = self.config.get_requirement(&path);
 
-        let is_secure = if self.config.trust_proxy_headers {
-            req.connection_info().scheme() == "https"
-        } else {
-            req.app_config().secure() || req.uri().scheme().map(|s| s.as_str()) == Some("https")
-        };
+        let is_secure = self.config.is_secure(&req);
 
         // Check if redirect is needed
         let redirect_url = match requirement {
@@ -383,15 +477,22 @@ impl<S> ChannelSecurityService<S> {
     fn build_redirect_url(&self, req: &ServiceRequest, to_https: bool) -> String {
         let scheme = if to_https { "https" } else { "http" };
 
-        let host = match &self.config.canonical_host {
-            Some(host) => host.clone(),
-            None if self.config.trust_proxy_headers => req.connection_info().host().to_string(),
-            None => req
-                .headers()
+        let request_host = || {
+            req.headers()
                 .get(header::HOST)
                 .and_then(|h| h.to_str().ok())
                 .map(str::to_string)
-                .unwrap_or_else(|| req.app_config().host().to_string()),
+                .unwrap_or_else(|| req.app_config().host().to_string())
+        };
+        let host = match (&self.config.canonical_host, &self.config.trusted_proxies) {
+            (Some(host), _) => host.clone(),
+            (None, Some(proxies)) if from_trusted_proxy(req, proxies) => {
+                forwarded_host(req).map_or_else(request_host, str::to_string)
+            }
+            (None, None) if self.config.trust_proxy_headers => {
+                req.connection_info().host().to_string()
+            }
+            _ => request_host(),
         };
         let host = if self.config.preserve_host {
             host
@@ -676,6 +777,54 @@ mod tests {
         }
 
         #[actix_web::test]
+        async fn scheme_of_the_request_target_is_ignored() {
+            for config in [require_https(), require_https().trust_proxy_headers(true)] {
+                let req = test::TestRequest::get()
+                    .uri("https://example.com/admin")
+                    .insert_header((header::HOST, "example.com"))
+                    // Names no scheme, so it does not decide either
+                    .insert_header((header::FORWARDED, "for=192.0.2.1"));
+                let (status, location) = call(config, req).await;
+                assert_eq!(status, 301);
+                assert_eq!(location.as_deref(), Some("https://example.com/admin"));
+            }
+        }
+
+        #[actix_web::test]
+        async fn forwarded_scheme_decides_whatever_the_request_target_says() {
+            let status = |name: &'static str, value: &'static str| async move {
+                let req = test::TestRequest::get()
+                    .uri("https://example.com/admin")
+                    .insert_header((header::HOST, "example.com"))
+                    .insert_header((name, value));
+                call(require_https().trust_proxy_headers(true), req).await.0
+            };
+            assert_eq!(status("X-Forwarded-Proto", "https").await, 200);
+            assert_eq!(status("X-Forwarded-Proto", "http").await, 301);
+            assert_eq!(status("Forwarded", "for=192.0.2.1; Proto=https").await, 200);
+            assert_eq!(status("Forwarded", "for=192.0.2.1;proto=http").await, 301);
+        }
+
+        #[actix_web::test]
+        async fn tls_connection_is_secure_without_any_header() {
+            let app = test::init_service(actix_service::map_config(
+                App::new()
+                    .wrap(ChannelSecurity::new(require_https()))
+                    .route("/admin", web::get().to(HttpResponse::Ok)),
+                |_| {
+                    actix_web::dev::AppConfig::__priv_test_new(
+                        true,
+                        "example.com".into(),
+                        "127.0.0.1:443".parse().unwrap(),
+                    )
+                },
+            ))
+            .await;
+            let req = test::TestRequest::get().uri("/admin").to_request();
+            assert_eq!(test::call_service(&app, req).await.status(), 200);
+        }
+
+        #[actix_web::test]
         async fn forwarded_host_is_ignored_by_default() {
             let req = test::TestRequest::get()
                 .uri("/admin")
@@ -692,6 +841,95 @@ mod tests {
                 .insert_header((header::HOST, "evil.com"));
             let (_, location) = call(require_https().canonical_host("app.example.com"), req).await;
             assert_eq!(location.as_deref(), Some("https://app.example.com/admin"));
+        }
+
+        /// Status and redirect of `GET /admin` sent by `peer`, with
+        /// `10.0.0.5` as the only trusted proxy.
+        async fn call_from(peer: &str, headers: &[(&str, &str)]) -> (u16, Option<String>) {
+            let mut req = test::TestRequest::get()
+                .uri("/admin")
+                .peer_addr(format!("{peer}:4711").parse().unwrap())
+                .insert_header((header::HOST, "example.com"));
+            for header in headers {
+                req = req.append_header(*header);
+            }
+            let proxy = IpAddressMatcher::new("10.0.0.5").unwrap();
+            // The older option must not reopen what the list closes.
+            let config = require_https()
+                .trust_proxy_headers(true)
+                .trusted_proxies([proxy]);
+            call(config, req).await
+        }
+
+        #[actix_web::test]
+        async fn forwarded_headers_of_a_trusted_proxy_count() {
+            for peer in ["10.0.0.5", "[::ffff:10.0.0.5]"] {
+                let (status, _) = call_from(peer, &[("X-Forwarded-Proto", "https")]).await;
+                assert_eq!(status, 200, "{peer}");
+            }
+
+            let (status, location) = call_from(
+                "10.0.0.5",
+                &[
+                    ("X-Forwarded-Proto", "http"),
+                    ("X-Forwarded-Host", "app.example.com"),
+                ],
+            )
+            .await;
+            assert_eq!(status, 301);
+            assert_eq!(location.as_deref(), Some("https://app.example.com/admin"));
+
+            let (status, location) = call_from("10.0.0.5", &[]).await;
+            assert_eq!(status, 301);
+            assert_eq!(location.as_deref(), Some("https://example.com/admin"));
+        }
+
+        #[actix_web::test]
+        async fn forwarded_headers_of_another_peer_are_ignored() {
+            let (status, location) = call_from(
+                "203.0.113.7",
+                &[
+                    ("X-Forwarded-Proto", "https"),
+                    ("X-Forwarded-Host", "evil.com"),
+                    ("Forwarded", "proto=https;host=evil.com"),
+                ],
+            )
+            .await;
+            assert_eq!(status, 301);
+            assert_eq!(location.as_deref(), Some("https://example.com/admin"));
+        }
+
+        #[actix_web::test]
+        async fn values_a_client_put_before_those_of_the_proxy_do_not_count() {
+            for headers in [
+                &[("X-Forwarded-Proto", "https, http")][..],
+                &[("X-Forwarded-Proto", "http, https")],
+                &[
+                    ("X-Forwarded-Proto", "https"),
+                    ("X-Forwarded-Proto", "http"),
+                ],
+                &[("X-Forwarded-Proto", "")],
+                &[("Forwarded", "proto=https")],
+            ] {
+                let (status, _) = call_from("10.0.0.5", headers).await;
+                assert_eq!(status, 301, "{headers:?}");
+            }
+
+            for headers in [
+                &[("X-Forwarded-Host", "evil.com, app.example.com")][..],
+                &[
+                    ("X-Forwarded-Host", "evil.com"),
+                    ("X-Forwarded-Host", "app.example.com"),
+                    ("Forwarded", "host=evil.com"),
+                ],
+            ] {
+                let (_, location) = call_from("10.0.0.5", headers).await;
+                assert_eq!(
+                    location.as_deref(),
+                    Some("https://app.example.com/admin"),
+                    "{headers:?}"
+                );
+            }
         }
 
         #[actix_web::test]

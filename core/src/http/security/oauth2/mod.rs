@@ -43,10 +43,21 @@
 //! | `OAuth2User` | `OAuth2User` |
 //! | `OidcUser` | `OidcUser` |
 //!
+//! # Requests to the provider
+//!
+//! Discovery, token and userinfo requests each end after 10 seconds, the
+//! connection included, and a response over 512 KiB is refused. Redirects are
+//! not followed.
+//!
+//! Plain `http://` endpoints are accepted, for a provider on the development
+//! machine. Use HTTPS anywhere else: the client secret, the authorization
+//! codes and the tokens go through these requests.
+//!
 //! For service-to-service calls with the client credentials grant, see
 //! [`client_credentials`].
 
 pub mod client_credentials;
+mod http;
 
 pub use client_credentials::{
     ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
@@ -56,6 +67,7 @@ pub use client_credentials::{
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use oauth2::basic::BasicClient;
 use oauth2::{
@@ -75,6 +87,7 @@ use url::Url;
 
 use super::constant_time::constant_time_eq_str;
 use super::user::User;
+use http::HttpClient;
 
 const REDACTED: &str = "<redacted>";
 
@@ -105,6 +118,14 @@ pub fn validate_state(expected: Option<&str>, received: Option<&str>) -> bool {
 pub fn generate_state() -> String {
     CsrfToken::new_random().secret().clone()
 }
+
+/// Limit on each request to the provider, from the connection to the end of the
+/// response.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest response read from the provider. The largest are JWK Sets, hence the
+/// default of the resource server for them.
+const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
 const PKCE_VERIFIER_REQUIRED: &str =
     "PKCE is enabled: the verifier returned by authorization_url is required";
@@ -699,11 +720,8 @@ type DiscoveredCoreClient = CoreClient<
 ///
 /// Redirects are disabled: following them would let a provider send the token
 /// request, and the client secret with it, to an arbitrary host (SSRF).
-fn build_http_client() -> Result<reqwest::Client, OAuth2Error> {
-    reqwest::ClientBuilder::new()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| OAuth2Error::Configuration("failed to build HTTP client".to_string()))
+fn build_http_client() -> Result<HttpClient, OAuth2Error> {
+    HttpClient::new(HTTP_TIMEOUT, MAX_RESPONSE_BYTES)
 }
 
 fn discovery_failed() -> OAuth2Error {
@@ -720,13 +738,13 @@ fn discovery_failed() -> OAuth2Error {
 async fn discover_with_public_issuer(
     issuer_url: &IssuerUrl,
     public_issuer_url: IssuerUrl,
-    http_client: &reqwest::Client,
+    http_client: &HttpClient,
 ) -> Result<CoreProviderMetadata, OAuth2Error> {
     let discovery_url = issuer_url
         .join(".well-known/openid-configuration")
         .map_err(|e| OAuth2Error::Configuration(e.to_string()))?;
 
-    let response = http_client
+    let mut response = http_client
         .get(discovery_url.as_str())
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
@@ -744,7 +762,10 @@ async fn discover_with_public_issuer(
     if !is_json {
         return Err(discovery_failed());
     }
-    let body = response.bytes().await.map_err(|_| discovery_failed())?;
+    let body = http_client
+        .read_body(&mut response)
+        .await
+        .map_err(|_| discovery_failed())?;
     let metadata: CoreProviderMetadata =
         serde_json::from_slice(&body).map_err(|_| discovery_failed())?;
 
@@ -767,7 +788,7 @@ pub struct OAuth2Client {
     config: OAuth2Config,
     oauth2_client: ConfiguredBasicClient,
     oidc_client: Option<Arc<DiscoveredCoreClient>>,
-    http_client: reqwest::Client,
+    http_client: HttpClient,
 }
 
 impl OAuth2Client {
@@ -861,7 +882,7 @@ impl OAuth2Client {
     async fn create_oidc_client(
         config: &OAuth2Config,
         issuer_uri: &str,
-        http_client: &reqwest::Client,
+        http_client: &HttpClient,
     ) -> Result<DiscoveredCoreClient, OAuth2Error> {
         let issuer_url = IssuerUrl::new(issuer_uri.to_string())
             .map_err(|e| OAuth2Error::Configuration(e.to_string()))?;
@@ -1073,7 +1094,7 @@ impl OAuth2Client {
             .as_ref()
             .ok_or_else(|| OAuth2Error::UserInfo("Missing userinfo URI".to_string()))?;
 
-        let response = self
+        let mut response = self
             .http_client
             .get(userinfo_url)
             .bearer_auth(access_token)
@@ -1089,8 +1110,13 @@ impl OAuth2Client {
             )));
         }
 
-        let attributes: HashMap<String, serde_json::Value> =
-            response.json().await.map_err(|_| {
+        let body = self
+            .http_client
+            .read_body(&mut response)
+            .await
+            .map_err(|_| OAuth2Error::UserInfo("userinfo request failed".to_string()))?;
+        let attributes: HashMap<String, serde_json::Value> = serde_json::from_slice(&body)
+            .map_err(|_| {
                 OAuth2Error::UserInfo("userinfo response is not valid JSON".to_string())
             })?;
 
@@ -1770,5 +1796,176 @@ mod tests {
 
         assert!(matches!(result, Err(OAuth2Error::Discovery(_))));
         assert!(!target_hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    mod provider_limits {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::time::Instant;
+
+        /// Answers each request with `respond(path)`: the headers and body
+        /// after the status line, and whether to hold the connection open
+        /// instead of ending the response.
+        fn spawn_provider(
+            respond: impl Fn(&str, std::net::SocketAddr) -> (String, bool) + Send + 'static,
+        ) -> std::net::SocketAddr {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = request.split(' ').nth(1).unwrap_or_default();
+                    let (response, hold) = respond(path, addr);
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\n{response}").as_bytes());
+                    if hold {
+                        held.push(stream);
+                    }
+                }
+            });
+            addr
+        }
+
+        fn json(body: &str) -> (String, bool) {
+            let headers = "Content-Type: application/json\r\nConnection: close";
+            let length = body.len();
+            (
+                format!("{headers}\r\nContent-Length: {length}\r\n\r\n{body}"),
+                false,
+            )
+        }
+
+        /// `body` followed by spaces, valid JSON all the same, up to `len`
+        /// bytes. Sent without a length, so only reading it tells.
+        fn padded_json(body: &str, len: usize) -> (String, bool) {
+            let headers = "Content-Type: application/json\r\nConnection: close";
+            let padding = " ".repeat(len.saturating_sub(body.len()));
+            (format!("{headers}\r\n\r\n{body}{padding}"), false)
+        }
+
+        fn basic_client(addr: std::net::SocketAddr) -> OAuth2Client {
+            let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+                .provider(OAuth2Provider::GitHub)
+                .token_uri(format!("http://{addr}/token"))
+                .userinfo_uri(format!("http://{addr}/userinfo"));
+            OAuth2Client::new_basic(config).unwrap()
+        }
+
+        const TOKEN: &str = r#"{"access_token":"t","token_type":"bearer"}"#;
+        const USER: &str = r#"{"id":"alice"}"#;
+
+        async fn login(addr: std::net::SocketAddr) -> Result<OAuth2User, OAuth2Error> {
+            let client = basic_client(addr);
+            let (_, _, verifier, _) = client.authorization_url();
+            client
+                .exchange_code("auth-code", verifier, None)
+                .await
+                .map(|(user, _)| user)
+        }
+
+        #[actix_web::test]
+        async fn token_and_userinfo_responses_are_capped() {
+            let at_limit = spawn_provider(|path, _| match path {
+                "/token" => padded_json(TOKEN, MAX_RESPONSE_BYTES),
+                _ => padded_json(USER, MAX_RESPONSE_BYTES),
+            });
+            assert_eq!(login(at_limit).await.unwrap().sub, "alice");
+
+            let big_token = spawn_provider(|path, _| match path {
+                "/token" => padded_json(TOKEN, MAX_RESPONSE_BYTES + 1),
+                _ => json(USER),
+            });
+            assert!(matches!(
+                login(big_token).await,
+                Err(OAuth2Error::TokenExchange(_))
+            ));
+
+            let big_user = spawn_provider(|path, _| match path {
+                "/token" => json(TOKEN),
+                _ => padded_json(USER, MAX_RESPONSE_BYTES + 1),
+            });
+            assert!(matches!(
+                login(big_user).await,
+                Err(OAuth2Error::UserInfo(_))
+            ));
+        }
+
+        #[actix_web::test]
+        async fn discovery_and_jwks_responses_are_capped() {
+            fn metadata(addr: std::net::SocketAddr) -> String {
+                format!(
+                    r#"{{"issuer":"http://{addr}","authorization_endpoint":"http://{addr}/auth","token_endpoint":"http://{addr}/token","jwks_uri":"http://{addr}/certs","response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}}"#
+                )
+            }
+            async fn connect(addr: std::net::SocketAddr, public: bool) -> Option<OAuth2Error> {
+                let mut config =
+                    OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+                        .provider(OAuth2Provider::Keycloak)
+                        .authorization_uri(format!("http://{addr}/auth"))
+                        .token_uri(format!("http://{addr}/token"))
+                        .issuer_uri(format!("http://{addr}"));
+                if public {
+                    config = config.public_issuer_uri("https://sso.example.com");
+                }
+                OAuth2Client::new(config).await.err()
+            }
+
+            for (metadata_len, jwks_len, accepted) in [
+                (MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES, true),
+                (MAX_RESPONSE_BYTES + 1, 0, false),
+                (0, MAX_RESPONSE_BYTES + 1, false),
+            ] {
+                let addr = spawn_provider(move |path, addr| match path {
+                    "/certs" => padded_json(r#"{"keys":[]}"#, jwks_len),
+                    _ => padded_json(&metadata(addr), metadata_len),
+                });
+                // With and without `public_issuer_uri`: two code paths.
+                for public in [false, true] {
+                    let error = connect(addr, public).await;
+                    if accepted {
+                        assert_eq!(error, None);
+                    } else {
+                        assert!(matches!(error, Some(OAuth2Error::Discovery(_))));
+                    }
+                }
+            }
+        }
+
+        #[actix_web::test]
+        async fn stalled_response_is_given_up() {
+            // One provider sends nothing after the status line, the other
+            // stops in the middle of the body.
+            for partial in ["", "Content-Length: 1000\r\n\r\n{"] {
+                let addr = spawn_provider(move |_, _| (partial.to_string(), true));
+                let mut client = basic_client(addr);
+                client.http_client =
+                    HttpClient::new(Duration::from_millis(300), MAX_RESPONSE_BYTES).unwrap();
+
+                let started = Instant::now();
+                let (_, _, verifier, _) = client.authorization_url();
+                let result = client.exchange_code("auth-code", verifier, None).await;
+                assert!(matches!(result, Err(OAuth2Error::TokenExchange(_))));
+                let result = client.fetch_user_info("access-token").await;
+                assert!(matches!(result, Err(OAuth2Error::UserInfo(_))));
+                assert!(started.elapsed() < Duration::from_secs(5));
+            }
+        }
+
+        #[test]
+        fn clients_are_built_with_the_time_limit() {
+            let client = basic_client(([127, 0, 0, 1], 9).into());
+            let settings = format!("{:?}", client.http_client);
+            assert!(settings.contains("Timeout: 10s"), "{settings}");
+        }
+
+        #[test]
+        fn login_futures_can_be_spawned() {
+            fn assert_send<T: Send>(_: T) {}
+            let client = basic_client(([127, 0, 0, 1], 9).into());
+            assert_send(client.exchange_code("auth-code", None, None));
+            assert_send(OAuth2Client::new(client.config().clone()));
+        }
     }
 }

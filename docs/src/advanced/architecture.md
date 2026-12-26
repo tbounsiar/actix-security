@@ -50,6 +50,7 @@ where
 - Extracts user via authenticator
 - Stores the user in the request extensions, for the `AuthenticatedUser` extractor
 - Hands the request to the authorizer, which calls your service or refuses
+- Runs your service in a `SecurityContext` scope that holds the user
 
 ### Authenticator Trait
 
@@ -120,7 +121,7 @@ See [Custom Authorizers](../authorization/custom.md) to implement it.
 4. User stored in the request extensions
    ↓
 5. Authorizer.process(req, user, next)
-   ├─ Granted: calls next
+   ├─ Granted: calls next, inside a SecurityContext scope
    ├─ Denied: 403 Forbidden
    └─ No user: 401 or redirect
    ↓
@@ -212,7 +213,7 @@ pub trait Authenticator: Clone + Send + Sync + 'static { }
 pub trait Authorizer: Clone + Send + Sync + 'static { }
 ```
 
-**SecurityContext** uses Tokio's task-local storage for safe async access:
+**SecurityContext** uses Tokio's task-local storage for safe async access. The middleware sets it for the time of the downstream call:
 
 ```rust
 tokio::task_local! {

@@ -7,9 +7,13 @@
 //! The SecurityContext provides access to the current authenticated user
 //! from anywhere in your application, not just from request handlers.
 //!
-//! The security middleware does not fill it. It holds a user only inside a
-//! [`SecurityContext::run_with`] scope that the application opens; outside
-//! one, every accessor answers as for an anonymous request.
+//! `SecurityTransform` fills it for everything it wraps: handlers, extractors,
+//! inner middlewares and the functions they call read the user of the request
+//! there, the one the `AuthenticatedUser` extractor gives. Elsewhere it holds
+//! a user only inside a [`SecurityContext::run_with`] scope; outside one,
+//! every accessor answers as for an anonymous request. That is the case of a
+//! spawned task, of a streamed response body and of an `Authorizer`, which is
+//! given the user as a parameter.
 //!
 //! # Usage
 //! ```ignore
@@ -140,8 +144,9 @@ impl SecurityContext {
     /// # Spring Security Equivalent
     /// `SecurityContextHolder.setContext(context)`
     ///
-    /// The security middleware does not call it: open the scope around the
-    /// code that reads the context, with the user of the request.
+    /// The security middleware calls it around the service it wraps. Call it
+    /// in a spawned task or a test, or to run code as another user: the
+    /// innermost scope is the one that is read.
     ///
     /// # Example
     /// ```ignore

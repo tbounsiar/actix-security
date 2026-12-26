@@ -312,6 +312,113 @@ mod decoding {
         );
     }
 
+    /// Signs `claims` under a header `jsonwebtoken::Header` cannot express.
+    fn sign_with_header(header: &Value) -> String {
+        let pem = key_a().to_pkcs1_pem(LineEnding::LF).unwrap();
+        let message = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(header).unwrap()),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims()).unwrap()),
+        );
+        let signature = jsonwebtoken::crypto::sign(
+            message.as_bytes(),
+            &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+            Algorithm::RS256,
+        )
+        .unwrap();
+        format!("{message}.{signature}")
+    }
+
+    #[actix_web::test]
+    async fn critical_header_extensions_are_rejected() {
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
+        let decoder = decoder(config(), &fetcher);
+        let plain = json!({"alg": "RS256", "kid": "a"});
+        assert!(decoder.decode(&sign_with_header(&plain)).await.is_ok());
+
+        // An unknown parameter that is not critical has to be ignored.
+        let mut extended = plain.clone();
+        extended["https://example.com/ext"] = json!(true);
+        assert!(decoder.decode(&sign_with_header(&extended)).await.is_ok());
+
+        for crit in [
+            json!(["https://example.com/ext"]),
+            json!(["b64"]),
+            json!([]),
+            json!("exp"),
+            json!(null),
+        ] {
+            let mut header = extended.clone();
+            header["crit"] = crit;
+            assert_eq!(
+                decoder.decode(&sign_with_header(&header)).await,
+                Err(ResourceServerError::InvalidToken),
+                "{header}"
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn sender_constrained_tokens_are_rejected() {
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
+        let decoder = decoder(config(), &fetcher);
+        for cnf in [
+            json!({"jkt": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"}),
+            json!({"x5t#S256": "bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2"}),
+            json!(null),
+        ] {
+            let mut bound = claims();
+            bound["cnf"] = cnf;
+            assert_eq!(
+                decoder.decode(&sign(key_a(), "a", &bound)).await,
+                Err(ResourceServerError::InvalidToken)
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn typ_is_checked_only_when_required() {
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
+        let any = decoder(config(), &fetcher);
+        let access_only = decoder(config().required_typ("at+jwt"), &fetcher);
+        let full_name = decoder(config().required_typ("application/at+jwt"), &fetcher);
+
+        for typ in [
+            "at+jwt",
+            "AT+JWT",
+            "application/at+jwt",
+            "Application/at+JWT",
+        ] {
+            let token = sign_with_header(&json!({"alg": "RS256", "kid": "a", "typ": typ}));
+            assert!(access_only.decode(&token).await.is_ok(), "{typ}");
+            assert!(full_name.decode(&token).await.is_ok(), "{typ}");
+        }
+
+        let untyped = json!({"alg": "RS256", "kid": "a"});
+        let mut others = vec![untyped.clone()];
+        for typ in [
+            "JWT",
+            "",
+            "application/",
+            "at+jwt2",
+            "text/at+jwt",
+            "é+jwtapplicat",
+        ] {
+            let mut header = untyped.clone();
+            header["typ"] = json!(typ);
+            others.push(header);
+        }
+        for header in others {
+            let token = sign_with_header(&header);
+            assert!(any.decode(&token).await.is_ok(), "{header}");
+            assert_eq!(
+                access_only.decode(&token).await,
+                Err(ResourceServerError::InvalidToken),
+                "{header}"
+            );
+        }
+    }
+
     #[actix_web::test]
     async fn unsigned_and_garbage_tokens_are_rejected() {
         let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));

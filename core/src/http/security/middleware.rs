@@ -14,12 +14,14 @@ use actix_web::{Error, HttpMessage, HttpResponse, ResponseError};
 use futures_util::future::{ok, LocalBoxFuture, Ready};
 
 use crate::http::security::config::{AsyncAuthenticator, AuthenticationUnavailable, Authorizer};
+use crate::http::security::context::SecurityContext;
 use crate::http::security::firewall::check_path;
 use crate::http::security::ip_address::{
-    remember_client_address, resolve_client_address, IpAddressMatcher,
+    remember_client_address, remembered_client_address, resolve_client_address, IpAddressMatcher,
 };
 use crate::http::security::permission::PermissionEvaluator;
 use crate::http::security::role_hierarchy::RoleHierarchy;
+use crate::http::security::user::User;
 
 /// IP address recorded in audit events: the socket peer, or `-` if unknown.
 ///
@@ -124,6 +126,10 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
     /// domain socket listener (`HttpServer::bind_uds`) gives none: every
     /// client address is unknown there, whatever is listed.
     ///
+    /// A `SecurityTransform` nested in another one keeps the address that
+    /// one resolved, unknown included, unless it has a list of its own: it
+    /// then resolves the address again with that list only.
+    ///
     /// # Spring Security Equivalent
     /// Tomcat's `RemoteIpValve` `internalProxies`, or Spring's
     /// `ForwardedHeaderFilter`
@@ -205,9 +211,16 @@ where
             return Box::pin(async move { Ok(req.into_response(response)) });
         }
 
-        let remote_address = resolve_client_address(req.request(), &self.trusted_proxies);
-        // For the authenticator, which may hand it to a login attempt
-        // guard. Always overwritten: an outer transform has its own proxies.
+        // Without proxies of its own, a nested transform would take the
+        // proxy the outer one saw through for the client.
+        let inherited = if self.trusted_proxies.is_empty() {
+            remembered_client_address(&req)
+        } else {
+            None
+        };
+        let remote_address = inherited
+            .unwrap_or_else(|| resolve_client_address(req.request(), &self.trusted_proxies));
+        // For the authenticator, which may hand it to a login attempt guard.
         remember_client_address(&req, remote_address);
 
         // Step 1: Authenticate - extract user from request
@@ -308,18 +321,36 @@ where
             if let Some(authorizer) = authorizer {
                 // Create a closure to call the next service
                 let next = move |req: ServiceRequest| -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>> {
-                    let fut = service.call(req);
-                    Box::pin(fut)
+                    Box::pin(call_in_context(service, req))
                 };
 
                 authorizer.process(req, user.as_ref(), next).await
             } else {
                 // No authorizer configured, pass through with EitherBody::left
-                let res = service.call(req).await?;
+                let res = call_in_context(service, req).await?;
                 Ok(res.map_into_left_body())
             }
         })
     }
+}
+
+/// Calls the wrapped service with the user of the request in the
+/// [`SecurityContext`].
+async fn call_in_context<S, B>(
+    service: Rc<S>,
+    req: ServiceRequest,
+) -> Result<ServiceResponse<B>, Error>
+where
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error>,
+{
+    // Read from the request, so that the context and the extractors agree: a
+    // nested transform that authenticates nobody leaves the user of the
+    // outer one there.
+    let user = req.extensions().get::<User>().cloned();
+    // Without a user, a scope the application opened further out stays
+    // readable.
+    let user = user.or_else(SecurityContext::get_user);
+    SecurityContext::run_with(user, async move { service.call(req).await }).await
 }
 
 #[cfg(all(test, feature = "audit"))]

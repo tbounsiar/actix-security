@@ -256,3 +256,53 @@ async fn test_strict_security_headers() {
     );
     assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
 }
+
+// =============================================================================
+// Error Responses
+// =============================================================================
+
+/// The response made from an error is built by the server, not by the
+/// application: check what a client receives.
+#[actix_web::test]
+async fn test_error_of_an_inner_middleware_is_sent_with_the_headers() {
+    use std::io::{Read, Write};
+
+    let server = actix_web::HttpServer::new(|| {
+        App::new()
+            .wrap_fn(|_, _| {
+                std::future::ready(Err::<actix_web::dev::ServiceResponse, _>(
+                    actix_web::error::ErrorTooManyRequests("slow down"),
+                ))
+            })
+            .wrap(SecurityHeaders::default())
+    })
+    .workers(1)
+    .disable_signals()
+    .bind(("127.0.0.1", 0))
+    .expect("bind");
+    let address = server.addrs()[0];
+    let server = server.run();
+    let handle = server.handle();
+    let running = actix_web::rt::spawn(server);
+
+    let answer = actix_web::web::block(move || {
+        let mut stream = std::net::TcpStream::connect(address).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("read timeout");
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("send");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("receive");
+        answer
+    })
+    .await
+    .expect("blocking task");
+    handle.stop(false).await;
+    running.await.expect("server task").expect("server");
+
+    assert!(answer.starts_with("HTTP/1.1 429"), "{answer}");
+    assert!(answer.contains("x-frame-options: DENY\r\n"), "{answer}");
+    assert!(answer.ends_with("\r\n\r\nslow down"), "{answer}");
+}

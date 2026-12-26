@@ -17,4 +17,8 @@ ignore = [
     # actix-session's encrypted session cookie does, and actix-web servers do
     # not fork. Remove when actix-web and actix-session move to cookie 0.18.
     "RUSTSEC-2026-0594",
+    # chrono via oauth2 5 and openidconnect 4: unmaintained, no known
+    # vulnerability and no replacement release. Remove when these crates drop
+    # it. Accepted in December 2026; look at it again with each minor release.
+    "RUSTSEC-2026-0543",
 ]

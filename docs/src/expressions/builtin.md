@@ -188,6 +188,10 @@ List the addresses of the proxies, not the network they are in. Every
 address of the list is believed: another host of a trusted network that
 reaches the application directly chooses the address it is seen under.
 
+A `SecurityTransform` nested in another one, on an inner scope for example,
+keeps the address the outer one resolved. Give it `trusted_proxies` only if it
+has to resolve the address itself, with a different list.
+
 When the address is unknown (no socket peer, which is every request of a Unix
 domain socket listener; a request from a trusted proxy without
 `X-Forwarded-For`; an entry from a trusted proxy that is not an IP address),

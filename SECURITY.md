@@ -24,10 +24,11 @@ This crate makes access decisions, so these count as vulnerabilities:
 - an authentication or authorization bypass, including a request that reaches a handler it should not;
 - a check that fails open on bad input or a configuration error;
 - a secret (password, token, API key, session ID) leaked through logs, errors or responses;
-- a timing difference that reveals a secret or whether a user exists.
+- a timing difference that reveals a secret or whether a user exists;
+- a denial of service from a small number of requests, such as a request whose processing time or memory grows out of proportion to its size.
 
-Bugs in your application's own configuration, and denial of service through request volume, are out of scope.
+Bugs in your application's own configuration, and denial of service through request volume alone, are out of scope.
 
 ## Audit status
 
-The project has not had an external security audit. Dependencies are checked with `cargo audit` in CI.
+The project has not had an external security audit. An internal review of 0.5.0 led to the fixes of 0.6.0 and 0.6.1 and to the published [advisories](https://github.com/tbounsiar/actix-security/security/advisories). Dependencies are checked with `cargo audit` and `cargo deny` in CI.

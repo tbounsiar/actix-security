@@ -8,13 +8,15 @@
 use actix_web::dev::ServiceRequest;
 use actix_web::http::StatusCode;
 use actix_web::web::{Json, Path};
-use actix_web::{get, put, test, web, App, HttpResponse, Responder};
+use actix_web::{get, put, test, web, App, HttpRequest, HttpResponse, Responder};
 use serde::Deserialize;
 
 use actix_security::http::security::manager::AuthorizationManager;
 use actix_security::http::security::middleware::SecurityTransform;
 use actix_security::http::security::web::RequestMatcherAuthorizer;
-use actix_security::http::security::{AuthenticatedUser, Authenticator, IpAddressMatcher, User};
+use actix_security::http::security::{
+    client_address, AuthenticatedUser, Authenticator, IpAddressMatcher, User,
+};
 use actix_security::pre_authorize;
 
 struct HeaderAuthenticator;
@@ -217,6 +219,92 @@ async fn forwarded_header_from_trusted_proxy() {
         .peer_addr("203.0.113.7:5000".parse().unwrap())
         .insert_header(("X-Forwarded-For", "192.168.1.20"));
     assert_eq!(status!(app, req), FORBIDDEN);
+}
+
+macro_rules! nested_app {
+    ($outer:expr, $inner:expr) => {
+        test::init_service(
+            App::new().service(
+                web::scope("/outer").wrap($outer).service(outside).service(
+                    web::scope("/inner")
+                        .wrap($inner)
+                        .service(office)
+                        .service(outside)
+                        .service(proxy_network)
+                        .service(address),
+                ),
+            ),
+        )
+        .await
+    };
+}
+
+#[pre_authorize("hasIpAddress('10.0.0.0/8')")]
+#[get("/proxy-network")]
+async fn proxy_network(_user: AuthenticatedUser) -> impl Responder {
+    HttpResponse::Ok()
+}
+
+#[get("/address")]
+async fn address(req: HttpRequest) -> impl Responder {
+    client_address(&req).map_or_else(|| "unknown".to_string(), |a| a.to_string())
+}
+
+#[actix_web::test]
+async fn nested_transform_keeps_the_address_resolved_by_the_outer_one() {
+    let app = nested_app!(behind_proxy(), transform());
+    let via_proxy = |uri: &str, xff: &str| {
+        get(uri, "alice")
+            .peer_addr("10.0.0.5:5000".parse().unwrap())
+            .insert_header(("X-Forwarded-For", xff.to_string()))
+    };
+
+    // The proxy is not the client.
+    assert_eq!(
+        status!(app, via_proxy("/outer/inner/proxy-network", "203.0.113.9")),
+        FORBIDDEN
+    );
+    assert_eq!(
+        status!(app, via_proxy("/outer/inner/office", "192.168.1.20")),
+        OK
+    );
+    assert_eq!(
+        status!(app, via_proxy("/outer/inner/office", "203.0.113.9")),
+        FORBIDDEN
+    );
+    let req = via_proxy("/outer/inner/address", "192.168.1.20, 203.0.113.9").to_request();
+    assert_eq!(test::call_and_read_body(&app, req).await, "203.0.113.9");
+
+    // An address the outer one could not tell stays unknown.
+    for uri in [
+        "/outer/inner/proxy-network",
+        "/outer/inner/office",
+        "/outer/inner/outside",
+    ] {
+        let req = get(uri, "alice").peer_addr("10.0.0.5:5000".parse().unwrap());
+        assert_eq!(status!(app, req), FORBIDDEN, "{uri}");
+    }
+}
+
+#[actix_web::test]
+async fn nested_transform_with_its_own_proxies_resolves_the_address_itself() {
+    let from_proxy = |xff: &str| {
+        get("/outer/inner/address", "alice")
+            .peer_addr("10.0.0.5:5000".parse().unwrap())
+            .insert_header(("X-Forwarded-For", xff.to_string()))
+            .to_request()
+    };
+
+    // The outer one lists no proxy: its answer is the proxy.
+    let app = nested_app!(transform(), behind_proxy());
+    let body = test::call_and_read_body(&app, from_proxy("203.0.113.9")).await;
+    assert_eq!(body, "203.0.113.9");
+
+    // The list of the outer one is not added to that of the inner one.
+    let other_proxy = transform().trusted_proxies([IpAddressMatcher::new("172.16.0.1").unwrap()]);
+    let app = nested_app!(behind_proxy(), other_proxy);
+    let body = test::call_and_read_body(&app, from_proxy("203.0.113.9")).await;
+    assert_eq!(body, "10.0.0.5");
 }
 
 #[actix_web::test]

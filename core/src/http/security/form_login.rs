@@ -105,6 +105,8 @@ pub struct FormLoginConfig {
     remember_me_cookie_name: Option<String>,
     /// Path of the remember-me cookie
     remember_me_cookie_path: String,
+    /// Domain of the remember-me cookie (None = current domain)
+    remember_me_cookie_domain: Option<String>,
     /// Whether the remember-me cookie carries the Secure attribute
     remember_me_cookie_secure: bool,
     /// Whether the remember-me cookie carries the HttpOnly attribute
@@ -133,6 +135,7 @@ impl FormLoginConfig {
             remember_me_parameter: None,
             remember_me_cookie_name: None,
             remember_me_cookie_path: "/".to_string(),
+            remember_me_cookie_domain: None,
             remember_me_cookie_secure: true,
             remember_me_cookie_http_only: true,
         }
@@ -228,11 +231,12 @@ impl FormLoginConfig {
     /// Name of the remember-me cookie to clear on logout.
     ///
     /// Use the same name as `RememberMeConfig::cookie_name`. The clearing
-    /// cookie must carry the same path and `Secure` flag as the original or
-    /// browsers keep the old one: see [`remember_me_cookie_path`] and
-    /// [`remember_me_cookie_secure`].
+    /// cookie must carry the same path, domain and `Secure` flag as the
+    /// original or browsers keep the old one: see [`remember_me_cookie_path`],
+    /// [`remember_me_cookie_domain`] and [`remember_me_cookie_secure`].
     ///
     /// [`remember_me_cookie_path`]: FormLoginConfig::remember_me_cookie_path
+    /// [`remember_me_cookie_domain`]: FormLoginConfig::remember_me_cookie_domain
     /// [`remember_me_cookie_secure`]: FormLoginConfig::remember_me_cookie_secure
     ///
     /// # Spring Equivalent
@@ -245,6 +249,16 @@ impl FormLoginConfig {
     /// Path of the remember-me cookie (default: `/`).
     pub fn remember_me_cookie_path(mut self, path: &str) -> Self {
         self.remember_me_cookie_path = path.to_string();
+        self
+    }
+
+    /// Domain of the remember-me cookie (default: none, the current host).
+    ///
+    /// Set it to the value of `RememberMeConfig::cookie_domain` when there is
+    /// one. Without it the browser keeps the cookie after a logout, and the
+    /// next visit logs the user in again.
+    pub fn remember_me_cookie_domain(mut self, domain: &str) -> Self {
+        self.remember_me_cookie_domain = Some(domain.to_string());
         self
     }
 
@@ -326,6 +340,9 @@ impl FormLoginConfig {
             .http_only(self.remember_me_cookie_http_only)
             .same_site(SameSite::Lax)
             .finish();
+        if let Some(domain) = &self.remember_me_cookie_domain {
+            cookie.set_domain(domain.clone());
+        }
         cookie.make_removal();
         Some(cookie)
     }
@@ -824,12 +841,66 @@ mod tests {
         assert_eq!(cookie.name(), "remember-me");
         assert_eq!(cookie.value(), "");
         assert_eq!(cookie.path(), Some("/app"));
+        assert_eq!(cookie.domain(), None);
         assert_eq!(cookie.secure(), Some(false));
         assert_eq!(cookie.http_only(), Some(true));
         assert!(cookie
             .max_age()
             .map(|age| age.is_zero() || age.is_negative())
             .unwrap_or(false));
+    }
+
+    #[cfg(feature = "remember-me")]
+    #[actix_web::test]
+    async fn logout_removes_the_remember_me_cookie_of_a_domain() {
+        use crate::http::security::{RememberMeConfig, RememberMeServices, User};
+        use actix_session::storage::CookieSessionStore;
+        use actix_session::{SessionExt, SessionMiddleware};
+        use actix_web::cookie::Key;
+        use actix_web::test::{call_service, init_service, TestRequest};
+        use actix_web::{web, App};
+
+        let services = RememberMeServices::new(
+            RememberMeConfig::new("0123456789abcdef0123456789abcdef")
+                .cookie_domain("example.com")
+                .cookie_path("/app"),
+        );
+        let issued = services.login_success(&User::new("user".into(), String::new()));
+
+        let app = init_service(
+            App::new()
+                .wrap(SessionMiddleware::new(
+                    CookieSessionStore::default(),
+                    Key::from(&[7; 64]),
+                ))
+                .route(
+                    "/logout",
+                    web::post().to(|req: HttpRequest| async move {
+                        FormLoginHandler::new(
+                            FormLoginConfig::new()
+                                .remember_me_cookie_name("remember-me")
+                                .remember_me_cookie_domain("example.com")
+                                .remember_me_cookie_path("/app"),
+                            SessionConfig::new(),
+                        )
+                        .on_logout(&req.get_session())
+                    }),
+                ),
+        )
+        .await;
+        let resp = call_service(&app, TestRequest::post().uri("/logout").to_request()).await;
+        let removal = resp
+            .response()
+            .cookies()
+            .find(|cookie| cookie.name() == issued.name())
+            .expect("removal cookie");
+
+        // A browser replaces a cookie only when its name, domain and path match
+        assert_eq!(removal.domain(), Some("example.com"));
+        assert_eq!(removal.domain(), issued.domain());
+        assert_eq!(removal.path(), issued.path());
+        assert_eq!(removal.value(), "");
+        assert!(removal.max_age().is_some_and(|age| age.is_zero()));
     }
 
     mod integration {

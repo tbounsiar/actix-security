@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::future::BoxFuture;
 use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Header, Validation};
@@ -253,6 +254,9 @@ impl JwkSetDecoder {
 
     /// Verifies the token signature and its `exp`, `nbf`, `iss` and `aud`
     /// claims, and returns the claims.
+    ///
+    /// A token with a `crit` header parameter or a `cnf` claim is refused:
+    /// both ask for a check that this decoder does not make.
     pub async fn decode(&self, token: &str) -> Result<TokenClaims, ResourceServerError> {
         let header = decode_header(token).map_err(|_| ResourceServerError::InvalidToken)?;
         // The header is attacker-controlled: only an algorithm the
@@ -260,11 +264,30 @@ impl JwkSetDecoder {
         if !self.inner.config.algorithms.contains(&header.alg) {
             return Err(ResourceServerError::InvalidToken);
         }
+        if let Some(required) = &self.inner.config.required_typ {
+            if !header
+                .typ
+                .as_deref()
+                .is_some_and(|typ| is_same_typ(typ, required))
+            {
+                return Err(ResourceServerError::InvalidToken);
+            }
+        }
+        if has_critical_extensions(token) {
+            return Err(ResourceServerError::InvalidToken);
+        }
         let key = self.key_for(&header).await?;
         let validation = self.validation(header.alg);
-        decode::<TokenClaims>(token, &key.key, &validation)
+        let claims = decode::<TokenClaims>(token, &key.key, &validation)
             .map(|data| data.claims)
-            .map_err(|_| ResourceServerError::InvalidToken)
+            .map_err(|_| ResourceServerError::InvalidToken)?;
+        // `cnf` binds the token to a client certificate (RFC 8705) or a DPoP
+        // key (RFC 9449). The binding cannot be checked here, and a bound
+        // token that was stolen must not work as a plain bearer token.
+        if claims.contains_key("cnf") {
+            return Err(ResourceServerError::InvalidToken);
+        }
+        Ok(claims)
     }
 
     fn validation(&self, alg: Algorithm) -> Validation {
@@ -434,6 +457,33 @@ enum Fetch {
 
 fn is_hmac(alg: Algorithm) -> bool {
     matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512)
+}
+
+/// Compares two `typ` values as media types: without regard to case, and
+/// `application/` may be left out (RFC 7515, section 4.1.9).
+fn is_same_typ(a: &str, b: &str) -> bool {
+    const PREFIX: &str = "application/";
+    fn subtype(typ: &str) -> &str {
+        match typ.get(..PREFIX.len()) {
+            Some(prefix) if prefix.eq_ignore_ascii_case(PREFIX) => &typ[PREFIX.len()..],
+            _ => typ,
+        }
+    }
+    subtype(a).eq_ignore_ascii_case(subtype(b))
+}
+
+/// Whether the header has a `crit` parameter. It lists extensions a recipient
+/// must understand or refuse the token (RFC 7515, section 4.1.11); none is
+/// implemented here, and an empty or malformed list is invalid as well.
+/// `jsonwebtoken` drops the parameter silently, hence the second look at
+/// the header. A header that cannot be read counts as critical.
+fn has_critical_extensions(token: &str) -> bool {
+    let header = token.split('.').next().unwrap_or_default();
+    URL_SAFE_NO_PAD
+        .decode(header)
+        .ok()
+        .and_then(|json| serde_json::from_slice::<Map<String, Value>>(&json).ok())
+        .is_none_or(|header| header.contains_key("crit"))
 }
 
 /// Parses a JWK Set document, keeping the signature verification keys usable

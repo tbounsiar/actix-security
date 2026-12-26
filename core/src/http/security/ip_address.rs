@@ -56,6 +56,10 @@
 //! network that reaches the application directly would choose the address
 //! it is seen under.
 //!
+//! A `SecurityTransform` nested in another one and given no list keeps the
+//! client address the outer one resolved, or its answer that the address is
+//! unknown. With a list of its own it resolves the address again.
+//!
 //! IPv4-mapped IPv6 addresses (`::ffff:10.0.0.1`) are compared as the IPv4
 //! address they carry, so a dual-stack listener does not let them slip past an
 //! IPv4 network.
@@ -297,6 +301,15 @@ struct ResolvedClientAddress(Option<IpAddr>);
 /// Keeps the client address of a request for [`client_address`].
 pub(crate) fn remember_client_address(req: &ServiceRequest, address: Option<IpAddr>) {
     req.extensions_mut().insert(ResolvedClientAddress(address));
+}
+
+/// The client address an outer `SecurityTransform` kept for this request:
+/// `None` when there is no such middleware, `Some(None)` when it could not
+/// tell who the client is.
+pub(crate) fn remembered_client_address(req: &ServiceRequest) -> Option<Option<IpAddr>> {
+    req.extensions()
+        .get::<ResolvedClientAddress>()
+        .map(|resolved| resolved.0)
 }
 
 /// The client address of a request, as `SecurityTransform` resolved it.

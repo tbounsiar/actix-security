@@ -1,5 +1,15 @@
 # Migration Guide
 
+## Upgrading from 0.6.0 to 0.6.1
+
+0.6.1 is a security release without breaking API changes. It requires actix-web 4.15. These configurations worked with 0.6.0 and are refused now:
+
+- A JWT key that does not fit the algorithm panics at startup: a PEM key with HS256, HS384 or HS512, or an HMAC secret with any other algorithm. Set the algorithm of the key.
+- The resource server refuses a JWT with a `cnf` claim (bound to a client certificate or a DPoP key) or a `crit` header: it does not check them.
+- A SAML IdP that signs only the assertion has to put `InResponseTo` on the `SubjectConfirmationData`. Otherwise have it sign the response.
+
+`RateLimiter` counts IPv6 clients by /64 network. Behind a proxy that appends to `X-Forwarded-For`, replace `trust_proxy_headers(true)` with `trusted_proxies`: see [Rate Limiting](../features/rate-limiting.md).
+
 ## Upgrading from 0.5 to 0.6
 
 0.6 fixes the most serious findings of a security audit; work on the others continues. Several fixes change a default, a signature or what a rule means. `CHANGELOG.md` has the full list; this section covers what can break a 0.5 application or change how it behaves.
@@ -184,7 +194,7 @@ SAML responses must be signed with the configured `idp_certificate`. `NotOnOrAft
 
 ### Channel security, rate limiting, WebSocket
 
-`X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For` are ignored unless you opt in with `trust_proxy_headers(true)` on `ChannelSecurityConfig` or `RateLimitConfig`. Enable it only behind a proxy that overwrites these headers.
+`X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For` are ignored unless you opt in with `trust_proxy_headers(true)` on `ChannelSecurityConfig` or `RateLimitConfig`. Enable it only behind a proxy that overwrites these headers. Since 0.6.1, prefer `trusted_proxies` on `RateLimiter` and `ChannelSecurityConfig`, which names the proxies to believe.
 
 `KeyExtractor::extract` takes the `trust_proxy_headers` flag and returns a `String`. `RateLimitBuilder` is removed. `KeyExtractor::User` and `KeyExtractor::Header` key unauthenticated requests on the client IP, not on a hash of the header.
 
@@ -404,7 +414,7 @@ async fn handler(user: AuthenticatedUser) -> impl Responder {
 }
 ```
 
-A handler takes the user as a parameter. `SecurityContext` is for code that does not receive it: it holds a user only inside a scope that the handler opens with `SecurityContext::run_with`, and the middleware does not fill it (see [Security Context](../features/security-context.md)).
+A handler takes the user as a parameter. `SecurityContext` is for code that does not receive it: since 0.6.1 `SecurityTransform` fills it for everything it wraps (see [Security Context](../features/security-context.md)).
 
 ## Common Migration Issues
 

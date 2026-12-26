@@ -28,6 +28,7 @@ pub struct JwkSetConfig {
     pub(crate) jwk_set_uri: String,
     pub(crate) issuer: Option<String>,
     pub(crate) audiences: Vec<String>,
+    pub(crate) required_typ: Option<String>,
     pub(crate) algorithms: Vec<Algorithm>,
     pub(crate) leeway_secs: u64,
     pub(crate) cache_ttl: Duration,
@@ -62,6 +63,7 @@ impl JwkSetConfig {
             jwk_set_uri: jwk_set_uri.into(),
             issuer: None,
             audiences: Vec::new(),
+            required_typ: None,
             algorithms: vec![Algorithm::RS256],
             leeway_secs: 60,
             cache_ttl: Self::DEFAULT_CACHE_TTL,
@@ -86,6 +88,19 @@ impl JwkSetConfig {
     /// is accepted too.
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
         self.audiences.push(audience.into());
+        self
+    }
+
+    /// Requires the `typ` header parameter to be `typ` (default: not checked).
+    ///
+    /// With a provider that follows RFC 9068, `at+jwt` refuses anything that
+    /// is not an access token, an ID token in particular. Many providers put
+    /// `JWT` there whatever the token is: look at one before setting this.
+    ///
+    /// The comparison ignores case and an `application/` prefix, as RFC 7515
+    /// (section 4.1.9) says.
+    pub fn required_typ(mut self, typ: impl Into<String>) -> Self {
+        self.required_typ = Some(typ.into());
         self
     }
 

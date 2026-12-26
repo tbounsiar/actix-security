@@ -1,7 +1,10 @@
 //! LDAP Authentication Example
 //!
 //! This example demonstrates how to configure LDAP authentication.
-//! It uses a mock LDAP client for demonstration purposes.
+//!
+//! No LDAP server is involved: `MockLdapClient` stands in for one, with test
+//! users in memory. The library ships no LDAP client. The README outlines the
+//! `LdapOperations` implementation a real directory needs.
 //!
 //! ## Running the example
 //!
@@ -75,8 +78,8 @@ async fn health() -> impl Responder {
 // Authenticator
 // =============================================================================
 
-/// Mock directory with the test users. Replace it with a client for a real
-/// server implementing `LdapOperations`.
+/// Not for production: a mock directory with test users and passwords in the
+/// source. Replace it with your implementation of `LdapOperations`.
 fn mock_client() -> MockLdapClient {
     let mock = MockLdapClient::new();
 
@@ -150,6 +153,23 @@ fn authorizer() -> RequestMatcherAuthorizer {
         .add_matcher("/profile.*", Access::new().roles(vec!["ROLE_USERS"]))
 }
 
+/// The routes with their middleware.
+pub fn routes(cfg: &mut web::ServiceConfig) {
+    // The authorizer answers 401 to every anonymous request, so a public
+    // route has to be registered before the secured scope.
+    cfg.service(health).service(
+        web::scope("")
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(authenticator)
+                    .config_authorizer(authorizer),
+            )
+            .service(index)
+            .service(admin)
+            .service(profile),
+    );
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
@@ -173,22 +193,9 @@ async fn main() -> std::io::Result<()> {
     println!("  curl -u admin:admin123 http://127.0.0.1:8080/admin");
     println!();
 
-    HttpServer::new(move || {
-        // The authorizer answers 401 to every anonymous request, so a public
-        // route has to be registered before the secured scope.
-        App::new().service(health).service(
-            web::scope("")
-                .wrap(
-                    SecurityTransform::new()
-                        .config_authenticator(authenticator)
-                        .config_authorizer(authorizer),
-                )
-                .service(index)
-                .service(admin)
-                .service(profile),
-        )
-    })
-    .bind("127.0.0.1:8080")?
-    .run()
-    .await
+    HttpServer::new(|| App::new().configure(routes))
+        // Not for production: Basic credentials need HTTPS.
+        .bind("127.0.0.1:8080")?
+        .run()
+        .await
 }

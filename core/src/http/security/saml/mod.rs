@@ -314,9 +314,12 @@ pub struct SamlConfig {
     pub slo_binding: SamlBinding,
     /// Name ID format to request
     pub name_id_format: NameIdFormat,
-    /// Authentication context class to request. The one the IdP reports is
-    /// not checked; see [`SamlConfig::authn_context_class`].
+    /// Authentication context class to request, and to find in the assertion.
+    /// See [`SamlConfig::authn_context_class`].
     pub authn_context_class: Option<AuthnContextClass>,
+    /// Other classes accepted in the assertion. See
+    /// [`SamlConfig::accept_authn_context_class`].
+    pub accepted_authn_context_classes: Vec<AuthnContextClass>,
     /// Whether the assertion must carry a valid signature (default `true`).
     /// See [`SamlConfig::want_assertions_signed`].
     pub want_assertions_signed: bool,
@@ -361,6 +364,7 @@ impl std::fmt::Debug for SamlConfig {
             slo_binding,
             name_id_format,
             authn_context_class,
+            accepted_authn_context_classes,
             want_assertions_signed,
             want_response_signed,
             allow_sha1,
@@ -384,6 +388,10 @@ impl std::fmt::Debug for SamlConfig {
             .field("slo_binding", slo_binding)
             .field("name_id_format", name_id_format)
             .field("authn_context_class", authn_context_class)
+            .field(
+                "accepted_authn_context_classes",
+                accepted_authn_context_classes,
+            )
             .field("want_assertions_signed", want_assertions_signed)
             .field("want_response_signed", want_response_signed)
             .field("allow_sha1", allow_sha1)
@@ -413,6 +421,7 @@ impl SamlConfig {
             slo_binding: SamlBinding::HttpRedirect,
             name_id_format: NameIdFormat::Unspecified,
             authn_context_class: None,
+            accepted_authn_context_classes: Vec::new(),
             want_assertions_signed: true,
             want_response_signed: false,
             allow_sha1: false,
@@ -497,17 +506,33 @@ impl SamlConfig {
         self
     }
 
-    /// Set the authentication context class to ask the IdP for.
+    /// Set the authentication context class to require.
     ///
-    /// This only fills `RequestedAuthnContext` in the `AuthnRequest`. The
-    /// class the IdP reports is not compared to it: an accepted response does
-    /// not prove that the user went through this kind of authentication, MFA
-    /// for instance. To enforce it, parse the response with
-    /// [`SamlResponse::from_base64`] once
-    /// [`SamlAuthenticator::process_response_for`] has accepted it, and check
-    /// [`SamlAssertion::authn_context_class`].
+    /// It is sent as `RequestedAuthnContext` with `Comparison="exact"`, and
+    /// the `AuthnContextClassRef` of the assertion must be the same: an
+    /// assertion with another class, or none, is rejected. Some IdPs report
+    /// `unspecified` or a stronger class than the one asked for; allow each
+    /// one with
+    /// [`accept_authn_context_class`](Self::accept_authn_context_class).
+    ///
+    /// A request changed by the application ([`AuthnRequest::authn_context`])
+    /// has its response checked against the class it asked for.
     pub fn authn_context_class(mut self, class: AuthnContextClass) -> Self {
         self.authn_context_class = Some(class);
+        self
+    }
+
+    /// Accept this class in the assertion, besides the requested one. Can be
+    /// called several times.
+    ///
+    /// Without [`authn_context_class`](Self::authn_context_class) nothing is
+    /// asked of the IdP, and only the accepted classes pass.
+    ///
+    /// # Security
+    /// Accepting [`AuthnContextClass::Unspecified`] accepts any kind of
+    /// authentication the IdP does not describe.
+    pub fn accept_authn_context_class(mut self, class: AuthnContextClass) -> Self {
+        self.accepted_authn_context_classes.push(class);
         self
     }
 
@@ -841,7 +866,8 @@ pub struct AuthnRequest {
     pub protocol_binding: SamlBinding,
     /// Name ID policy format
     pub name_id_format: NameIdFormat,
-    /// Requested authentication context
+    /// Requested authentication context. The assertion must carry it, see
+    /// [`SamlConfig::authn_context_class`].
     pub authn_context: Option<AuthnContextClass>,
     /// Force re-authentication
     pub force_authn: bool,
@@ -1018,9 +1044,33 @@ impl SamlAssertion {
     /// Other confirmations are ignored. When no bearer confirmation is
     /// valid, the error of the first one that failed is returned. Its
     /// `InResponseTo` is checked by [`SamlAuthenticator::process_response`].
+    /// The authentication context class must be one the configuration allows.
     pub fn validate(&self, config: &SamlConfig) -> Result<(), SamlError> {
-        self.validate_at(config, OffsetDateTime::now_utc().unix_timestamp())
-            .map(|_| ())
+        self.validate_at(config, OffsetDateTime::now_utc().unix_timestamp())?;
+        self.check_authn_context(config.authn_context_class.as_ref(), config)
+    }
+
+    /// Checks the authentication context class against the `requested` one
+    /// and the ones accepted on top of it.
+    fn check_authn_context(
+        &self,
+        requested: Option<&AuthnContextClass>,
+        config: &SamlConfig,
+    ) -> Result<(), SamlError> {
+        let mut allowed = requested
+            .into_iter()
+            .chain(&config.accepted_authn_context_classes)
+            .peekable();
+        if allowed.peek().is_none() {
+            return Ok(());
+        }
+        let class = self.authn_context_class.as_deref();
+        if allowed.any(|allowed| Some(allowed.as_urn()) == class) {
+            return Ok(());
+        }
+        Err(SamlError::AssertionValidationFailed(
+            "AuthnContextClassRef is not a requested or accepted class".into(),
+        ))
     }
 
     /// [`SamlAssertion::validate`] at `now` (Unix seconds). Returns the Unix
@@ -1226,6 +1276,8 @@ struct PendingRequest {
     created_at: Instant,
     /// Relay state (redirect path after auth)
     relay_state: Option<String>,
+    /// Class the request asked for
+    authn_context: Option<AuthnContextClass>,
     /// Key of the request in [`PendingRequests::by_arrival`]
     arrival: u64,
 }
@@ -1265,7 +1317,13 @@ impl PendingRequests {
 
     /// Stores a request created at `created_at`, no earlier than the ones
     /// already there.
-    fn insert(&mut self, id: String, created_at: Instant, relay_state: Option<String>) {
+    fn insert(
+        &mut self,
+        id: String,
+        created_at: Instant,
+        relay_state: Option<String>,
+        authn_context: Option<AuthnContextClass>,
+    ) {
         self.remove(&id);
         while self.oldest().is_some_and(PendingRequest::is_expired) {
             self.remove_oldest();
@@ -1283,6 +1341,7 @@ impl PendingRequests {
             PendingRequest {
                 created_at,
                 relay_state,
+                authn_context,
                 arrival,
             },
         );
@@ -1421,7 +1480,12 @@ impl SamlAuthenticator {
             .unwrap_or_else(|e| e.into_inner());
         // Read under the lock, so that requests are stored in the order of
         // their dates.
-        pending.insert(request.id.clone(), Instant::now(), relay_state);
+        pending.insert(
+            request.id.clone(),
+            Instant::now(),
+            relay_state,
+            request.authn_context.clone(),
+        );
     }
 
     /// Starts a login: creates an `AuthnRequest`, stores it as pending and
@@ -1481,7 +1545,8 @@ impl SamlAuthenticator {
     /// [`SamlConfig::want_response_signed`] (every signature present is
     /// verified). Once the signatures verify, the pending request is removed
     /// whatever the outcome of the remaining checks: `Destination`, issuer,
-    /// the assertion's conditions and bearer subject confirmation, that a
+    /// the assertion's conditions, bearer subject confirmation and
+    /// authentication context class, that a
     /// signature covers `InResponseTo` (see
     /// [`SamlConfig::allow_unsolicited_responses`]), and that
     /// neither the response ID nor the assertion ID was consumed before. A
@@ -1575,6 +1640,13 @@ impl SamlAuthenticator {
 
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let replay_expiry = assertion.validate_at(&self.config, now)?;
+        // The class this very request asked for. A request without one does
+        // not lift what the configuration requires.
+        let requested = pending
+            .as_ref()
+            .and_then(|request| request.authn_context.as_ref())
+            .or(self.config.authn_context_class.as_ref());
+        assertion.check_authn_context(requested, &self.config)?;
 
         for confirmation in &assertion.subject_confirmations {
             if confirmation.in_response_to.is_some()
@@ -2368,6 +2440,7 @@ mod tests {
         authenticator.pending_requests.write().unwrap().insert(
             request_id.to_string(),
             Instant::now(),
+            None,
             None,
         );
         authenticator.process_response_for(&STANDARD.encode(xml), Some(request_id))
@@ -3694,11 +3767,12 @@ mod tests {
         else {
             return;
         };
-        authenticator
-            .pending_requests
-            .write()
-            .unwrap()
-            .insert("_old".into(), created_at, None);
+        authenticator.pending_requests.write().unwrap().insert(
+            "_old".into(),
+            created_at,
+            None,
+            None,
+        );
 
         let result = authenticator.process_response(&ResponseBuilder::new(Some("_old")).encoded());
         assert!(matches!(result, Err(SamlError::InvalidResponse(_))));
@@ -3742,7 +3816,7 @@ mod tests {
         let mut pending = authenticator.pending_requests.write().unwrap();
         let now = Instant::now();
         for i in 0..PENDING_REQUEST_CAPACITY + 10 {
-            pending.insert(format!("_{i}"), now, None);
+            pending.insert(format!("_{i}"), now, None, None);
         }
         assert_eq!(pending.by_id.len(), PENDING_REQUEST_CAPACITY);
         assert_eq!(pending.by_arrival.len(), PENDING_REQUEST_CAPACITY);
@@ -3761,16 +3835,16 @@ mod tests {
         };
 
         for id in ["_a", "_b", "_c"] {
-            pending.insert(id.into(), now, None);
+            pending.insert(id.into(), now, None, None);
         }
         // An answered request leaves its place to the next one.
         assert!(pending.remove("_b").is_some());
         assert!(pending.remove("_b").is_none());
-        pending.insert("_d".into(), now, None);
+        pending.insert("_d".into(), now, None, None);
         assert_eq!(ids(&pending), ["_a", "_c", "_d"]);
 
         // A request stored again counts from then, and takes no other place.
-        pending.insert("_a".into(), now, Some("/again".into()));
+        pending.insert("_a".into(), now, Some("/again".into()), None);
         assert_eq!(ids(&pending), ["_c", "_d", "_a"]);
         assert_eq!(
             pending.get("_a").unwrap().relay_state.as_deref(),
@@ -3782,9 +3856,9 @@ mod tests {
         };
         let mut pending = PendingRequests::with_capacity(10);
         for id in ["_a", "_b"] {
-            pending.insert(id.into(), long_ago, None);
+            pending.insert(id.into(), long_ago, None, None);
         }
-        pending.insert("_c".into(), now, None);
+        pending.insert("_c".into(), now, None, None);
         assert_eq!(ids(&pending), ["_c"]);
     }
 
@@ -4127,6 +4201,63 @@ mod tests {
         for input in inputs {
             assert!(authenticator.process_response(input).is_err());
         }
+    }
+
+    /// The builder's assertions carry the `Password` class.
+    #[test]
+    fn test_authn_context_class_is_enforced() {
+        use AuthnContextClass::{MultiFactor, Password, Unspecified};
+
+        let accepted = |config| process(config, ResponseBuilder::signed).is_ok();
+        assert!(accepted(signed_config()));
+        assert!(accepted(signed_config().authn_context_class(Password)));
+
+        let mfa = signed_config().authn_context_class(MultiFactor);
+        let result = process(mfa.clone(), ResponseBuilder::signed);
+        assert!(
+            matches!(result, Err(SamlError::AssertionValidationFailed(ref message))
+                if message.contains("AuthnContextClassRef")),
+            "{result:?}"
+        );
+        assert!(!accepted(
+            mfa.clone().accept_authn_context_class(Unspecified)
+        ));
+        assert!(accepted(
+            mfa.accept_authn_context_class(Unspecified)
+                .accept_authn_context_class(Password)
+        ));
+
+        // Accepted classes are enforced even when none is requested.
+        assert!(!accepted(
+            signed_config().accept_authn_context_class(MultiFactor)
+        ));
+
+        let mut without_class = assertion(None, Some(instant(300)));
+        assert!(without_class.validate(&unsigned_config()).is_ok());
+        let config = unsigned_config().authn_context_class(Password);
+        assert!(without_class.validate(&config).is_err());
+        without_class.authn_context_class = Some(Password.as_urn().to_string());
+        assert!(without_class.validate(&config).is_ok());
+    }
+
+    #[test]
+    fn test_class_asked_by_one_request_is_enforced() {
+        let respond = |config: SamlConfig, class: Option<AuthnContextClass>| {
+            let authenticator = SamlAuthenticator::new(config).unwrap();
+            let mut request = authenticator.create_authn_request();
+            request.authn_context = class;
+            authenticator.store_pending_request(&request, None);
+            let response = ResponseBuilder::signed(&request.id).encoded();
+            authenticator.process_response_for(&response, Some(&request.id))
+        };
+
+        let step_up = Some(AuthnContextClass::MultiFactor);
+        assert!(respond(signed_config(), step_up).is_err());
+        assert!(respond(signed_config(), Some(AuthnContextClass::Password)).is_ok());
+
+        // Clearing it on the request does not lift the configured one.
+        let config = signed_config().authn_context_class(AuthnContextClass::MultiFactor);
+        assert!(respond(config, None).is_err());
     }
 
     #[test]

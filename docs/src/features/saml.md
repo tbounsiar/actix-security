@@ -111,7 +111,7 @@ SamlConfig::new()
 
     // Request settings
     .name_id_format(NameIdFormat::EmailAddress)
-    .authn_context_class(AuthnContextClass::PasswordProtectedTransport) // Asked for, not checked (see below)
+    .authn_context_class(AuthnContextClass::PasswordProtectedTransport) // Asked for and required (see below)
     .want_assertions_signed(true)           // Default: the assertion must carry a valid signature
     .want_response_signed(false)            // Default: a response signature is verified when present
     .allow_sha1(false)                      // Default: only rsa-sha256 / sha256
@@ -121,9 +121,22 @@ SamlConfig::new()
     .role_attribute("groups")               // Attribute containing roles
 ```
 
-### Options with a limited effect
+### Authentication Level
 
-- `authn_context_class` is sent to the IdP in the `AuthnRequest`. The class the IdP reports is not compared to it, so an accepted response does not prove that the user went through, say, MFA. To enforce a class, call `SamlResponse::from_base64` on the value that `process_response_for` has just accepted and check `authn_context_class` on its assertion.
+`authn_context_class` is sent in the `AuthnRequest`, and the assertion must report the same class: another class, or none, fails with `SamlError::AssertionValidationFailed`. Many IdPs do not report the class they were asked for. Keycloak answers `unspecified` by default, others answer a stronger class. Name each one you accept:
+
+```rust
+SamlConfig::new()
+    // ...
+    .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
+    .accept_authn_context_class(AuthnContextClass::MultiFactor)
+```
+
+`AuthnContextClass::Custom` takes any other URN. Accepting `Unspecified` accepts whatever the IdP does not describe, so it enforces nothing.
+
+To ask more of one login, set `authn_context` on the request from `create_authn_request()` before `store_pending_request()`: its response is checked against that class.
+
+### Request Signing
 
 `AuthnRequest`s go through the HTTP-Redirect binding and are not signed; the SP metadata says `AuthnRequestsSigned="false"`. An IdP that requires signed requests cannot be used.
 
@@ -266,6 +279,7 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 - **Issuer**: the response and assertion issuer must equal `idp_entity_id`, which is required.
 - **Timing**: `Conditions/NotOnOrAfter` is required. It, `NotBefore` and `SessionNotOnOrAfter` must be valid `xs:dateTime` values (`SamlError::InvalidTimestamp` otherwise) and hold at the current time, within `max_clock_skew`.
 - **Audience**: the assertion must list `entity_id` in an `AudienceRestriction`; an assertion without one is rejected.
+- **Authentication context**: the class must be the requested one or an accepted one, when one is configured. See [Authentication Level](#authentication-level).
 - **Subject confirmation**: at least one `SubjectConfirmation` must use the `bearer` method, with `SubjectConfirmationData` whose `Recipient` equals `acs_url` and whose `NotOnOrAfter` (required) and `NotBefore` hold at the current time. Other confirmations are ignored. Any `InResponseTo` on a confirmation must equal the response's.
 - **Replay**: the response ID and the assertion ID are remembered until the assertion's `NotOnOrAfter` plus `max_clock_skew`, and a second response reusing either is rejected. Unexpired IDs are never evicted: when the cache (100,000 entries) is full, responses are rejected. The cache lives in the `SamlAuthenticator`, so it is per process; several instances behind a load balancer need sticky sessions or a shared replay store.
 
@@ -379,5 +393,5 @@ async fn saml_logout(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 5. **Error responses**: return a generic 401 and log the `SamlError`; its message names the failed check.
 6. **Certificate Management**: Keep IdP certificates up to date; an IdP key rollover means updating `idp_certificate`
 7. **Clock Synchronization**: Ensure servers have synchronized time
-8. **Authentication level**: requesting an `authn_context_class` does not enforce it. See [Options with a limited effect](#options-with-a-limited-effect).
+8. **Authentication level**: set `authn_context_class` when the application depends on MFA or another kind of authentication. Without it any class is accepted. See [Authentication Level](#authentication-level).
 9. **Rate-limit the login route and the ACS URL**: logins started fast enough push out those of other users ([Pending Requests](#pending-requests)). The ACS accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.

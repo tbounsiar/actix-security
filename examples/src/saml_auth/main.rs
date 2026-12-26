@@ -447,7 +447,10 @@ fn create_saml_config() -> Result<SamlConfig, String> {
         // Matches the role list mapper of the Keycloak realm in examples/keycloak/.
         .role_attribute("Role")
         .name_id_format(NameIdFormat::EmailAddress)
-        .authn_context_class(AuthnContextClass::PasswordProtectedTransport))
+        .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
+        // Keycloak reports this class by default. Leave it out to
+        // enforce the one above with an IdP that reports it.
+        .accept_authn_context_class(AuthnContextClass::Unspecified))
 }
 
 #[actix_web::main]

@@ -58,6 +58,12 @@
 //! connection included, and a response over 512 KiB is refused. Redirects are
 //! not followed.
 //!
+//! The signing keys are read again when an ID token needs a key the client
+//! does not have, and by the first login after they are 5 minutes old. Two
+//! discoveries are at least 30 seconds apart. While the provider cannot be
+//! reached the former keys serve until they are one hour old, then logins
+//! fail. Clones of an [`OAuth2Client`] share the keys.
+//!
 //! Every provider URL must use HTTPS, the endpoints of the discovery document
 //! included: the client secret, the authorization codes and the tokens go
 //! through these requests. [`OAuth2Config::dangerous_allow_http`] lifts this
@@ -68,6 +74,7 @@
 
 pub mod client_credentials;
 mod http;
+mod oidc_provider;
 
 pub use client_credentials::{
     ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
@@ -101,6 +108,7 @@ use super::constant_time::constant_time_eq_str;
 use super::report::{credential, Event, Report};
 use super::user::User;
 use http::HttpClient;
+use oidc_provider::OidcProvider;
 
 const REDACTED: &str = "<redacted>";
 
@@ -1110,7 +1118,7 @@ fn identifier(value: &serde_json::Value) -> Option<String> {
 #[derive(Clone)]
 enum Flow {
     OAuth2(Arc<ConfiguredBasicClient>),
-    Oidc(Arc<DiscoveredCoreClient>),
+    Oidc(Arc<OidcProvider>),
 }
 
 /// OAuth2 client for handling authorization flows
@@ -1157,11 +1165,11 @@ impl OAuth2Client {
                 ))
             }
         };
-        let oidc_client = Self::create_oidc_client(&config, &issuer, &http_client).await?;
+        let provider = OidcProvider::discover(&config, issuer, &http_client).await?;
 
         Ok(Self {
             config,
-            flow: Flow::Oidc(Arc::new(oidc_client)),
+            flow: Flow::Oidc(Arc::new(provider)),
             http_client,
         })
     }
@@ -1276,8 +1284,9 @@ impl OAuth2Client {
     /// Returns (authorization_url, state, pkce_verifier, nonce)
     pub fn authorization_url(&self) -> (Url, CsrfToken, Option<PkceCodeVerifier>, Option<Nonce>) {
         match &self.flow {
-            Flow::Oidc(oidc_client) => {
+            Flow::Oidc(provider) => {
                 // OIDC flow with nonce
+                let oidc_client = provider.client();
                 let mut auth_request = oidc_client.authorize_url(
                     CoreAuthenticationFlow::AuthorizationCode,
                     CsrfToken::new_random,
@@ -1353,6 +1362,11 @@ impl OAuth2Client {
     /// [`authorization_url`](Self::authorization_url) is mandatory: without it
     /// the ID token cannot be bound to this login and
     /// [`OAuth2Error::InvalidNonce`] is returned.
+    ///
+    /// An ID token signed by a key the client does not know makes it read the
+    /// keys of the provider again, at most every 30 seconds, and check the
+    /// same token once more: the code is sent only once.
+    /// [`OAuth2Error::Discovery`] is returned when the keys could not be read.
     pub async fn exchange_code(
         &self,
         code: &str,
@@ -1387,7 +1401,7 @@ impl OAuth2Client {
         }
 
         match &self.flow {
-            Flow::Oidc(oidc_client) => {
+            Flow::Oidc(provider) => {
                 // Checked before the network round trip so a missing nonce never
                 // spends a single-use authorization code.
                 let nonce = nonce.ok_or_else(|| {
@@ -1396,6 +1410,7 @@ impl OAuth2Client {
 
                 // Discovery metadata may omit the token endpoint; that is a
                 // provider configuration problem, not a failed request.
+                let oidc_client = provider.client();
                 let mut token_request = oidc_client
                     .exchange_code(AuthorizationCode::new(code.to_string()))
                     .map_err(|_| {
@@ -1419,12 +1434,9 @@ impl OAuth2Client {
                     .id_token()
                     .ok_or_else(|| OAuth2Error::TokenValidation("Missing ID token".to_string()))?;
 
-                let id_token_verifier = oidc_client.id_token_verifier();
-                let claims = id_token.claims(&id_token_verifier, nonce).map_err(
-                    |_: openidconnect::ClaimsVerificationError| {
-                        OAuth2Error::TokenValidation("ID token verification failed".to_string())
-                    },
-                )?;
+                let claims = provider
+                    .verify(&self.config, &self.http_client, id_token, nonce)
+                    .await?;
 
                 let subject = claims.subject().as_str().to_string();
                 let issuer = claims.issuer().as_str().to_string();

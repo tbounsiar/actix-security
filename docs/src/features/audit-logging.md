@@ -251,7 +251,7 @@ The severity is the one of the structured event. `Debug` events reach the global
 | `AUTHENTICATION_UNAVAILABLE` | debug | Debug | The server was too busy to check the credentials, `reason=overloaded`: answered 503 |
 | `PASSWORD_CHECK_REFUSED` | warn | Warning | `PasswordCheckLimit` refused a check, for the first refusal of each minute. `refused_total` is the count at that moment, with the limits in `concurrent` and `waiting` |
 | `AUTHENTICATION_BACKEND_ERROR` | warn | Error | Credentials could not be checked: user store, directory, JWK Set, introspection endpoint, refresh token store or OAuth2 discovery failed, or a password check did not finish. `error` has the text of the error. The request goes on as anonymous |
-| `JWKS_REFRESH_FAILED` | warn | Warning | `JwkSetDecoder` could not fetch or parse the JWK Set in `jwk_set_uri`. Cached keys stay in use |
+| `JWKS_REFRESH_FAILED` | warn | Warning | `JwkSetDecoder` could not fetch or parse the JWK Set in `jwk_set_uri`, or `OAuth2Client` could not read the signing keys of the provider `issuer` again. Cached keys stay in use for a limited time |
 | `ACCOUNT_LOCKED` | warn | Error | A failed login locked an account of `AccountLockManager`. `permanent` is `true` for a lock that only `unlock()` lifts |
 | `ACCOUNT_LOCK_RECORDS_DROPPED` | warn | Warning | A full `AccountLockManager` table removed `dropped` records that still counted failures or held a lock: `max_records` is too low, or failed logins arrive on many identifiers |
 

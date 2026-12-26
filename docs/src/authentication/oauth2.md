@@ -218,6 +218,26 @@ no exception for `localhost`. For a provider on the same host or on a private
 container network, call `dangerous_allow_http()`; everything above then
 crosses that network in clear text. The redirect URI is not concerned.
 
+### Key rotation
+
+`OAuth2Client::new` reads the signing keys of an OIDC provider. The client
+reads them again, by running discovery with all its checks:
+
+- when no key it has verifies an ID token. The same token is then checked once
+  more, so the user of the first login after a rotation notices nothing;
+- at the first login after the keys are 5 minutes old, so that a key the
+  provider withdrew stops being accepted.
+
+Two discoveries are at least 30 seconds apart, and concurrent logins share one.
+If discovery fails, the keys already read serve until they are one hour old.
+After that, or when an ID token needs a key that could not be read,
+`exchange_code` returns `OAuth2Error::Discovery` until the provider answers
+again. With the `audit` feature, each failure logs a `JWKS_REFRESH_FAILED`
+warning. These limits are fixed.
+
+Build the client once, before `HttpServer::new`, and clone it for each worker:
+clones share the keys.
+
 ## Authorization Code Flow
 
 ### Step 1: Generate Authorization URL

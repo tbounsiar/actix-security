@@ -25,7 +25,7 @@ log = "0.4"
 
 ## Features
 
-- OpenID Connect discovery: Google's endpoints and signing keys are read at startup
+- OpenID Connect discovery: Google's endpoints and signing keys are read at startup, and again when the keys change
 - PKCE, `state` and nonce, new for each login, kept in the encrypted session cookie and removed at the first callback
 - ID token validation: signature, issuer, audience, expiry, nonce
 - Login through `SessionAuthenticator::login`, which starts from an empty session and applies the default limits: 30 minutes without a request, 12 hours in all
@@ -100,7 +100,6 @@ SessionAuthenticator::login(&session, &user.to_user(), &SESSION_CONFIG)?;
 - Serve the application over HTTPS and set an `https://` redirect URI: the session cookie is then `Secure`. With the `http://` one of this example, it is not.
 - Load the session key from your secret store. The example generates one at startup, so a restart ends every session and two instances cannot share them.
 - The state of a cookie session is in the browser: a copy of the cookie made before the logout works until a limit ends it. Use a store on the server if that matters to you.
-- The signing keys are read once. When Google replaces them, logins fail until the client is built again: restart the application, or build a new `OAuth2Client` from time to time.
 
 ## Spring Security Comparison
 

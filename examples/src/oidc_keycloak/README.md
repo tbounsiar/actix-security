@@ -171,7 +171,6 @@ spring:
 - Reach Keycloak over HTTPS. The example calls `dangerous_allow_http()` for a Keycloak on the same machine only.
 - Load the session key from your secret store. The example generates one at startup, so a restart ends every session and two instances cannot share them.
 - The state of a cookie session is in the browser: a copy of the cookie made before the logout works until a limit ends it. Use a store on the server if that matters to you.
-- `OAuth2Client` reads the signing keys once. After a key rotation in the realm, logins fail until the client is built again: restart the application, or build a new `OAuth2Client` from time to time.
 
 ## Troubleshooting
 

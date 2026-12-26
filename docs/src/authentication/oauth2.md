@@ -108,23 +108,17 @@ let config = OAuth2Config::new(id, secret, redirect)
 assert_eq!(config.registration_id, "my-google-oauth");
 ```
 
+It is also the first part of the [principal name](#principal-name), so it cannot be empty or contain `|`, and changing it renames every user of the provider. `OAuth2Provider::Custom` has no default: set one, different for each provider. `OAuth2ClientRepository::from_configs` refuses two configurations with the same ID.
+
 ## Configuration Options
 
 ```rust
 let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
     // Use a pre-configured provider
-    .provider(OAuth2Provider::Google)
+    .provider(OAuth2Provider::Keycloak)
 
-    // Or configure custom endpoints
-    .authorization_uri("https://auth.example.com/authorize")
-    .token_uri("https://auth.example.com/token")
-    .userinfo_uri("https://auth.example.com/userinfo")
-
-    // OIDC issuer for auto-discovery
-    .issuer_uri("https://auth.example.com")
-
-    // Issuer in ID tokens, when it differs from issuer_uri (see below)
-    .public_issuer_uri("https://sso.example.com")
+    // OIDC: discovery gives the endpoints and the signing keys
+    .issuer_uri("https://auth.example.com/realms/demo")
 
     // Scopes
     .scopes(vec!["openid", "email", "profile"])
@@ -133,25 +127,56 @@ let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
     // PKCE (enabled by default, for every provider)
     .use_pkce(true)
 
-    // Username attribute extraction
+    // Claim that gives the subject part of the principal name (default: "sub")
     .username_attribute("sub")
 
-    // Use the verified email as principal instead of sub (opt-in, see below)
-    .use_email_as_username(true)
+    // Extra parameters of the authorization URL
+    .authorization_param("prompt", "consent")
 
-    // Custom authorization parameters
-    .authorization_param("prompt", "consent");
+    // What the ID token must say about the authentication
+    .required_acr_values(["gold"])
+    .max_authentication_age(Duration::from_secs(3600));
 ```
+
+For a provider without OIDC, set `authorization_uri`, `token_uri` and `userinfo_uri` instead of `issuer_uri`. With OIDC they are not used.
+
+`authorization_param` is refused, when the client is built, for the parameters the client controls: `client_id`, `redirect_uri`, `response_type`, `response_mode`, `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`, `request` and `request_uri`. `max_age` is refused too: use `max_authentication_age`, which also checks the answer.
 
 ### OIDC providers and discovery
 
-For providers where `supports_oidc()` is true (Google, Microsoft, Apple,
-Okta, Auth0, Keycloak), `OAuth2Client::new` runs OIDC discovery against
-`issuer_uri`, or the provider's well-known issuer when none is set. If
-discovery fails, `new` returns `OAuth2Error::Discovery`; an OIDC provider
-without any issuer returns `OAuth2Error::Configuration`. Use
-`OAuth2Client::new_basic` when you deliberately want an OAuth2-only client
-without ID token validation.
+`OAuth2Client::new` uses OIDC when `issuer_uri` is set, whatever the provider,
+and for the providers where `supports_oidc()` is true (Google, Microsoft,
+Apple, Okta, Auth0, Keycloak). It runs discovery against `issuer_uri`, or the
+provider's well-known issuer when none is set. Logins then need a nonce and a
+valid ID token. If discovery fails, `new` returns `OAuth2Error::Discovery`; an
+OIDC provider without any issuer returns `OAuth2Error::Configuration`.
+
+Use `OAuth2Client::new_basic` when you deliberately want an OAuth2-only client
+without ID token validation. It returns `OAuth2Error::Configuration` when the
+configuration relies on an ID token: `issuer_uri`, `public_issuer_uri`,
+`required_acr_values` or `max_authentication_age`.
+
+### Requiring a kind of authentication
+
+`required_acr_values` lists the `acr` values you accept, and
+`max_authentication_age` limits how long ago the user signed in at the
+provider:
+
+```rust
+let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
+    .provider(OAuth2Provider::Keycloak)
+    .issuer_uri("https://sso.example.com/realms/demo")
+    .required_acr_values(["gold"])
+    .max_authentication_age(Duration::from_secs(600));
+```
+
+The client sends `acr_values` and `max_age` in the authorization URL, then
+checks the ID token, because a provider may ignore the request. A login whose
+`acr` is missing or not in the list, or whose `auth_time` is missing or too
+old, fails with `OAuth2Error::TokenValidation`. The age is checked with 60
+seconds of tolerance. The meaning of an `acr` value is up to the provider. The
+three claims are also available as `acr`, `amr` and `auth_time` in
+`IdTokenClaims`.
 
 ### Internal and public issuer
 
@@ -164,7 +189,9 @@ address the application can reach and `public_issuer_uri` to the one in the
 let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
     .provider(OAuth2Provider::Keycloak)
     .issuer_uri("http://keycloak:8080/realms/demo")
-    .public_issuer_uri("https://sso.example.com/realms/demo");
+    .public_issuer_uri("https://sso.example.com/realms/demo")
+    // http:// inside the Compose network (see "Requests to the provider")
+    .dangerous_allow_http();
 ```
 
 Discovery fetches `http://keycloak:8080/realms/demo/.well-known/openid-configuration`
@@ -183,10 +210,13 @@ connection included, and a response over 512 KiB is refused: a provider that
 stops answering fails the login instead of holding it. Redirects are not
 followed.
 
-`http://` endpoints are accepted, so that a provider on the development
-machine works. Nothing warns about one in production: use `https://` for every
-endpoint there, because the client secret, the authorization codes and the
-tokens go through these requests.
+Every provider URL must use `https://`: the client secret, the authorization
+codes and the tokens go through these requests. `OAuth2Client::new` and
+`new_basic` return `OAuth2Error::Configuration` for a configured `http://`
+URL, and `OAuth2Error::Discovery` for one in the discovery document. There is
+no exception for `localhost`. For a provider on the same host or on a private
+container network, call `dangerous_allow_http()`; everything above then
+crosses that network in clear text. The redirect URI is not concerned.
 
 ## Authorization Code Flow
 
@@ -292,7 +322,9 @@ The `OAuth2User` contains information retrieved from the OAuth2 provider:
 
 ```rust
 pub struct OAuth2User {
-    pub sub: String,              // Unique identifier
+    pub sub: String,              // Subject: identifier at the provider
+    pub registration_id: String,  // Which provider
+    pub issuer: Option<String>,   // Issuer of the ID token (OIDC only)
     pub name: Option<String>,
     pub email: Option<String>,
     pub email_verified: Option<bool>,
@@ -302,11 +334,12 @@ pub struct OAuth2User {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
     pub expires_at: Option<i64>,
-    pub provider: String,
+    pub username_subject: Option<String>,
     pub use_email_as_username: bool,
+    pub use_bare_subject_as_username: bool,
 }
 
-// Get the principal name: sub by default
+// Get the principal name, "google|1234567890" for instance
 let username = oauth2_user.username();
 
 // Convert to security User
@@ -316,12 +349,39 @@ let user = oauth2_user.to_user();
 
 ### Principal name
 
-`username()` returns `sub`, the provider's stable unique identifier. It
-returns the email only when both conditions hold:
+`username()` returns `<registration id>|<subject>`, for example
+`github|583231`. The subject alone is only unique at one provider: without the
+prefix, whoever holds the subject `583231` at another provider would be the
+same user. `sub`, `registration_id` and `issuer` are also there separately, for
+an account table keyed by provider and subject.
+
+The subject is the `sub` claim of the ID token. Without OIDC it is the first of
+`sub`, `id` and `user_id` in the userinfo response. A login name such as
+GitHub's `login` is never used: a user can change it and someone else can take
+the old one. `username_attribute` names another claim, for instance `oid` at
+Microsoft. It has to be stable and unique at the provider, and a login without
+it fails. `email` is refused there.
+
+An application with a single provider can keep the bare subject:
+
+```rust
+let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
+    .provider(OAuth2Provider::Google)
+    .use_bare_subject_as_username(true);
+```
+
+Remove that option before adding a second provider.
+
+`username()` returns the email only when both conditions hold:
 
 - the configuration opted in with `OAuth2Config::use_email_as_username(true)`
   (copied to `OAuth2User::use_email_as_username`), and
 - the provider reported `email_verified == true`.
+
+Reserve it to a provider that is authoritative for the address, such as the
+directory of your organization. The name then says nothing about the provider,
+so each provider with this option can sign in as any address it declares
+verified.
 
 An unverified or missing email never becomes the principal: at a provider
 that does not verify addresses, an attacker could otherwise register a
@@ -349,7 +409,9 @@ pub struct IdTokenClaims {
     pub aud: Vec<String>,  // Audience
     pub exp: i64,       // Expiration
     pub iat: i64,       // Issued at
-    pub auth_time: Option<i64>,
+    pub auth_time: Option<i64>,  // When the user signed in at the provider
+    pub acr: Option<String>,     // Level of authentication
+    pub amr: Vec<String>,        // Methods: "pwd", "otp"...
     pub nonce: Option<String>,
     pub at_hash: Option<String>,
 }
@@ -381,17 +443,26 @@ App::new()
 
 ## Custom Provider
 
-Configure a custom OAuth2/OIDC provider:
+For an OIDC provider, the issuer is enough:
 
 ```rust
 let config = OAuth2Config::new("client-id", "secret", "redirect-uri")
-    .registration_id("custom")
-    .authorization_uri("https://custom.example.com/oauth/authorize")
-    .token_uri("https://custom.example.com/oauth/token")
-    .userinfo_uri("https://custom.example.com/oauth/userinfo")
-    // For OIDC with discovery:
-    .issuer_uri("https://custom.example.com")
+    .registration_id("corporate")
+    .issuer_uri("https://sso.example.com")
     .scopes(vec!["openid", "email", "profile"]);
+let client = OAuth2Client::new(config).await?;
+```
+
+For a plain OAuth2 provider, give the three endpoints:
+
+```rust
+let config = OAuth2Config::new("client-id", "secret", "redirect-uri")
+    .registration_id("forge")
+    .authorization_uri("https://forge.example.com/oauth/authorize")
+    .token_uri("https://forge.example.com/oauth/token")
+    .userinfo_uri("https://forge.example.com/oauth/userinfo")
+    .scopes(vec!["read_user"]);
+let client = OAuth2Client::new_basic(config)?;
 ```
 
 ## Complete Example

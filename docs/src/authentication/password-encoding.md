@@ -79,8 +79,8 @@ bcrypt reads the first 72 bytes of a password and ignores the rest. The
 encoder ignores nothing: a password over 72 bytes (counted in UTF-8) is first
 reduced with HMAC-SHA256 and stored as
 `$bcrypt-sha256$v=2,t=2b,r=12$<salt>$<hash>`, the format of Python's passlib.
-Such a hash takes 83 characters instead of 60, so check the width of the
-column, and other bcrypt implementations do not read it.
+Such a hash takes 83 characters instead of 60, or 91 with the `{bcrypt}`
+prefix of `DelegatingPasswordEncoder`, so check the width of the column, and other bcrypt implementations do not read it.
 
 A `$2b$` hash never matches a password over 72 bytes. Hashes that 0.6 or
 another framework made from a longer password hold its first 72 bytes only:

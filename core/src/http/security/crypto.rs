@@ -366,8 +366,9 @@ impl HashEncoder for Argon2PasswordEncoder {
 /// here: a longer password is first reduced with HMAC-SHA256, keyed by the
 /// salt, and stored in the `$bcrypt-sha256$v=2,t=2b,r=12$<salt>$<hash>`
 /// format of Python's passlib. Other bcrypt implementations do not read that
-/// format, and it takes 83 characters where a `$2b$` hash takes 60: check
-/// the width of the column. Passwords up to 72 bytes are stored as plain
+/// format, and it takes 83 characters where a `$2b$` hash takes 60, plus 8
+/// for the `{bcrypt}` prefix of [`DelegatingPasswordEncoder`]: check the
+/// width of the column. Passwords up to 72 bytes are stored as plain
 /// `$2b$` hashes.
 ///
 /// A `$2b$` hash never matches a password over 72 bytes: it was made from
@@ -467,6 +468,14 @@ impl Default for BCryptPasswordEncoder {
     }
 }
 
+/// The base64 of bcrypt. Not `bcrypt::BASE_64`: its type comes from the
+/// `base64` release that crate depends on, which is not always ours.
+#[cfg(feature = "bcrypt")]
+const BCRYPT_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::BCRYPT,
+    base64::engine::general_purpose::NO_PAD,
+);
+
 /// A stored bcrypt hash, taken apart.
 #[cfg(feature = "bcrypt")]
 struct StoredBcrypt {
@@ -485,6 +494,8 @@ impl StoredBcrypt {
 
     /// Parses a stored hash and checks its cost is within limits.
     fn parse(encoded_password: &str) -> Option<Self> {
+        use base64::Engine;
+
         let (bcrypt, hmac_key) = match encoded_password.strip_prefix(Self::SHA256_PREFIX) {
             Some(rest) => {
                 let mut parts = rest.split('$');
@@ -503,6 +514,12 @@ impl StoredBcrypt {
         // The parser `bcrypt::verify` uses: the cost checked here is the one
         // it goes by.
         let cost = bcrypt.parse::<bcrypt::HashParts>().ok()?.get_cost();
+        // `bcrypt::verify` decodes the digest once the hash is computed: the
+        // error would come after one hash, and the decoy would be a second.
+        let salt_and_digest = bcrypt.rsplit('$').find(|part| !part.is_empty())?;
+        BCRYPT_BASE64
+            .decode(salt_and_digest.get(Self::SALT_LEN..)?)
+            .ok()?;
         (cost <= BCryptPasswordEncoder::MAX_COST).then_some(Self {
             cost,
             bcrypt,
@@ -530,13 +547,8 @@ fn bcrypt_sha256_input(raw_password: &str, salt: &str) -> String {
 #[cfg(feature = "bcrypt")]
 impl PasswordEncoder for BCryptPasswordEncoder {
     fn encode(&self, raw_password: &str) -> String {
-        use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
-        use base64::{alphabet, Engine};
+        use base64::Engine;
         use rand::RngCore;
-
-        // Not `bcrypt::BASE_64`: its type comes from the `base64` release that
-        // crate depends on, which is not always ours.
-        const BCRYPT_BASE64: GeneralPurpose = GeneralPurpose::new(&alphabet::BCRYPT, NO_PAD);
 
         if raw_password.len() <= Self::MAX_PLAIN_LEN {
             return bcrypt::hash(raw_password, self.cost)
@@ -577,7 +589,8 @@ impl PasswordEncoder for BCryptPasswordEncoder {
 impl HashEncoder for BCryptPasswordEncoder {
     fn evaluate(&self, raw_password: &str, encoded_password: &str) -> Option<bool> {
         let stored = StoredBcrypt::parse(encoded_password)?;
-        // `bcrypt::verify` gives its errors before it computes anything.
+        // `parse` has read the digest: the errors that `bcrypt::verify` has
+        // left come before it computes anything.
         match &stored.hmac_key {
             Some(key) => {
                 bcrypt::verify(bcrypt_sha256_input(raw_password, key), &stored.bcrypt).ok()
@@ -1509,6 +1522,13 @@ mod decoy_tests {
             // Below what bcrypt computes, and a salt it cannot read.
             format!("{{bcrypt}}$2b$03${}", "a".repeat(53)),
             format!("{{bcrypt}}$2b$04${}", "!".repeat(53)),
+            // A salt it can read, before a digest it cannot.
+            format!("{{bcrypt}}$2b$04${}{}", ".".repeat(22), "!".repeat(31)),
+            format!(
+                "{{bcrypt}}$bcrypt-sha256$v=2,t=2b,r=4${}${}",
+                ".".repeat(22),
+                "!".repeat(31)
+            ),
             format!("{{pbkdf2}}$pbkdf2-sha256$i=2000001,l=32${SALT_AND_HASH}"),
             "{pbkdf2}$pbkdf2-sha256$i=1000,l=32$c29tZXNhbHRzb21lc2FsdA".into(),
             format!("{{scrypt}}$scrypt$ln=30,r=8,p=1${SALT_AND_HASH}"),
@@ -1520,6 +1540,19 @@ mod decoy_tests {
                     1,
                     "{stored}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn bcrypt_digest_that_cannot_be_read_is_refused_before_the_hash() {
+        let salt = ".".repeat(22);
+        for (digest, readable) in [(".".repeat(31), true), ("!".repeat(31), false)] {
+            for stored in [
+                format!("$2b$04${salt}{digest}"),
+                format!("$bcrypt-sha256$v=2,t=2b,r=4${salt}${digest}"),
+            ] {
+                assert_eq!(StoredBcrypt::parse(&stored).is_some(), readable, "{stored}");
             }
         }
     }

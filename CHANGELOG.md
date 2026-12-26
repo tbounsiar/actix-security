@@ -86,7 +86,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `allow_plain_text_passwords()` is called. A `DefaultEncoder` variant exists
   only with the feature of its encoder.
 - **Breaking:** `AccountLockManager` follows identifiers without surrounding
-  spaces and in lower case. `LockConfig` has a new public field.
+  spaces and in lower case, and counts every spelling of a name together,
+  those the user store does not have included. Call `unlock()` for a new
+  account whose name may have been tried before. `LockConfig` has a new public
+  field.
+- A stored password that an encoder cannot evaluate, such as `{null}`, a
+  disabled algorithm or a cost above the limit, costs one hash before it is
+  refused. The time of the refusal told that the account exists.
 - **Breaking:** the logger given to `init_global_logger` receives the events of
   the crate. Handlers run during the request and must not block.
 - **Breaking:** `SecurityEventType` and `SecurityEventSeverity` are
@@ -201,8 +207,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** bcrypt no longer ignores what follows the 72nd byte of a
   password. A longer password is stored in the `$bcrypt-sha256$` format and
   never matches a plain bcrypt hash.
-- A stored password hash with an excessive cost is refused before it is
-  computed.
+- A stored password hash with an excessive cost, or that gives a parameter
+  twice, is refused before it is computed.
 - Built without `argon2`, `MemoryAuthenticator::new()` no longer keeps and
   compares passwords as plain text.
 - OAuth2: the same identifier at two providers is no longer the same user, and

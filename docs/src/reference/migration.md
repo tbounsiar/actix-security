@@ -58,7 +58,7 @@ if password_ok {
 
 The built-in authenticators do it already when the manager is their `login_attempt_guard`. Do not call `begin_attempt` around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own `LoginAttemptGuard` has to give back in `abandoned` what `permits` reserves.
 
-`Alice` and `alice` share one lock. To follow the exact name, call `LockConfig::new().identifier_normalizer(str::to_string)`. A `LockConfig { .. }` literal needs `..LockConfig::default()`.
+`Alice` and `alice` share one lock, even if your store knows only one of them. If your store merges more than case and surrounding spaces, such as accents, give `identifier_normalizer` a function that merges the same names: otherwise parallel requests can tell which accounts exist. Use `LockConfig::new().identifier_normalizer(str::to_string)` only with a store that compares names exactly. After creating an account, call `locks.unlock(name).await` to clear what was sent under that name before. A `LockConfig { .. }` literal needs `..LockConfig::default()`.
 
 ### Audit logs
 

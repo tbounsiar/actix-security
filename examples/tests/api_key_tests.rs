@@ -55,6 +55,7 @@ fn get_test_repository() -> Arc<InMemoryApiKeyRepository> {
                     .with_key(
                         ApiKey::new("sk_live_abc123")
                             .name("Production API Key")
+                            .owner("service-a@example.com")
                             .roles(vec!["API_USER".into()])
                             .authorities(vec!["api:read".into()]),
                     )
@@ -146,6 +147,9 @@ async fn test_api_key_in_header_valid() {
 
     let resp = test::call_service(&app, req).await;
     assert_ok(&resp);
+    // The handler sees the owner of the key, not its label.
+    let body = test::read_body(resp).await;
+    assert_eq!(body, "API User: service-a@example.com");
 }
 
 #[actix_web::test]

@@ -71,11 +71,12 @@ async fn api_admin(user: AuthenticatedUser) -> impl Responder {
     }))
 }
 
-/// Endpoint showing API key info
+/// Endpoint showing who the API key authenticates as: its owner. The name of
+/// the key is only a label.
 #[get("/api/me")]
 async fn api_me(user: AuthenticatedUser) -> impl Responder {
     HttpResponse::Ok().json(serde_json::json!({
-        "api_key_name": user.get_username(),
+        "owner": user.get_username(),
         "roles": user.get_roles(),
         "authorities": user.get_authorities()
     }))

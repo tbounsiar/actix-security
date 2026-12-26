@@ -20,8 +20,8 @@ use std::sync::RwLock;
 /// presented key against a stored value must be constant time
 /// ([`constant_time_eq_str`]); a hashed lookup by exact digest match in the
 /// database is fine, since the digest is not secret. Give each stored key an
-/// opaque [`id`](ApiKey::id) so the principal name reported to the
-/// application never contains the key.
+/// opaque [`id`](ApiKey::id) and an [`owner`](ApiKey::owner): one of them is
+/// the principal name reported to the application.
 ///
 /// # Example
 ///
@@ -85,11 +85,11 @@ pub trait ApiKeyRepository: Send + Sync {
 /// impl AsyncApiKeyRepository for PgApiKeyRepository {
 ///     async fn find_by_key(&self, key: &str) -> Option<ApiKey> {
 ///         let digest = hex::encode(Sha256::digest(key.as_bytes()));
-///         let row = sqlx::query!("SELECT id, name, roles FROM api_keys WHERE key_sha256 = $1", digest)
+///         let row = sqlx::query!("SELECT id, owner, roles FROM api_keys WHERE key_sha256 = $1", digest)
 ///             .fetch_optional(&self.pool)
 ///             .await
 ///             .ok()??;
-///         Some(ApiKey::new(key).id(row.id).name(row.name).roles(row.roles))
+///         Some(ApiKey::new(key).id(row.id).owner(row.owner).roles(row.roles))
 ///     }
 /// }
 /// ```

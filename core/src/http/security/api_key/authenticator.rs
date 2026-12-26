@@ -204,7 +204,7 @@ fn check_key(config: &ApiKeyConfig, api_key: Option<ApiKey>) -> Result<User, Api
         return Err(ApiKeyError::Expired);
     }
 
-    // The principal is name, owner or opaque id, never the key itself.
+    // The principal is the owner or the opaque id, never the key itself.
     let mut user = User::new(
         api_key.principal_name().to_string(),
         String::new(), // No password for API keys
@@ -236,6 +236,7 @@ mod tests {
             .with_key(
                 ApiKey::new("valid_key")
                     .name("Test Key")
+                    .owner("alice")
                     .roles(vec!["API_USER".into()])
                     .authorities(vec!["api:read".into()]),
             )
@@ -262,7 +263,7 @@ mod tests {
 
         let user = auth.get_user(&req);
         assert!(user.is_some());
-        assert_eq!(user.unwrap().get_username(), "Test Key");
+        assert_eq!(user.unwrap().get_username(), "alice");
     }
 
     #[test]
@@ -387,7 +388,7 @@ mod tests {
             .uri("/?api_key=valid_key")
             .insert_header(("X-API-Key", ""))
             .to_srv_request();
-        assert_eq!(auth.get_user(&req).unwrap().get_username(), "Test Key");
+        assert_eq!(auth.get_user(&req).unwrap().get_username(), "alice");
     }
 
     #[test]
@@ -462,6 +463,21 @@ mod tests {
     }
 
     #[test]
+    fn label_of_a_key_does_not_impersonate_a_user() {
+        let repo = InMemoryApiKeyRepository::new()
+            .with_key(ApiKey::new("sk_owned").owner("mallory").name("admin"))
+            .with_key(ApiKey::new("sk_unowned").id("key-42").name("admin"));
+        let auth = ApiKeyAuthenticator::new(repo);
+
+        for (key, principal) in [("sk_owned", "mallory"), ("sk_unowned", "key-42")] {
+            let req = TestRequest::default()
+                .insert_header(("X-API-Key", key))
+                .to_srv_request();
+            assert_eq!(auth.get_user(&req).unwrap().get_username(), principal);
+        }
+    }
+
+    #[test]
     fn username_never_equals_the_key() {
         let repo = InMemoryApiKeyRepository::new()
             .with_key(ApiKey::new("sk_bare_key"))
@@ -515,6 +531,7 @@ mod async_tests {
         let keys = [
             ApiKey::new("valid_key")
                 .name("Test Key")
+                .owner("alice")
                 .roles(vec!["API_USER".into()]),
             ApiKey::new("disabled_key").enabled(false),
             ApiKey::new("expired_key").expires_at(SystemTime::UNIX_EPOCH),
@@ -543,7 +560,7 @@ mod async_tests {
             .await
             .expect("authenticated");
 
-        assert_eq!(user.get_username(), "Test Key");
+        assert_eq!(user.get_username(), "alice");
         assert!(user.has_role("API_USER"));
     }
 
@@ -611,7 +628,7 @@ mod async_tests {
         assert_eq!(count(), 2);
 
         let with_value = AsyncApiKeyAuthenticator::new(AnswersWith(
-            ApiKey::new("stored-value").name("set-key"),
+            ApiKey::new("stored-value").owner("set-key"),
             lookups.clone(),
         ))
         .config(ApiKeyConfig::header("X-API-Key"));

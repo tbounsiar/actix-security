@@ -42,6 +42,8 @@ The server will start at `http://localhost:8080`.
 | `sk_test_temp_key` | API_USER | api:read (expires in 24h) |
 | `sk_disabled_key` | API_USER | - (disabled) |
 
+Requests are authenticated as the owner of the key (`service-a@example.com` for the first one). The name of a key is only a label.
+
 ## Endpoints
 
 | Endpoint | Authorization | Description |
@@ -50,7 +52,7 @@ The server will start at `http://localhost:8080`.
 | `/health` | None | Health check |
 | `/api/data` | Role: API_USER | Protected API data |
 | `/api/admin` | Role: ADMIN | Admin-only endpoint |
-| `/api/me` | Role: API_USER | API key info |
+| `/api/me` | Role: API_USER | Owner, roles and authorities of the key |
 
 ## Testing
 
@@ -86,6 +88,7 @@ curl -H "X-API-Key: sk_disabled_key" http://127.0.0.1:8080/api/data
 let repository = InMemoryApiKeyRepository::new()
     .with_key(ApiKey::new("sk_live_abc123")
         .name("Production Key")
+        .owner("service-a@example.com")
         .roles(vec!["API_USER".into()])
         .authorities(vec!["api:read".into()]));
 

@@ -283,3 +283,106 @@ async fn test_refreshed_access_token_has_the_roles_of_the_user() {
     assert!(claims.roles.contains(&"ADMIN".to_string()));
     assert_eq!(claims.iss.as_deref(), Some("test-issuer"));
 }
+
+// =============================================================================
+// The example itself
+// =============================================================================
+
+#[path = "../src/jwt_auth/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
+/// Starts the example and returns its URL.
+async fn start_example() -> String {
+    let (listener, url) = support::free_port();
+    actix_web::rt::spawn(example::run(listener).await.unwrap());
+    url
+}
+
+async fn post_json(url: String, body: serde_json::Value) -> reqwest::Response {
+    let client = support::browser();
+    client.post(url).json(&body).send().await.unwrap()
+}
+
+/// Logs in and returns the access token and the refresh token.
+async fn example_tokens(url: &str) -> (String, String) {
+    let response = post_json(
+        format!("{url}/login"),
+        serde_json::json!({ "username": "user", "password": "user" }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    let token = |name: &str| body[name].as_str().unwrap().to_string();
+    (token("access_token"), token("refresh_token"))
+}
+
+async fn example_me(url: &str, token: Option<&str>) -> reqwest::StatusCode {
+    let mut request = support::browser().get(format!("{url}/api/me"));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    request.send().await.unwrap().status()
+}
+
+#[actix_web::test]
+async fn example_gives_no_token_for_a_wrong_password() {
+    let url = start_example().await;
+
+    let mut answers = Vec::new();
+    for (username, password) in [("user", "wrong"), ("nobody", "user")] {
+        let response = post_json(
+            format!("{url}/login"),
+            serde_json::json!({ "username": username, "password": password }),
+        )
+        .await;
+        assert_eq!(response.status(), 401);
+        answers.push(response.text().await.unwrap());
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
+#[actix_web::test]
+async fn example_accepts_its_access_tokens_only() {
+    let url = start_example().await;
+    let (access, refresh) = example_tokens(&url).await;
+
+    assert_eq!(example_me(&url, Some(&access)).await, 200);
+    assert_eq!(example_me(&url, None).await, 401);
+    assert_eq!(example_me(&url, Some(&refresh)).await, 401);
+
+    // Signed with the secret that the source used to hold
+    let forged = JwtTokenService::new(
+        JwtConfig::new("my-super-secret-key-for-jwt-signing")
+            .issuer("actix-security-example")
+            .audience("api-users"),
+    )
+    .generate_token(&TestUsers::new().admin)
+    .unwrap();
+    assert_eq!(example_me(&url, Some(&forged)).await, 401);
+}
+
+#[actix_web::test]
+async fn example_refresh_token_works_once_and_not_after_the_logout() {
+    let url = start_example().await;
+    let exchange = |token: String| {
+        post_json(
+            format!("{url}/refresh"),
+            serde_json::json!({ "refresh_token": token }),
+        )
+    };
+
+    let (_, refresh) = example_tokens(&url).await;
+    assert_eq!(exchange(refresh.clone()).await.status(), 200);
+    assert_eq!(exchange(refresh).await.status(), 401);
+
+    let (_, refresh) = example_tokens(&url).await;
+    let response = post_json(
+        format!("{url}/logout"),
+        serde_json::json!({ "refresh_token": refresh }),
+    )
+    .await;
+    assert_eq!(response.status(), 204);
+    assert_eq!(exchange(refresh).await.status(), 401);
+}

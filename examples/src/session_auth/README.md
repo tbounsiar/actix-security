@@ -12,22 +12,22 @@ actix-web = "4"
 actix-security = { version = "0.6", features = ["session", "argon2"] }
 actix-session = { version = "0.10", features = ["cookie-session"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
 ```
 
 ## Features
 
 - Cookie-based session management
 - Session fixation protection on login
+- Sessions ended after 30 minutes without a request and 12 hours after the login
 - Session invalidation on logout
+- Password checks off the worker threads, at the same cost for an unknown user
 
 ## Running the Example
 
 ```bash
-# From the project root
-cargo run --bin session_auth
-
-# Or from the examples directory
 cargo run -p actix-security-examples --bin session_auth
 ```
 
@@ -41,6 +41,7 @@ The server will start at `http://localhost:8080`.
 | `/login` | POST | None | Check the credentials (JSON body) and create the session |
 | `/logout` | POST | None | Destroy the session |
 | `/dashboard` | GET | Session | The user of the session, or `401` |
+| `/admin` | GET | Role: ADMIN | `401` without a session, `403` without the role |
 
 ## Test Users
 
@@ -65,6 +66,9 @@ curl -c cookies.txt -X POST http://localhost:8080/login \
 ```bash
 # Use the session cookie
 curl -b cookies.txt http://localhost:8080/dashboard
+
+# Without a session (401)
+curl -i http://localhost:8080/dashboard
 ```
 
 ### Logout
@@ -75,33 +79,52 @@ curl -b cookies.txt -c cookies.txt -X POST http://localhost:8080/logout
 
 ## Code Overview
 
-The example wraps the application in the session middleware only. Its handlers call `SessionAuthenticator` themselves:
+`SecurityTransform` reads the user of each request from its session. There are no URL rules: a handler is protected by its `AuthenticatedUser` parameter or by a macro, and is public without them.
 
 ```rust
-// Session configuration, kept in the application state for the handlers
-let session_config = SessionConfig::new()
-    .user_key("user")
-    .fixation_strategy(SessionFixationStrategy::MigrateSession);
+// One configuration for the middleware and for the handlers
+static SESSION_CONFIG: LazyLock<SessionConfig> = LazyLock::new(|| {
+    SessionConfig::new()
+        .fixation_strategy(SessionFixationStrategy::MigrateSession)
+        .idle_timeout(Duration::from_secs(30 * 60))
+        .max_lifetime(Duration::from_secs(12 * 60 * 60))
+});
+
+fn session_authenticator() -> SessionAuthenticator {
+    SessionAuthenticator::new(SESSION_CONFIG.clone())
+}
 
 App::new()
     .wrap(
+        SecurityTransform::new()
+            .config_authenticator(session_authenticator)
+            .method_security_only(),
+    )
+    // Registered last, so it runs first
+    .wrap(
         SessionMiddleware::builder(CookieSessionStore::default(), secret_key.clone())
-            .cookie_secure(false) // Set to true in production with HTTPS
+            .cookie_secure(false) // Local development over HTTP only
             .build(),
     )
-    .app_data(web::Data::new(state.clone()))
 
-// In `login`, once the password is checked
-SessionAuthenticator::login(&session, user, &data.session_config)
+// In `login`: the check runs off the worker thread
+users.authenticate(&credentials.username, &credentials.password).await
+// then, with the user it returned
+SessionAuthenticator::login(&session, &user, &SESSION_CONFIG)
 
-// In `dashboard`: the user of the session, if any
-SessionAuthenticator::get_session_user(&session, &data.session_config)
+// Protected handlers
+#[get("/dashboard")]
+async fn dashboard(user: AuthenticatedUser) -> impl Responder { ... }
+
+#[secured("ADMIN")]
+#[get("/admin")]
+async fn admin(user: AuthenticatedUser) -> impl Responder { ... }
 
 // In `logout`
-SessionAuthenticator::logout(&session, &data.session_config);
+SessionAuthenticator::logout(&session, &SESSION_CONFIG);
 ```
 
-To have `SecurityTransform` read the user from the session and apply URL rules, see [Session Authentication](../../../docs/src/authentication/session-auth.md) in the guide.
+To protect routes by URL instead, see [Session Authentication](../../../docs/src/authentication/session-auth.md) in the guide.
 
 ## Session Fixation Protection
 
@@ -113,7 +136,15 @@ The library supports three session fixation strategies:
 | `NewSession` | New session id, attributes dropped |
 | `None` | No protection (not recommended) |
 
-`SessionAuthenticator::logout` purges the session: state deleted, removal cookie sent.
+`SessionAuthenticator::logout` purges the session: state deleted, removal cookie sent. With `CookieSessionStore` the state is in the cookie, so a copy of the cookie made before the logout works until a time limit ends it. The [security_complete](../security_complete/README.md) example shows the registry that ends the copies too.
+
+## Before Production
+
+- Remove `cookie_secure(false)` and serve the application over HTTPS.
+- Load the cookie key from a secret store. The example generates one at each start, which logs everyone out.
+- Load the users from a store instead of writing them in the source.
+- The example has no CSRF token. A cross-site page cannot use the session here: the cookie is `SameSite=Lax`, the default of actix-session, and `/login` takes JSON only. An application with HTML forms adds `CsrfProtection`, as [form_login](../form_login/README.md) does.
+- Nothing here limits the password guesses: see [security_complete](../security_complete/README.md).
 
 ## Spring Security Equivalent
 
@@ -130,6 +161,7 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
             .and()
             .authorizeRequests()
                 .antMatchers("/dashboard").authenticated()
+                .antMatchers("/admin").hasRole("ADMIN")
                 .anyRequest().permitAll()
             .and()
             .formLogin()
@@ -149,7 +181,7 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
 | `idle_timeout` | A session with no request for this long is ended | 30 minutes |
 | `max_lifetime` | A session is ended this long after its login | 12 hours |
 
-The two limits are enforced by `SessionAuthenticator` whatever the session store. This example keeps their defaults.
+The two limits are enforced by `SessionAuthenticator` whatever the session store. This example sets both to their defaults, to show where they go.
 
 ## Related Examples
 

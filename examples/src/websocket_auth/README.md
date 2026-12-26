@@ -8,10 +8,15 @@ Add these dependencies to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-web = "4"
+actix-web = { version = "4", features = ["secure-cookies"] }  # Key, for the random secret
 actix-ws = "0.3"
-actix-security = { version = "0.6", features = ["websocket", "jwt"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+actix-security = { version = "0.6", features = ["websocket", "jwt", "argon2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+base64 = "0.22"
+log = "0.4"
+env_logger = "0.11"
 ```
 
 ## Features
@@ -25,12 +30,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ## Running the Example
 
 ```bash
-# From the project root
-cargo run --bin websocket_auth
-
-# Or from the examples directory
 cargo run -p actix-security-examples --bin websocket_auth
 ```
+
+The tokens are signed with the secret in `JWT_SECRET`, at least 32 bytes long. Without this variable the example signs with a random secret, which it says at startup: the tokens then stop working when it restarts.
 
 The server will start at `http://localhost:8080`.
 
@@ -40,8 +43,8 @@ The server will start at `http://localhost:8080`.
 |----------|--------|-------------|
 | `/` | GET | API documentation |
 | `/login` | POST | Get JWT token |
-| `/ws` | WebSocket | Secure WebSocket (auth + origin) |
-| `/ws/config` | WebSocket | WebSocketSecurityConfig example |
+| `/ws` | WebSocket | Origin, user and `ws:connect` authority checked one by one |
+| `/ws/config` | WebSocket | The same checks with `WebSocketSecurityConfig` |
 | `/ws/public` | WebSocket | Public WebSocket (origin check only) |
 | `/test` | GET | Browser test page |
 
@@ -51,6 +54,7 @@ The server will start at `http://localhost:8080`.
 |----------|----------|-------|-------------|
 | admin | admin | ADMIN, USER | ws:connect, ws:admin |
 | user | user | USER | ws:connect |
+| guest | guest | GUEST | (none: `/ws` and `/ws/config` answer `403`) |
 
 ## Testing
 
@@ -86,59 +90,66 @@ websocat "ws://localhost:8080/ws/public" \
 
 ### CSWSH Prevention
 
-Cross-Site WebSocket Hijacking is prevented by validating the Origin header:
+Cross-Site WebSocket Hijacking is prevented by validating the `Origin` header. A handshake from another origin, another port of `localhost` included, or without an origin gets `403`:
 
 ```rust
-let origin_validator = OriginValidator::builder()
-    .allow("http://localhost:8080")
-    .allow("http://127.0.0.1:8080")
-    .allow_localhost_in_dev(true)
-    .build();
+let origins = OriginValidator::new(&["http://localhost:8080", "http://127.0.0.1:8080"]);
 ```
 
 ### JWT Validation
 
-The server validates JWT tokens in the Authorization header:
+`SecurityTransform` validates the token of the `Authorization` header and gives its user to the handlers. There are no URL rules: each WebSocket handler checks the user itself.
 
 ```rust
-let auth_header = req.headers().get("Authorization");
-let token = auth_header.and_then(|h| h.strip_prefix("Bearer "));
-let user = jwt_authenticator.validate_token(token)?;
+fn jwt_authenticator() -> JwtAuthenticator {
+    JwtAuthenticator::new(JWT_CONFIG.clone())
+}
+
+App::new().wrap(
+    SecurityTransform::new()
+        .config_authenticator(jwt_authenticator)
+        .method_security_only(),
+)
 ```
 
 ### Authority Checks
 
-WebSocket connections can require specific authorities:
+Connecting needs an authority. A message that needs a role checks it on its own: `admin-command` is refused to `user`.
 
 ```rust
-if !user.has_authority("ws:connect") {
-    return Err(ErrorForbidden("Missing ws:connect authority"));
+#[get("/ws")]
+async fn ws_handler(
+    req: HttpRequest,
+    stream: web::Payload,
+    origins: web::Data<OriginValidator>,
+) -> Result<HttpResponse, actix_web::Error> {
+    // 403 for the origin, 401 without a user, 403 without the authority
+    let user =
+        WebSocketUser::extract_with_origin(&req, &origins)?.require_authority("ws:connect")?;
+
+    echo(&req, stream, Some(user.into_inner()))
 }
 ```
 
-## Code Overview
+`WebSocketSecurityConfig` describes the same checks once:
 
 ```rust
-// Origin validator for CSWSH prevention
-let origin_validator = OriginValidator::builder()
-    .allow("http://localhost:8080")
-    .allow_localhost_in_dev(true)
-    .build();
-
-// WebSocket security configuration
 let ws_config = WebSocketSecurityConfig::new()
-    .allowed_origins(vec!["http://localhost:8080".into()])
+    .allowed_origins(vec!["http://localhost:8080".into(), "http://127.0.0.1:8080".into()])
     .require_authentication(true)
     .required_authorities(vec!["ws:connect".into()]);
 
-// In handler
-#[get("/ws")]
-async fn ws_handler(req: HttpRequest, stream: Payload) -> Result<HttpResponse, Error> {
-    origin_validator.validate(&req)?;  // CSWSH check
-    let user = extract_jwt_user(&req)?;  // Auth check
-    // ... upgrade to WebSocket
-}
+// In the handler
+let user = config.validate_upgrade(&req)?.into_user();
 ```
+
+## Before Production
+
+- Set `JWT_SECRET` from a secret store, and refuse to start without it.
+- List the `https://` origins of the application, and use `wss://`.
+- A connection keeps the user of its handshake until it closes, even when the token expires or the user loses a role. Close the connections that must not outlive the token.
+- Load the users from a store instead of writing them in the source.
+- Nothing here limits the password guesses: see [security_complete](../security_complete/README.md).
 
 ## Spring Security Comparison
 

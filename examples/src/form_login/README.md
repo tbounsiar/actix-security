@@ -11,8 +11,8 @@ Add these dependencies to your `Cargo.toml`:
 actix-web = "4"
 actix-security = { version = "0.6", features = ["form-login", "csrf", "argon2"] }
 actix-session = { version = "0.10", features = ["cookie-session"] }
-serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+log = "0.4"
+env_logger = "0.11"
 ```
 
 ## Features
@@ -21,15 +21,13 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 - CSRF protection: the token is read from the hidden `_csrf` form field
 - Session fixation protection and CSRF token regeneration on login
 - Session invalidation on logout
-- Success/failure redirects restricted to local paths
+- Sessions ended after 30 minutes without a request and 12 hours after the login
+- Security headers of `SecurityHeaders::strict()`, with the CSS in a file of its own
+- Password checks off the worker threads, at the same cost for an unknown user
 
 ## Running the Example
 
 ```bash
-# From the project root
-cargo run --bin form_login
-
-# Or from the examples directory
 cargo run -p actix-security-examples --bin form_login
 ```
 
@@ -42,8 +40,9 @@ The server will start at `http://localhost:8080`.
 | `/` | GET | Home page (redirects to `/login` when not logged in) |
 | `/login` | GET | Login form page with the CSRF token |
 | `/login` | POST | Process login (`_csrf` field required) |
-| `/login-error` | GET | Login form with an error message |
+| `/login?error` | GET | Login form with an error message |
 | `/logout` | POST | Invalidate the session (`_csrf` field required) |
+| `/style.css` | GET | Style sheet, public |
 
 ## Test Users
 
@@ -73,7 +72,7 @@ curl -b cookies.txt -c cookies.txt -i -X POST http://localhost:8080/login \
   -d "username=admin&password=admin&_csrf=<token>"
 
 # Without the token: 403
-curl -b cookies.txt -i -X POST http://localhost:8080/login \
+curl -i -X POST http://localhost:8080/login \
   -d "username=admin&password=admin"
 ```
 
@@ -94,29 +93,57 @@ The login form includes a hidden CSRF token read from the request extensions:
 
 ```rust
 // Form login configuration
-let form_login = FormLoginConfig::new()
-    .login_page("/login")
-    .login_processing_url("/login")
-    .default_success_url("/")
-    .failure_url("/login-error")
-    .logout_url("/logout")
-    .logout_success_url("/login");
+let form_login = FormLoginHandler::new(
+    FormLoginConfig::new()
+        .login_page("/login")
+        .login_processing_url("/login")
+        .default_success_url("/")
+        .failure_url("/login?error")
+        .logout_url("/logout")
+        .logout_success_url("/login"),
+    SESSION_CONFIG.clone(),
+);
 
-let handler = FormLoginHandler::new(form_login, SessionConfig::new());
+// Anonymous requests are sent to /login
+fn authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher().login_url("/login")
+}
 
-// CSRF middleware, registered before the session middleware so that the
-// session wraps it
 App::new()
-    .wrap(CsrfProtection::new(CsrfConfig::new()))
-    .wrap(SessionMiddleware::new(CookieSessionStore::default(), secret_key.clone()));
+    .service(style) // public: outside the scope, and before it
+    .service(
+        // Reverse registration order: the session is loaded, the user is
+        // read from it, then the CSRF token of a POST is checked
+        web::scope("")
+            .wrap(CsrfProtection::new(CsrfConfig::new()))
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(session_authenticator)
+                    .config_authorizer(authorizer),
+            )
+            .wrap(session_middleware), // SessionMiddleware, see main.rs
+    )
+    .wrap(SecurityHeaders::strict())
 
-// In the POST /login handler: stores the user (new session id),
-// regenerates the CSRF token and redirects
-handler.on_authentication_success(&req, &user, None)
+// In the POST /login handler: the check runs off the worker thread
+match users.authenticate(&form.username, &form.password).await {
+    // Stores the user (new session id), regenerates the CSRF token and
+    // redirects
+    Ok(Some(user)) => form_login.on_authentication_success(&req, &user, None),
+    Ok(None) => form_login.on_authentication_failure(),
+    // ... 503 when too many checks are running, see main.rs
+}
 
 // In the POST /logout handler: purges the session and redirects
-handler.on_logout(&session)
+form_login.on_logout(&session)
 ```
+
+## Before Production
+
+- Remove `cookie_secure(false)` and serve the application over HTTPS.
+- Load the cookie key from a secret store. The example generates one at each start, which logs everyone out.
+- Load the users from a store instead of writing them in the source.
+- Nothing here limits the password guesses: see [security_complete](../security_complete/README.md).
 
 ## CSRF Token Usage
 
@@ -151,19 +178,17 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
     protected void configure(HttpSecurity http) throws Exception {
         http
             .authorizeRequests()
-                .antMatchers("/admin/**").hasRole("ADMIN")
-                .antMatchers("/dashboard/**").authenticated()
-                .anyRequest().permitAll()
+                .anyRequest().authenticated()
             .and()
             .formLogin()
                 .loginPage("/login")
                 .loginProcessingUrl("/login")
-                .defaultSuccessUrl("/dashboard")
+                .defaultSuccessUrl("/")
                 .failureUrl("/login?error")
             .and()
             .logout()
                 .logoutUrl("/logout")
-                .logoutSuccessUrl("/login?logout")
+                .logoutSuccessUrl("/login")
             .and()
             .csrf();
     }
@@ -182,7 +207,7 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
 | `logout_success_url` | Redirect after logout | "/login?logout" |
 | `remember_me_cookie_name` | Remember-me cookie cleared on logout | none |
 
-A saved request URL (`on_authentication_success(.., Some(url))` or `save_request`) is followed only if it is a local path: `//evil.example`, `https://evil.example` or `javascript:` targets fall back to `default_success_url`.
+The example always redirects to `/` after a login. A saved request URL (`on_authentication_success(.., Some(url))` or `save_request`) is followed only if it is a local path: `//evil.example`, `https://evil.example` or `javascript:` targets fall back to `default_success_url`.
 
 ## Related Examples
 

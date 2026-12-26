@@ -365,3 +365,92 @@ async fn test_logout_purges_session_and_clears_remember_me_cookie() {
         .map(|a| a.is_zero() || a.is_negative())
         .unwrap_or(false));
 }
+
+// =============================================================================
+// The example itself
+// =============================================================================
+
+#[path = "../src/form_login/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
+#[actix_web::test]
+async fn example_sends_an_anonymous_visitor_to_the_login_page() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    let response = support::get(&client, format!("{url}/")).await;
+    assert_eq!(support::location(&response), "/login");
+}
+
+#[actix_web::test]
+async fn example_refuses_a_form_without_the_csrf_token() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    // The right password, in a session that has a token
+    support::csrf_token(&client, &format!("{url}/login")).await;
+    let response = client
+        .post(format!("{url}/login"))
+        .form(&[("username", "user"), ("password", "user")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+
+    support::submit_login(&client, &url, "user", "user").await;
+    let response = client.post(format!("{url}/logout")).send().await.unwrap();
+    assert_eq!(response.status(), 403);
+    let response = support::get(&client, format!("{url}/")).await;
+    assert_eq!(response.status(), 200, "still logged in");
+}
+
+#[actix_web::test]
+async fn example_gives_one_answer_to_a_wrong_password_and_an_unknown_user() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    for (username, password) in [("user", "wrong"), ("nobody", "user")] {
+        let response = support::submit_login(&client, &url, username, password).await;
+        assert_eq!(support::location(&response), "/login?error");
+    }
+    let page = support::get(&client, format!("{url}/login?error")).await;
+    let html = page.text().await.unwrap();
+    assert!(html.contains("Invalid username or password"));
+}
+
+#[actix_web::test]
+async fn example_logs_in_and_out() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    let response = support::submit_login(&client, &url, "user", "user").await;
+    assert_eq!(support::location(&response), "/");
+    let token = support::csrf_token(&client, &format!("{url}/")).await;
+
+    let response = client
+        .post(format!("{url}/logout"))
+        .form(&[("_csrf", token)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(support::location(&response), "/login");
+    let response = support::get(&client, format!("{url}/")).await;
+    assert_eq!(support::location(&response), "/login");
+}
+
+#[actix_web::test]
+async fn example_page_fits_its_security_policy() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    let page = support::get(&client, format!("{url}/login")).await;
+    let policy = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(!policy.contains("unsafe-inline"), "{policy}");
+    let html = page.text().await.unwrap();
+    assert!(!html.contains("<style") && !html.contains(" style="));
+
+    let style = support::get(&client, format!("{url}/style.css")).await;
+    assert_eq!(style.status(), 200);
+}

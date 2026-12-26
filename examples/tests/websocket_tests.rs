@@ -504,3 +504,98 @@ async fn test_origin_validator_builder_pattern() {
     let req = create_request_with_origin(Some("http://localhost:5173"));
     assert!(validator.validate(&req).is_ok());
 }
+
+// =============================================================================
+// The example itself
+// =============================================================================
+
+#[path = "../src/websocket_auth/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
+const ORIGIN: &str = "http://localhost:8080";
+
+/// Asks for a WebSocket and returns the status of the answer: `101` when the
+/// connection is open.
+async fn handshake(
+    url: &str,
+    path: &str,
+    origin: Option<&str>,
+    token: Option<&str>,
+) -> reqwest::StatusCode {
+    let mut request = support::browser()
+        .get(format!("{url}{path}"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+    if let Some(origin) = origin {
+        request = request.header("Origin", origin);
+    }
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    request.send().await.unwrap().status()
+}
+
+async fn example_login(url: &str, username: &str, password: &str) -> reqwest::Response {
+    support::browser()
+        .post(format!("{url}/login"))
+        .json(&serde_json::json!({ "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn example_token(url: &str, username: &str) -> String {
+    let response = example_login(url, username, username).await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    body["token"].as_str().unwrap().to_string()
+}
+
+#[actix_web::test]
+async fn example_gives_no_token_for_a_wrong_password() {
+    let url = support::start(example::run);
+
+    for (username, password) in [("user", "wrong"), ("nobody", "user")] {
+        let response = example_login(&url, username, password).await;
+        assert_eq!(response.status(), 401, "{username}");
+    }
+}
+
+#[actix_web::test]
+async fn example_checks_the_origin_the_user_and_the_authority() {
+    let url = support::start(example::run);
+    let user = example_token(&url, "user").await;
+    // No ws:connect authority
+    let guest = example_token(&url, "guest").await;
+    let user = Some(user.as_str());
+
+    for path in ["/ws", "/ws/config"] {
+        for (origin, token, expected) in [
+            (Some(ORIGIN), user, 101),
+            (Some("https://evil.example"), user, 403),
+            // Any other port is another application
+            (Some("http://localhost:3000"), user, 403),
+            (None, user, 403),
+            (Some(ORIGIN), None, 401),
+            (Some(ORIGIN), Some("not-a-token"), 401),
+            (Some(ORIGIN), Some(guest.as_str()), 403),
+        ] {
+            let status = handshake(&url, path, origin, token).await;
+            assert_eq!(status, expected, "{path} {origin:?} {token:?}");
+        }
+    }
+}
+
+#[actix_web::test]
+async fn example_public_endpoint_still_checks_the_origin() {
+    let url = support::start(example::run);
+
+    let status = handshake(&url, "/ws/public", Some(ORIGIN), None).await;
+    assert_eq!(status, 101);
+    let status = handshake(&url, "/ws/public", Some("https://evil.example"), None).await;
+    assert_eq!(status, 403);
+}

@@ -1,5 +1,43 @@
 # Migration Guide
 
+## Upgrading from 0.6 to 0.7
+
+0.7 finishes the work on the security audit. Several fixes change a default or a signature. `CHANGELOG.md` has the full list; this section covers what can break a 0.6 application or change how it behaves.
+
+```toml
+[dependencies]
+actix-security = "0.7"
+```
+
+### SecurityTransform
+
+An authorizer is required: without one the application no longer starts. If your handlers are protected by macros or extractors, say so:
+
+```rust
+// before
+SecurityTransform::<_, RequestMatcherAuthorizer>::new().config_authenticator(authenticator)
+// after
+SecurityTransform::new().config_authenticator(authenticator).method_security_only()
+```
+
+A handler with neither a security macro nor an `AuthenticatedUser` parameter is then public, as before. A nested `SecurityTransform` needs its own call. Where the type is written out, use `SecurityTransform<MyAuthenticator, MethodSecurityOnly>`.
+
+### URL rules and expressions
+
+URL patterns name decoded characters. Write `/files/a\+b` instead of `/files/a%2Bb`, and `/my docs/.*` instead of `/my%20docs/.*`: `add_matcher` panics on the encoded form.
+
+Built-in expression functions check their number of arguments. Write `hasAnyRole('A', 'B')`, not `hasRole('A', 'B')`. Read again each expression that stops compiling: the extra arguments were ignored, so the rule did not do what it said. A custom `ExpressionRoot` that answers a built-in name with another number of arguments has to rename its function.
+
+### Security headers
+
+`SecurityHeaders::strict()` has a stricter policy. Set your own with `content_security_policy(..)`, which replaces the whole policy, if your pages:
+
+- use `<base>`, as Angular does: `base-uri 'self'`;
+- are shown in a frame: change `frame-ancestors`. `frame_options(SameOrigin)` is not enough, browsers ignore `X-Frame-Options` when the directive is present;
+- send a form to another origin, or in Chromium to a handler that redirects to one, such as an identity provider: add that origin to `form-action`.
+
+A value that cannot be sent as a header stops the application. Remove line breaks from policies, or call `validate()` first to handle the error.
+
 ## Upgrading from 0.6.0 to 0.6.1
 
 0.6.1 is a security release without breaking API changes. It requires actix-web 4.15. These configurations worked with 0.6.0 and are refused now:

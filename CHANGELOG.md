@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `SecurityTransform::method_security_only()`, for an application that
+  protects each handler with a macro or an `AuthenticatedUser` parameter
+  instead of URL rules.
+- `ParseError::InvalidArguments`.
+
+### Changed
+- **Breaking:** `SecurityTransform` panics at startup when it has no
+  authorizer. It let every request reach the handlers. Call
+  `config_authorizer(..)` or `method_security_only()`.
+- **Breaking:** a built-in expression function called with a number of
+  arguments it does not take is a compile error in `#[pre_authorize]` and
+  `#[post_authorize]`, and an error in `SecurityExpression::parse`.
+- **Breaking:** the policy of `SecurityHeaders::strict()` is
+  `default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors
+  'none'; form-action 'self'`.
+- **Breaking:** `SecurityHeaders` panics at startup on a value that cannot be
+  sent as a header. It left the header out with a warning. `validate()` still
+  returns the error.
+- **Breaking:** `add_matcher` panics on a percent-encoded character such as
+  `%2B` or `%20`. Patterns are matched against the decoded path.
+
+### Security
+- `not hasRole('BANNED', 'SUSPENDED')` ignored the second role and let a
+  suspended user in, and `not hasAnyRole()` was true for everyone in
+  `SecurityExpression`. Both are refused.
+- A URL rule written with `%2B` did not cover a request sent with `+`, which
+  reaches the same handler. Such a pattern is refused.
+
 ## [0.6.1] - 2026-12-26
 
 ### Added

@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   protects each handler with a macro or an `AuthenticatedUser` parameter
   instead of URL rules.
 - `ParseError::InvalidArguments`.
+- `JwkSetConfig::allow_any_issuer()` and `allow_any_audience()` give up the
+  check of the `iss` or `aud` claim.
 
 ### Changed
 - **Breaking:** `SecurityTransform` panics at startup when it has no
@@ -28,6 +30,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns the error.
 - **Breaking:** `add_matcher` panics on a percent-encoded character such as
   `%2B` or `%20`. Patterns are matched against the decoded path.
+- **Breaking:** jsonwebtoken 12 replaces version 9, with its `rust_crypto`
+  backend. `Algorithm`, `TokenData` and the errors inside `JwtError` are
+  those of version 12, and `Algorithm` is `#[non_exhaustive]`.
+- **Breaking:** `JwkSetDecoder::new` returns an error without an issuer and
+  an audience. Set them, or call `allow_any_issuer()` or
+  `allow_any_audience()`.
+- **Breaking:** the resource server refuses a JWT whose `typ` header is
+  present and is neither `JWT` nor `at+jwt`. `required_typ` replaces this
+  rule.
+- **Breaking:** the username of an API key is its owner, or its id without
+  one. It was its name.
+- `JwtAuthenticator::new` and `JwtTokenService::new` panic on an RSA key of
+  less than 2048 bits. Such a key was already unusable.
+- `JwtAuthenticator` refuses a token with a `crit` header it does not know.
 
 ### Security
 - `not hasRole('BANNED', 'SUSPENDED')` ignored the second role and let a
@@ -35,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SecurityExpression`. Both are refused.
 - A URL rule written with `%2B` did not cover a request sent with `+`, which
   reaches the same handler. Such a pattern is refused.
+- A JWT whose `exp` or `nbf` is not a number is refused. The resource server
+  took a malformed `nbf` for a missing one (GHSA-h395-gr6q-cpjc in
+  jsonwebtoken).
+- The name of an API key can no longer pass for a username in an access rule.
 
 ## [0.6.1] - 2026-12-26
 

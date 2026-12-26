@@ -38,6 +38,41 @@ Built-in expression functions check their number of arguments. Write `hasAnyRole
 
 A value that cannot be sent as a header stops the application. Remove line breaks from policies, or call `validate()` first to handle the error.
 
+### Resource server
+
+The issuer and the audience are mandatory:
+
+```rust
+// 0.6
+JwkSetConfig::new(uri)
+// 0.7
+JwkSetConfig::new(uri).issuer("https://idp.example.com").audience("my-api")
+// the provider puts no aud in its access tokens
+JwkSetConfig::new(uri).issuer("https://idp.example.com").allow_any_audience()
+```
+
+If your provider writes a `typ` of its own in access tokens, pass it to `required_typ("...")`.
+
+### API keys
+
+The username of a request made with a key is the owner of the key, not its name:
+
+```rust
+// 0.6: username "orders"
+ApiKey::new(key).name("orders")
+// 0.7: username "orders-service"
+ApiKey::new(key).name("orders").owner("orders-service")
+```
+
+Without an owner the username is the id. It is random and changes at each restart and in each worker, unless you set `.id(..)`. Set the owner from the account that creates the key, not from what the user typed. Look at whatever used the old name: rules on the username, rate limits per user, audit searches, stored data.
+
+### JWT
+
+- If you use `jsonwebtoken` directly, move to version 12, where `from_secret` returns a `Result`.
+- Add a wildcard arm to a `match` on `Algorithm`.
+- Replace RSA keys of less than 2048 bits.
+- To sign with `aws_lc_rs`, call `jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default()` at the start of `main`.
+
 ## Upgrading from 0.6.0 to 0.6.1
 
 0.6.1 is a security release without breaking API changes. It requires actix-web 4.15. These configurations worked with 0.6.0 and are refused now:

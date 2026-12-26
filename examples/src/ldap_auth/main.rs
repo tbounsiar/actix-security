@@ -126,7 +126,8 @@ fn mock_client() -> MockLdapClient {
 }
 
 fn ldap_config() -> LdapConfig {
-    LdapConfig::new("ldap://localhost:389")
+    // Never contacted by the mock client.
+    LdapConfig::new("ldaps://ldap.example.com")
         .base_dn("dc=example,dc=com")
         .user_search_base("ou=users")
         .user_search_filter("(uid={0})")
@@ -139,7 +140,7 @@ fn ldap_config() -> LdapConfig {
 /// Binds `Authorization: Basic` credentials against the directory. The
 /// middleware awaits the bind, so no blocking call is needed.
 fn authenticator() -> LdapAuthenticator {
-    LdapAuthenticator::new(ldap_config(), mock_client())
+    LdapAuthenticator::new(ldap_config(), mock_client()).expect("valid LDAP configuration")
 }
 
 fn authorizer() -> RequestMatcherAuthorizer {

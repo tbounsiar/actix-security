@@ -77,7 +77,8 @@ curl -u invalid:wrong http://127.0.0.1:8080/
 
 ```rust
 fn ldap_config() -> LdapConfig {
-    LdapConfig::new("ldap://localhost:389")
+    // Never contacted by the mock client.
+    LdapConfig::new("ldaps://ldap.example.com")
         .base_dn("dc=example,dc=com")
         .user_search_base("ou=users")
         .user_search_filter("(uid={0})")
@@ -90,7 +91,7 @@ fn ldap_config() -> LdapConfig {
 // LdapAuthenticator reads the Basic credentials and binds them against the
 // directory. The middleware awaits the bind.
 fn authenticator() -> LdapAuthenticator {
-    LdapAuthenticator::new(ldap_config(), mock_client())
+    LdapAuthenticator::new(ldap_config(), mock_client()).expect("valid LDAP configuration")
 }
 
 App::new().wrap(
@@ -104,7 +105,7 @@ App::new().wrap(
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `url` | LDAP server URL | `ldap://localhost:389` |
+| `url` | LDAP server URL | `ldaps://ldap.example.com` |
 | `base_dn` | Base DN for searches | `dc=example,dc=com` |
 | `user_dn_pattern` | User DN pattern | `uid={0},ou=users` |
 | `user_search_filter` | User search filter | `(uid={0})` |

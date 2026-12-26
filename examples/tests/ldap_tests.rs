@@ -45,11 +45,11 @@ fn authenticator() -> LdapAuthenticator {
             "cn=admins,ou=groups,dc=example,dc=com".to_string(),
         ],
     );
-    let config = LdapConfig::new("ldap://localhost:389")
+    let config = LdapConfig::new("ldaps://ldap.example.com")
         .base_dn("dc=example,dc=com")
         .role_prefix("ROLE_")
         .convert_to_uppercase(true);
-    LdapAuthenticator::new(config, mock)
+    LdapAuthenticator::new(config, mock).expect("valid LDAP configuration")
 }
 
 fn authorizer() -> RequestMatcherAuthorizer {

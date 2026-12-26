@@ -13,14 +13,24 @@
 //! ```ignore
 //! use actix_security::http::security::ldap::{LdapConfig, LdapAuthenticator};
 //!
-//! let ldap = LdapConfig::new("ldap://localhost:389")
+//! let ldap = LdapConfig::new("ldaps://ldap.example.com")
 //!     .base_dn("dc=example,dc=com")
 //!     .user_search_filter("(uid={0})")
 //!     .bind_dn("cn=admin,dc=example,dc=com")
 //!     .bind_password("secret");
 //!
-//! let authenticator = LdapAuthenticator::new(ldap, my_ldap_client);
+//! // `my_ldap_client` implements `LdapOperations`: the crate has no client.
+//! let authenticator = LdapAuthenticator::new(ldap, my_ldap_client)?;
 //! ```
+//!
+//! # Transport
+//!
+//! Every login sends a password to the directory.
+//! [`LdapAuthenticator::new`] refuses an `ldap://` URL unless
+//! [`LdapConfig::use_starttls`] is on or
+//! [`LdapConfig::dangerous_allow_cleartext`] is called. The client gets the
+//! configuration through [`LdapOperations::configure`] and is the one that
+//! opens the connection: see the contract on [`LdapOperations`].
 //!
 //! # Injection Protection
 //!
@@ -196,7 +206,8 @@ fn roles_from_groups(groups: &[String], config: &LdapConfig) -> Vec<String> {
 /// The `Debug` output redacts `bind_password`.
 #[derive(Clone)]
 pub struct LdapConfig {
-    /// LDAP server URL (e.g., "ldap://localhost:389" or "ldaps://localhost:636")
+    /// LDAP server URL (e.g., "ldaps://ldap.example.com:636"). `ldap://`
+    /// needs `use_starttls` or `dangerous_allow_cleartext`.
     pub url: String,
     /// Base DN for searches (e.g., "dc=example,dc=com")
     pub base_dn: String,
@@ -216,12 +227,15 @@ pub struct LdapConfig {
     pub bind_password: Option<String>,
     /// User DN pattern for direct bind (use {0} for username)
     pub user_dn_pattern: Option<String>,
-    /// Connection timeout
+    /// Connection timeout, applied by the client
     pub connect_timeout: Duration,
-    /// Operation timeout
+    /// Longest time a login may take. See [`LdapConfig::operation_timeout`].
     pub operation_timeout: Duration,
-    /// Use StartTLS
+    /// Use StartTLS, applied by the client. See [`LdapConfig::use_starttls`].
     pub use_starttls: bool,
+    /// Accept an `ldap://` URL without StartTLS. See
+    /// [`LdapConfig::dangerous_allow_cleartext`].
+    pub allow_cleartext: bool,
     /// Role prefix (e.g., "ROLE_")
     pub role_prefix: String,
     /// Convert roles to uppercase
@@ -255,6 +269,7 @@ impl std::fmt::Debug for LdapConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("operation_timeout", &self.operation_timeout)
             .field("use_starttls", &self.use_starttls)
+            .field("allow_cleartext", &self.allow_cleartext)
             .field("role_prefix", &self.role_prefix)
             .field("convert_to_uppercase", &self.convert_to_uppercase)
             .field("username_attribute", &self.username_attribute)
@@ -281,6 +296,7 @@ impl Default for LdapConfig {
             connect_timeout: Duration::from_secs(5),
             operation_timeout: Duration::from_secs(10),
             use_starttls: false,
+            allow_cleartext: false,
             role_prefix: "ROLE_".to_string(),
             convert_to_uppercase: true,
             username_attribute: "uid".to_string(),
@@ -293,6 +309,9 @@ impl Default for LdapConfig {
 
 impl LdapConfig {
     /// Create a new LDAP configuration with the server URL.
+    ///
+    /// Use `ldaps://`, or `ldap://` with
+    /// [`use_starttls`](Self::use_starttls).
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
@@ -369,21 +388,81 @@ impl LdapConfig {
     }
 
     /// Set connection timeout.
+    ///
+    /// The client applies it ([`LdapOperations::configure`]). Whatever the
+    /// client does, [`operation_timeout`](Self::operation_timeout) bounds
+    /// the login, connection included.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
         self
     }
 
-    /// Set operation timeout.
+    /// Set the longest time a login may take, 10 seconds by default.
+    ///
+    /// [`LdapAuthenticator`] applies it to the whole call to
+    /// [`LdapOperations::authenticate`] and then returns
+    /// [`LdapError::Timeout`]. Zero is refused by
+    /// [`validate`](Self::validate).
     pub fn operation_timeout(mut self, timeout: Duration) -> Self {
         self.operation_timeout = timeout;
         self
     }
 
-    /// Enable StartTLS.
+    /// Upgrade the `ldap://` connection with StartTLS.
+    ///
+    /// The client does the upgrade: this crate only passes the choice on. A
+    /// client that cannot must refuse the configuration in
+    /// [`LdapOperations::configure`].
     pub fn use_starttls(mut self, use_tls: bool) -> Self {
         self.use_starttls = use_tls;
         self
+    }
+
+    /// Accept an `ldap://` URL without StartTLS.
+    ///
+    /// # Security
+    /// The password of every user and the one of the service account cross
+    /// the network readable, and whoever can alter the traffic picks who is
+    /// logged in and in which groups. Only for a directory on the same host
+    /// or for tests.
+    pub fn dangerous_allow_cleartext(mut self) -> Self {
+        self.allow_cleartext = true;
+        self
+    }
+
+    /// Checks the configuration. [`LdapAuthenticator::new`] calls it.
+    ///
+    /// # Errors
+    /// [`LdapError::ConfigurationError`] when:
+    /// - the URL is not `ldaps://`, `ldapi://` or `ldap://`;
+    /// - it is `ldap://` without [`use_starttls`](Self::use_starttls) or
+    ///   [`dangerous_allow_cleartext`](Self::dangerous_allow_cleartext);
+    /// - [`operation_timeout`](Self::operation_timeout) is zero.
+    pub fn validate(&self) -> Result<(), LdapError> {
+        let scheme = self.url.split_once("://").map(|(scheme, _)| scheme);
+        match scheme.map(str::to_ascii_lowercase).as_deref() {
+            // `ldapi` is a socket of this host.
+            Some("ldaps" | "ldapi") => {}
+            Some("ldap") if self.use_starttls || self.allow_cleartext => {}
+            Some("ldap") => {
+                return Err(LdapError::ConfigurationError(
+                    "an ldap:// URL sends passwords in clear text: use ldaps://, \
+                     use_starttls(true) or dangerous_allow_cleartext()"
+                        .into(),
+                ))
+            }
+            _ => {
+                return Err(LdapError::ConfigurationError(
+                    "the URL must start with ldaps://, ldap:// or ldapi://".into(),
+                ))
+            }
+        }
+        if self.operation_timeout.is_zero() {
+            return Err(LdapError::ConfigurationError(
+                "operation_timeout must not be zero".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Set the role prefix.
@@ -551,8 +630,30 @@ impl std::error::Error for LdapError {}
 
 /// Trait for LDAP operations.
 ///
-/// This trait abstracts LDAP operations to allow for different implementations
-/// (real LDAP client, mock for testing, etc.)
+/// The crate ships no LDAP client: the application implements this trait over
+/// the one it uses. [`LdapAuthenticator`] calls [`configure`](Self::configure)
+/// once and [`authenticate`](Self::authenticate) for each login; the other
+/// methods are there for the implementation and for direct use.
+///
+/// # What the implementation has to do
+///
+/// [`LdapAuthenticator`] checks the URL, refuses empty credentials, stops a
+/// login after [`LdapConfig::operation_timeout`] and maps the entry to a user.
+/// The connection belongs to the implementation, which must:
+///
+/// - connect to [`LdapConfig::url`], verify the certificate of the server for
+///   `ldaps://`, and give up after [`LdapConfig::connect_timeout`];
+/// - when [`LdapConfig::use_starttls`] is set, complete StartTLS before
+///   sending anything else, and fail with [`LdapError::TlsError`] when the
+///   server refuses it, rather than go on in clear text;
+/// - bind as the entry of the user with the password given, and return a
+///   result only when that bind succeeds;
+/// - find the entry with the filter of the configuration and refuse a search
+///   that returns several;
+/// - expect the future of `authenticate` to be dropped when the time is up:
+///   a connection in the middle of an exchange must be closed, not returned
+///   to a pool, where the late answer would be read as the one of the next
+///   login.
 ///
 /// # Security
 ///
@@ -568,6 +669,17 @@ impl std::error::Error for LdapError {}
 /// [`LdapConfig::build_user_dn`], which escape the placeholder.
 #[cfg_attr(feature = "ldap", async_trait::async_trait)]
 pub trait LdapOperations: Send + Sync {
+    /// Receives the configuration, once, when the authenticator is built.
+    ///
+    /// Keep what the client needs: the URL, StartTLS, the timeouts, the
+    /// service account, the search bases and filters. There is no default
+    /// implementation, so that none of them is ignored by mistake.
+    ///
+    /// # Errors
+    /// Return [`LdapError::ConfigurationError`] for an option the client
+    /// does not support. [`LdapAuthenticator::new`] returns it.
+    fn configure(&mut self, config: Arc<LdapConfig>) -> Result<(), LdapError>;
+
     /// Connect to the LDAP server.
     async fn connect(&self) -> Result<(), LdapError>;
 
@@ -612,12 +724,25 @@ pub struct LdapAuthenticator {
 
 impl LdapAuthenticator {
     /// Create a new LDAP authenticator with configuration and an LDAP client.
+    ///
+    /// The client receives the configuration through
+    /// [`LdapOperations::configure`].
+    ///
+    /// # Errors
+    /// The error of [`LdapConfig::validate`], or the one of the client when
+    /// it refuses the configuration.
     #[cfg(feature = "ldap")]
-    pub fn new<C: LdapOperations + 'static>(config: LdapConfig, client: C) -> Self {
-        Self {
-            config: Arc::new(config),
+    pub fn new<C: LdapOperations + 'static>(
+        config: LdapConfig,
+        mut client: C,
+    ) -> Result<Self, LdapError> {
+        config.validate()?;
+        let config = Arc::new(config);
+        client.configure(Arc::clone(&config))?;
+        Ok(Self {
+            config,
             client: Arc::new(client),
-        }
+        })
     }
 
     /// Get the configuration.
@@ -630,6 +755,10 @@ impl LdapAuthenticator {
     /// Empty usernames and passwords are rejected before the client is called,
     /// and an unknown user is reported as [`LdapError::AuthenticationFailed`]
     /// so that the response does not reveal whether the account exists.
+    ///
+    /// Must run in a Tokio runtime with its timer enabled, as in Actix Web:
+    /// a login longer than [`LdapConfig::operation_timeout`] fails with
+    /// [`LdapError::Timeout`].
     #[cfg(feature = "ldap")]
     pub async fn authenticate(&self, username: &str, password: &str) -> Result<User, LdapError> {
         // An empty password would turn the user bind into an anonymous bind
@@ -640,7 +769,11 @@ impl LdapAuthenticator {
             ));
         }
 
-        let result = match self.client.authenticate(username, password).await {
+        let login = self.client.authenticate(username, password);
+        let result = match actix_web::rt::time::timeout(self.config.operation_timeout, login)
+            .await
+            .unwrap_or(Err(LdapError::Timeout))
+        {
             Ok(result) => result,
             Err(LdapError::UserNotFound(_)) => {
                 return Err(LdapError::AuthenticationFailed(
@@ -751,6 +884,10 @@ impl MockLdapClient {
 
 #[cfg_attr(feature = "ldap", async_trait::async_trait)]
 impl LdapOperations for MockLdapClient {
+    fn configure(&mut self, _config: Arc<LdapConfig>) -> Result<(), LdapError> {
+        Ok(())
+    }
+
     async fn connect(&self) -> Result<(), LdapError> {
         Ok(())
     }
@@ -1030,7 +1167,8 @@ mod tests {
                 "ou=not-a-group,dc=example,dc=com",
             ],
         );
-        let authenticator = LdapAuthenticator::new(LdapConfig::new("ldap://localhost"), client);
+        let authenticator =
+            LdapAuthenticator::new(LdapConfig::new("ldaps://localhost"), client).unwrap();
 
         let user = authenticator
             .authenticate("john", "password123")
@@ -1050,6 +1188,10 @@ mod tests {
 
         #[async_trait::async_trait]
         impl LdapOperations for PanickingClient {
+            fn configure(&mut self, _config: Arc<LdapConfig>) -> Result<(), LdapError> {
+                Ok(())
+            }
+
             async fn connect(&self) -> Result<(), LdapError> {
                 Ok(())
             }
@@ -1074,7 +1216,7 @@ mod tests {
         }
 
         let authenticator =
-            LdapAuthenticator::new(LdapConfig::new("ldap://localhost"), PanickingClient);
+            LdapAuthenticator::new(LdapConfig::new("ldaps://localhost"), PanickingClient).unwrap();
 
         assert!(matches!(
             authenticator.authenticate("john", "").await,
@@ -1089,7 +1231,8 @@ mod tests {
     #[tokio::test]
     async fn test_authenticator_hides_unknown_user() {
         let client = mock_with_user("john", "password123", &[]);
-        let authenticator = LdapAuthenticator::new(LdapConfig::new("ldap://localhost"), client);
+        let authenticator =
+            LdapAuthenticator::new(LdapConfig::new("ldaps://localhost"), client).unwrap();
 
         let unknown = authenticator.authenticate("nobody", "password123").await;
         let wrong_password = authenticator.authenticate("john", "wrong").await;
@@ -1112,6 +1255,10 @@ mod tests {
 
         #[async_trait::async_trait]
         impl LdapOperations for DownClient {
+            fn configure(&mut self, _config: Arc<LdapConfig>) -> Result<(), LdapError> {
+                Ok(())
+            }
+
             async fn connect(&self) -> Result<(), LdapError> {
                 Err(LdapError::ConnectionFailed("refused".into()))
             }
@@ -1135,11 +1282,106 @@ mod tests {
             }
         }
 
-        let authenticator = LdapAuthenticator::new(LdapConfig::new("ldap://localhost"), DownClient);
+        let authenticator =
+            LdapAuthenticator::new(LdapConfig::new("ldaps://localhost"), DownClient).unwrap();
         assert!(matches!(
             authenticator.authenticate("john", "password").await,
             Err(LdapError::ConnectionFailed(_))
         ));
+    }
+
+    #[test]
+    fn test_cleartext_url_is_refused() {
+        let refused = |config: LdapConfig| {
+            matches!(
+                LdapAuthenticator::new(config, MockLdapClient::new()),
+                Err(LdapError::ConfigurationError(_))
+            )
+        };
+
+        assert!(refused(LdapConfig::default()));
+        assert!(refused(LdapConfig::new("ldap://ldap.example.com")));
+        assert!(refused(LdapConfig::new("LDAP://ldap.example.com")));
+        assert!(refused(LdapConfig::active_directory(
+            "ldap://dc.example.com",
+            "example.com"
+        )));
+        assert!(!refused(
+            LdapConfig::new("ldap://ldap.example.com").use_starttls(true)
+        ));
+        assert!(!refused(
+            LdapConfig::new("ldap://localhost").dangerous_allow_cleartext()
+        ));
+        assert!(!refused(LdapConfig::new("ldaps://ldap.example.com")));
+        assert!(!refused(LdapConfig::new("LDAPS://ldap.example.com")));
+        assert!(!refused(LdapConfig::new("ldapi://%2Frun%2Fslapd.sock")));
+
+        // The opt-out is about TLS, not about any scheme.
+        for url in ["", "ldap.example.com:389", "http://ldap.example.com"] {
+            assert!(
+                refused(LdapConfig::new(url).dangerous_allow_cleartext()),
+                "{url}"
+            );
+        }
+        assert!(refused(
+            LdapConfig::new("ldaps://ldap.example.com").operation_timeout(Duration::ZERO)
+        ));
+    }
+
+    /// Client without StartTLS that never answers.
+    struct StuckClient(Option<Arc<LdapConfig>>);
+
+    #[async_trait::async_trait]
+    impl LdapOperations for StuckClient {
+        fn configure(&mut self, config: Arc<LdapConfig>) -> Result<(), LdapError> {
+            if config.use_starttls {
+                return Err(LdapError::ConfigurationError("no StartTLS".into()));
+            }
+            self.0 = Some(config);
+            Ok(())
+        }
+        async fn connect(&self) -> Result<(), LdapError> {
+            Ok(())
+        }
+        async fn bind(&self, _dn: &str, _password: &str) -> Result<(), LdapError> {
+            Ok(())
+        }
+        async fn search(
+            &self,
+            _base: &str,
+            _filter: &str,
+            _attrs: &[&str],
+        ) -> Result<Vec<LdapAuthResult>, LdapError> {
+            Ok(Vec::new())
+        }
+        async fn authenticate(
+            &self,
+            _username: &str,
+            _password: &str,
+        ) -> Result<LdapAuthResult, LdapError> {
+            assert_eq!(self.0.as_ref().unwrap().url, "ldaps://localhost");
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_client_gets_the_configuration_and_a_deadline() {
+        let refused = LdapAuthenticator::new(
+            LdapConfig::new("ldap://localhost").use_starttls(true),
+            StuckClient(None),
+        );
+        assert!(matches!(refused, Err(LdapError::ConfigurationError(_))));
+
+        let authenticator = LdapAuthenticator::new(
+            LdapConfig::new("ldaps://localhost").operation_timeout(Duration::from_millis(20)),
+            StuckClient(None),
+        )
+        .unwrap();
+        let login = authenticator.authenticate("john", "password");
+        let result = actix_web::rt::time::timeout(Duration::from_secs(10), login)
+            .await
+            .expect("the authenticator stops waiting by itself");
+        assert!(matches!(result, Err(LdapError::Timeout)));
     }
 
     #[test]
@@ -1220,9 +1462,10 @@ mod async_authenticator_tests {
             vec!["cn=admins,ou=groups,dc=example,dc=com".to_string()],
         );
         LdapAuthenticator::new(
-            LdapConfig::new("ldap://localhost:389").base_dn("dc=example,dc=com"),
+            LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com"),
             client,
         )
+        .unwrap()
     }
 
     async fn authenticate(auth: &LdapAuthenticator, header: Option<String>) -> Option<User> {
@@ -1272,6 +1515,10 @@ mod async_authenticator_tests {
 
     #[async_trait::async_trait]
     impl LdapOperations for UnreachableLdapClient {
+        fn configure(&mut self, _config: Arc<LdapConfig>) -> Result<(), LdapError> {
+            Ok(())
+        }
+
         async fn connect(&self) -> Result<(), LdapError> {
             Err(LdapError::ConnectionFailed("connection refused".into()))
         }
@@ -1301,9 +1548,10 @@ mod async_authenticator_tests {
     #[tokio::test]
     async fn unreachable_directory_is_anonymous() {
         let auth = LdapAuthenticator::new(
-            LdapConfig::new("ldap://localhost:389").base_dn("dc=example,dc=com"),
+            LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com"),
             UnreachableLdapClient,
-        );
+        )
+        .unwrap();
 
         assert!(authenticate(&auth, Some(basic("alice", "secret")))
             .await

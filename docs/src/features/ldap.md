@@ -11,6 +11,8 @@ Add the `ldap` feature to your `Cargo.toml`:
 actix-security = { version = "0.6", features = ["ldap"] }
 ```
 
+The crate ships no LDAP client. Your application implements the `LdapOperations` trait over the client it uses, such as `ldap3`: see [Writing the Client](#writing-the-client).
+
 ## Basic Usage
 
 With the `http-basic` feature (on by default), `LdapAuthenticator` implements `AsyncAuthenticator`: it reads the `Authorization: Basic` header and binds the credentials against the directory. Give it to `SecurityTransform` directly. The middleware awaits the bind, so it never blocks a worker thread.
@@ -24,7 +26,7 @@ use actix_security::http::security::{
 use actix_web::{App, HttpServer};
 
 fn authenticator() -> LdapAuthenticator {
-    let config = LdapConfig::new("ldap://ldap.example.com:389")
+    let config = LdapConfig::new("ldaps://ldap.example.com")
         .base_dn("dc=example,dc=com")
         .user_search_filter("(uid={0})")
         .bind_dn("cn=admin,dc=example,dc=com")
@@ -32,7 +34,7 @@ fn authenticator() -> LdapAuthenticator {
 
     // Any client that implements LdapOperations.
     // For testing, use MockLdapClient; for production, use a real LDAP client
-    LdapAuthenticator::new(config, MockLdapClient::new())
+    LdapAuthenticator::new(config, MockLdapClient::new()).expect("valid LDAP configuration")
 }
 
 fn authorizer() -> RequestMatcherAuthorizer {
@@ -60,6 +62,66 @@ Wrong credentials, an unknown user and an unreachable server all leave the reque
 
 `LdapAuthenticator::authenticate(username, password)` stays available for a login form or any other flow that has the credentials itself.
 
+## TLS and Timeouts
+
+Every login sends the password of the user to the directory. `LdapAuthenticator::new` returns `LdapError::ConfigurationError` for an `ldap://` URL, unless one of these is set:
+
+- `use_starttls(true)`: the client upgrades the connection before it sends anything else;
+- `dangerous_allow_cleartext()`: passwords cross the network readable. Only for a directory on the same host, or for tests.
+
+`ldaps://` and `ldapi://` (a socket of the host) are accepted as they are, and any other scheme is refused.
+
+A login may take `operation_timeout`, 10 seconds by default, connection included. The authenticator applies it around the client and returns `LdapError::Timeout`, so a directory that stops answering does not hold requests for ever. `connect_timeout` is for the client to apply.
+
+## Writing the Client
+
+`LdapAuthenticator::new` hands the configuration to the client once, through `configure`, then calls `authenticate` for each login. An outline:
+
+```rust
+use actix_security::http::security::ldap::{LdapAuthResult, LdapConfig, LdapError, LdapOperations};
+use async_trait::async_trait;
+use std::sync::Arc;
+
+#[derive(Default)]
+struct DirectoryClient {
+    config: Arc<LdapConfig>,
+}
+
+#[async_trait]
+impl LdapOperations for DirectoryClient {
+    fn configure(&mut self, config: Arc<LdapConfig>) -> Result<(), LdapError> {
+        // Refuse here what the client does not support.
+        if config.use_starttls {
+            return Err(LdapError::ConfigurationError("StartTLS is not supported".into()));
+        }
+        self.config = config;
+        Ok(())
+    }
+
+    async fn authenticate(&self, username: &str, password: &str) -> Result<LdapAuthResult, LdapError> {
+        // 1. connect to self.config.url within self.config.connect_timeout
+        // 2. bind with the service account, search self.config.full_user_search_base()
+        //    with self.config.build_user_filter(username), expect exactly one entry
+        // 3. bind as that entry with `password`
+        // 4. search self.config.full_group_search_base()
+        //    with self.config.build_group_filter(&user_dn)
+        // 5. return LdapAuthResult::success(user_dn, attributes).with_groups(group_dns)
+        todo!()
+    }
+
+    // connect, bind and search are for your own use: the authenticator does
+    // not call them.
+}
+```
+
+The library cannot check what happens on the connection. The client has to:
+
+- verify the certificate of the server, for `ldaps://` and for StartTLS;
+- complete StartTLS when `use_starttls` is set, and fail when the server refuses it instead of going on in clear text;
+- return a result only after a successful bind with the password of the user, and refuse an empty password;
+- refuse a user search that returns several entries;
+- close a connection whose exchange was interrupted. When the time is up, the future of `authenticate` is dropped: put back in a pool, that connection would give the late answer to the next login.
+
 ## Injection Protection
 
 The `{0}` placeholder is escaped before it is substituted:
@@ -84,7 +146,10 @@ An unknown user is reported as `LdapError::AuthenticationFailed` with the same m
 ## Configuration Options
 
 ```rust
-LdapConfig::new("ldap://ldap.example.com:389")
+LdapConfig::new("ldaps://ldap.example.com")
+    // For an ldap:// URL
+    .use_starttls(false)
+
     // Base DN for user searches
     .base_dn("dc=example,dc=com")
 
@@ -105,8 +170,8 @@ LdapConfig::new("ldap://ldap.example.com:389")
     .convert_to_uppercase(true)
 
     // Timeouts
-    .connect_timeout(Duration::from_secs(5))
-    .operation_timeout(Duration::from_secs(10))
+    .connect_timeout(Duration::from_secs(5))     // Applied by the client
+    .operation_timeout(Duration::from_secs(10))  // Applied to the whole login
 ```
 
 ## Active Directory Configuration
@@ -115,7 +180,7 @@ For Active Directory, use the preset configuration:
 
 ```rust
 let config = LdapConfig::active_directory(
-    "ldap://ad.company.com:389",
+    "ldaps://ad.company.com",
     // The domain name, not a DN: the base DN becomes dc=company,dc=com
     "company.com"
 )
@@ -133,7 +198,7 @@ This configures:
 The attribute names are public fields of `LdapConfig`. Set them on the value the builder returns:
 
 ```rust
-let mut config = LdapConfig::new("ldap://ldap.example.com:389")
+let mut config = LdapConfig::new("ldaps://ldap.example.com")
     .base_dn("dc=example,dc=com");
 
 config.email_attribute = "mail".to_string();       // Default: "mail"
@@ -147,7 +212,7 @@ The authenticated `User` gets one role per group (see below), an `email:<address
 Each group of the user becomes a role: the value of the leading `cn` of the group DN, in upper case, behind the role prefix. A member of `cn=admins,ou=groups,dc=example,dc=com` gets the role `ROLE_ADMINS`.
 
 ```rust
-let config = LdapConfig::new("ldap://ldap.example.com:389")
+let config = LdapConfig::new("ldaps://ldap.example.com")
     // ... base configuration
     .role_prefix("")                // Default: "ROLE_"
     .convert_to_uppercase(false);   // Default: true
@@ -177,7 +242,7 @@ mock.add_user(
     vec!["cn=users,ou=groups,dc=example,dc=com".into()],
 );
 
-let authenticator = LdapAuthenticator::new(config, mock);
+let authenticator = LdapAuthenticator::new(config, mock)?;
 ```
 
 ## Error Handling
@@ -189,6 +254,7 @@ use actix_security::http::security::LdapError;
 
 match result {
     Err(LdapError::ConnectionFailed(_)) => // LDAP server unreachable
+    Err(LdapError::Timeout) => // No answer within operation_timeout
     Err(LdapError::BindFailed(_)) => // Invalid service account credentials
     Err(LdapError::AuthenticationFailed(_)) => // Invalid credentials (unknown user or wrong password)
     Err(LdapError::SearchFailed(_)) => // LDAP search error
@@ -210,8 +276,8 @@ match result {
 
 ## Best Practices
 
-1. **Use TLS**: Connect using `ldaps://` or STARTTLS for production
+1. **Use TLS**: Connect using `ldaps://` or StartTLS, and verify the certificate
 2. **Service Account**: Use a dedicated service account for binding
 3. **Principle of Least Privilege**: Service account should only have read access
 4. **Connection Pooling**: Consider connection pooling for high-traffic applications
-5. **Timeout Configuration**: Set appropriate timeouts for LDAP operations
+5. **Timeout Configuration**: Lower `operation_timeout` if your directory answers quickly: a login holds its request until then

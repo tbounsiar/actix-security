@@ -1073,8 +1073,9 @@ pub struct SamlAssertion {
     pub not_before: Option<String>,
     /// Not on or after condition
     pub not_on_or_after: Option<String>,
-    /// Audience restrictions
-    pub audiences: Vec<String>,
+    /// The audiences of each `AudienceRestriction`. Every restriction has to
+    /// be met, by any one of its audiences.
+    pub audience_restrictions: Vec<Vec<String>>,
     /// Authentication context class
     pub authn_context_class: Option<String>,
     /// Attributes
@@ -1099,7 +1100,8 @@ impl SamlAssertion {
     ///
     /// Fails closed: `NotOnOrAfter` is required, every timestamp present
     /// must parse as an RFC 3339 / `xs:dateTime` value, the assertion must
-    /// name `config.entity_id` as an audience when one is configured, and
+    /// have an `AudienceRestriction` and name `config.entity_id` in each one
+    /// when an entity ID is configured, and
     /// at least one `SubjectConfirmation` must use the bearer method
     /// (`urn:oasis:names:tc:SAML:2.0:cm:bearer`) with a
     /// `SubjectConfirmationData` whose `Recipient` is `config.acs_url` and
@@ -1169,14 +1171,18 @@ impl SamlAssertion {
         }
 
         if !config.entity_id.is_empty() {
-            if self.audiences.is_empty() {
+            if self.audience_restrictions.is_empty() {
                 return Err(SamlError::AudienceRestrictionNotMet(
                     "assertion has no AudienceRestriction".into(),
                 ));
             }
-            if !self.audiences.contains(&config.entity_id) {
+            if !self
+                .audience_restrictions
+                .iter()
+                .all(|audiences| audiences.contains(&config.entity_id))
+            {
                 return Err(SamlError::AudienceRestrictionNotMet(
-                    "SP entity ID is not an allowed audience".into(),
+                    "SP entity ID is not an audience of every AudienceRestriction".into(),
                 ));
             }
         }
@@ -2811,7 +2817,7 @@ mod tests {
             session_not_on_or_after: None,
             not_before,
             not_on_or_after,
-            audiences: vec![SP.to_string()],
+            audience_restrictions: vec![vec![SP.to_string()]],
             authn_context_class: None,
             attributes: HashMap::new(),
         }
@@ -2829,18 +2835,58 @@ mod tests {
         let config = unsigned_config();
 
         let mut wrong = assertion(None, Some(instant(300)));
-        wrong.audiences = vec!["https://other-sp.example.com".to_string()];
+        wrong.audience_restrictions = vec![vec!["https://other-sp.example.com".to_string()]];
         assert!(matches!(
             wrong.validate(&config),
             Err(SamlError::AudienceRestrictionNotMet(_))
         ));
 
         let mut none = assertion(None, Some(instant(300)));
-        none.audiences.clear();
+        none.audience_restrictions.clear();
         assert!(matches!(
             none.validate(&config),
             Err(SamlError::AudienceRestrictionNotMet(_))
         ));
+    }
+
+    #[test]
+    fn test_every_audience_restriction_must_be_met() {
+        let respond = |restrictions: &[&[&str]]| {
+            let xml = ResponseBuilder::new(Some("_req")).xml();
+            let restrictions: String = restrictions
+                .iter()
+                .map(|audiences| {
+                    let audiences: String = audiences
+                        .iter()
+                        .map(|audience| format!("<saml:Audience>{audience}</saml:Audience>"))
+                        .collect();
+                    format!("<saml:AudienceRestriction>{audiences}</saml:AudienceRestriction>")
+                })
+                .collect();
+            let single = extract(
+                &xml,
+                "<saml:AudienceRestriction>",
+                "</saml:AudienceRestriction>",
+            );
+            process_xml(unsigned_config(), &xml.replace(&single, &restrictions))
+        };
+        let other = "https://other-sp.example.com";
+
+        for met in [&[&[SP][..]][..], &[&[other, SP]], &[&[SP], &[other, SP]]] {
+            assert!(respond(met).is_ok(), "{met:?}");
+        }
+        for unmet in [
+            &[&[SP][..], &[other]][..],
+            &[&[other], &[SP]],
+            &[&[SP], &[]],
+            &[&[]],
+        ] {
+            let result = respond(unmet);
+            assert!(
+                matches!(result, Err(SamlError::AudienceRestrictionNotMet(_))),
+                "{unmet:?}: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -4577,7 +4623,7 @@ mod tests {
         assert_eq!(assertion.id, "_assert1");
         assert_eq!(assertion.issuer, IDP);
         assert_eq!(assertion.name_id_format, NameIdFormat::EmailAddress);
-        assert_eq!(assertion.audiences, vec![SP.to_string()]);
+        assert_eq!(assertion.audience_restrictions, [[SP]]);
         assert_eq!(
             assertion.authn_context_class.as_deref(),
             Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password")

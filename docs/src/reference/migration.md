@@ -73,6 +73,32 @@ Without an owner the username is the id. It is random and changes at each restar
 - Replace RSA keys of less than 2048 bits.
 - To sign with `aws_lc_rs`, call `jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default()` at the start of `main`.
 
+### OAuth2 and OIDC
+
+- The username names the provider: `google|12345` instead of `12345`. Rename the accounts stored under the old name, or call `.use_bare_subject_as_username(true)` when there is a single provider. `login` no longer stands in for a missing `sub`, `id` or `user_id`.
+- `user.provider` becomes `user.registration_id`, and `OAuth2Provider::Custom` needs `.registration_id("acme")`.
+- Delete `.jwk_set_uri(..)`. A client with an `issuer_uri` is built with `OAuth2Client::new(..).await`, and the nonce has to be passed to `exchange_code`.
+- `.authorization_param("max_age", "300")` becomes `.max_authentication_age(Duration::from_secs(300))`.
+- A provider in `http://`, such as a local Keycloak, needs `.dangerous_allow_http()`.
+- Users stored in sessions log in again.
+
+### SAML
+
+- Add `.idp_entity_id("<entityID of the IdP metadata>")`. The Okta, Azure AD and ADFS presets set it, Google Workspace does not.
+- Delete the calls to `sign_authn_request`, `sp_private_key`, `sp_certificate`, `sso_binding` and `session_timeout`: they did nothing.
+- `start_login`, `store_pending_request` and `initiate_login` return a `Result`.
+- If you set `authn_context_class`, add `.accept_authn_context_class(..)` for each other class your IdP reports.
+- Role values keep the case of their non-ASCII letters: `é` is no longer `É`.
+
+### LDAP
+
+- `ldap://host:389` becomes `ldaps://host`, or needs `.use_starttls(true)`, or `.dangerous_allow_cleartext()` for tests.
+- `LdapAuthenticator::new` returns a `Result`.
+- A client implements `configure(&mut self, config: Arc<LdapConfig>)` and returns the `username_attribute` with the entry.
+- Roles come from the groups under `group_search_base` only. Set `base_dn` and `group_search_base` so that they cover your groups, or name each one with `.group_role_mapping("cn=admins,ou=apps,dc=example,dc=com", "ROLE_ADMINS")`. Active Directory groups are often outside the default `ou=groups`.
+- Accounts stored under another spelling of the username have to be renamed.
+- Tests that use `MockLdapClient` enable the `test-util` feature in `[dev-dependencies]`.
+
 ## Upgrading from 0.6.0 to 0.6.1
 
 0.6.1 is a security release without breaking API changes. It requires actix-web 4.15. These configurations worked with 0.6.0 and are refused now:

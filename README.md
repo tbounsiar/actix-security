@@ -323,7 +323,8 @@ cargo run -p actix-security-examples --bin <example_name>
 | `account-lock` | No | Account locking after failed attempts |
 | `ldap` | No | LDAP/Active Directory authentication |
 | `saml` | No | SAML 2.0 Single Sign-On |
-| `full` | No | All features enabled |
+| `full` | No | All of the above |
+| `test-util` | No | `MockLdapClient`, for tests; not part of `full` |
 
 ## Crate Structure
 

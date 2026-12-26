@@ -70,7 +70,7 @@ With the `audit` feature the middleware emits `tracing` events under the target 
 
 ## LDAP
 
-The crate has no LDAP client. `LdapAuthenticator` calls an implementation of `LdapOperations` that the application provides; `MockLdapClient` is for tests. That implementation owns the connection (TLS, timeouts) and has to follow the rules of [LDAP Authentication](../features/ldap.md): refuse an empty password, escape the username.
+The crate has no LDAP client. `LdapAuthenticator` calls an implementation of `LdapOperations` that the application provides; `MockLdapClient` is for tests. That implementation owns the connection (TLS, connection timeout) and has to follow the rules of [LDAP Authentication](../features/ldap.md): refuse an empty password, escape the username.
 
 ## Request Checks
 

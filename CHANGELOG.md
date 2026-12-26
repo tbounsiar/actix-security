@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ParseError::InvalidArguments`.
 - `JwkSetConfig::allow_any_issuer()` and `allow_any_audience()` give up the
   check of the `iss` or `aud` claim.
+- OAuth2: `OAuth2Config::required_acr_values(..)` and
+  `max_authentication_age(..)` ask the provider for a kind of authentication
+  and check the ID token. `acr`, `amr` and `auth_time` are exposed.
+- OAuth2: `OAuth2User` carries the registration id and the issuer.
+- SAML: `SamlConfig::role_mapping(value, role)`. Once it is used, a value
+  without a mapping gives no role.
+- SAML: `SamlConfig::accept_authn_context_class(..)` and
+  `SamlAuthResult::session_not_on_or_after`.
+- LDAP: `LdapConfig::group_role_mapping(dn, role)`, `username_attribute(..)`
+  and `validate()`, and `LdapAuthResult::username(..)`.
 
 ### Changed
 - **Breaking:** `SecurityTransform` panics at startup when it has no
@@ -41,9 +51,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule.
 - **Breaking:** the username of an API key is its owner, or its id without
   one. It was its name.
+- **Breaking:** OAuth2: the username is `<registration id>|<subject>`, and
+  `OAuth2User::username()` returns a `String`.
+  `use_bare_subject_as_username(true)` keeps the subject alone.
+- **Breaking:** OAuth2: `OAuth2User::provider` is renamed `registration_id`,
+  and `OAuth2Provider::Custom` needs a `registration_id`. Users stored in
+  sessions have to log in again.
+- **Breaking:** OAuth2: `issuer_uri` turns on OIDC for any provider.
+  `authorization_param` refuses the parameters the client controls, and
+  `max_age`.
+- **Breaking:** OAuth2: the URLs of the provider must use HTTPS, those of the
+  discovery document included, unless `dangerous_allow_http()` is called.
+- **Breaking:** SAML: `idp_entity_id` is required and is a `String`.
+- **Breaking:** SAML: the authentication context class of the assertion must
+  be the requested one or an accepted one.
+- **Breaking:** SAML: `start_login`, `store_pending_request` and
+  `initiate_login` return a `Result`. A relay state over 1024 bytes is
+  refused.
+- **Breaking:** SAML: `map_attribute` accepts only the field `email`, the only
+  one it ever used.
+- **Breaking:** LDAP: `LdapAuthenticator::new` returns a `Result`, and
+  `LdapOperations` has a new method, `configure`, which receives the
+  configuration.
+- **Breaking:** LDAP: an `ldap://` URL without StartTLS is refused, unless
+  `dangerous_allow_cleartext()` is called.
+- **Breaking:** LDAP: the username is the one the directory returns, not the
+  one the user typed.
+- **Breaking:** LDAP: without a mapping, only the groups under the group
+  search base give a role.
+- **Breaking:** LDAP: `MockLdapClient` needs the new `test-util` feature,
+  which `full` does not include.
+- LDAP: a login stops after `operation_timeout`.
 - `JwtAuthenticator::new` and `JwtTokenService::new` panic on an RSA key of
   less than 2048 bits. Such a key was already unusable.
 - `JwtAuthenticator` refuses a token with a `crit` header it does not know.
+
+### Removed
+- **Breaking:** OAuth2: `jwk_set_uri`. Discovery gives the keys.
+- **Breaking:** SAML: `sign_authn_request`, `sp_private_key`,
+  `sp_certificate`, `sso_binding` and `session_timeout`. They had no effect.
+
+### Fixed
+- OAuth2: `authorization_param` and `username_attribute` are honored. They
+  were stored and ignored.
+- OAuth2: a user with provider attributes can be read back from a session.
 
 ### Security
 - `not hasRole('BANNED', 'SUSPENDED')` ignored the second role and let a
@@ -55,6 +106,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   took a malformed `nbf` for a missing one (GHSA-h395-gr6q-cpjc in
   jsonwebtoken).
 - The name of an API key can no longer pass for a username in an access rule.
+- OAuth2: the same identifier at two providers is no longer the same user, and
+  `login`, which users can change, is no longer an identifier.
+- OAuth2: the `Debug` output of `AuthorizationRequestState` hides the state,
+  the PKCE verifier and the nonce.
+- SAML: the issuer is always checked.
+- SAML and LDAP: role names are put in upper case with ASCII rules only, so
+  distinct names no longer become one role.
 
 ## [0.6.1] - 2026-12-26
 

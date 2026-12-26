@@ -82,7 +82,7 @@ The crate has no LDAP client. `LdapAuthenticator` calls an implementation of `Ld
 
 ## Cryptography
 
-`Argon2PasswordEncoder` has fixed parameters, the defaults of the `argon2` crate; the other encoders take theirs at construction (see [Password Encoding](../authentication/password-encoding.md)). The PBKDF2 encoder computes the function of NIST SP 800-132 with a crate that is not a FIPS 140 validated module.
+The password encoders take their parameters at construction, between a floor and a ceiling (see [Password Encoding](../authentication/password-encoding.md)). The PBKDF2 encoder computes the function of NIST SP 800-132 with a crate that is not a FIPS 140 validated module.
 
 ## Examples
 

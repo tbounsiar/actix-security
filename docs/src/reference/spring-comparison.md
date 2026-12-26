@@ -104,7 +104,7 @@ public PasswordEncoder passwordEncoder() {
 let encoder = Argon2PasswordEncoder::new();
 
 // Or delegating: reads {argon2}, {bcrypt}, {pbkdf2} and {scrypt} prefixes,
-// encodes new passwords with Argon2
+// encodes new passwords with Argon2. {noop} is refused by default
 let encoder = DelegatingPasswordEncoder::new();
 ```
 

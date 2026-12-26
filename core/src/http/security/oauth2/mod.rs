@@ -58,9 +58,10 @@
 //! connection included, and a response over 512 KiB is refused. Redirects are
 //! not followed.
 //!
-//! Plain `http://` endpoints are accepted, for a provider on the development
-//! machine. Use HTTPS anywhere else: the client secret, the authorization
-//! codes and the tokens go through these requests.
+//! Every provider URL must use HTTPS, the endpoints of the discovery document
+//! included: the client secret, the authorization codes and the tokens go
+//! through these requests. [`OAuth2Config::dangerous_allow_http`] lifts this
+//! for a provider on the development machine.
 //!
 //! For service-to-service calls with the client credentials grant, see
 //! [`client_credentials`].
@@ -341,6 +342,8 @@ pub struct OAuth2Config {
     pub use_email_as_username: bool,
     /// Leave the registration id out of the principal name
     pub use_bare_subject_as_username: bool,
+    /// Accept `http://` provider URLs
+    pub allow_http: bool,
 }
 
 impl fmt::Debug for OAuth2Config {
@@ -366,6 +369,7 @@ impl fmt::Debug for OAuth2Config {
                 "use_bare_subject_as_username",
                 &self.use_bare_subject_as_username,
             )
+            .field("allow_http", &self.allow_http)
             .finish()
     }
 }
@@ -401,6 +405,7 @@ impl OAuth2Config {
             username_attribute: "sub".to_string(),
             use_email_as_username: false,
             use_bare_subject_as_username: false,
+            allow_http: false,
         }
     }
 
@@ -554,6 +559,18 @@ impl OAuth2Config {
         self
     }
 
+    /// Accept plain `http://` provider URLs
+    ///
+    /// # Security
+    /// The client secret, the authorization codes and the tokens then cross
+    /// the network in clear text, and so do the keys ID tokens are checked
+    /// with. Only use it for a provider on the same host, on a private
+    /// container network, or in tests.
+    pub fn dangerous_allow_http(mut self) -> Self {
+        self.allow_http = true;
+        self
+    }
+
     /// Use the email address as the principal name.
     ///
     /// # Security
@@ -583,6 +600,18 @@ impl OAuth2Config {
             return Err(configuration("registration_id cannot contain `|`"));
         }
 
+        for (uri, what) in [
+            (&self.authorization_uri, "authorization URI"),
+            (&self.token_uri, "token URI"),
+            (&self.userinfo_uri, "userinfo URI"),
+            (&self.issuer_uri, "issuer URI"),
+            (&self.public_issuer_uri, "public issuer URI"),
+        ] {
+            if let Some(uri) = uri {
+                self.check_provider_uri(uri, what)?;
+            }
+        }
+
         if self.username_attribute.is_empty() {
             return Err(configuration("username_attribute cannot be empty"));
         }
@@ -594,10 +623,27 @@ impl OAuth2Config {
         }
         Ok(())
     }
+
+    fn check_provider_uri(&self, uri: &str, what: &str) -> Result<(), OAuth2Error> {
+        let url = Url::parse(uri).map_err(|_| configuration(&format!("invalid {what}")))?;
+        if is_secure(&url, self.allow_http) {
+            Ok(())
+        } else {
+            Err(configuration(&format!("the {what} must use https")))
+        }
+    }
 }
 
 fn configuration(message: &str) -> OAuth2Error {
     OAuth2Error::Configuration(message.to_string())
+}
+
+fn is_secure(url: &Url, allow_http: bool) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => allow_http,
+        _ => false,
+    }
 }
 
 /// User information retrieved from OAuth2 provider
@@ -867,11 +913,13 @@ fn discovery_failed() -> OAuth2Error {
 ///
 /// `CoreProviderMetadata::discover_async` requires the advertised issuer to
 /// equal the URL it fetched from, which fails when the provider advertises its
-/// public address. This accepts either configured URL and nothing else, then pins the
+/// public address, and fetches the keys before the scheme of their URL can be
+/// checked. This accepts either configured URL and nothing else, then pins the
 /// issuer expected in ID tokens to `public_issuer_url`.
 async fn discover(
     issuer_url: &IssuerUrl,
     public_issuer_url: IssuerUrl,
+    allow_http: bool,
     http_client: &HttpClient,
 ) -> Result<CoreProviderMetadata, OAuth2Error> {
     let discovery_url = issuer_url
@@ -905,6 +953,22 @@ async fn discover(
 
     if metadata.issuer() != issuer_url && metadata.issuer() != &public_issuer_url {
         return Err(discovery_failed());
+    }
+
+    let endpoints = [
+        Some(metadata.authorization_endpoint().url()),
+        metadata.token_endpoint().map(|endpoint| endpoint.url()),
+        metadata.userinfo_endpoint().map(|endpoint| endpoint.url()),
+        Some(metadata.jwks_uri().url()),
+    ];
+    if !endpoints
+        .into_iter()
+        .flatten()
+        .all(|url| is_secure(url, allow_http))
+    {
+        return Err(OAuth2Error::Discovery(
+            "the provider advertises an endpoint that does not use https".to_string(),
+        ));
     }
 
     let jwks = CoreJsonWebKeySet::fetch_async(metadata.jwks_uri(), http_client)
@@ -956,7 +1020,9 @@ impl OAuth2Client {
     /// plain OAuth2, which would skip ID token and nonce validation. Use
     /// [`new_basic`](Self::new_basic) for a deliberate OAuth2-only client.
     ///
-    /// Returns [`OAuth2Error::Configuration`] for a missing registration id.
+    /// Returns [`OAuth2Error::Configuration`] for a provider URL that is not
+    /// HTTPS (unless [`OAuth2Config::dangerous_allow_http`]) or a missing
+    /// registration id.
     pub async fn new(config: OAuth2Config) -> Result<Self, OAuth2Error> {
         if !config.provider.supports_oidc() {
             return Self::new_basic(config);
@@ -1044,7 +1110,13 @@ impl OAuth2Client {
             Some(public_issuer_uri) => IssuerUrl::new(public_issuer_uri.clone())
                 .map_err(|e| OAuth2Error::Configuration(e.to_string()))?,
         };
-        let provider_metadata = discover(&issuer_url, public_issuer_url, http_client).await?;
+        let provider_metadata = discover(
+            &issuer_url,
+            public_issuer_url,
+            config.allow_http,
+            http_client,
+        )
+        .await?;
 
         // Build OIDC client
         let client = CoreClient::from_provider_metadata(
@@ -1638,6 +1710,49 @@ mod tests {
     }
 
     #[test]
+    fn provider_urls_must_use_https() {
+        type Setter = fn(OAuth2Config, String) -> OAuth2Config;
+        let setters: [(&str, Setter); 5] = [
+            ("the authorization URI", |c, u| c.authorization_uri(u)),
+            ("the token URI", |c, u| c.token_uri(u)),
+            ("the userinfo URI", |c, u| c.userinfo_uri(u)),
+            ("the issuer URI", |c, u| c.issuer_uri(u)),
+            ("the public issuer URI", |c, u| c.public_issuer_uri(u)),
+        ];
+        for (name, set) in setters {
+            // No exception for a loopback address, as in the resource server.
+            for uri in ["http://idp.example.com/x", "http://localhost/x"] {
+                let expected = format!("{name} must use https");
+                assert_refused(set(github(), uri.to_string()), &expected);
+                assert!(set(github(), uri.to_string())
+                    .dangerous_allow_http()
+                    .validate()
+                    .is_ok());
+            }
+            // The opt-out allows http, nothing else.
+            assert_refused(
+                set(github(), "ftp://idp.example.com/x".to_string()).dangerous_allow_http(),
+                "must use https",
+            );
+            assert_refused(set(github(), "not a url".to_string()), "invalid");
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_client_refuses_an_http_issuer_before_any_request() {
+        let (addr, hit, _server) = spawn_redirect_target();
+        let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::Keycloak)
+            .issuer_uri(format!("http://{addr}/realms/demo"));
+
+        assert_eq!(
+            OAuth2Client::new(config).await.err(),
+            Some(configuration("the issuer URI must use https"))
+        );
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
     fn email_and_empty_username_attributes_are_refused() {
         assert_refused(
             github().username_attribute("email"),
@@ -1742,7 +1857,8 @@ mod tests {
         let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
             .provider(OAuth2Provider::Keycloak)
             .authorization_uri("http://localhost:8180/auth")
-            .token_uri("http://localhost:8180/token");
+            .token_uri("http://localhost:8180/token")
+            .dangerous_allow_http();
 
         assert!(matches!(
             OAuth2Client::new(config).await,
@@ -1756,7 +1872,8 @@ mod tests {
             .provider(OAuth2Provider::Keycloak)
             .authorization_uri("http://127.0.0.1:9/auth")
             .token_uri("http://127.0.0.1:9/token")
-            .issuer_uri("http://127.0.0.1:9/realms/none");
+            .issuer_uri("http://127.0.0.1:9/realms/none")
+            .dangerous_allow_http();
 
         let err = OAuth2Client::new(config)
             .await
@@ -1849,7 +1966,8 @@ mod tests {
 
         let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
             .provider(OAuth2Provider::GitHub)
-            .userinfo_uri(format!("http://{userinfo_addr}/userinfo"));
+            .userinfo_uri(format!("http://{userinfo_addr}/userinfo"))
+            .dangerous_allow_http();
         let client = OAuth2Client::new_basic(config).unwrap();
 
         let result = client.fetch_user_info("access-token").await;
@@ -1872,7 +1990,8 @@ mod tests {
 
         let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
             .provider(OAuth2Provider::GitHub)
-            .token_uri(format!("http://{token_addr}/token"));
+            .token_uri(format!("http://{token_addr}/token"))
+            .dangerous_allow_http();
         let client = OAuth2Client::new_basic(config).unwrap();
 
         let (_, _, verifier, _) = client.authorization_url();
@@ -1892,7 +2011,8 @@ mod tests {
         let (token_addr, token_hit, _token_server) = spawn_redirect_target();
         let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
             .provider(OAuth2Provider::GitHub)
-            .token_uri(format!("http://{token_addr}/token"));
+            .token_uri(format!("http://{token_addr}/token"))
+            .dangerous_allow_http();
         let client = OAuth2Client::new_basic(config).unwrap();
 
         let result = client.exchange_code("auth-code", None, None).await;
@@ -1916,7 +2036,8 @@ mod tests {
         let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
             .provider(OAuth2Provider::GitHub)
             .use_pkce(false)
-            .token_uri(format!("http://{token_addr}/token"));
+            .token_uri(format!("http://{token_addr}/token"))
+            .dangerous_allow_http();
         let client = OAuth2Client::new_basic(config).unwrap();
 
         let result = client.exchange_code("auth-code", None, None).await;
@@ -1995,7 +2116,7 @@ mod tests {
     ) -> Result<CoreProviderMetadata, OAuth2Error> {
         let issuer_url = IssuerUrl::new(format!("http://{addr}/realms/demo")).unwrap();
         let public_issuer_url = IssuerUrl::new(public_issuer.to_string()).unwrap();
-        super::discover(&issuer_url, public_issuer_url, &build_http_client()?).await
+        super::discover(&issuer_url, public_issuer_url, true, &build_http_client()?).await
     }
 
     #[actix_web::test]
@@ -2050,7 +2171,8 @@ mod tests {
             .provider(OAuth2Provider::Keycloak)
             .authorization_uri("https://sso.example.com/realms/demo/auth")
             .token_uri(format!("http://{addr}/realms/demo/token"))
-            .issuer_uri(format!("http://{addr}/realms/demo"));
+            .issuer_uri(format!("http://{addr}/realms/demo"))
+            .dangerous_allow_http();
         let result = OAuth2Client::new(config).await;
         server.join().unwrap();
 
@@ -2066,7 +2188,8 @@ mod tests {
             .authorization_uri("https://sso.example.com/realms/demo/auth")
             .token_uri(format!("http://{addr}/realms/demo/token"))
             .issuer_uri(format!("http://{addr}/realms/demo"))
-            .public_issuer_uri("https://sso.example.com/realms/demo");
+            .public_issuer_uri("https://sso.example.com/realms/demo")
+            .dangerous_allow_http();
         let client = OAuth2Client::new(config).await;
         server.join().unwrap();
 
@@ -2083,6 +2206,7 @@ mod tests {
         let result = super::discover(
             &issuer_url,
             public_issuer_url,
+            true,
             &build_http_client().unwrap(),
         )
         .await;
@@ -2147,6 +2271,7 @@ mod tests {
         let result = super::discover(
             &issuer_url,
             public_issuer_url,
+            true,
             &build_http_client().unwrap(),
         )
         .await;
@@ -2208,7 +2333,8 @@ mod tests {
             let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
                 .provider(OAuth2Provider::GitHub)
                 .token_uri(format!("http://{addr}/token"))
-                .userinfo_uri(format!("http://{addr}/userinfo"));
+                .userinfo_uri(format!("http://{addr}/userinfo"))
+                .dangerous_allow_http();
             OAuth2Client::new_basic(config).unwrap()
         }
 
@@ -2264,7 +2390,8 @@ mod tests {
                         .provider(OAuth2Provider::Keycloak)
                         .authorization_uri(format!("http://{addr}/auth"))
                         .token_uri(format!("http://{addr}/token"))
-                        .issuer_uri(format!("http://{addr}"));
+                        .issuer_uri(format!("http://{addr}"))
+                        .dangerous_allow_http();
                 if public {
                     config = config.public_issuer_uri("https://sso.example.com");
                 }
@@ -2379,6 +2506,10 @@ mod tests {
 
         impl Provider {
             fn start() -> Self {
+                Self::advertising("http")
+            }
+
+            fn advertising(userinfo_scheme: &'static str) -> Self {
                 let claims = Arc::new(Mutex::new(value!({})));
                 let shared = claims.clone();
                 let addr = spawn_provider(move |path, addr| {
@@ -2402,7 +2533,7 @@ mod tests {
                             "issuer": issuer,
                             "authorization_endpoint": format!("{issuer}/auth"),
                             "token_endpoint": format!("{issuer}/token"),
-                            "userinfo_endpoint": format!("{issuer}/userinfo"),
+                            "userinfo_endpoint": format!("{userinfo_scheme}://{addr}/userinfo"),
                             "jwks_uri": format!("{issuer}/certs"),
                             "response_types_supported": ["code"],
                             "subject_types_supported": ["public"],
@@ -2419,6 +2550,7 @@ mod tests {
                     .registration_id("corporate")
                     .provider(OAuth2Provider::Keycloak)
                     .issuer_uri(format!("http://{}", self.addr))
+                    .dangerous_allow_http()
             }
 
             async fn login(
@@ -2461,6 +2593,27 @@ mod tests {
             let (_, _, verifier, _) = client.authorization_url();
             let result = client.exchange_code("auth-code", verifier, None).await;
             assert!(matches!(result, Err(OAuth2Error::InvalidNonce(_))));
+        }
+
+        #[actix_web::test]
+        async fn advertised_http_endpoints_need_the_opt_out() {
+            for (scheme, allow_http) in [("http", false), ("ftp", true)] {
+                let provider = Provider::advertising(scheme);
+                let issuer = IssuerUrl::new(format!("http://{}", provider.addr)).unwrap();
+                let result = super::super::discover(
+                    &issuer,
+                    issuer.clone(),
+                    allow_http,
+                    &build_http_client().unwrap(),
+                )
+                .await;
+                match result.err() {
+                    Some(OAuth2Error::Discovery(message)) => {
+                        assert!(message.contains("https"), "{message}")
+                    }
+                    other => panic!("expected a discovery error, got {other:?}"),
+                }
+            }
         }
 
         #[actix_web::test]

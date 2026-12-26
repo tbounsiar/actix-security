@@ -190,6 +190,15 @@ const RESERVED_AUTHORIZATION_PARAMS: [&str; 11] = [
     "request_uri",
 ];
 
+/// Microsoft endpoints shared by several tenants. No ID token carries them as
+/// its issuer: it names the tenant of the user, and accepting any tenant would
+/// let anyone with a Microsoft account sign in.
+const MICROSOFT_SHARED_ISSUERS: [&str; 3] = [
+    "https://login.microsoftonline.com/common/",
+    "https://login.microsoftonline.com/organizations/",
+    "https://login.microsoftonline.com/consumers/",
+];
+
 const PKCE_VERIFIER_REQUIRED: &str =
     "PKCE is enabled: the verifier returned by authorization_url is required";
 
@@ -254,7 +263,8 @@ pub enum OAuth2Provider {
     Google,
     /// GitHub OAuth2
     GitHub,
-    /// Microsoft/Azure AD OAuth2/OIDC
+    /// Microsoft/Azure AD OAuth2/OIDC. Needs the
+    /// [`issuer_uri`](OAuth2Config::issuer_uri) of a tenant.
     Microsoft,
     /// Facebook OAuth2
     Facebook,
@@ -1157,8 +1167,9 @@ impl OAuth2Client {
     ///
     /// Returns [`OAuth2Error::Configuration`] for a provider URL that is not
     /// HTTPS (unless [`OAuth2Config::dangerous_allow_http`]), a missing
-    /// registration id, or a reserved
-    /// [`authorization_param`](OAuth2Config::authorization_param).
+    /// registration id, a reserved
+    /// [`authorization_param`](OAuth2Config::authorization_param), or
+    /// [`OAuth2Provider::Microsoft`] without the issuer of a tenant.
     pub async fn new(config: OAuth2Config) -> Result<Self, OAuth2Error> {
         if !config.uses_oidc() {
             return Self::new_basic(config);
@@ -1178,6 +1189,16 @@ impl OAuth2Client {
                 ))
             }
         };
+        if MICROSOFT_SHARED_ISSUERS
+            .iter()
+            .any(|shared| issuer.starts_with(shared))
+        {
+            return Err(configuration(
+                "Microsoft needs the issuer of your tenant: \
+                 .issuer_uri(\"https://login.microsoftonline.com/<tenant id>/v2.0\"); \
+                 `common`, `organizations` and `consumers` are not issuers",
+            ));
+        }
         let provider = OidcProvider::discover(&config, issuer, &http_client).await?;
 
         Ok(Self {
@@ -2158,6 +2179,28 @@ mod tests {
             OAuth2Client::new(config).await,
             Err(OAuth2Error::Configuration(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn microsoft_needs_the_issuer_of_a_tenant() {
+        let config = OAuth2Config::new("client-id", "secret", "http://localhost/callback")
+            .provider(OAuth2Provider::Microsoft);
+        let shared = ["common", "organizations", "consumers"].map(|tenant| {
+            let issuer = format!("https://login.microsoftonline.com/{tenant}/v2.0");
+            config.clone().issuer_uri(issuer)
+        });
+        for config in shared.into_iter().chain([config]) {
+            // A discovery error would mean that a request was sent.
+            match OAuth2Client::new(config).await.err() {
+                Some(OAuth2Error::Configuration(message)) => assert!(
+                    message.contains(
+                        r#".issuer_uri("https://login.microsoftonline.com/<tenant id>/v2.0")"#
+                    ),
+                    "{message}"
+                ),
+                other => panic!("expected a configuration error, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

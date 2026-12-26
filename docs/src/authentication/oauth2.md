@@ -61,6 +61,27 @@ let config = OAuth2Config::new(
 let client = OAuth2Client::new_basic(config)?;
 ```
 
+### Microsoft
+
+Microsoft has one issuer per tenant, so `issuer_uri` is required:
+
+```rust
+let config = OAuth2Config::new(
+    std::env::var("MICROSOFT_CLIENT_ID").unwrap(),
+    std::env::var("MICROSOFT_CLIENT_SECRET").unwrap(),
+    "https://app.example.com/oauth2/callback/microsoft"
+)
+.provider(OAuth2Provider::Microsoft)
+.issuer_uri("https://login.microsoftonline.com/<tenant id>/v2.0");
+```
+
+Use the tenant id (a GUID), not a domain name: it is what the issuer contains.
+Without `issuer_uri`, or with the shared `common`, `organizations` or
+`consumers` endpoint, `OAuth2Client::new` returns `OAuth2Error::Configuration`
+before it sends anything. The ID tokens of those endpoints carry the tenant of
+the user as issuer, and accepting any tenant would let anyone with a Microsoft
+account sign in.
+
 ## Supported Providers
 
 | Provider | OIDC Support | PKCE by default | Default Scopes |
@@ -147,7 +168,7 @@ For a provider without OIDC, set `authorization_uri`, `token_uri` and `userinfo_
 `OAuth2Client::new` uses OIDC when `issuer_uri` is set, whatever the provider,
 and for the providers where `supports_oidc()` is true (Google, Microsoft,
 Apple, Okta, Auth0, Keycloak). It runs discovery against `issuer_uri`, or the
-provider's well-known issuer when none is set. Logins then need a nonce and a
+provider's well-known issuer when none is set (Google and Apple). Logins then need a nonce and a
 valid ID token. If discovery fails, `new` returns `OAuth2Error::Discovery`; an
 OIDC provider without any issuer returns `OAuth2Error::Configuration`.
 

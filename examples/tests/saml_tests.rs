@@ -41,7 +41,8 @@ fn idp_key() -> &'static RsaPrivateKey {
 /// A response with a signed assertion for `alice`, as the IdP posts it.
 ///
 /// The assertion and `SignedInfo` are written in their canonical form, so the
-/// digest and the signature are those of the text.
+/// digest and the signature are those of the text. The `NameID` format and the
+/// authentication context class are the ones the demo Keycloak sends.
 fn saml_response(request_id: &str) -> String {
     const EXC_C14N: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
     const DSIG: &str = "http://www.w3.org/2000/09/xmldsig#";
@@ -64,7 +65,7 @@ fn saml_response(request_id: &str) -> String {
             r#"<saml:SubjectConfirmationData InResponseTo="{request_id}" NotOnOrAfter="{after}" Recipient="{acs}"></saml:SubjectConfirmationData>"#,
             r#"</saml:SubjectConfirmation></saml:Subject>"#,
             r#"<saml:Conditions NotBefore="{before}" NotOnOrAfter="{after}"><saml:AudienceRestriction><saml:Audience>{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions>"#,
-            r#"<saml:AuthnStatement AuthnInstant="{now}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>"#,
+            r#"<saml:AuthnStatement AuthnInstant="{now}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:unspecified</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>"#,
             r#"<saml:AttributeStatement><saml:Attribute Name="Role"><saml:AttributeValue>admin</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>"#,
             r#"</saml:Assertion>"#
         ),

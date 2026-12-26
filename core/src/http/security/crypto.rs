@@ -44,6 +44,10 @@ pub trait PasswordEncoder: Send + Sync {
 
     /// Verify a raw password against an encoded password.
     ///
+    /// A stored value that the built-in hash encoders cannot evaluate never
+    /// matches, and still costs one hash: a login refused at once would tell
+    /// that the account exists. An encoder of yours should do the same.
+    ///
     /// # Spring Equivalent
     /// `PasswordEncoder.matches(CharSequence rawPassword, String encodedPassword)`
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool;
@@ -58,6 +62,70 @@ pub trait PasswordEncoder: Send + Sync {
     /// `PasswordEncoder.upgradeEncoding(String encodedPassword)`
     fn upgrade_encoding(&self, _encoded_password: &str) -> bool {
         false
+    }
+}
+
+/// An encoder that computes a hash to check a password.
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
+trait HashEncoder: PasswordEncoder {
+    /// Whether the password matches, or `None` when no hash was computed: the
+    /// stored value cannot be read, or asks for more than the encoder allows.
+    fn evaluate(&self, raw_password: &str, encoded_password: &str) -> Option<bool>;
+
+    /// The check of a password. Never at once: the one of an unknown user
+    /// costs a hash, so a faster answer tells that the account exists.
+    fn check(&self, raw_password: &str, encoded_password: &str) -> bool {
+        self.evaluate(raw_password, encoded_password)
+            .unwrap_or_else(|| {
+                spend_a_check(self, raw_password);
+                false
+            })
+    }
+}
+
+/// Does the work of one password check with the parameters of `encoder`, and
+/// compares nothing.
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
+fn spend_a_check<E: PasswordEncoder + ?Sized>(encoder: &E, raw_password: &str) {
+    #[cfg(test)]
+    decoys::count();
+    let _ = std::hint::black_box(encoder.encode(raw_password));
+}
+
+/// How many hashes a test computed for nothing.
+#[cfg(all(
+    test,
+    any(
+        feature = "argon2",
+        feature = "bcrypt",
+        feature = "pbkdf2",
+        feature = "scrypt"
+    )
+))]
+mod decoys {
+    use std::cell::Cell;
+
+    thread_local!(static COMPUTED: Cell<usize> = const { Cell::new(0) });
+
+    pub(super) fn count() {
+        COMPUTED.set(COMPUTED.get() + 1);
+    }
+
+    /// Those computed on this thread during `check`, which refuses.
+    pub(super) fn refusing(check: impl FnOnce() -> bool) -> usize {
+        COMPUTED.set(0);
+        assert!(!check(), "never a match");
+        COMPUTED.get()
     }
 }
 
@@ -85,7 +153,7 @@ fn repeats<T: PartialEq>(names: impl Iterator<Item = T>) -> bool {
 ///
 /// New hashes are Argon2id version 1.3. Verification reads the variant, the
 /// version and the cost from the stored hash, so that hashes made with other
-/// parameters keep working. It refuses, before computing anything, a hash
+/// parameters keep working. It refuses, without computing it, a hash
 /// that asks for more than [`MAX_MEMORY_KIB`](Self::MAX_MEMORY_KIB),
 /// [`MAX_WORK`](Self::MAX_WORK) or [`MAX_PARALLELISM`](Self::MAX_PARALLELISM):
 /// whoever can write a hash into the user store must not be able to tie up
@@ -249,13 +317,7 @@ impl PasswordEncoder for Argon2PasswordEncoder {
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        match Self::parse(encoded_password) {
-            Some((parsed_hash, _)) => self
-                .argon2
-                .verify_password(raw_password.as_bytes(), &parsed_hash)
-                .is_ok(),
-            None => false,
-        }
+        self.check(raw_password, encoded_password)
     }
 
     fn upgrade_encoding(&self, encoded_password: &str) -> bool {
@@ -270,6 +332,22 @@ impl PasswordEncoder for Argon2PasswordEncoder {
                     || hash.hash.is_none_or(|h| h.len() < Self::HASH_LENGTH)
             }
             None => true,
+        }
+    }
+}
+
+#[cfg(feature = "argon2")]
+impl HashEncoder for Argon2PasswordEncoder {
+    fn evaluate(&self, raw_password: &str, encoded_password: &str) -> Option<bool> {
+        let (hash, _) = Self::parse(encoded_password)?;
+        // Without them `verify_password` answers like for a wrong password,
+        // and computes nothing.
+        hash.salt?;
+        hash.hash?;
+        match self.argon2.verify_password(raw_password.as_bytes(), &hash) {
+            Ok(()) => Some(true),
+            Err(argon2::password_hash::Error::Password) => Some(false),
+            Err(_) => None,
         }
     }
 }
@@ -299,7 +377,7 @@ impl PasswordEncoder for Argon2PasswordEncoder {
 /// Verification reads the cost from the stored hash. A low one still
 /// verifies ([`upgrade_encoding`](PasswordEncoder::upgrade_encoding) tells
 /// when to replace the hash); one above [`MAX_COST`](Self::MAX_COST) is
-/// refused before anything is computed, since each step doubles the time and
+/// refused without being computed, since each step doubles the time and
 /// a hash planted in the store could keep a thread busy for days.
 ///
 /// # Feature Flag
@@ -483,21 +561,7 @@ impl PasswordEncoder for BCryptPasswordEncoder {
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        let Some(stored) = StoredBcrypt::parse(encoded_password) else {
-            return false;
-        };
-        match &stored.hmac_key {
-            Some(key) => bcrypt::verify(bcrypt_sha256_input(raw_password, key), &stored.bcrypt)
-                .unwrap_or(false),
-            None if raw_password.len() > Self::MAX_PLAIN_LEN => {
-                // Never a match, but answered at once it would tell an
-                // account with a plain hash from one with a `$bcrypt-sha256$`
-                // hash, or from the check of an unknown user.
-                let _ = std::hint::black_box(bcrypt::verify("", &stored.bcrypt));
-                false
-            }
-            None => bcrypt::verify(raw_password, &stored.bcrypt).unwrap_or(false),
-        }
+        self.check(raw_password, encoded_password)
     }
 
     fn upgrade_encoding(&self, encoded_password: &str) -> bool {
@@ -505,6 +569,27 @@ impl PasswordEncoder for BCryptPasswordEncoder {
             // `$2x$` marks the hashes of a crypt_blowfish bug.
             Some(stored) => stored.cost < self.cost || stored.bcrypt.starts_with("$2x$"),
             None => true, // Invalid hash or unable to parse, recommend re-encoding
+        }
+    }
+}
+
+#[cfg(feature = "bcrypt")]
+impl HashEncoder for BCryptPasswordEncoder {
+    fn evaluate(&self, raw_password: &str, encoded_password: &str) -> Option<bool> {
+        let stored = StoredBcrypt::parse(encoded_password)?;
+        // `bcrypt::verify` gives its errors before it computes anything.
+        match &stored.hmac_key {
+            Some(key) => {
+                bcrypt::verify(bcrypt_sha256_input(raw_password, key), &stored.bcrypt).ok()
+            }
+            None if raw_password.len() > Self::MAX_PLAIN_LEN => {
+                // Never a match, but answered at once it would tell an
+                // account with a plain hash from one with a `$bcrypt-sha256$`
+                // hash, or from the check of an unknown user.
+                let checked = std::hint::black_box(bcrypt::verify("", &stored.bcrypt));
+                checked.ok().map(|_| false)
+            }
+            None => bcrypt::verify(raw_password, &stored.bcrypt).ok(),
         }
     }
 }
@@ -646,15 +731,7 @@ impl PasswordEncoder for Pbkdf2PasswordEncoder {
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        use pbkdf2::password_hash::PasswordVerifier;
-
-        match Self::parse(encoded_password) {
-            // The hash comparison inside `verify_password` is constant time.
-            Some((hash, _)) => pbkdf2::Pbkdf2::SHA256
-                .verify_password(raw_password.as_bytes(), &hash)
-                .is_ok(),
-            None => false,
-        }
+        self.check(raw_password, encoded_password)
     }
 
     fn upgrade_encoding(&self, encoded_password: &str) -> bool {
@@ -665,6 +742,26 @@ impl PasswordEncoder for Pbkdf2PasswordEncoder {
                     || params.output_len() < Self::HASH_LENGTH
             }
             None => true,
+        }
+    }
+}
+
+#[cfg(feature = "pbkdf2")]
+impl HashEncoder for Pbkdf2PasswordEncoder {
+    fn evaluate(&self, raw_password: &str, encoded_password: &str) -> Option<bool> {
+        use pbkdf2::password_hash::{Error, PasswordVerifier};
+
+        let (hash, _) = Self::parse(encoded_password)?;
+        // Without them `verify_password` answers like for a wrong password,
+        // and computes nothing.
+        if hash.salt.is_none() || hash.hash.is_none() {
+            return None;
+        }
+        // The hash comparison inside `verify_password` is constant time.
+        match pbkdf2::Pbkdf2::SHA256.verify_password(raw_password.as_bytes(), &hash) {
+            Ok(()) => Some(true),
+            Err(Error::PasswordInvalid) => Some(false),
+            Err(_) => None,
         }
     }
 }
@@ -686,7 +783,7 @@ impl PasswordEncoder for Pbkdf2PasswordEncoder {
 /// hashes produced by Spring's `SCryptPasswordEncoder` cannot be verified.
 ///
 /// Verification reads the cost parameters from the stored hash and refuses,
-/// before computing anything, hashes whose main buffer (128 * r * N bytes)
+/// without computing them, hashes whose main buffer (128 * r * N bytes)
 /// exceeds [`SCryptPasswordEncoder::MAX_MEMORY_BYTES`], whose work (N * r * p)
 /// exceeds [`SCryptPasswordEncoder::MAX_WORK`], or whose r or p exceed
 /// [`SCryptPasswordEncoder::MAX_BLOCK_SIZE`] and
@@ -863,15 +960,7 @@ impl PasswordEncoder for SCryptPasswordEncoder {
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        use scrypt::password_hash::PasswordVerifier;
-
-        match Self::parse(encoded_password) {
-            // The hash comparison inside `verify_password` is constant time.
-            Some((hash, _)) => scrypt::Scrypt::new()
-                .verify_password(raw_password.as_bytes(), &hash)
-                .is_ok(),
-            None => false,
-        }
+        self.check(raw_password, encoded_password)
     }
 
     fn upgrade_encoding(&self, encoded_password: &str) -> bool {
@@ -886,6 +975,27 @@ impl PasswordEncoder for SCryptPasswordEncoder {
         }
     }
 }
+
+#[cfg(feature = "scrypt")]
+impl HashEncoder for SCryptPasswordEncoder {
+    fn evaluate(&self, raw_password: &str, encoded_password: &str) -> Option<bool> {
+        use scrypt::password_hash::{Error, PasswordVerifier};
+
+        let (hash, _) = Self::parse(encoded_password)?;
+        // Without them `verify_password` answers like for a wrong password,
+        // and computes nothing.
+        if hash.salt.is_none() || hash.hash.is_none() {
+            return None;
+        }
+        // The hash comparison inside `verify_password` is constant time.
+        match scrypt::Scrypt::new().verify_password(raw_password.as_bytes(), &hash) {
+            Ok(()) => Some(true),
+            Err(Error::PasswordInvalid) => Some(false),
+            Err(_) => None,
+        }
+    }
+}
+
 /// No-op password encoder that stores passwords in plain text.
 ///
 /// # Spring Security Equivalent
@@ -1012,6 +1122,11 @@ impl DefaultEncoder {
 /// convention. Any other stored value never
 /// matches: there is no plain-text fallback, as in Spring's
 /// `DelegatingPasswordEncoder` which throws for an unknown id.
+///
+/// A stored value that is refused without being evaluated (`{noop}`, `{null}`,
+/// an unknown prefix, a hash of a disabled feature or above the highest cost)
+/// costs one hash of the default encoder, like the check of an unknown user:
+/// the time of the refusal does not tell that the account exists.
 ///
 /// # Feature Flag
 /// Requires one of the `argon2` (enabled by default), `bcrypt`, `pbkdf2` and
@@ -1155,7 +1270,7 @@ impl DelegatingPasswordEncoder {
     }
 
     /// The encoder registered under `id`, if its feature is enabled.
-    fn encoder_for(&self, id: &str) -> Option<&dyn PasswordEncoder> {
+    fn encoder_for(&self, id: &str) -> Option<&dyn HashEncoder> {
         match id {
             #[cfg(feature = "argon2")]
             "argon2" => Some(&self.argon2),
@@ -1198,21 +1313,7 @@ impl PasswordEncoder for DelegatingPasswordEncoder {
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        if let Some((id, hash)) = split_id(encoded_password) {
-            if id == "noop" && self.plain_text {
-                return constant_time_eq_str(raw_password, hash);
-            }
-            // `{null}`, `{noop}` when it is not allowed and unknown ids have
-            // no encoder: never a match.
-            return self
-                .encoder_for(id)
-                .is_some_and(|encoder| encoder.matches(raw_password, hash));
-        }
-        match bare_hash_id(encoded_password).and_then(|id| self.encoder_for(id)) {
-            Some(encoder) => encoder.matches(raw_password, encoded_password),
-            // An unknown bare value: never a match.
-            None => false,
-        }
+        self.check(raw_password, encoded_password)
     }
 
     fn upgrade_encoding(&self, encoded_password: &str) -> bool {
@@ -1223,6 +1324,29 @@ impl PasswordEncoder for DelegatingPasswordEncoder {
                 .is_none_or(|encoder| encoder.upgrade_encoding(hash)),
             _ => true,
         }
+    }
+}
+
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
+impl HashEncoder for DelegatingPasswordEncoder {
+    fn evaluate(&self, raw_password: &str, encoded_password: &str) -> Option<bool> {
+        if let Some((id, hash)) = split_id(encoded_password) {
+            if id == "noop" && self.plain_text {
+                return Some(constant_time_eq_str(raw_password, hash));
+            }
+            // `{null}`, `{noop}` when it is not allowed and unknown ids have
+            // no encoder: never a match.
+            return self.encoder_for(id)?.evaluate(raw_password, hash);
+        }
+        // An unknown bare value: never a match.
+        let id = bare_hash_id(encoded_password)?;
+        self.encoder_for(id)?
+            .evaluate(raw_password, encoded_password)
     }
 }
 
@@ -1344,6 +1468,122 @@ mod tests {
     }
 }
 
+/// What costs a hash though there is nothing to compare the password with.
+#[cfg(all(
+    test,
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
+mod decoy_tests {
+    use super::*;
+
+    const SALT_AND_HASH: &str =
+        "c29tZXNhbHRzb21lc2FsdA$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+
+    fn delegating() -> DelegatingPasswordEncoder {
+        DelegatingPasswordEncoder::new()
+            .argon2_encoder(Argon2PasswordEncoder::insecure_for_tests())
+            .bcrypt_encoder(BCryptPasswordEncoder::insecure_for_tests())
+            .pbkdf2_encoder(Pbkdf2PasswordEncoder::insecure_for_tests())
+            .scrypt_encoder(SCryptPasswordEncoder::insecure_for_tests())
+    }
+
+    #[test]
+    fn value_that_is_not_evaluated_costs_one_hash() {
+        let encoder = delegating();
+        for stored in [
+            String::new(),
+            "secret".into(),
+            "{null}".into(),
+            "{noop}secret".into(),
+            "{noop}".into(),
+            "{unknown}secret".into(),
+            "{argon2}secret".into(),
+            "{argon2}$argon2id$v=19$m=8,t=1,p=1".into(),
+            "{argon2}$argon2id$v=19$m=8,t=1,p=1$c29tZXNhbHRzb21lc2FsdA".into(),
+            format!("{{argon2}}$argon2id$v=19$m=4194304,t=1,p=1${SALT_AND_HASH}"),
+            format!("$argon2id$v=19$m=8,m=4194304,t=1,p=1${SALT_AND_HASH}"),
+            format!("{{bcrypt}}$2b$17${}", "a".repeat(53)),
+            // Below what bcrypt computes, and a salt it cannot read.
+            format!("{{bcrypt}}$2b$03${}", "a".repeat(53)),
+            format!("{{bcrypt}}$2b$04${}", "!".repeat(53)),
+            format!("{{pbkdf2}}$pbkdf2-sha256$i=2000001,l=32${SALT_AND_HASH}"),
+            "{pbkdf2}$pbkdf2-sha256$i=1000,l=32$c29tZXNhbHRzb21lc2FsdA".into(),
+            format!("{{scrypt}}$scrypt$ln=30,r=8,p=1${SALT_AND_HASH}"),
+            "{scrypt}$scrypt$ln=10,r=8,p=1$c29tZXNhbHRzb21lc2FsdA".into(),
+        ] {
+            for password in ["secret", "", &stored, &"long".repeat(30)] {
+                assert_eq!(
+                    decoys::refusing(|| encoder.matches(password, &stored)),
+                    1,
+                    "{stored}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn value_that_was_evaluated_costs_no_other_hash() {
+        let encoder = delegating();
+        for default in [
+            DefaultEncoder::Argon2,
+            DefaultEncoder::BCrypt,
+            DefaultEncoder::Pbkdf2,
+            DefaultEncoder::Scrypt,
+        ] {
+            let stored = encoder.clone().default_encoder(default).encode("secret");
+            for password in ["wrong".to_string(), String::new(), "long".repeat(30)] {
+                assert_eq!(
+                    decoys::refusing(|| encoder.matches(&password, &stored)),
+                    0,
+                    "{stored}"
+                );
+            }
+            assert!(encoder.matches("secret", &stored));
+        }
+        let encoder = encoder.allow_plain_text_passwords();
+        assert_eq!(
+            decoys::refusing(|| encoder.matches("wrong", "{noop}secret")),
+            0
+        );
+    }
+
+    #[test]
+    fn single_encoders_do_the_same() {
+        let encoders: [(&dyn PasswordEncoder, String); 4] = [
+            (
+                &Argon2PasswordEncoder::insecure_for_tests(),
+                format!("$argon2id$v=19$m=4194304,t=1,p=1${SALT_AND_HASH}"),
+            ),
+            (
+                &BCryptPasswordEncoder::insecure_for_tests(),
+                format!("$2b$17${}", "a".repeat(53)),
+            ),
+            (
+                &Pbkdf2PasswordEncoder::insecure_for_tests(),
+                format!("$pbkdf2-sha256$i=2000001,l=32${SALT_AND_HASH}"),
+            ),
+            (
+                &SCryptPasswordEncoder::insecure_for_tests(),
+                format!("$scrypt$ln=30,r=8,p=1${SALT_AND_HASH}"),
+            ),
+        ];
+        for (encoder, excessive) in &encoders {
+            for stored in ["", "secret", "{null}", excessive] {
+                assert_eq!(
+                    decoys::refusing(|| encoder.matches("secret", stored)),
+                    1,
+                    "{stored}"
+                );
+            }
+            let stored = encoder.encode("secret");
+            assert_eq!(decoys::refusing(|| encoder.matches("wrong", &stored)), 0);
+        }
+    }
+}
+
 /// Run with one hash feature at a time: `--no-default-features --features ..`.
 #[cfg(all(
     test,
@@ -1374,6 +1614,14 @@ mod default_encoder_tests {
         assert!(encoder.matches("secret", &hash));
         assert!(!encoder.matches("wrong", &hash));
         assert!(!encoder.upgrade_encoding(&hash));
+    }
+
+    #[test]
+    fn external_account_costs_the_check_of_an_unknown_user() {
+        let encoder = DelegatingPasswordEncoder::new();
+        assert_eq!(decoys::refusing(|| encoder.matches("secret", "{null}")), 1);
+        let hash = encoder.encode("secret");
+        assert_eq!(decoys::refusing(|| encoder.matches("wrong", &hash)), 0);
     }
 }
 

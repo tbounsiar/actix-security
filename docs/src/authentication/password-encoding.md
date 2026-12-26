@@ -158,10 +158,10 @@ Verification reads the cost from the stored hash, not from the encoder. Hashes
 made with a lower cost than an encoder can be built with keep working, and
 `upgrade_encoding` returns `true` for them.
 
-A hash that asks for more than the highest cost of its encoder never matches,
-and nothing is computed for it: whoever can write into the user store could
-otherwise tie up the server with one login. A hash that gives a parameter twice
-is refused as well.
+A hash that asks for more than the highest cost of its encoder never matches
+and is not computed: whoever can write into the user store could otherwise tie
+up the server with one login. A hash that gives a parameter twice is refused as
+well.
 
 | Algorithm | Refused above |
 |-----------|---------------|
@@ -169,6 +169,11 @@ is refused as well.
 | bcrypt | cost 16 |
 | PBKDF2 | 2,000,000 iterations |
 | scrypt | 256 MiB (128 * r * N), N * r * p = 2^22 (4 times the default), r = 64, p = 16 |
+
+A stored value that an encoder does not evaluate (it cannot be read, or asks for
+too much) still costs one hash made with the parameters of the encoder, and is
+then refused. Refused at once, it would tell that the account exists, since the
+check of an unknown user takes the time of a hash.
 
 The time of a login follows the cost of the stored hash, and the check made for
 an unknown user costs what a new hash does. While hashes with a lower cost
@@ -239,7 +244,7 @@ authenticate externally through SAML, OAuth2 or LDAP). Un-prefixed
 `$argon2...`, `$2...`, `$bcrypt-sha256$...`, `$pbkdf2-...` and `$scrypt$...`
 hashes are accepted to ease migration of existing stores. Any other stored
 value is rejected, as Spring's `DelegatingPasswordEncoder` does for an unknown
-id.
+id. A rejected value costs one hash of the default encoder.
 
 `{noop}` marks a plain-text password. It is rejected like an unknown prefix
 unless the encoder is told to accept it, which prints a warning:

@@ -181,15 +181,23 @@ Expressions are parsed and validated at compile time:
 // ✓ Valid - compiles successfully
 #[pre_authorize("hasRole('ADMIN') AND hasAuthority('users:write')")]
 
-// ✗ Invalid - compile error: unexpected token
+// ✓ Valid - `&&`, `||` and `!` are the same operators
 #[pre_authorize("hasRole('ADMIN') && hasAuthority('users:write')")]
 
 // ✗ Invalid - compile error: unmatched parenthesis
 #[pre_authorize("hasRole('ADMIN'")]
 
-// ✗ Invalid - compile error: unknown function
+// ✗ Invalid - compile error: 'hasRole' takes exactly one role
+#[pre_authorize("NOT hasRole('BANNED', 'SUSPENDED')")]
+
+// ✗ Invalid - compile error: hasPermission takes a target and a permission
 #[pre_authorize("hasPermission('admin')")]
+
+// ✗ Invalid - compile error: no function `is_admin` in scope
+#[pre_authorize("is_admin()")]
 ```
+
+Each built-in function takes a fixed number of arguments, see the [Function Reference Table](../expressions/builtin.md#function-reference-table).
 
 ## Error Response
 

@@ -5,12 +5,41 @@
 
 use crate::http::security::User;
 
+/// The arguments the built-in function `name` takes, worded for an error
+/// message, when `count` is not a number it accepts. `None` when it is, or
+/// when `name` is not built in.
+///
+/// Leaving an extra argument out decides on something else than what was
+/// written: `not hasRole('BANNED', 'SUSPENDED')` is not
+/// `not hasRole('BANNED')`.
+pub(super) fn expected_arguments(name: &str, count: usize) -> Option<&'static str> {
+    let (accepted, expected) = match name {
+        "hasRole" | "hasAuthority" | "hasIpAddress" => (count == 1, "exactly one"),
+        "hasAnyRole" | "hasAnyAuthority" => (count >= 1, "at least one"),
+        "hasPermission" => (count == 2 || count == 3, "two or three"),
+        "isAuthenticated"
+        | "isAnonymous"
+        | "isRememberMe"
+        | "isFullyAuthenticated"
+        | "permitAll"
+        | "denyAll" => (count == 0, "none"),
+        _ => return None,
+    };
+    (!accepted).then_some(expected)
+}
+
 /// Trait for evaluating security expression functions.
 ///
 /// # Spring Security Equivalent
 /// `SecurityExpressionRoot` + `MethodSecurityExpressionOperations`
 ///
 /// Implement this trait to add custom security expressions.
+///
+/// The arguments of a function of your own are passed as written: check them
+/// here, and return `None` when they are not what the function takes. The
+/// number of arguments of a built-in function is checked when the expression
+/// is parsed, even if the root answers a function of that name itself: give
+/// a function that takes others a name of its own.
 ///
 /// # Example
 /// ```ignore
@@ -45,7 +74,8 @@ pub trait ExpressionRoot: Send + Sync {
     /// # Returns
     /// * `Some(true)` - Function evaluated to true
     /// * `Some(false)` - Function evaluated to false
-    /// * `None` - Unknown function (will result in an error)
+    /// * `None` - Unknown function or arguments it cannot use (will result in
+    ///   an error)
     fn evaluate_function(&self, name: &str, args: &[String], user: Option<&User>) -> Option<bool>;
 }
 
@@ -66,6 +96,9 @@ pub trait ExpressionRoot: Send + Sync {
 ///   remember-me cookie
 /// - `permitAll()` - Always true
 /// - `denyAll()` - Always false
+///
+/// A function called with a wrong number of arguments is not evaluated: the
+/// answer is `None`, an error for the evaluator.
 #[derive(Debug, Clone, Default)]
 pub struct DefaultExpressionRoot;
 
@@ -78,18 +111,16 @@ impl DefaultExpressionRoot {
 
 impl ExpressionRoot for DefaultExpressionRoot {
     fn evaluate_function(&self, name: &str, args: &[String], user: Option<&User>) -> Option<bool> {
+        if expected_arguments(name, args.len()).is_some() {
+            return None;
+        }
         match name {
             // Role-based functions
             "hasRole" => {
                 let role = args.first()?;
                 Some(user.is_some_and(|u| u.has_role(role)))
             }
-            "hasAnyRole" => {
-                if args.is_empty() {
-                    return Some(false);
-                }
-                Some(user.is_some_and(|u| args.iter().any(|role| u.has_role(role))))
-            }
+            "hasAnyRole" => Some(user.is_some_and(|u| args.iter().any(|role| u.has_role(role)))),
 
             // Authority-based functions
             "hasAuthority" => {
@@ -97,9 +128,6 @@ impl ExpressionRoot for DefaultExpressionRoot {
                 Some(user.is_some_and(|u| u.has_authority(authority)))
             }
             "hasAnyAuthority" => {
-                if args.is_empty() {
-                    return Some(false);
-                }
                 Some(user.is_some_and(|u| args.iter().any(|auth| u.has_authority(auth))))
             }
 

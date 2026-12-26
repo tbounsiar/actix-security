@@ -29,6 +29,8 @@
 //!   Asks the user's [`PermissionEvaluator`](super::PermissionEvaluator); only
 //!   with [`ExpressionEvaluator::evaluate_async`] (see [`super::permission`])
 //!
+//! A call with another number of arguments does not parse.
+//!
 //! ## Principal
 //! - `authentication.name` / `principal.username` - The username, compared
 //!   with `==` or `!=` to a quoted string, e.g.

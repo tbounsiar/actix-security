@@ -24,7 +24,7 @@ pub enum PreAuthorizeCheck {
     /// #[pre_authorize(authority = "read")] or #[pre_authorize(authorities = ["read", "write"])]
     Authorities(Vec<String>),
     /// #[pre_authorize("hasRole('ADMIN') OR hasAuthority('write')")]
-    Expression(String),
+    Expression(syn::LitStr),
 }
 
 pub struct PreAuthorizeArgs {
@@ -37,7 +37,7 @@ impl Parse for PreAuthorizeArgs {
         if input.peek(syn::LitStr) {
             let lit: syn::LitStr = input.parse()?;
             return Ok(PreAuthorizeArgs {
-                check: PreAuthorizeCheck::Expression(lit.value()),
+                check: PreAuthorizeCheck::Expression(lit),
             });
         }
 
@@ -830,34 +830,19 @@ impl ExpressionParser {
 
         // Normalize function name to handle both camelCase and snake_case
         let canonical_name = Self::normalize_builtin_function(name);
+        check_argument_count(name, canonical_name, args.len())?;
 
         match canonical_name {
             "hasRole" => {
-                let role = string_args
-                    .first()
-                    .ok_or_else(|| "hasRole requires a role argument".to_string())?;
+                let role = string_args[0];
                 Ok(quote! { #user.has_role(#role) })
             }
-            "hasAnyRole" => {
-                if string_args.is_empty() {
-                    return Err("hasAnyRole requires at least one role argument".to_string());
-                }
-                Ok(quote! { #user.has_any_role(&[#(#string_args),*]) })
-            }
+            "hasAnyRole" => Ok(quote! { #user.has_any_role(&[#(#string_args),*]) }),
             "hasAuthority" => {
-                let authority = string_args
-                    .first()
-                    .ok_or_else(|| "hasAuthority requires an authority argument".to_string())?;
+                let authority = string_args[0];
                 Ok(quote! { #user.has_authority(#authority) })
             }
-            "hasAnyAuthority" => {
-                if string_args.is_empty() {
-                    return Err(
-                        "hasAnyAuthority requires at least one authority argument".to_string()
-                    );
-                }
-                Ok(quote! { #user.has_any_authority(&[#(#string_args),*]) })
-            }
+            "hasAnyAuthority" => Ok(quote! { #user.has_any_authority(&[#(#string_args),*]) }),
             "isAuthenticated" => {
                 // AuthenticatedUser extractor guarantees authentication
                 Ok(quote! { true })
@@ -1020,6 +1005,39 @@ fn post_authorize_below(item_fn: &ItemFn) -> Option<&syn::Attribute> {
             .last()
             .is_some_and(|segment| segment.ident == "post_authorize")
     })
+}
+
+/// Checks the number of arguments of a built-in function, with the rules of
+/// the runtime parser of the core crate. `hasPermission` and `hasIpAddress`
+/// check theirs with their types.
+///
+/// An argument that the generated code would leave out turns
+/// `not hasRole('BANNED', 'SUSPENDED')` into a grant for a suspended user.
+fn check_argument_count(name: &str, canonical_name: &str, count: usize) -> Result<(), String> {
+    let (accepted, expected) = match canonical_name {
+        "hasRole" => (count == 1, "exactly one role; use hasAnyRole for several"),
+        "hasAuthority" => (
+            count == 1,
+            "exactly one authority; use hasAnyAuthority for several",
+        ),
+        "hasAnyRole" => (count >= 1, "at least one role"),
+        "hasAnyAuthority" => (count >= 1, "at least one authority"),
+        "isAuthenticated"
+        | "isAnonymous"
+        | "isFullyAuthenticated"
+        | "isRememberMe"
+        | "permitAll"
+        | "denyAll" => (count == 0, "no argument"),
+        _ => return Ok(()),
+    };
+    if accepted {
+        Ok(())
+    } else {
+        Err(format!(
+            "'{}' takes {} (found {} argument(s))",
+            name, expected, count
+        ))
+    }
 }
 
 /// Checks a `hasIpAddress` argument at compile time, with the rules of
@@ -1215,6 +1233,9 @@ fn validate_ip_spec(spec: &str) -> Result<(), String> {
 /// }
 /// ```
 ///
+/// A built-in function called with another number of arguments is a compile
+/// error.
+///
 /// ## Custom Functions
 /// Any function matching signature: `async fn name(user: &User, ...) -> bool`
 ///
@@ -1290,8 +1311,8 @@ pub fn pre_authorize_impl(attrs: TokenStream, input: TokenStream) -> TokenStream
                 }
             }
         }
-        PreAuthorizeCheck::Expression(expr_str) => {
-            match compile_expression(&expr_str, &user_param, &core_path) {
+        PreAuthorizeCheck::Expression(expr) => {
+            match compile_expression(&expr.value(), &user_param, &core_path) {
                 Ok(parsed_expr) => {
                     let expr_code = parsed_expr.code;
 
@@ -1341,7 +1362,7 @@ pub fn pre_authorize_impl(attrs: TokenStream, input: TokenStream) -> TokenStream
                 }
                 Err(err) => {
                     let err_msg = format!("invalid security expression: {}", err);
-                    return syn::Error::new_spanned(&item_fn.sig.ident, err_msg)
+                    return syn::Error::new_spanned(&expr, err_msg)
                         .to_compile_error()
                         .into();
                 }
@@ -1533,6 +1554,51 @@ mod tests {
     fn return_object_is_only_for_post_authorize() {
         let err = compile_err("returnObject.owner == authentication.name");
         assert!(err.contains("#[post_authorize]"), "{err}");
+    }
+
+    #[test]
+    fn wrong_argument_count_is_rejected() {
+        for (expr, expected) in [
+            ("hasRole()", "'hasRole' takes exactly one role"),
+            (
+                "not hasRole('BANNED', 'SUSPENDED')",
+                "use hasAnyRole for several",
+            ),
+            ("has_role('A', 'B')", "'has_role' takes exactly one role"),
+            ("hasAuthority()", "exactly one authority"),
+            ("hasAuthority('a', 'b')", "use hasAnyAuthority for several"),
+            ("not hasAnyRole()", "at least one role"),
+            ("not hasAnyAuthority()", "at least one authority"),
+            ("isAuthenticated('x')", "no argument"),
+            ("isAnonymous('x')", "no argument"),
+            ("isFullyAuthenticated('x')", "no argument"),
+            ("isRememberMe('x')", "no argument"),
+            ("permitAll('x')", "no argument"),
+            ("deny_all('x')", "no argument"),
+            // A branch that is never evaluated is checked too.
+            ("permitAll() or hasRole('A', 'B')", "exactly one role"),
+        ] {
+            let err = compile_err(expr);
+            assert!(err.contains(expected), "{expr}: {err}");
+        }
+        for expr in [
+            "hasRole('A')",
+            "hasAnyRole('A')",
+            "hasAnyRole('A', 'B', 'C')",
+            "hasAnyAuthority('a', 'b')",
+        ] {
+            assert!(compile(expr).is_ok(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn custom_functions_take_any_number_of_arguments() {
+        assert!(compile("is_open()").is_ok());
+        let code = compile("in_any_group('a', 'b', 'c')").unwrap();
+        assert!(
+            code.contains("(& * user , \"a\" , \"b\" , \"c\")"),
+            "{code}"
+        );
     }
 
     #[test]

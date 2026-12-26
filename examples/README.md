@@ -254,6 +254,6 @@ All examples share a single `Cargo.toml` with all required dependencies. The exa
 [dependencies]
 actix-security = { path = "../actix-security", features = ["full"] }
 actix-web = "4"
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 # ... more dependencies
 ```

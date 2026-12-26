@@ -17,7 +17,7 @@ actix-security = { version = "0.6", features = [
     "audit",
     "argon2"
 ] }
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ```

@@ -26,13 +26,16 @@ A handler with neither a security macro nor an `AuthenticatedUser` parameter is 
 
 URL patterns name decoded characters. Write `/files/a\+b` instead of `/files/a%2Bb`, and `/my docs/.*` instead of `/my%20docs/.*`: `add_matcher` panics on the encoded form.
 
-Built-in expression functions check their number of arguments. Write `hasAnyRole('A', 'B')`, not `hasRole('A', 'B')`. Read again each expression that stops compiling: the extra arguments were ignored, so the rule did not do what it said. A custom `ExpressionRoot` that answers a built-in name with another number of arguments has to rename its function.
+Built-in expression functions check their number of arguments. Write `hasAnyRole('A', 'B')`, not `hasRole('A', 'B')`. Read again each expression that stops compiling: the extra arguments were ignored, so the rule did not do what it said. A custom `ExpressionRoot` that answers a built-in name with another number of arguments has to rename its function. An exhaustive `match` on `ParseError` needs an arm for `InvalidArguments`.
 
 ### Passwords
 
 - bcrypt read the first 72 bytes of a password only. A user whose password is longer and was hashed with bcrypt cannot log in until they reset it. The new hashes of such passwords take 83 characters: check the width of the column.
 - Hashes made with lower costs still verify. Encode the password again at login when `upgrade_encoding` returns `true`.
-- `BCryptPasswordEncoder::with_cost` panics outside 10 to 16. In tests, use `insecure_for_tests()`.
+- A stored hash above the new maximum never matches again, and its user has to reset the password: bcrypt above cost 16, Argon2 above 256 MiB of memory, 64 lanes, or 1 GiB of memory times iterations. The first configuration of RFC 9106 (2 GiB) is above it. Look for such hashes before the upgrade.
+- `BCryptPasswordEncoder::with_cost` panics outside 10 to 16. `Pbkdf2PasswordEncoder::with_iterations` returns an error under 600,000, and `SCryptPasswordEncoder::with_params` for less than what OWASP recommends: the defaults of 0.6, 310,000 iterations and `(16, 8, 1)`, are refused. In tests, use `insecure_for_tests()`.
+- scrypt takes 128 MiB for each check with its new default, instead of 64.
+- A variant of `DefaultEncoder` exists only with the feature of its encoder.
 - `{noop}` passwords need `DelegatingPasswordEncoder::new().allow_plain_text_passwords()`.
 - Without a password hash feature, replace `MemoryAuthenticator::new()` with `MemoryAuthenticator::with_encoder(encoder)`, or enable a hash.
 
@@ -53,18 +56,22 @@ if password_ok {
 }
 ```
 
-The built-in authenticators do it already. Your own `LoginAttemptGuard` has to give back in `abandoned` what `permits` reserves.
+The built-in authenticators do it already when the manager is their `login_attempt_guard`. Do not call `begin_attempt` around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own `LoginAttemptGuard` has to give back in `abandoned` what `permits` reserves.
 
 `Alice` and `alice` share one lock. To follow the exact name, call `LockConfig::new().identifier_normalizer(str::to_string)`. A `LockConfig { .. }` literal needs `..LockConfig::default()`.
 
 ### Audit logs
 
 - Refused credentials are `AUTHENTICATION_FAILURE` warnings. Alert on that event instead of `AUTHENTICATION_ANONYMOUS`, and filter with `actix_security::audit=warn` to drop normal traffic.
-- The logger given to `init_global_logger` now receives what the crate reports. Remove your own `audit_log(..)` calls for logins, refusals, locks and logouts, or they are logged twice.
+- The logger given to `init_global_logger` now receives what the crate reports. Remove your own `audit_log(..)`, `log_login_success(..)` and `log_login_failure(..)` calls for logins, refusals, locks and logouts, or they are logged twice. The failure ones, copied from the `security_complete` example, also write what the visitor typed as a name.
 - A `SecurityEventHandler` on the global logger runs during the request: hand the event to a bounded channel rather than writing to a remote service there.
 - Add a `_ =>` arm to a `match` on `SecurityEventType` or `SecurityEventSeverity`, and build events with `SecurityEvent::new(..)`.
 
 The events are listed in [Audit Logging](../features/audit-logging.md).
+
+### Sessions
+
+The `session` feature uses actix-session 0.12. Set `actix-session = "0.12"` in your `Cargo.toml`: with 0.10, `Session` is another type and the crate finds no session. Existing sessions are read. A session store of your own has to follow the new `SessionStore` types.
 
 ### Security headers
 

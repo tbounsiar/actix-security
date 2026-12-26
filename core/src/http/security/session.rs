@@ -1631,7 +1631,6 @@ mod tests {
                 let req = TestRequest::default().to_srv_request();
                 let copy = req.get_session();
                 for (key, value) in session.entries().iter() {
-                    let value: serde_json::Value = serde_json::from_str(value).unwrap();
                     copy.insert(key, value).unwrap();
                 }
                 (req, copy)

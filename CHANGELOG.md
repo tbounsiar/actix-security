@@ -11,7 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SecurityTransform::method_security_only()`, for an application that
   protects each handler with a macro or an `AuthenticatedUser` parameter
   instead of URL rules.
-- `ParseError::InvalidArguments`.
 - `JwkSetConfig::allow_any_issuer()` and `allow_any_audience()` give up the
   check of the `iss` or `aud` claim.
 - With the `audit` feature, every component reports what it refuses:
@@ -50,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** a built-in expression function called with a number of
   arguments it does not take is a compile error in `#[pre_authorize]` and
   `#[post_authorize]`, and an error in `SecurityExpression::parse`.
+  `ParseError` has a new variant for it, `InvalidArguments`.
 - **Breaking:** the policy of `SecurityHeaders::strict()` is
   `default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors
   'none'; form-action 'self'`.
@@ -69,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule.
 - **Breaking:** the username of an API key is its owner, or its id without
   one. It was its name.
+- **Breaking:** the `session` feature uses actix-session 0.12. Sessions stored
+  by 0.10 are read.
 - **Breaking:** `BCryptPasswordEncoder` accepts a cost from 10 to 16, PBKDF2
   from 600,000 to 2,000,000 iterations, and scrypt the parameters OWASP
   recommends or more, N=2^17, r=8, p=1 by default. Weaker stored hashes still

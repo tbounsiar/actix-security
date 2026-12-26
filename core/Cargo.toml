@@ -52,7 +52,7 @@ websocket = []  # WebSocket security (origin validation, auth during handshake)
 # Security Features
 csrf = ["session", "dep:urlencoding"]  # CSRF protection
 rate-limit = ["dep:sha2"]     # Rate limiting (brute-force protection)
-audit = ["dep:tracing"]  # Security audit logging with tracing
+audit = ["dep:tracing", "tracing/log", "dep:log"]  # Security audit logging with tracing
 account-lock = []   # Account locking on failed attempts
 
 # User Details Service
@@ -100,7 +100,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
 # Session Authentication (optional)
-actix-session = { version = "0.10", optional = true }
+actix-session = { version = "0.12", optional = true }
 
 # OAuth2/OIDC Authentication (optional)
 oauth2 = { version = "5", optional = true }
@@ -124,9 +124,11 @@ rsa = { version = "0.9", features = ["sha2"], optional = true }
 x509-cert = { version = "0.2", optional = true }
 sha1 = { version = "0.11", optional = true }
 flate2 = { version = "1", optional = true }
+log = { version = "0.4", optional = true }
 
 [dev-dependencies]
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 base64 = "0.23"
+log = "0.4"
 rsa = "0.9"
 tokio = { version = "1", features = ["macros", "rt"] }

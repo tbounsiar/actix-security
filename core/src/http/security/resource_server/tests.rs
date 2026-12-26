@@ -305,7 +305,12 @@ mod decoding {
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some("a".into());
         let public_der = key_a().n().to_bytes_be();
-        let token = encode(&header, &claims(), &EncodingKey::from_secret(&public_der)).unwrap();
+        let token = encode(
+            &header,
+            &claims(),
+            &EncodingKey::from_secret(&public_der).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             decoder.decode(&token).await,
             Err(ResourceServerError::InvalidToken)
@@ -473,11 +478,61 @@ mod key_set {
     #[actix_web::test]
     async fn unsupported_keys_do_not_discard_the_set() {
         let unknown = json!({"kty": "XYZ", "kid": "x"});
+        let malformed = json!({"kty": "RSA", "kid": 7});
         let mut odd_alg = jwk(key_b(), "b");
         odd_alg["alg"] = json!("ES999");
-        let fetcher = FakeFetcher::serving(jwk_set(vec![unknown, odd_alg, jwk(key_a(), "a")]));
+        let fetcher = FakeFetcher::serving(jwk_set(vec![
+            unknown,
+            malformed,
+            json!("not a key"),
+            odd_alg,
+            jwk(key_a(), "a"),
+        ]));
         let decoder = decoder(config(), &fetcher);
         assert!(decoder.decode(&sign(key_a(), "a", &claims())).await.is_ok());
+    }
+
+    #[actix_web::test]
+    async fn short_rsa_keys_are_ignored() {
+        let short = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(&short, "short"), jwk(key_a(), "a")]));
+        let decoder = decoder(config(), &fetcher);
+        assert_eq!(
+            decoder.decode(&sign(&short, "short", &claims())).await,
+            Err(ResourceServerError::UnknownKey)
+        );
+        assert!(decoder.decode(&sign(key_a(), "a", &claims())).await.is_ok());
+    }
+
+    #[actix_web::test]
+    async fn ed25519_key_verifies_its_own_algorithm() {
+        use jsonwebtoken::jwk::Jwk;
+
+        // PKCS#8 of an Ed25519 key: a fixed prefix, then 32 random bytes.
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(&rand::random::<[u8; 32]>());
+        let key = EncodingKey::from_ed_der(&der);
+        let mut public = Jwk::from_encoding_key(&key, Algorithm::EdDSA).unwrap();
+        public.common.key_id = Some("ed".into());
+
+        let fetcher = FakeFetcher::serving(jwk_set(vec![serde_json::to_value(&public).unwrap()]));
+        let decoder = decoder(
+            config().algorithms(vec![Algorithm::RS256, Algorithm::EdDSA]),
+            &fetcher,
+        );
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("ed".into());
+        let token = encode(&header, &claims(), &key).unwrap();
+        assert!(decoder.decode(&token).await.is_ok());
+        let (message, _) = token.rsplit_once('.').unwrap();
+        let forged = format!("{message}.{}", URL_SAFE_NO_PAD.encode([7u8; 64]));
+        assert_eq!(
+            decoder.decode(&forged).await,
+            Err(ResourceServerError::InvalidToken)
+        );
     }
 
     #[actix_web::test]

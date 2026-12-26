@@ -1,17 +1,20 @@
 //! JWK Set fetching, caching and token decoding.
 
-use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::future::BoxFuture;
 use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, KeyOperations, PublicKeyUse};
-use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Header, Validation};
+use jsonwebtoken::{
+    decode, decode_header, Algorithm, AlgorithmFamily, DecodingKey, DecodingKeyKind, Header,
+    Validation,
+};
 use serde_json::{Map, Value};
 
 use super::config::JwkSetConfig;
 use super::error::ResourceServerError;
+use crate::http::security::jwt::{ensure_crypto_provider, modulus_bits, MIN_RSA_KEY_BITS};
 
 /// Claims of a validated token.
 pub type TokenClaims = Map<String, Value>;
@@ -47,45 +50,10 @@ impl JwkSetFetcher for HttpFetcher {
     }
 }
 
-/// Key type, so that a token is only checked against keys of the family its
-/// algorithm needs.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum KeyFamily {
-    Rsa,
-    Ec,
-    Ed,
-}
-
-impl KeyFamily {
-    fn of_algorithm(alg: Algorithm) -> Option<Self> {
-        match alg {
-            Algorithm::RS256
-            | Algorithm::RS384
-            | Algorithm::RS512
-            | Algorithm::PS256
-            | Algorithm::PS384
-            | Algorithm::PS512 => Some(Self::Rsa),
-            Algorithm::ES256 | Algorithm::ES384 => Some(Self::Ec),
-            Algorithm::EdDSA => Some(Self::Ed),
-            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => None,
-        }
-    }
-
-    fn of_jwk(params: &AlgorithmParameters) -> Option<Self> {
-        match params {
-            AlgorithmParameters::RSA(_) => Some(Self::Rsa),
-            AlgorithmParameters::EllipticCurve(_) => Some(Self::Ec),
-            AlgorithmParameters::OctetKeyPair(_) => Some(Self::Ed),
-            AlgorithmParameters::OctetKey(_) => None,
-        }
-    }
-}
-
 /// A verification key taken from the JWK Set.
 struct CachedKey {
     kid: Option<String>,
     alg: Option<Algorithm>,
-    family: KeyFamily,
     key: DecodingKey,
 }
 
@@ -112,11 +80,10 @@ impl KeyCache {
         if !fresh_enough {
             return None;
         }
-        let family = KeyFamily::of_algorithm(alg)?;
         let mut candidates = self
             .keys
             .iter()
-            .filter(|k| k.family == family && k.alg.is_none_or(|a| a == alg))
+            .filter(|k| k.key.family() == alg.family() && k.alg.is_none_or(|a| a == alg))
             .filter(|k| match kid {
                 Some(kid) => k.kid.as_deref() == Some(kid),
                 None => true,
@@ -278,6 +245,7 @@ impl JwkSetDecoder {
         }
         let key = self.key_for(&header).await?;
         let validation = self.validation(header.alg);
+        ensure_crypto_provider();
         let claims = decode::<TokenClaims>(token, &key.key, &validation)
             .map(|data| data.claims)
             .map_err(|_| ResourceServerError::InvalidToken)?;
@@ -456,7 +424,7 @@ enum Fetch {
 }
 
 fn is_hmac(alg: Algorithm) -> bool {
-    matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512)
+    alg.family() == AlgorithmFamily::Hmac
 }
 
 /// Compares two `typ` values as media types: without regard to case, and
@@ -475,8 +443,9 @@ fn is_same_typ(a: &str, b: &str) -> bool {
 /// Whether the header has a `crit` parameter. It lists extensions a recipient
 /// must understand or refuse the token (RFC 7515, section 4.1.11); none is
 /// implemented here, and an empty or malformed list is invalid as well.
-/// `jsonwebtoken` drops the parameter silently, hence the second look at
-/// the header. A header that cannot be read counts as critical.
+/// `jsonwebtoken` accepts `b64` there and takes a null list for a missing
+/// one, hence the second look at the header. A header that cannot be read
+/// counts as critical.
 fn has_critical_extensions(token: &str) -> bool {
     let header = token.split('.').next().unwrap_or_default();
     URL_SAFE_NO_PAD
@@ -532,7 +501,7 @@ fn to_cached_key(jwk: &Jwk, allowed: &[Algorithm]) -> Option<CachedKey> {
     let alg = match jwk.common.key_algorithm {
         // Encryption algorithms (RSA-OAEP...) do not map to an `Algorithm`.
         Some(key_alg) => {
-            let alg = Algorithm::from_str(&key_alg.to_string()).ok()?;
+            let alg = Algorithm::try_from(key_alg).ok()?;
             if !allowed.contains(&alg) {
                 return None;
             }
@@ -540,15 +509,19 @@ fn to_cached_key(jwk: &Jwk, allowed: &[Algorithm]) -> Option<CachedKey> {
         }
         None => None,
     };
-    let family = KeyFamily::of_jwk(&jwk.algorithm)?;
-    if alg.is_some_and(|alg| KeyFamily::of_algorithm(alg) != Some(family)) {
+    let key = DecodingKey::from_jwk(jwk).ok()?;
+    if alg.is_some_and(|alg| alg.family() != key.family()) {
         return None;
     }
-    let key = DecodingKey::from_jwk(jwk).ok()?;
+    // The backend would verify with a 1024-bit key.
+    if let DecodingKeyKind::RsaModulusExponent { n, .. } = key.kind() {
+        if modulus_bits(n) < MIN_RSA_KEY_BITS {
+            return None;
+        }
+    }
     Some(CachedKey {
         kid: jwk.common.key_id.clone(),
         alg,
-        family,
         key,
     })
 }

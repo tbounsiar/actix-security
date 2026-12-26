@@ -81,7 +81,7 @@ A missing, malformed, expired or forged token leaves the request anonymous, so t
 - its header has no `crit` parameter: it names extensions the recipient has to implement (RFC 7515), and none is implemented here;
 - it has no `cnf` claim: a token bound to a client certificate (RFC 8705) or a DPoP key (RFC 9449) is refused, since the binding cannot be checked here.
 
-HMAC algorithms cannot be configured, and symmetric (`oct`) keys in the JWK Set are ignored: a JWK Set is public, so such a key would let anyone sign tokens. Keys marked for encryption (`"use": "enc"`) are ignored too.
+HMAC algorithms cannot be configured, and symmetric (`oct`) keys in the JWK Set are ignored: a JWK Set is public, so such a key would let anyone sign tokens. Keys marked for encryption (`"use": "enc"`) are ignored too, as are RSA keys of less than 2048 bits.
 
 Set the issuer and the audience. Without an audience, a token the provider issued for any other client of the same realm is accepted, ID tokens included.
 

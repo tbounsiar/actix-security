@@ -29,7 +29,8 @@
 //!   panics otherwise, since a short secret is a startup misconfiguration.
 //! - The key has to fit the algorithm: [`JwtAuthenticator::new`] and
 //!   [`JwtTokenService::new`] panic on a PEM key used with HS256, HS384 or
-//!   HS512, and on an HMAC secret used with any other algorithm.
+//!   HS512, on an HMAC secret used with any other algorithm, and on an RSA
+//!   key of less than 2048 bits.
 //! - Tokens carry a `token_type` claim. The middleware and `validate_token`
 //!   accept only `"access"` tokens; `JwtTokenService::refresh_tokens_for`
 //!   accepts only `"refresh"` tokens, so a long-lived refresh token can never
@@ -39,6 +40,17 @@
 //! - A refresh never extends the session unless
 //!   [`JwtTokenService::max_session_lifetime`] says how far. A stolen refresh
 //!   token is otherwise only stopped by a [`RefreshTokenStore`].
+//!
+//! # Cryptography
+//! Signatures go through the `rust_crypto` backend of `jsonwebtoken`, written
+//! in Rust: there is no C compiler to install and no provider to choose.
+//!
+//! `jsonwebtoken` cannot choose by itself when another crate of the build
+//! enables its `aws_lc_rs` backend as well. This crate then installs
+//! `rust_crypto` for the process the first time it signs or verifies a token,
+//! unless a provider is already installed. To use `aws_lc_rs`, call
+//! `jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default()` at the
+//! start of `main`.
 
 pub mod refresh;
 
@@ -47,8 +59,12 @@ pub use refresh::{InMemoryRefreshTokenStore, RefreshTokenStore, Rotation};
 use crate::http::security::config::Authenticator;
 use crate::http::security::User;
 use actix_web::dev::ServiceRequest;
+use jsonwebtoken::crypto::{rust_crypto, CryptoProvider};
 use jsonwebtoken::errors::ErrorKind;
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, TokenData, Validation};
+use jsonwebtoken::{
+    decode, encode, AlgorithmFamily, DecodingKey, DecodingKeyKind, EncodingKey, Header, TokenData,
+    Validation,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,6 +81,10 @@ pub const TOKEN_TYPE_ACCESS: &str = "access";
 /// `token_type` claim value of a refresh token.
 pub const TOKEN_TYPE_REFRESH: &str = "refresh";
 
+/// Minimum size in bits of an RSA key (RFC 7518, sections 3.3 and 3.5). The
+/// `rust_crypto` backend alone would take 1024 bits.
+pub(crate) const MIN_RSA_KEY_BITS: usize = 2048;
+
 /// What a PEM block starts with, the only key encoding `jsonwebtoken` is given
 /// for an asymmetric algorithm.
 const PEM_PREFIX: &str = "-----BEGIN ";
@@ -74,6 +94,27 @@ const CLAIM_SESSION_ID: &str = "sid";
 
 /// Claim of a refresh token that holds the time of that login.
 const CLAIM_AUTH_TIME: &str = "auth_time";
+
+/// Makes sure `jsonwebtoken` has a backend; to call before signing or
+/// verifying.
+///
+/// It panics on first use when both of its backends are compiled in, which
+/// any crate of the build can cause by enabling `aws_lc_rs`. A provider the
+/// application installed is kept.
+pub(crate) fn ensure_crypto_provider() {
+    if CryptoProvider::try_get_default().is_none() {
+        // An error means another thread has just installed one.
+        let _ = rust_crypto::DEFAULT_PROVIDER.install_default();
+    }
+}
+
+/// Size in bits of a big-endian RSA modulus.
+pub(crate) fn modulus_bits(modulus: &[u8]) -> usize {
+    match modulus.iter().position(|byte| *byte != 0) {
+        Some(first) => (modulus.len() - first) * 8 - modulus[first].leading_zeros() as usize,
+        None => 0,
+    }
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -413,44 +454,52 @@ impl JwtConfig {
             "JwtConfig: an HMAC secret cannot be used with {:?}, which takes a PEM key",
             self.algorithm
         );
+        if let Some(bits) = self.rsa_key_bits() {
+            assert!(
+                bits >= MIN_RSA_KEY_BITS,
+                "JwtConfig: an RSA key must be at least {MIN_RSA_KEY_BITS} bits (got {bits})"
+            );
+        }
+    }
+
+    /// Size of the RSA key, `None` for another kind of key or one that cannot
+    /// be read (every call then fails with an error).
+    fn rsa_key_bits(&self) -> Option<usize> {
+        if self.algorithm.family() != AlgorithmFamily::Rsa {
+            return None;
+        }
+        // Reads a private key as well: the PEM block is only unwrapped here.
+        let key = DecodingKey::from_rsa_pem(self.secret.as_bytes()).ok()?;
+        let DecodingKeyKind::SecretOrDer(der) = key.kind() else {
+            return None;
+        };
+        let keys = &rust_crypto::DEFAULT_PROVIDER.key_utils;
+        let (modulus, _) = (keys.rsa_pub_components_from_public_key)(der)
+            .or_else(|_| (keys.rsa_pub_components_from_private_key)(der))
+            .ok()?;
+        Some(modulus_bits(&modulus))
     }
 
     fn encoding_key(&self) -> Result<EncodingKey, JwtError> {
         let bytes = self.secret.as_bytes();
-        match self.algorithm {
-            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
-                Ok(EncodingKey::from_secret(bytes))
-            }
-            Algorithm::RS256
-            | Algorithm::RS384
-            | Algorithm::RS512
-            | Algorithm::PS256
-            | Algorithm::PS384
-            | Algorithm::PS512 => EncodingKey::from_rsa_pem(bytes).map_err(JwtError::Encoding),
-            Algorithm::ES256 | Algorithm::ES384 => {
-                EncodingKey::from_ec_pem(bytes).map_err(JwtError::Encoding)
-            }
-            Algorithm::EdDSA => EncodingKey::from_ed_pem(bytes).map_err(JwtError::Encoding),
+        match self.algorithm.family() {
+            AlgorithmFamily::Hmac => EncodingKey::from_secret(bytes),
+            AlgorithmFamily::Rsa => EncodingKey::from_rsa_pem(bytes),
+            AlgorithmFamily::Ec => EncodingKey::from_ec_pem(bytes),
+            AlgorithmFamily::Ed => EncodingKey::from_ed_pem(bytes),
         }
+        .map_err(JwtError::Encoding)
     }
 
     fn decoding_key(&self) -> Result<DecodingKey, JwtError> {
         let bytes = self.secret.as_bytes();
-        match self.algorithm {
-            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
-                Ok(DecodingKey::from_secret(bytes))
-            }
-            Algorithm::RS256
-            | Algorithm::RS384
-            | Algorithm::RS512
-            | Algorithm::PS256
-            | Algorithm::PS384
-            | Algorithm::PS512 => DecodingKey::from_rsa_pem(bytes).map_err(JwtError::Decoding),
-            Algorithm::ES256 | Algorithm::ES384 => {
-                DecodingKey::from_ec_pem(bytes).map_err(JwtError::Decoding)
-            }
-            Algorithm::EdDSA => DecodingKey::from_ed_pem(bytes).map_err(JwtError::Decoding),
+        match self.algorithm.family() {
+            AlgorithmFamily::Hmac => DecodingKey::from_secret(bytes),
+            AlgorithmFamily::Rsa => DecodingKey::from_rsa_pem(bytes),
+            AlgorithmFamily::Ec => DecodingKey::from_ec_pem(bytes),
+            AlgorithmFamily::Ed => DecodingKey::from_ed_pem(bytes),
         }
+        .map_err(JwtError::Decoding)
     }
 
     fn validation(&self) -> Validation {
@@ -515,8 +564,9 @@ impl JwtAuthenticator {
     ///
     /// # Panics
     /// If the key of `config` does not fit its algorithm: a PEM key with
-    /// HS256, HS384 or HS512, or an HMAC secret with any other algorithm.
-    /// Like a short secret, this is a startup misconfiguration.
+    /// HS256, HS384 or HS512, an HMAC secret with any other algorithm, or an
+    /// RSA key of less than 2048 bits. Like a short secret, this is a startup
+    /// misconfiguration.
     pub fn new(config: JwtConfig) -> Self {
         config.assert_key_fits_algorithm();
         Self { config }
@@ -551,6 +601,7 @@ impl JwtAuthenticator {
         let key = self.config.encoding_key()?;
         let claims = self.config.apply_to(claims.clone());
 
+        ensure_crypto_provider();
         encode(&header, &claims, &key).map_err(JwtError::Encoding)
     }
 
@@ -572,6 +623,7 @@ impl JwtAuthenticator {
     fn decode_token(&self, token: &str) -> Result<TokenData<Claims>, JwtError> {
         let key = self.config.decoding_key()?;
         let validation = self.config.validation();
+        ensure_crypto_provider();
         decode::<Claims>(token, &key, &validation).map_err(JwtError::Decoding)
     }
 
@@ -582,6 +634,7 @@ impl JwtAuthenticator {
         let key = self.config.decoding_key()?;
         let mut validation = self.config.validation();
         validation.validate_exp = false;
+        ensure_crypto_provider();
         decode::<Claims>(token, &key, &validation).map_err(JwtError::Decoding)
     }
 
@@ -788,6 +841,13 @@ impl JwtTokenService {
         self
     }
 
+    /// [`new`](Self::new) checked the key already.
+    fn authenticator(&self) -> JwtAuthenticator {
+        JwtAuthenticator {
+            config: self.config.clone(),
+        }
+    }
+
     fn session_lifetime_secs(&self) -> u64 {
         self.max_session_secs
             .unwrap_or(self.refresh_expiration_secs)
@@ -819,11 +879,8 @@ impl JwtTokenService {
         now: u64,
         lifetime_secs: u64,
     ) -> Result<String, JwtError> {
-        JwtAuthenticator::new(self.config.clone()).generate_token_with_claims(&Self::claims_at(
-            user,
-            now,
-            lifetime_secs,
-        ))
+        self.authenticator()
+            .generate_token_with_claims(&Self::claims_at(user, now, lifetime_secs))
     }
 
     /// `issued` is the time of the login (`auth_time`) and the time of this
@@ -844,7 +901,7 @@ impl JwtTokenService {
                 CLAIM_AUTH_TIME: auth_time,
             }));
         claims.jti = Some(token_id.to_string());
-        JwtAuthenticator::new(self.config.clone()).generate_token_with_claims(&claims)
+        self.authenticator().generate_token_with_claims(&claims)
     }
 
     /// Until when a refresh token issued at `now` for `lifetime_secs` passes
@@ -876,7 +933,7 @@ impl JwtTokenService {
 
     /// Generate an access token.
     pub fn generate_token(&self, user: &User) -> Result<String, JwtError> {
-        let authenticator = JwtAuthenticator::new(self.config.clone());
+        let authenticator = self.authenticator();
         authenticator.generate_token(user)
     }
 
@@ -897,7 +954,7 @@ impl JwtTokenService {
     ///
     /// Refresh tokens are rejected with [`JwtError::WrongTokenType`].
     pub fn validate_token(&self, token: &str) -> Result<Claims, JwtError> {
-        let authenticator = JwtAuthenticator::new(self.config.clone());
+        let authenticator = self.authenticator();
         authenticator.validate_token(token).map(|td| td.claims)
     }
 
@@ -934,7 +991,7 @@ impl JwtTokenService {
     /// The claims of an authentic refresh token, and whether it is past its
     /// expiry. The signature and every other claim are verified either way.
     fn authenticate_refresh_token(&self, token: &str) -> Result<(Claims, bool), JwtError> {
-        let authenticator = JwtAuthenticator::new(self.config.clone());
+        let authenticator = self.authenticator();
         let (claims, expired) = match authenticator.decode_token(token) {
             Ok(data) => (data.claims, false),
             Err(JwtError::Decoding(e)) if matches!(e.kind(), ErrorKind::ExpiredSignature) => {
@@ -1287,10 +1344,7 @@ impl JwtConfig {
 
     /// Check if this config uses HMAC algorithm.
     pub fn is_hmac(&self) -> bool {
-        matches!(
-            self.algorithm,
-            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
-        )
+        self.algorithm.family() == AlgorithmFamily::Hmac
     }
 }
 
@@ -1479,7 +1533,7 @@ mod tests {
         encode(
             &Header::new(Algorithm::HS256),
             &legacy,
-            &EncodingKey::from_secret(b"super-secret-key-that-is-long-enough"),
+            &EncodingKey::from_secret(b"super-secret-key-that-is-long-enough").unwrap(),
         )
         .unwrap()
     }
@@ -1538,6 +1592,61 @@ mod tests {
         assert!(authenticator.validate_token(&token).is_err());
     }
 
+    fn sign_json(header: &serde_json::Value, claims: &serde_json::Value, secret: &str) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        ensure_crypto_provider();
+        let message = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string()),
+        );
+        let key = EncodingKey::from_secret(secret.as_bytes()).unwrap();
+        let signature =
+            jsonwebtoken::crypto::sign(message.as_bytes(), &key, Algorithm::HS256).unwrap();
+        format!("{message}.{signature}")
+    }
+
+    #[test]
+    fn token_with_malformed_dates_or_a_critical_extension_is_rejected() {
+        use serde_json::json;
+        let secret = "super-secret-key-that-is-long-enough";
+        let authenticator = JwtAuthenticator::new(JwtConfig::new(secret));
+        let header = json!({"alg": "HS256"});
+        let claims = json!({
+            "sub": "testuser",
+            "exp": now_secs() + 60,
+            "nbf": now_secs() - 60,
+            "iat": now_secs(),
+            "token_type": "access",
+        });
+        assert!(authenticator
+            .validate_token(&sign_json(&header, &claims, secret))
+            .is_ok());
+
+        for name in ["exp", "nbf"] {
+            for value in [json!("4102444800"), json!(true), json!([4102444800u64])] {
+                let mut claims = claims.clone();
+                claims[name] = value;
+                let token = sign_json(&header, &claims, secret);
+                assert!(authenticator.validate_token(&token).is_err(), "{claims}");
+            }
+        }
+
+        let critical = json!({"alg": "HS256", "crit": ["ext"], "ext": 1});
+        assert!(authenticator
+            .validate_token(&sign_json(&critical, &claims, secret))
+            .is_err());
+    }
+
+    #[test]
+    fn modulus_size_ignores_leading_zeros() {
+        assert_eq!(modulus_bits(&[]), 0);
+        assert_eq!(modulus_bits(&[0, 0]), 0);
+        assert_eq!(modulus_bits(&[0, 1, 0]), 9);
+        assert_eq!(modulus_bits(&[0x80; 256]), 2048);
+        assert_eq!(modulus_bits(&[0x7f; 256]), 2047);
+    }
+
     #[test]
     #[should_panic(expected = "at least 32 bytes")]
     fn short_secret_panics() {
@@ -1579,7 +1688,7 @@ mod tests {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(RESTRICTED_SECRET.as_bytes()),
+            &EncodingKey::from_secret(RESTRICTED_SECRET.as_bytes()).unwrap(),
         )
         .unwrap()
     }
@@ -2733,6 +2842,85 @@ mod tests {
                 );
                 let claims = verifier.validate_token(&token).unwrap().claims;
                 assert_eq!(claims.sub, "testuser");
+            }
+        }
+
+        #[test]
+        fn short_rsa_key_is_refused() {
+            let key = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+            let private = key.to_pkcs1_pem(LineEnding::LF).unwrap().to_string();
+            let public = key
+                .to_public_key()
+                .to_public_key_pem(LineEnding::LF)
+                .unwrap();
+            for algorithm in [Algorithm::RS256, Algorithm::PS512] {
+                assert_refused(JwtConfig::new(&private).algorithm(algorithm));
+                assert_refused(JwtConfig::with_rsa_public_key(&public).algorithm(algorithm));
+            }
+        }
+
+        fn pem(label: &str, prefix: &str, key: &[u8]) -> String {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            let mut der: Vec<u8> = (0..prefix.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&prefix[i..i + 2], 16).unwrap())
+                .collect();
+            der.extend_from_slice(key);
+            format!(
+                "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+                STANDARD.encode(der)
+            )
+        }
+
+        /// A new key pair, from the fixed DER prefixes of each kind of key.
+        fn key_pair(algorithm: Algorithm) -> (String, String) {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+            use jsonwebtoken::jwk::{AlgorithmParameters, Jwk};
+
+            ensure_crypto_provider();
+            let (private_prefix, public_prefix) = match algorithm {
+                Algorithm::ES256 => (
+                    "3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420",
+                    "3059301306072a8648ce3d020106082a8648ce3d03010703420004",
+                ),
+                Algorithm::EdDSA => (
+                    "302e020100300506032b657004220420",
+                    "302a300506032b6570032100",
+                ),
+                other => panic!("no prefix for {other:?}"),
+            };
+            let private = pem("PRIVATE KEY", private_prefix, &rand::random::<[u8; 32]>());
+            let key = JwtConfig::new(&private)
+                .algorithm(algorithm)
+                .encoding_key()
+                .unwrap();
+            let point = match Jwk::from_encoding_key(&key, algorithm).unwrap().algorithm {
+                AlgorithmParameters::EllipticCurve(ec) => [ec.x, ec.y].to_vec(),
+                AlgorithmParameters::OctetKeyPair(ed) => vec![ed.x],
+                other => panic!("unexpected key {other:?}"),
+            };
+            let point: Vec<u8> = point
+                .iter()
+                .flat_map(|part| URL_SAFE_NO_PAD.decode(part).unwrap())
+                .collect();
+            (private, pem("PUBLIC KEY", public_prefix, &point))
+        }
+
+        #[test]
+        fn elliptic_curve_keys_sign_and_verify() {
+            for algorithm in [Algorithm::ES256, Algorithm::EdDSA] {
+                let (private, public) = key_pair(algorithm);
+                let (_, other_public) = key_pair(algorithm);
+                let token = JwtAuthenticator::new(JwtConfig::new(&private).algorithm(algorithm))
+                    .generate_token(&test_user())
+                    .unwrap();
+
+                let verifier = |pem: &str| {
+                    JwtAuthenticator::new(JwtConfig::with_rsa_public_key(pem).algorithm(algorithm))
+                };
+                let claims = verifier(&public).validate_token(&token).unwrap().claims;
+                assert_eq!(claims.sub, "testuser");
+                assert!(verifier(&other_public).validate_token(&token).is_err());
             }
         }
 

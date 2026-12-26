@@ -19,6 +19,8 @@ Users and password hashes kept in a database need both. Implement `UserDetailsSe
 
 ## Example: JWT Authentication
 
+This uses the `jsonwebtoken` crate directly, with one of its two backends enabled: `jsonwebtoken = { version = "12", features = ["rust_crypto"] }`.
+
 ```rust
 use actix_security::http::security::{Authenticator, User};
 use actix_web::dev::ServiceRequest;
@@ -46,7 +48,7 @@ impl Authenticator for JwtAuthenticator {
         // Decode and validate JWT
         let token_data = decode::<Claims>(
             token,
-            &DecodingKey::from_secret(self.secret.as_bytes()),
+            &DecodingKey::from_secret(self.secret.as_bytes()).ok()?,
             &Validation::default(),
         ).ok()?;
 

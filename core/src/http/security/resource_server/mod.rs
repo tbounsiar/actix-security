@@ -31,6 +31,7 @@
 //! - `exp` is required and checked, as is `nbf` when present. Configure
 //!   [`JwkSetConfig::issuer`] and [`JwkSetConfig::audience`]: without an
 //!   audience, any token the provider issued for another client is accepted.
+//! - RSA keys of less than 2048 bits are ignored.
 //! - The JWK Set URI must be HTTPS, redirects are not followed, and the
 //!   response size is capped.
 //! - Introspection: only `"active": true` is accepted. A response that

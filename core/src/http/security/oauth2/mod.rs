@@ -2778,6 +2778,9 @@ mod tests {
             }
 
             fn advertising(userinfo_scheme: &'static str) -> Self {
+                // Made before the server answers: generating the key can take
+                // longer than the request timeout of the client.
+                signing_key();
                 let claims = Arc::new(Mutex::new(value!({})));
                 let shared = claims.clone();
                 let addr = spawn_provider(move |path, addr| {

@@ -9,7 +9,8 @@ members = [
 ]
 
 # Password hashes are slow on purpose, and several times slower still without
-# optimization: enough to make a debug build or the test suite unusable.
+# optimization: enough to make a debug build or the test suite unusable. So is
+# the generation of the RSA keys of the tests (num-bigint-dig).
 [profile.dev.package]
 argon2 = { opt-level = 3 }
 blake2 = { opt-level = 3 }
@@ -17,6 +18,7 @@ bcrypt = { opt-level = 3 }
 blowfish = { opt-level = 3 }
 digest = { opt-level = 3 }
 hmac = { opt-level = 3 }
+num-bigint-dig = { opt-level = 3 }
 pbkdf2 = { opt-level = 3 }
 salsa20 = { opt-level = 3 }
 scrypt = { opt-level = 3 }

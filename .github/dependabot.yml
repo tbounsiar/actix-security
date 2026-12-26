@@ -7,6 +7,11 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # tokio 1.55 requires parking_lot 0.13, which needs Rust 1.95; the
+      # MSRV is 1.89. Remove when the MSRV reaches 1.95.
+      - dependency-name: tokio
+        versions: [">=1.55"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

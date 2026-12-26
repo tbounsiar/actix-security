@@ -119,7 +119,7 @@ sha2 = { version = "0.10", optional = true }
 roxmltree = { version = "0.21.3", optional = true }
 rsa = { version = "0.9", features = ["sha2"], optional = true }
 x509-cert = { version = "0.2", optional = true }
-sha1 = { version = "0.10", optional = true }
+sha1 = { version = "0.11", optional = true }
 flate2 = { version = "1", optional = true }
 
 [dev-dependencies]

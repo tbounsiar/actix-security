@@ -96,6 +96,8 @@ async fn main() -> std::io::Result<()> {
 
 With this authorizer, every route behind `SecurityTransform` requires an authenticated user: a request without credentials is answered `401` before it reaches a handler. The one exception is the login URL of the authorizer, `/login` by default. To keep a route public, see [Public routes](../authorization/url-based.md#public-routes).
 
+`config_authorizer` is not optional: without it the application panics when it starts. To protect handlers with macros only, see [Without URL Rules](../authorization/method-security.md#without-url-rules).
+
 ## Step 3: Test Your Application
 
 ```bash

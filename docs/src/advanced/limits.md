@@ -12,7 +12,7 @@ The crate does not terminate TLS. HTTP Basic credentials, bearer tokens, API key
 
 Behind `SecurityTransform`, `RequestMatcherAuthorizer` answers `401`, or redirects to the login page, every request without a user, whether a rule matches the path or not. Only its login URL, `/login` unless `login_url` names another, is let through. `#[permit_all]` does not open a route. A public route is registered outside the scope that the middleware wraps: see [Public Routes](../authorization/url-based.md#public-routes).
 
-The refusal is the authorizer's. An authenticator refuses nothing: a request without credentials, or with wrong ones, goes on as an anonymous one. A custom `Authorizer` that lets anonymous requests through, or a `SecurityTransform` built without `config_authorizer` (its type parameters then have to be written out), lets them reach the handlers: only those that take an `AuthenticatedUser`, as the security macros require, answer `401`.
+The refusal is the authorizer's. An authenticator refuses nothing: a request without credentials, or with wrong ones, goes on as an anonymous one. A custom `Authorizer` that lets anonymous requests through, or a `SecurityTransform` built with `method_security_only()`, lets them reach the handlers: only those that take an `AuthenticatedUser`, as the security macros require, answer `401`.
 
 A path that no rule matches is open to every authenticated user. Add `.any_request(Access::new().deny_all())` when a path without a rule has to be refused.
 

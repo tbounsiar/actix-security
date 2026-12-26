@@ -54,6 +54,13 @@ const RETRY_AFTER_SECS: u64 = 1;
 ///         .config_authorizer(my_authorizer)
 /// )
 /// ```
+///
+/// # Panics
+/// An authorizer is required: the application panics when it builds the
+/// middleware, before it serves a request, if neither
+/// [`config_authorizer`](SecurityTransform::config_authorizer) nor
+/// [`method_security_only`](SecurityTransform::method_security_only) was
+/// called. This holds for a `SecurityTransform` nested in another one too.
 pub struct SecurityTransform<Auth, Autho> {
     authenticator: Option<fn() -> Auth>,
     authorizer: Option<fn() -> Autho>,
@@ -78,6 +85,15 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
         self
     }
 
+    /// Sets the authorizer that decides which requests reach the service.
+    ///
+    /// The function is called once per worker thread. An application without
+    /// URL rules calls
+    /// [`method_security_only`](SecurityTransform::method_security_only)
+    /// instead.
+    ///
+    /// # Spring Security Equivalent
+    /// `HttpSecurity.authorizeHttpRequests(...)`
     pub fn config_authorizer(mut self, authorizer: fn() -> Autho) -> Self {
         self.authorizer = Some(authorizer);
         self
@@ -139,6 +155,81 @@ impl<Auth, Autho> SecurityTransform<Auth, Autho> {
     }
 }
 
+impl<Auth> SecurityTransform<Auth, MethodSecurityOnly> {
+    /// Gives up URL rules: requests are authenticated and none is refused for
+    /// its path, anonymous ones included.
+    ///
+    /// For applications that protect each handler, with a macro such as
+    /// `#[secured]` or `#[pre_authorize]`, or with an
+    /// [`AuthenticatedUser`](crate::http::security::AuthenticatedUser)
+    /// parameter. **A handler that has neither is public**, and so is any
+    /// service without a handler of its own, such as static files.
+    ///
+    /// Also for a `SecurityTransform` nested in another one that already
+    /// applies the URL rules, and only authenticates again.
+    ///
+    /// It takes the place of
+    /// [`config_authorizer`](SecurityTransform::config_authorizer): calling
+    /// both does not compile.
+    ///
+    /// The middleware still answers `400` to a path the
+    /// [firewall](crate::http::security::firewall) rejects, and `503` when
+    /// the credentials could not be checked.
+    ///
+    /// # Spring Security Equivalent
+    /// `@EnableMethodSecurity` with
+    /// `authorizeHttpRequests(auth -> auth.anyRequest().permitAll())`
+    ///
+    /// # Example
+    /// ```
+    /// use actix_security_core::http::security::middleware::SecurityTransform;
+    /// use actix_security_core::http::security::{
+    ///     AuthenticatedUser, AuthenticationManager, MemoryAuthenticator,
+    /// };
+    /// use actix_web::{web, App};
+    ///
+    /// fn authenticator() -> MemoryAuthenticator {
+    ///     AuthenticationManager::in_memory_authentication()
+    /// }
+    ///
+    /// // Protected by its parameter: 401 for an anonymous request
+    /// async fn profile(user: AuthenticatedUser) -> String {
+    ///     user.get_username().to_string()
+    /// }
+    ///
+    /// let app = App::new()
+    ///     .wrap(
+    ///         SecurityTransform::new()
+    ///             .config_authenticator(authenticator)
+    ///             .method_security_only(),
+    ///     )
+    ///     .route("/profile", web::get().to(profile));
+    /// ```
+    pub fn method_security_only(self) -> Self {
+        self.config_authorizer(|| MethodSecurityOnly)
+    }
+}
+
+/// Authorizer that refuses nothing, set by
+/// [`SecurityTransform::method_security_only`].
+///
+/// Name it where the type of the middleware has to be written out:
+/// `SecurityTransform<MyAuthenticator, MethodSecurityOnly>`.
+#[derive(Debug, Clone, Copy)]
+pub struct MethodSecurityOnly;
+
+impl<B: 'static> Authorizer<B> for MethodSecurityOnly {
+    fn process(
+        &self,
+        req: ServiceRequest,
+        _user: Option<&User>,
+        next: impl FnOnce(ServiceRequest) -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>>
+            + 'static,
+    ) -> LocalBoxFuture<'static, Result<ServiceResponse<EitherBody<B>>, Error>> {
+        Box::pin(async move { Ok(next(req).await?.map_into_left_body()) })
+    }
+}
+
 impl<Auth, Autho> Default for SecurityTransform<Auth, Autho> {
     fn default() -> Self {
         Self::new()
@@ -160,12 +251,21 @@ where
     type Future = Ready<Result<Self::Transform, Self::InitError>>;
 
     fn new_transform(&self, service: S) -> Self::Future {
+        // Without an authorizer every request would reach the handlers. An
+        // oversight must not look like a choice.
+        let Some(authorizer) = self.authorizer else {
+            panic!(
+                "SecurityTransform has no authorizer, so nothing would refuse a request. Call \
+                 config_authorizer(..) with the rules for the URLs, or method_security_only() if \
+                 every handler is protected by a macro such as #[secured] or by an \
+                 AuthenticatedUser parameter"
+            );
+        };
         let authenticator = self.authenticator.map(|f| f());
-        let authorizer = self.authorizer.map(|f| f());
 
         ok(SecurityService {
             authenticator: authenticator.map(Rc::new),
-            authorizer: authorizer.map(Rc::new),
+            authorizer: Rc::new(authorizer()),
             role_hierarchy: self.role_hierarchy.clone(),
             permission_evaluator: self.permission_evaluator.clone(),
             trusted_proxies: Arc::clone(&self.trusted_proxies),
@@ -180,7 +280,7 @@ where
 /// `FilterChainProxy`
 pub struct SecurityService<Auth, Autho, S> {
     authenticator: Option<Rc<Auth>>,
-    authorizer: Option<Rc<Autho>>,
+    authorizer: Rc<Autho>,
     role_hierarchy: Option<RoleHierarchy>,
     permission_evaluator: Option<Arc<dyn PermissionEvaluator>>,
     trusted_proxies: Arc<[IpAddressMatcher]>,
@@ -231,7 +331,7 @@ where
             .authenticator
             .as_ref()
             .map(|auth| auth.authenticate_request(&req));
-        let authorizer = self.authorizer.clone();
+        let authorizer = Rc::clone(&self.authorizer);
         let role_hierarchy = self.role_hierarchy.clone();
         let permission_evaluator = self.permission_evaluator.clone();
 
@@ -318,18 +418,12 @@ where
             }
 
             // Step 3: Process authorization
-            if let Some(authorizer) = authorizer {
-                // Create a closure to call the next service
-                let next = move |req: ServiceRequest| -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>> {
-                    Box::pin(call_in_context(service, req))
-                };
+            // Create a closure to call the next service
+            let next = move |req: ServiceRequest| -> LocalBoxFuture<'static, Result<ServiceResponse<B>, Error>> {
+                Box::pin(call_in_context(service, req))
+            };
 
-                authorizer.process(req, user.as_ref(), next).await
-            } else {
-                // No authorizer configured, pass through with EitherBody::left
-                let res = call_in_context(service, req).await?;
-                Ok(res.map_into_left_body())
-            }
+            authorizer.process(req, user.as_ref(), next).await
         })
     }
 }
@@ -491,6 +585,137 @@ mod async_authenticator_tests {
         let res = call_service(&app, req).await;
 
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod missing_authorizer_tests {
+    use super::*;
+    use crate::http::security::authorizer::{Access, RequestMatcherAuthorizer};
+    use crate::http::security::{AuthenticatedUser, Authenticator};
+    use actix_web::http::StatusCode;
+    use actix_web::test::{call_service, init_service, read_body, TestRequest};
+    use actix_web::{web, App, HttpServer};
+
+    /// Reads the user, without a role, from the `X-User` header.
+    struct HeaderAuthenticator;
+
+    impl Authenticator for HeaderAuthenticator {
+        fn get_user(&self, req: &ServiceRequest) -> Option<User> {
+            let name = req.headers().get("X-User")?.to_str().ok()?;
+            Some(User::new(name.to_string(), String::new()))
+        }
+    }
+
+    fn admin_rules() -> RequestMatcherAuthorizer {
+        RequestMatcherAuthorizer::new()
+            .bearer_challenge()
+            .add_matcher("/admin(/.*)?", Access::new().roles(vec!["ADMIN"]))
+    }
+
+    fn without_authorizer() -> SecurityTransform<HeaderAuthenticator, RequestMatcherAuthorizer> {
+        SecurityTransform::new().config_authenticator(|| HeaderAuthenticator)
+    }
+
+    async fn whoami(user: AuthenticatedUser) -> String {
+        user.get_username().to_string()
+    }
+
+    #[actix_web::test]
+    #[should_panic(expected = "config_authorizer(..)")]
+    async fn building_without_an_authorizer_panics() {
+        init_service(App::new().wrap(without_authorizer())).await;
+    }
+
+    #[actix_web::test]
+    #[should_panic(expected = "method_security_only()")]
+    async fn a_nested_transform_needs_its_own_answer() {
+        let outer = SecurityTransform::new()
+            .config_authenticator(|| HeaderAuthenticator)
+            .config_authorizer(admin_rules);
+        init_service(
+            App::new()
+                .wrap(outer)
+                .service(web::scope("/inner").wrap(without_authorizer())),
+        )
+        .await;
+    }
+
+    #[actix_web::test]
+    async fn the_server_does_not_start_without_an_authorizer() {
+        let server = HttpServer::new(|| App::new().wrap(without_authorizer()))
+            .workers(1)
+            .bind("127.0.0.1:0")
+            .unwrap()
+            .run();
+        assert!(server.await.is_err());
+    }
+
+    #[actix_web::test]
+    async fn method_security_only_authenticates_and_refuses_no_path() {
+        let app = init_service(
+            App::new()
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(|| HeaderAuthenticator)
+                        .method_security_only(),
+                )
+                .route("/admin/whoami", web::get().to(whoami))
+                .route("/admin/open", web::get().to(HttpResponse::Ok)),
+        )
+        .await;
+        let get = |uri: &str| TestRequest::get().uri(uri);
+
+        let req = get("/admin/whoami").insert_header(("X-User", "alice"));
+        let res = call_service(&app, req.to_request()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(read_body(res).await, "alice");
+
+        // The refusal is the one of the extractor.
+        let res = call_service(&app, get("/admin/whoami").to_request()).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let res = call_service(&app, get("/admin/open").to_request()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = call_service(&app, get("/admin/%2e%2e/open").to_request()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn nested_method_security_only_leaves_the_outer_rules_in_force() {
+        let app = init_service(
+            App::new()
+                .wrap(
+                    SecurityTransform::new()
+                        .config_authenticator(|| HeaderAuthenticator)
+                        .config_authorizer(admin_rules),
+                )
+                .service(
+                    web::scope("")
+                        .wrap(
+                            SecurityTransform::new()
+                                .config_authenticator(|| HeaderAuthenticator)
+                                .method_security_only(),
+                        )
+                        .route("/admin/whoami", web::get().to(whoami))
+                        .route("/whoami", web::get().to(whoami)),
+                ),
+        )
+        .await;
+
+        for (uri, user, status) in [
+            ("/admin/whoami", None, StatusCode::UNAUTHORIZED),
+            ("/admin/whoami", Some("alice"), StatusCode::FORBIDDEN),
+            ("/whoami", Some("alice"), StatusCode::OK),
+        ] {
+            let mut req = TestRequest::get().uri(uri);
+            if let Some(user) = user {
+                req = req.insert_header(("X-User", user));
+            }
+            let res = call_service(&app, req.to_request()).await;
+            assert_eq!(res.status(), status, "{uri} {user:?}");
+        }
     }
 }
 

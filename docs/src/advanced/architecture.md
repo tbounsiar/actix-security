@@ -28,6 +28,7 @@ pub struct SecurityTransform<A, Z> {
 **Responsibilities:**
 - Creates `SecurityService` for each worker
 - Provides factory functions for authenticator and authorizer
+- Panics at startup when neither `config_authorizer` nor `method_security_only` was called
 
 ### SecurityService
 
@@ -105,6 +106,7 @@ See [Custom Authorizers](../authorization/custom.md) to implement it.
 
 **Implementations:**
 - `RequestMatcherAuthorizer` - URL pattern-based authorization
+- `MethodSecurityOnly` - Refuses nothing, set by `SecurityTransform::method_security_only()`
 
 ## Request Flow
 

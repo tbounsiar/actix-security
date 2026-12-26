@@ -135,15 +135,15 @@ async fn context_user_carries_the_role_hierarchy() {
 }
 
 #[actix_web::test]
-async fn context_is_filled_behind_url_rules_and_without_an_authorizer() {
+async fn context_is_filled_behind_url_rules_and_without_them() {
     let with_rules = SecurityTransform::new()
         .config_authenticator(|| HeaderAuthenticator("X-User"))
         .config_authorizer(|| {
             RequestMatcherAuthorizer::new().any_request(Access::new().authenticated())
         });
-    let without_authorizer =
-        SecurityTransform::<HeaderAuthenticator, RequestMatcherAuthorizer>::new()
-            .config_authenticator(|| HeaderAuthenticator("X-User"));
+    let without_rules = SecurityTransform::new()
+        .config_authenticator(|| HeaderAuthenticator("X-User"))
+        .method_security_only();
     let app = test::init_service(
         App::new()
             .service(
@@ -153,7 +153,7 @@ async fn context_is_filled_behind_url_rules_and_without_an_authorizer() {
             )
             .service(
                 web::scope("/bare")
-                    .wrap(without_authorizer)
+                    .wrap(without_rules)
                     .route("/whoami", web::get().to(whoami)),
             ),
     )

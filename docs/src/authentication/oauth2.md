@@ -479,10 +479,14 @@ pub struct IdTokenClaims {
     pub auth_time: Option<i64>,  // When the user signed in at the provider
     pub acr: Option<String>,     // Level of authentication
     pub amr: Vec<String>,        // Methods: "pwd", "otp"...
-    pub nonce: Option<String>,
-    pub at_hash: Option<String>,
+    pub nonce: Option<String>,   // Nonce of the login
+    pub at_hash: Option<String>, // Hash of the access token, if the provider sends it
 }
 ```
+
+`exchange_code` has already checked them. When the ID token has an `at_hash`
+that is not the one of the access token received with it, the login fails with
+`OAuth2Error::TokenValidation`.
 
 ## Multiple Providers
 

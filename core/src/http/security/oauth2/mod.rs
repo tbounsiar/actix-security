@@ -976,9 +976,10 @@ pub struct IdTokenClaims {
     /// Authentication methods, such as `pwd` or `otp`
     #[serde(default)]
     pub amr: Vec<String>,
-    /// Nonce
+    /// Nonce of the login, checked by [`OAuth2Client::exchange_code`]
     pub nonce: Option<String>,
-    /// Access token hash
+    /// Access token hash, when the provider sends one. Checked against the
+    /// access token by [`OAuth2Client::exchange_code`].
     pub at_hash: Option<String>,
 }
 
@@ -1397,6 +1398,9 @@ impl OAuth2Client {
     /// the ID token cannot be bound to this login and
     /// [`OAuth2Error::InvalidNonce`] is returned.
     ///
+    /// When the ID token has an `at_hash`, it must be the one of the access
+    /// token received with it.
+    ///
     /// An ID token signed by a key the client does not know makes it read the
     /// keys of the provider again, at most every 30 seconds, and check the
     /// same token once more: the code is sent only once.
@@ -1469,7 +1473,13 @@ impl OAuth2Client {
                     .ok_or_else(|| OAuth2Error::TokenValidation("Missing ID token".to_string()))?;
 
                 let claims = provider
-                    .verify(&self.config, &self.http_client, id_token, nonce)
+                    .verify(
+                        &self.config,
+                        &self.http_client,
+                        id_token,
+                        nonce,
+                        token_response.access_token(),
+                    )
                     .await?;
 
                 let subject = claims.subject().as_str().to_string();
@@ -1520,8 +1530,8 @@ impl OAuth2Client {
                         auth_time,
                         acr,
                         amr,
-                        nonce: None,
-                        at_hash: None,
+                        nonce: claims.nonce().map(|nonce| nonce.secret().clone()),
+                        at_hash: claims.access_token_hash().map(|hash| hash.to_string()),
                     }),
                     id_token: Some(id_token.to_string()),
                 };

@@ -4,8 +4,10 @@
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-use openidconnect::core::{CoreIdToken, CoreIdTokenClaims};
-use openidconnect::{ClaimsVerificationError, Nonce};
+use openidconnect::core::{CoreHmacKey, CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier};
+use openidconnect::{
+    AccessToken, AccessTokenHash, ClaimsVerificationError, Nonce, PrivateSigningKey,
+};
 
 use super::http::HttpClient;
 use super::{DiscoveredCoreClient, OAuth2Client, OAuth2Config, OAuth2Error};
@@ -122,8 +124,9 @@ impl OidcProvider {
         http_client: &HttpClient,
         id_token: &'t CoreIdToken,
         nonce: &Nonce,
+        access_token: &AccessToken,
     ) -> Result<&'t CoreIdTokenClaims, OAuth2Error> {
-        let (first, generation) = self.check(id_token, nonce);
+        let (first, generation) = self.check(id_token, nonce, access_token);
         let mode = match first {
             Check::Invalid => return Err(invalid_id_token()),
             Check::Valid(claims) if !self.refresh_is_due() => return Ok(claims),
@@ -134,7 +137,7 @@ impl OidcProvider {
         self.refresh(config, http_client, generation, mode).await;
         // After a failed refresh the former keys still serve, up to
         // `max_stale`. After a successful one, a key that is gone does not.
-        match self.check(id_token, nonce).0 {
+        match self.check(id_token, nonce, access_token).0 {
             Check::Valid(claims) => Ok(claims),
             Check::NoKey if self.read().last_attempt_failed => Err(OAuth2Error::Discovery(
                 "the signing keys of the provider could not be refreshed".to_string(),
@@ -144,7 +147,12 @@ impl OidcProvider {
     }
 
     /// Verifies with the current keys, and returns their generation.
-    fn check<'t>(&self, id_token: &'t CoreIdToken, nonce: &Nonce) -> (Check<'t>, u64) {
+    fn check<'t>(
+        &self,
+        id_token: &'t CoreIdToken,
+        nonce: &Nonce,
+        access_token: &AccessToken,
+    ) -> (Check<'t>, u64) {
         let (client, fetched_at, generation) = {
             let discovered = self.read();
             (
@@ -156,8 +164,14 @@ impl OidcProvider {
         if fetched_at.elapsed() >= self.limits.max_stale {
             return (Check::NoKey, generation);
         }
-        let check = match id_token.claims(&client.id_token_verifier(), nonce) {
-            Ok(claims) => Check::Valid(claims),
+        let verifier = client.id_token_verifier();
+        let check = match id_token.claims(&verifier, nonce) {
+            Ok(claims) => match claims.access_token_hash() {
+                Some(hash) if !is_hash_of(hash, access_token, id_token, &verifier) => {
+                    Check::Invalid
+                }
+                _ => Check::Valid(claims),
+            },
             // Not only an unknown `kid`: without one, or when the provider
             // reuses it, a new key shows as a signature that does not match.
             Err(ClaimsVerificationError::SignatureVerification(_)) => Check::NoKey,
@@ -238,6 +252,23 @@ impl OidcProvider {
     }
 }
 
+/// Whether `hash`, from an ID token `verifier` accepted, is the one of the
+/// access token. Otherwise the two were not issued together.
+fn is_hash_of(
+    hash: &AccessTokenHash,
+    access_token: &AccessToken,
+    id_token: &CoreIdToken,
+    verifier: &CoreIdTokenVerifier,
+) -> bool {
+    // The key only tells the hash function. An ID token signed with the
+    // client secret has none in the JWK Set.
+    let hmac_key = CoreHmacKey::new(Vec::new()).as_verification_key();
+    let key = id_token.signing_key(verifier).unwrap_or(&hmac_key);
+    id_token.signing_alg().is_ok_and(|alg| {
+        AccessTokenHash::from_token(access_token, alg, key).is_ok_and(|expected| expected == *hash)
+    })
+}
+
 fn invalid_id_token() -> OAuth2Error {
     OAuth2Error::TokenValidation("ID token verification failed".to_string())
 }
@@ -250,7 +281,7 @@ mod tests {
     use base64::Engine;
     use futures_util::future::join_all;
     use openidconnect::core::{CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey};
-    use openidconnect::{JsonWebKeyId, PrivateSigningKey};
+    use openidconnect::JsonWebKeyId;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use serde_json::{json, Value};
     use std::io::{Read, Write};
@@ -286,6 +317,9 @@ mod tests {
         signer: usize,
         published: Vec<usize>,
         with_kid: bool,
+        /// Signs with the client secret instead.
+        hmac: bool,
+        at_hash: Option<&'static str>,
         fault: Fault,
         discoveries: usize,
         token_requests: usize,
@@ -304,6 +338,8 @@ mod tests {
                 signer: 0,
                 published: vec![0],
                 with_kid: true,
+                hmac: false,
+                at_hash: None,
                 fault: Fault::None,
                 discoveries: 0,
                 token_requests: 0,
@@ -392,13 +428,9 @@ mod tests {
                     .split(['&', '\n'])
                     .find_map(|field| field.strip_prefix("code="))
                     .unwrap();
-                let (signer, with_kid) = {
-                    let state = state.lock().unwrap();
-                    (state.signer, state.with_kid)
-                };
                 json!({
                     "access_token": "t", "token_type": "bearer",
-                    "id_token": id_token(&issuer, nonce, signer, with_kid),
+                    "id_token": id_token(&issuer, nonce, &state.lock().unwrap()),
                 })
                 .to_string()
             }
@@ -415,7 +447,7 @@ mod tests {
                 "jwks_uri": format!("{issuer}/certs"),
                 "response_types_supported": ["code"],
                 "subject_types_supported": ["public"],
-                "id_token_signing_alg_values_supported": ["RS256"],
+                "id_token_signing_alg_values_supported": ["RS256", "HS256"],
             })
             .to_string(),
         };
@@ -455,28 +487,33 @@ mod tests {
         }
     }
 
-    fn id_token(issuer: &str, nonce: &str, signer: usize, with_kid: bool) -> String {
-        let key = &keys()[signer];
+    fn id_token(issuer: &str, nonce: &str, state: &State) -> String {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut header = json!({"alg": "RS256"});
-        if with_kid {
-            header["kid"] = ["first", "second"][signer].into();
+        let mut header = json!({"alg": if state.hmac { "HS256" } else { "RS256" }});
+        if state.with_kid {
+            header["kid"] = ["first", "second"][state.signer].into();
         }
-        let claims = json!({
+        let mut claims = json!({
             "iss": issuer, "sub": "12345", "aud": "client-id",
             "iat": now, "exp": now + 300, "nonce": nonce,
         });
+        if let Some(at_hash) = state.at_hash {
+            claims["at_hash"] = at_hash.into();
+        }
         let encode = |value: &Value| URL_SAFE_NO_PAD.encode(value.to_string());
         let input = format!("{}.{}", encode(&header), encode(&claims));
-        let signature = key
-            .sign(
+        let signature = if state.hmac {
+            CoreHmacKey::new("secret").sign(&CoreJwsSigningAlgorithm::HmacSha256, input.as_bytes())
+        } else {
+            keys()[state.signer].sign(
                 &CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
                 input.as_bytes(),
             )
-            .unwrap();
+        }
+        .unwrap();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
     }
 
@@ -564,6 +601,34 @@ mod tests {
             .exchange_code("another-nonce", verifier, nonce.as_ref())
             .await;
         assert!(matches!(result, Err(OAuth2Error::TokenValidation(_))));
+        assert_eq!(provider.state().discoveries, 1);
+    }
+
+    #[actix_web::test]
+    async fn access_token_hash_is_checked_and_exposed() {
+        // Left half of the SHA-256 of `t`, then of another token.
+        const AT_HASH: &str = "47mKTaMaEn1L3m5DAz9mug";
+        const OTHER: &str = "2SmKENGwc1g33EvYXaxkGw";
+        let provider = Provider::start();
+        let client = provider.client(cooled_down()).await;
+        for hmac in [false, true] {
+            provider.state().hmac = hmac;
+
+            provider.state().at_hash = Some(AT_HASH);
+            let claims = login(&client).await.unwrap().id_token_claims.unwrap();
+            assert_eq!(claims.at_hash.as_deref(), Some(AT_HASH));
+            assert!(claims.nonce.is_some());
+
+            provider.state().at_hash = None;
+            let claims = login(&client).await.unwrap().id_token_claims.unwrap();
+            assert_eq!(claims.at_hash, None);
+
+            for at_hash in [OTHER, ""] {
+                provider.state().at_hash = Some(at_hash);
+                let result = login(&client).await;
+                assert!(matches!(result, Err(OAuth2Error::TokenValidation(_))));
+            }
+        }
         assert_eq!(provider.state().discoveries, 1);
     }
 

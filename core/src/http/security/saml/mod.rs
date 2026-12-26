@@ -305,27 +305,17 @@ pub struct SamlConfig {
     /// base64 DER found in IdP metadata. Must hold an RSA key of at least
     /// 2048 bits; see [`SamlConfig::idp_certificate`].
     pub idp_certificate: Option<String>,
-    /// SP private key (PEM format). Nothing is signed with it yet; see
-    /// [`SamlConfig::sign_authn_request`].
-    pub sp_private_key: Option<String>,
-    /// SP certificate (PEM format)
-    pub sp_certificate: Option<String>,
     /// Assertion Consumer Service URL
     pub acs_url: String,
     /// Single Logout Service URL
     pub sls_url: Option<String>,
-    /// Preferred binding for SSO
-    pub sso_binding: SamlBinding,
-    /// Preferred binding for SLO
+    /// Binding of the Single Logout Service in the SP metadata
     pub slo_binding: SamlBinding,
     /// Name ID format to request
     pub name_id_format: NameIdFormat,
     /// Authentication context class to request. The one the IdP reports is
     /// not checked; see [`SamlConfig::authn_context_class`].
     pub authn_context_class: Option<AuthnContextClass>,
-    /// Not implemented: requests are sent unsigned. See
-    /// [`SamlConfig::sign_authn_request`].
-    pub sign_authn_request: bool,
     /// Whether the assertion must carry a valid signature (default `true`).
     /// See [`SamlConfig::want_assertions_signed`].
     pub want_assertions_signed: bool,
@@ -343,7 +333,8 @@ pub struct SamlConfig {
     /// Largest base64-encoded `SAMLResponse` accepted, in bytes (default
     /// 262 144). See [`SamlConfig::max_response_size`].
     pub max_response_size: usize,
-    /// Attribute mapping (SAML attribute name -> User field)
+    /// Attribute mapping (SAML attribute name -> User field). See
+    /// [`SamlConfig::map_attribute`].
     pub attribute_mapping: HashMap<String, String>,
     /// Role attribute name
     pub role_attribute: Option<String>,
@@ -353,8 +344,6 @@ pub struct SamlConfig {
     pub default_roles: Vec<String>,
     /// Allow unsolicited responses (IdP-initiated SSO)
     pub allow_unsolicited_responses: bool,
-    /// Has no effect; see [`SamlConfig::session_timeout`].
-    pub session_timeout: Duration,
 }
 
 impl std::fmt::Debug for SamlConfig {
@@ -366,15 +355,11 @@ impl std::fmt::Debug for SamlConfig {
             idp_slo_url,
             idp_entity_id,
             idp_certificate,
-            sp_private_key,
-            sp_certificate,
             acs_url,
             sls_url,
-            sso_binding,
             slo_binding,
             name_id_format,
             authn_context_class,
-            sign_authn_request,
             want_assertions_signed,
             want_response_signed,
             allow_sha1,
@@ -386,7 +371,6 @@ impl std::fmt::Debug for SamlConfig {
             authority_attribute,
             default_roles,
             allow_unsolicited_responses,
-            session_timeout,
         } = self;
         f.debug_struct("SamlConfig")
             .field("entity_id", entity_id)
@@ -394,18 +378,11 @@ impl std::fmt::Debug for SamlConfig {
             .field("idp_slo_url", idp_slo_url)
             .field("idp_entity_id", idp_entity_id)
             .field("idp_certificate", idp_certificate)
-            .field(
-                "sp_private_key",
-                &sp_private_key.as_ref().map(|_| "<redacted>"),
-            )
-            .field("sp_certificate", sp_certificate)
             .field("acs_url", acs_url)
             .field("sls_url", sls_url)
-            .field("sso_binding", sso_binding)
             .field("slo_binding", slo_binding)
             .field("name_id_format", name_id_format)
             .field("authn_context_class", authn_context_class)
-            .field("sign_authn_request", sign_authn_request)
             .field("want_assertions_signed", want_assertions_signed)
             .field("want_response_signed", want_response_signed)
             .field("allow_sha1", allow_sha1)
@@ -417,7 +394,6 @@ impl std::fmt::Debug for SamlConfig {
             .field("authority_attribute", authority_attribute)
             .field("default_roles", default_roles)
             .field("allow_unsolicited_responses", allow_unsolicited_responses)
-            .field("session_timeout", session_timeout)
             .finish()
     }
 }
@@ -431,15 +407,11 @@ impl SamlConfig {
             idp_slo_url: None,
             idp_entity_id: None,
             idp_certificate: None,
-            sp_private_key: None,
-            sp_certificate: None,
             acs_url: String::new(),
             sls_url: None,
-            sso_binding: SamlBinding::HttpRedirect,
             slo_binding: SamlBinding::HttpRedirect,
             name_id_format: NameIdFormat::Unspecified,
             authn_context_class: None,
-            sign_authn_request: false,
             want_assertions_signed: true,
             want_response_signed: false,
             allow_sha1: false,
@@ -451,7 +423,6 @@ impl SamlConfig {
             authority_attribute: None,
             default_roles: vec!["USER".to_string()],
             allow_unsolicited_responses: false,
-            session_timeout: Duration::from_secs(3600),
         }
     }
 
@@ -491,21 +462,6 @@ impl SamlConfig {
         self
     }
 
-    /// Set the SP private key (PEM format).
-    ///
-    /// Nothing is signed or decrypted with it yet, so there is no reason to
-    /// load it. `Debug` output does not show it.
-    pub fn sp_private_key(mut self, key: impl Into<String>) -> Self {
-        self.sp_private_key = Some(key.into());
-        self
-    }
-
-    /// Set the SP certificate (PEM format)
-    pub fn sp_certificate(mut self, cert: impl Into<String>) -> Self {
-        self.sp_certificate = Some(cert.into());
-        self
-    }
-
     /// Set the Assertion Consumer Service URL
     pub fn acs_url(mut self, url: impl Into<String>) -> Self {
         self.acs_url = url.into();
@@ -523,13 +479,8 @@ impl SamlConfig {
         self
     }
 
-    /// Set the SSO binding
-    pub fn sso_binding(mut self, binding: SamlBinding) -> Self {
-        self.sso_binding = binding;
-        self
-    }
-
-    /// Set the SLO binding
+    /// Set the binding announced for the Single Logout Service in the SP
+    /// metadata
     pub fn slo_binding(mut self, binding: SamlBinding) -> Self {
         self.slo_binding = binding;
         self
@@ -552,17 +503,6 @@ impl SamlConfig {
     /// [`SamlAssertion::authn_context_class`].
     pub fn authn_context_class(mut self, class: AuthnContextClass) -> Self {
         self.authn_context_class = Some(class);
-        self
-    }
-
-    /// Not implemented: requests are sent unsigned whatever the value, and
-    /// the generated metadata says so.
-    ///
-    /// `true` only makes [`SamlConfig::validate`] require
-    /// [`sp_private_key`](SamlConfig::sp_private_key), without reading it. An
-    /// IdP that insists on signed requests will refuse the login.
-    pub fn sign_authn_request(mut self, sign: bool) -> Self {
-        self.sign_authn_request = sign;
         self
     }
 
@@ -647,6 +587,11 @@ impl SamlConfig {
     }
 
     /// Add an attribute mapping
+    ///
+    /// The only `user_field` is `email`: the first value of the attribute
+    /// becomes the authority `email:<value>`. [`SamlConfig::validate`]
+    /// refuses any other name. Every attribute is available in
+    /// [`SamlAuthResult::attributes`].
     pub fn map_attribute(
         mut self,
         saml_attribute: impl Into<String>,
@@ -688,14 +633,6 @@ impl SamlConfig {
         self
     }
 
-    /// Has no effect: the library reads this value nowhere. Set the lifetime
-    /// of the session where the application creates it, in the
-    /// `SessionMiddleware` for instance.
-    pub fn session_timeout(mut self, timeout: Duration) -> Self {
-        self.session_timeout = timeout;
-        self
-    }
-
     /// Create configuration preset for Okta
     pub fn okta(
         okta_domain: impl Into<String>,
@@ -709,7 +646,6 @@ impl SamlConfig {
             .idp_sso_url(format!("https://{}/app/{}/sso/saml", domain, app))
             .idp_entity_id(format!("http://www.okta.com/{}", app))
             .name_id_format(NameIdFormat::EmailAddress)
-            .sso_binding(SamlBinding::HttpPost)
     }
 
     /// Create configuration preset for Azure AD
@@ -727,14 +663,9 @@ impl SamlConfig {
             ))
             .idp_entity_id(format!("https://sts.windows.net/{}/", tenant))
             .name_id_format(NameIdFormat::EmailAddress)
-            .sso_binding(SamlBinding::HttpRedirect)
             .map_attribute(
                 "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
                 "email",
-            )
-            .map_attribute(
-                "http://schemas.microsoft.com/ws/2008/06/identity/claims/groups",
-                "groups",
             )
     }
 
@@ -745,7 +676,6 @@ impl SamlConfig {
             .idp_sso_url("https://accounts.google.com/o/saml2/idp")
             .acs_url(acs_url)
             .name_id_format(NameIdFormat::EmailAddress)
-            .sso_binding(SamlBinding::HttpRedirect)
     }
 
     /// Create configuration preset for ADFS
@@ -756,7 +686,6 @@ impl SamlConfig {
             .idp_sso_url(format!("https://{}/adfs/ls/", host))
             .idp_entity_id(format!("http://{}/adfs/services/trust", host))
             .name_id_format(NameIdFormat::Unspecified)
-            .sso_binding(SamlBinding::HttpPost)
     }
 
     /// Validate the configuration
@@ -770,9 +699,15 @@ impl SamlConfig {
         if self.acs_url.is_empty() {
             return Err(SamlError::Configuration("acs_url is required".into()));
         }
-        if self.sign_authn_request && self.sp_private_key.is_none() {
+        if self
+            .attribute_mapping
+            .values()
+            .any(|field| field != "email")
+        {
             return Err(SamlError::Configuration(
-                "sp_private_key is required when sign_authn_request is true".into(),
+                "map_attribute only supports the user field `email`; \
+                 read the others from SamlAuthResult::attributes"
+                    .into(),
             ));
         }
         if self.want_assertions_encrypted {
@@ -1838,21 +1773,10 @@ impl SamlAuthenticator {
         // SAML users have no local password; `{null}` never matches.
         let mut user = User::with_encoded_password(&username, "{null}".to_string());
 
-        // Map attributes
-        for (saml_attr, user_field) in &self.config.attribute_mapping {
-            if let Some(values) = assertion.attributes.get(saml_attr) {
-                if let Some(value) = values.first() {
-                    match user_field.as_str() {
-                        "email" => {
-                            // Store email in attributes (User doesn't have email field directly)
-                            user = user.authorities(&[format!("email:{}", value)]);
-                        }
-                        "display_name" | "name" => {
-                            // Could extend User model for this
-                        }
-                        _ => {}
-                    }
-                }
+        // `email` is the only field `SamlConfig::validate` lets through.
+        for saml_attr in self.config.attribute_mapping.keys() {
+            if let Some(value) = assertion.get_attribute(saml_attr) {
+                user = user.authorities(&[format!("email:{}", value)]);
             }
         }
 
@@ -1884,8 +1808,7 @@ impl SamlAuthenticator {
             escape_xml(&self.config.entity_id)
         ));
 
-        // Always `false`, whatever `sign_authn_request` says: no request is
-        // signed, and an IdP told otherwise refuses them.
+        // No request is signed, and an IdP told otherwise refuses them.
         xml.push_str(r#"<md:SPSSODescriptor AuthnRequestsSigned="false" WantAssertionsSigned=""#);
         xml.push_str(if self.config.want_assertions_signed {
             "true"
@@ -2740,20 +2663,20 @@ mod tests {
     }
 
     #[test]
-    fn test_debug_output_redacts_the_private_key() {
-        let config = unsigned_config()
-            .sp_private_key("the key material")
-            .sp_certificate("the certificate");
-        for output in [format!("{config:?}"), format!("{config:#?}")] {
-            assert!(!output.contains("the key material"), "{output}");
-            assert!(output.contains("<redacted>"), "{output}");
-            assert!(output.contains("the certificate"), "{output}");
-            assert!(output.contains(SP), "{output}");
-        }
+    fn test_attribute_mapping_supports_only_the_email() {
+        let result = process(signed_config().map_attribute("groups", "email"), |id| {
+            ResponseBuilder::signed(id)
+        })
+        .unwrap();
+        assert!(result.user.has_authority("email:admins"));
 
-        // Whether a key is set at all stays visible.
-        let output = format!("{:?}", unsigned_config());
-        assert!(output.contains("sp_private_key: None"), "{output}");
+        for field in ["name", "display_name", "groups", "Email"] {
+            let config = signed_config().map_attribute("groups", field);
+            assert!(
+                matches!(config.validate(), Err(SamlError::Configuration(_))),
+                "{field}"
+            );
+        }
     }
 
     #[test]
@@ -4207,10 +4130,7 @@ mod tests {
 
     #[test]
     fn test_metadata_does_not_announce_signed_requests() {
-        let config = unsigned_config()
-            .sign_authn_request(true)
-            .sp_private_key("unused");
-        let authenticator = SamlAuthenticator::new(config).unwrap();
+        let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
 
         // To be changed together, once requests are signed.
         let login = authenticator.start_login(None);

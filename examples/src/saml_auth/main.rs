@@ -42,7 +42,7 @@
 //! ```
 
 use actix_security::http::security::{
-    is_safe_redirect, AuthnContextClass, NameIdFormat, SamlAuthenticator, SamlBinding, SamlConfig,
+    is_safe_redirect, AuthnContextClass, NameIdFormat, SamlAuthenticator, SamlConfig,
 };
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::cookie::{time::Duration, Cookie, Key, SameSite};
@@ -442,9 +442,7 @@ fn create_saml_config() -> Result<SamlConfig, String> {
         // Matches the role list mapper of the Keycloak realm in examples/keycloak/.
         .role_attribute("Role")
         .name_id_format(NameIdFormat::EmailAddress)
-        .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
-        .sso_binding(SamlBinding::HttpRedirect)
-        .sign_authn_request(false); // Signing requests is not implemented
+        .authn_context_class(AuthnContextClass::PasswordProtectedTransport);
 
     if let Ok(idp_entity_id) = env::var("SAML_IDP_ENTITY_ID") {
         config = config.idp_entity_id(idp_entity_id);

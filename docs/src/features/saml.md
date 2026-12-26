@@ -121,9 +121,8 @@ SamlConfig::new()
 ### Options with a limited effect
 
 - `authn_context_class` is sent to the IdP in the `AuthnRequest`. The class the IdP reports is not compared to it, so an accepted response does not prove that the user went through, say, MFA. To enforce a class, call `SamlResponse::from_base64` on the value that `process_response_for` has just accepted and check `authn_context_class` on its assertion.
-- `sign_authn_request` is not implemented: requests are sent unsigned, and the SP metadata says `AuthnRequestsSigned="false"` whatever the value. `true` only makes `sp_private_key` mandatory. An IdP that requires signed requests cannot be used.
-- `sp_private_key` and `sp_certificate` are not used for anything else, so leave them out. `Debug` output of the configuration hides the key.
-- `session_timeout` has no effect. Set the lifetime of the session where you create it, for instance on the `SessionMiddleware` of `actix-session`.
+
+`AuthnRequest`s go through the HTTP-Redirect binding and are not signed; the SP metadata says `AuthnRequestsSigned="false"`. An IdP that requires signed requests cannot be used.
 
 ## SAML Routes
 
@@ -334,6 +333,8 @@ let config = SamlConfig::new()
     .authority_attribute("permissions") // each value becomes an authority
     .default_roles(vec!["USER".to_string()]);
 ```
+
+`map_attribute("mail", "email")` turns the first value of the `mail` attribute into the authority `email:<value>`. `email` is the only field it takes. Read the other attributes from `SamlAuthResult::attributes`.
 
 ## Single Logout (SLO)
 

@@ -96,8 +96,7 @@ let saml_config = SamlConfig::new()
     .idp_certificate(certificate)
     .want_assertions_signed(true)
     .name_id_format(NameIdFormat::EmailAddress)
-    .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
-    .sso_binding(SamlBinding::HttpPost);
+    .authn_context_class(AuthnContextClass::PasswordProtectedTransport);
 ```
 
 ## Configuration Options
@@ -111,7 +110,6 @@ let saml_config = SamlConfig::new()
 | `idp_certificate` | IdP X.509 certificate used to verify signatures (RSA, 2048 bits minimum) | PEM, or the base64 `X509Certificate` from the IdP metadata |
 | `name_id_format` | NameID format | `EmailAddress`, `Persistent`, `Transient` |
 | `authn_context_class` | Authentication context asked for, not checked in the response | `PasswordProtectedTransport` |
-| `sso_binding` | SAML binding | `HttpPost`, `HttpRedirect` |
 | `want_assertions_signed` | Require a valid signature on the assertion (default `true`) | `false` only with `want_response_signed(true)` or on a development machine |
 | `want_response_signed` | Require a valid signature on the response (default `false`) | `true` for an IdP that signs only the response |
 | `allow_sha1` | Accept `rsa-sha1` / `sha1` (default `false`) | `true` only for an IdP stuck on SHA-1 |

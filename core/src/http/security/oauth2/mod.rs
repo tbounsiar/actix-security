@@ -1306,8 +1306,8 @@ impl OAuth2Client {
                     Nonce::new_random,
                 );
 
-                // Add scopes
-                for scope in &self.config.scopes {
+                // Add scopes; `openid` is already in the request
+                for scope in self.config.scopes.iter().filter(|s| *s != "openid") {
                     auth_request = auth_request.add_scope(openidconnect::Scope::new(scope.clone()));
                 }
 
@@ -2924,6 +2924,16 @@ mod tests {
             provider.login(&client, value!({})).await.unwrap();
             let (event, _) = captured.only("AUTHENTICATION_SUCCESS", "", &secrets);
             assert_eq!(event.field("user"), "\"corporate|12345\"");
+        }
+
+        #[actix_web::test]
+        async fn openid_scope_is_sent_once() {
+            let provider = Provider::start();
+            for scopes in [vec!["openid", "email"], vec!["email"]] {
+                let config = provider.config().scopes(scopes);
+                let client = OAuth2Client::new(config).await.unwrap();
+                assert_eq!(query(&client)["scope"], "openid email");
+            }
         }
 
         #[actix_web::test]

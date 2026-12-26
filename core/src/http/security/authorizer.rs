@@ -99,6 +99,9 @@ impl RequestMatcherAuthorizer {
     /// `web::Path` extractor gives the handler. Write `\+` in the pattern: it
     /// covers both spellings.
     ///
+    /// Rules see the decoded path, so a pattern names a character, never its
+    /// percent encoding: `/my docs/.*` covers a request for `/my%20docs/a`.
+    ///
     /// # Panics
     /// Panics when the pattern is not a valid regex: a rule that cannot be
     /// compiled must not silently disappear.
@@ -112,6 +115,12 @@ impl RequestMatcherAuthorizer {
     /// segment. A `*` that is escaped or inside a character class is a
     /// literal and is accepted.
     ///
+    /// Panics too on a percent-encoded character such as `%20` or `%2B`,
+    /// outside a character class. `/files/a%2Bb` would not cover a request
+    /// sent as `/files/a+b`, which reaches the same handler, and any other
+    /// encoding never matches a decoded path: the rule would protect less
+    /// than it says, or nothing.
+    ///
     /// # Arguments
     /// * `url_regex` - A regex pattern to match URLs
     /// * `access` - The access requirements for matching URLs
@@ -123,6 +132,14 @@ impl RequestMatcherAuthorizer {
                  the rule would not cover the paths it was written for. Write `/.*` for \
                  everything under a prefix (`/admin(/.*)?` covers `/admin` too) and `[^/]+` \
                  for one path segment; write `/?` for an optional slash"
+            );
+        }
+        if let Some(encoded) = percent_encoding(url_regex) {
+            panic!(
+                "authorization pattern {url_regex:?} contains the percent encoding `{encoded}`. \
+                 Patterns are matched against the decoded path: the rule would miss requests for \
+                 the character sent as it is. Write the character itself, escaped if the regex \
+                 syntax needs it: `\\+` for `%2B`, which covers `+`, `%2B` and `%2b`"
             );
         }
         let anchored = format!("^(?:{url_regex})$");
@@ -309,6 +326,42 @@ fn ant_wildcard(pattern: &str) -> Option<&'static str> {
                 });
             }
             _ => previous = Some(c),
+        }
+    }
+    None
+}
+
+/// The first percent encoding written in `pattern`, up to its two digits.
+/// Character classes are skipped: `[\w.@%]` accepts the character `%`, which
+/// is how a pattern admits a `%2B` it does not name.
+fn percent_encoding(pattern: &str) -> Option<&str> {
+    let mut chars = pattern.char_indices().peekable();
+    let mut class_depth = 0usize;
+    while let Some((start, mut c)) = chars.next() {
+        let escaped = c == '\\';
+        if escaped {
+            c = chars.next()?.1;
+        }
+        match c {
+            '[' if !escaped => {
+                class_depth += 1;
+                // As in `ant_wildcard`: a leading `]` is a literal.
+                chars.next_if(|&(_, c)| c == '^');
+                chars.next_if(|&(_, c)| c == ']');
+            }
+            ']' if !escaped => class_depth = class_depth.saturating_sub(1),
+            // One digit is enough: `%2[Bb]` is an encoding too.
+            '%' if class_depth == 0 => {
+                if let Some((end, digit)) = chars.next_if(|&(_, c)| c.is_ascii_hexdigit()) {
+                    let end = chars
+                        .next_if(|&(_, c)| c.is_ascii_hexdigit())
+                        .map_or(end + digit.len_utf8(), |(end, digit)| {
+                            end + digit.len_utf8()
+                        });
+                    return Some(&pattern[start..end]);
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -704,6 +757,43 @@ mod tests {
     fn ant_single_wildcard_is_refused() {
         let _ = RequestMatcherAuthorizer::new()
             .add_matcher("/users/*/profile", Access::new().roles(vec!["ADMIN"]));
+    }
+
+    #[test]
+    fn percent_encodings_are_recognised() {
+        for (pattern, encoded) in [
+            ("/files/a%2Bb", "%2B"),
+            ("/files/a%2bb", "%2b"),
+            (r"/files/(\+|%2B)", "%2B"),
+            ("/files/a%2[Bb]b", "%2"),
+            (r"/files/a\%2Bb", r"\%2B"),
+            ("/my%20docs/.*", "%20"),
+            ("/caf%C3%A9", "%C3"),
+            ("[^]%]%41", "%41"),
+            (r"\[%41]", "%41"),
+        ] {
+            assert_eq!(percent_encoding(pattern), Some(encoded), "{pattern}");
+        }
+        for pattern in [
+            r"/files/a\+b",
+            "/my docs/.*",
+            r"/users/[\w.@%]+",
+            "/users/[a-z%A-Z0-9]+",
+            "/[]%4]x",
+            "/x%",
+            "/x%y",
+            r"/x\\",
+        ] {
+            assert_eq!(percent_encoding(pattern), None, "{pattern}");
+            let _ = RequestMatcherAuthorizer::new().add_matcher(pattern, Access::new());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = r"`\+` for `%2B`")]
+    fn encoded_plus_in_a_pattern_is_refused() {
+        let _ = RequestMatcherAuthorizer::new()
+            .add_matcher("/files/a%2Bb", Access::new().roles(vec!["ADMIN"]));
     }
 
     #[test]

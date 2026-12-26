@@ -119,6 +119,7 @@ SamlConfig::new()
 
     // Attribute mapping
     .role_attribute("groups")               // Attribute containing roles
+    .role_mapping("erp-administrators", "ADMIN") // Optional: only mapped values give a role
 ```
 
 ### Authentication Level
@@ -354,10 +355,22 @@ Map SAML attributes to application roles and authorities:
 ```rust
 let config = SamlConfig::new()
     // ... base configuration
-    .role_attribute("groups")          // each value becomes an upper-cased role
+    .role_attribute("groups")          // each value becomes a role, in upper case (ASCII letters only)
     .authority_attribute("permissions") // each value becomes an authority
     .default_roles(vec!["USER".to_string()]);
 ```
+
+Without a mapping, the names chosen at the IdP are your roles: whoever can create a group named `admin` there makes administrators here. Name the values you trust instead:
+
+```rust
+let config = SamlConfig::new()
+    // ... base configuration
+    .role_attribute("groups")
+    .role_mapping("erp-administrators", "ADMIN")
+    .role_mapping("erp-users", "USER");
+```
+
+The value is compared exactly, case included, and the role is used as written. Once one `role_mapping` is set, a value without a mapping gives no role. `default_roles` are given to every user in both cases; the default is `USER`.
 
 `map_attribute("mail", "email")` turns the first value of the `mail` attribute into the authority `email:<value>`. `email` is the only field it takes. Read the other attributes from `SamlAuthResult::attributes`.
 

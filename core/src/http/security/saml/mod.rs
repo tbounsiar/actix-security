@@ -350,6 +350,9 @@ pub struct SamlConfig {
     pub attribute_mapping: HashMap<String, String>,
     /// Role attribute name
     pub role_attribute: Option<String>,
+    /// Pairs of role attribute value and role. See
+    /// [`SamlConfig::role_mapping`].
+    pub role_mappings: Vec<(String, String)>,
     /// Authority attribute name
     pub authority_attribute: Option<String>,
     /// Default roles for authenticated users
@@ -381,6 +384,7 @@ impl std::fmt::Debug for SamlConfig {
             max_response_size,
             attribute_mapping,
             role_attribute,
+            role_mappings,
             authority_attribute,
             default_roles,
             allow_unsolicited_responses,
@@ -408,6 +412,7 @@ impl std::fmt::Debug for SamlConfig {
             .field("max_response_size", max_response_size)
             .field("attribute_mapping", attribute_mapping)
             .field("role_attribute", role_attribute)
+            .field("role_mappings", role_mappings)
             .field("authority_attribute", authority_attribute)
             .field("default_roles", default_roles)
             .field("allow_unsolicited_responses", allow_unsolicited_responses)
@@ -438,6 +443,7 @@ impl SamlConfig {
             max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
             attribute_mapping: HashMap::new(),
             role_attribute: None,
+            role_mappings: Vec::new(),
             authority_attribute: None,
             default_roles: vec!["USER".to_string()],
             allow_unsolicited_responses: false,
@@ -640,9 +646,25 @@ impl SamlConfig {
         self
     }
 
-    /// Set the role attribute name
+    /// Set the role attribute name.
+    ///
+    /// Without [`role_mapping`](Self::role_mapping), each value of the
+    /// attribute becomes a role, with its ASCII letters in upper case.
     pub fn role_attribute(mut self, attr: impl Into<String>) -> Self {
         self.role_attribute = Some(attr.into());
+        self
+    }
+
+    /// Give `role` to the users whose role attribute has the value `value`.
+    ///
+    /// Call it once per pair; a value may give several roles. `value` is
+    /// compared exactly, case included, and `role` is used as written. Once
+    /// a mapping is set, a value without one gives no role: a group created
+    /// later at the IdP does not become a role by its name alone.
+    ///
+    /// Requires [`role_attribute`](Self::role_attribute).
+    pub fn role_mapping(mut self, value: impl Into<String>, role: impl Into<String>) -> Self {
+        self.role_mappings.push((value.into(), role.into()));
         self
     }
 
@@ -744,6 +766,11 @@ impl SamlConfig {
         }
         if self.acs_url.is_empty() {
             return Err(SamlError::Configuration("acs_url is required".into()));
+        }
+        if !self.role_mappings.is_empty() && self.role_attribute.is_none() {
+            return Err(SamlError::Configuration(
+                "role_mapping requires role_attribute".into(),
+            ));
         }
         if self
             .attribute_mapping
@@ -1899,7 +1926,17 @@ impl SamlAuthenticator {
         let mut roles: Vec<String> = self.config.default_roles.clone();
         if let Some(ref role_attr) = self.config.role_attribute {
             if let Some(values) = assertion.attributes.get(role_attr) {
-                roles.extend(values.iter().map(|r| r.to_uppercase()));
+                if self.config.role_mappings.is_empty() {
+                    // Unicode rules would merge names the IdP keeps apart,
+                    // such as `ß` and `ss`.
+                    roles.extend(values.iter().map(|r| r.to_ascii_uppercase()));
+                } else {
+                    for (value, role) in &self.config.role_mappings {
+                        if values.contains(value) && !roles.contains(role) {
+                            roles.push(role.clone());
+                        }
+                    }
+                }
             }
         }
         user = user.roles(&roles);
@@ -4319,6 +4356,48 @@ mod tests {
         );
 
         assert!(authenticator.start_login(Some(&longest)).is_ok());
+    }
+
+    fn roles_for(config: SamlConfig, values: &[&str]) -> Vec<String> {
+        let mut signed_in = assertion(None, Some(instant(300)));
+        signed_in.attributes.insert(
+            "groups".to_string(),
+            values.iter().map(|value| value.to_string()).collect(),
+        );
+        let config = config.role_attribute("groups").default_roles(Vec::new());
+        SamlAuthenticator::new(config)
+            .unwrap()
+            .map_assertion_to_user(&signed_in)
+            .unwrap()
+            .get_roles()
+            .to_vec()
+    }
+
+    #[test]
+    fn test_role_values_keep_distinct_names_apart() {
+        assert_eq!(
+            roles_for(unsigned_config(), &["admins", "gro\u{df}", "\u{131}t"]),
+            ["ADMINS", "GRO\u{df}", "\u{131}T"]
+        );
+    }
+
+    #[test]
+    fn test_role_mapping() {
+        let config = unsigned_config()
+            .role_mapping("g-42", "ADMIN")
+            .role_mapping("g-42", "Auditor")
+            .role_mapping("staff", "ADMIN");
+        assert_eq!(
+            roles_for(config.clone(), &["staff", "g-42"]),
+            ["ADMIN", "Auditor"]
+        );
+        // Neither an unmapped value, another case nor the role name itself.
+        assert!(roles_for(config.clone(), &["G-42", "ADMIN", "g-42 "]).is_empty());
+
+        assert!(matches!(
+            config.validate(),
+            Err(SamlError::Configuration(ref message)) if message.contains("role_attribute")
+        ));
     }
 
     #[test]

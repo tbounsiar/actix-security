@@ -32,6 +32,10 @@ fn spawn_token_endpoint(hits: Hits) -> String {
         hits: web::Data<Hits>,
     ) -> HttpResponse {
         let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+        let user_agent = req.headers().get("user-agent");
+        if user_agent.is_none_or(|v| v != concat!("actix-security/", env!("CARGO_PKG_VERSION"))) {
+            return HttpResponse::Forbidden().finish();
+        }
         let auth = req
             .headers()
             .get("authorization")

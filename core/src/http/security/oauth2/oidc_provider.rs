@@ -365,7 +365,15 @@ mod tests {
         if fault == Fault::Stalled && path != "/token" {
             std::thread::sleep(Duration::from_secs(4));
         }
+        // GitHub answers 403 as well.
+        let user_agent = concat!("actix-security/", env!("CARGO_PKG_VERSION"));
+        let identified = request.lines().any(|line| {
+            line.split_once(": ").is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("user-agent") && value == user_agent
+            })
+        });
         let status = match fault {
+            _ if !identified => "403 Forbidden",
             Fault::Down if path != "/token" => "503 Service Unavailable",
             _ => "200 OK",
         };

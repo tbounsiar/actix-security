@@ -24,6 +24,8 @@ pub(crate) fn endpoint_url(
 
 pub(crate) fn client(timeout: Duration) -> Result<reqwest::Client, ResourceServerError> {
     reqwest::ClientBuilder::new()
+        // Some providers refuse a request without a user agent.
+        .user_agent(concat!("actix-security/", env!("CARGO_PKG_VERSION")))
         // Redirects are not followed: a redirect could send the request (and
         // the client credentials of an introspection call) to a host the
         // configuration never named.

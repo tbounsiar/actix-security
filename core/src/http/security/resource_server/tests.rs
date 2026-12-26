@@ -1041,7 +1041,7 @@ mod through_middleware {
 
 mod http_fetch {
     use super::*;
-    use actix_web::{web, App, HttpResponse, HttpServer};
+    use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer};
 
     /// Serves `/jwks`, a `/redirect` to it, and an oversized `/big` document
     /// on a random local port.
@@ -1052,9 +1052,15 @@ mod http_fetch {
             App::new()
                 .route(
                     "/jwks",
-                    web::get().to(move || {
+                    web::get().to(move |req: HttpRequest| {
                         let body = body.clone();
                         async move {
+                            let user_agent = req.headers().get("user-agent");
+                            if user_agent.is_none_or(|v| {
+                                v != concat!("actix-security/", env!("CARGO_PKG_VERSION"))
+                            }) {
+                                return HttpResponse::Forbidden().finish();
+                            }
                             HttpResponse::Ok()
                                 .content_type("application/json")
                                 .body(body)

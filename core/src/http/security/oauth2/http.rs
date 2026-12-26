@@ -36,6 +36,8 @@ impl HttpClient {
     /// byte of the body.
     pub(super) fn new(timeout: Duration, max_response_bytes: usize) -> Result<Self, OAuth2Error> {
         let client = reqwest::ClientBuilder::new()
+            // GitHub refuses a request without a user agent.
+            .user_agent(concat!("actix-security/", env!("CARGO_PKG_VERSION")))
             // Following a redirect would send the client credentials, or the
             // access token, to a host the configuration never named.
             .redirect(reqwest::redirect::Policy::none())

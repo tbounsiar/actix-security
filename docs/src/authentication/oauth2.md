@@ -208,7 +208,8 @@ browsers can reach and token and JWKS endpoints the application can reach
 Each discovery, token and userinfo request ends after 10 seconds, the
 connection included, and a response over 512 KiB is refused: a provider that
 stops answering fails the login instead of holding it. Redirects are not
-followed.
+followed. The user agent is `actix-security/<version>`; GitHub refuses requests
+without one.
 
 Every provider URL must use `https://`: the client secret, the authorization
 codes and the tokens go through these requests. `OAuth2Client::new` and

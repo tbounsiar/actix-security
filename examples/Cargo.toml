@@ -76,7 +76,8 @@ name = "resource_server"
 path = "src/resource_server/main.rs"
 
 [dependencies]
-actix-security = { path = "../actix-security", features = ["full"] }
+# test-util: the ldap_auth example runs against MockLdapClient.
+actix-security = { path = "../actix-security", features = ["full", "test-util"] }
 actix-web = "4"
 actix-ws = "0.3"
 actix-session = { version = "0.10", features = ["cookie-session"] }

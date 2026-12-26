@@ -20,9 +20,7 @@ With the `http-basic` feature (on by default), `LdapAuthenticator` implements `A
 ```rust
 use actix_security::http::security::middleware::SecurityTransform;
 use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
-use actix_security::http::security::{
-    AuthorizationManager, LdapAuthenticator, LdapConfig, MockLdapClient,
-};
+use actix_security::http::security::{AuthorizationManager, LdapAuthenticator, LdapConfig};
 use actix_web::{App, HttpServer};
 
 fn authenticator() -> LdapAuthenticator {
@@ -32,9 +30,9 @@ fn authenticator() -> LdapAuthenticator {
         .bind_dn("cn=admin,dc=example,dc=com")
         .bind_password(std::env::var("LDAP_BIND_PASSWORD").expect("LDAP_BIND_PASSWORD"));
 
-    // Any client that implements LdapOperations.
-    // For testing, use MockLdapClient; for production, use a real LDAP client
-    LdapAuthenticator::new(config, MockLdapClient::new()).expect("valid LDAP configuration")
+    // DirectoryClient is your implementation of LdapOperations, see below.
+    // In tests, use MockLdapClient.
+    LdapAuthenticator::new(config, DirectoryClient::default()).expect("valid LDAP configuration")
 }
 
 fn authorizer() -> RequestMatcherAuthorizer {
@@ -252,26 +250,34 @@ Groups in the units below the base count, so whoever may create a group named `a
 
 ## Testing with MockLdapClient
 
-For testing without a real LDAP server:
+`MockLdapClient` answers from a list of users in memory. It is behind the `test-util` feature, which `full` does not include, so that it cannot end up in a production build by accident. Turn it on for your tests:
+
+```toml
+[dev-dependencies]
+actix-security = { version = "0.6", features = ["ldap", "test-util"] }
+```
 
 ```rust
 use actix_security::http::security::MockLdapClient;
+use std::collections::HashMap;
 
-let mut mock = MockLdapClient::new();
+let mock = MockLdapClient::new();
 
 // Add test users
 mock.add_user(
     "john",
     "password123",
-    vec![
-        ("cn".into(), vec!["John Doe".into()]),
-        ("mail".into(), vec!["john@example.com".into()]),
-    ],
-    vec!["cn=users,ou=groups,dc=example,dc=com".into()],
+    HashMap::from([
+        ("cn".to_string(), vec!["John Doe".to_string()]),
+        ("mail".to_string(), vec!["john@example.com".to_string()]),
+    ]),
+    vec!["cn=users,ou=groups,dc=example,dc=com".to_string()],
 );
 
 let authenticator = LdapAuthenticator::new(config, mock)?;
 ```
+
+The entry gets a `uid` with the name given to `add_user`. The mock opens no connection, so the URL of the configuration only has to be one that `LdapAuthenticator::new` accepts.
 
 ## Error Handling
 

@@ -51,6 +51,7 @@
 //! - `saml`: Enables SAML 2.0 Single Sign-On
 //! - `api-key`: Enables API Key Authentication
 //! - `websocket`: Enables WebSocket security (origin validation, auth during handshake)
+//! - `test-util`: Enables `MockLdapClient` (with `ldap`), for tests only; not part of `full`
 
 // Re-exports for convenience
 #[cfg(feature = "account-lock")]
@@ -108,9 +109,11 @@ pub use jwt::{
     Claims as JwtClaims, InMemoryRefreshTokenStore, JwtAuthenticator, JwtConfig, JwtTokenService,
     RefreshTokenStore,
 };
+#[cfg(all(feature = "ldap", any(test, feature = "test-util")))]
+pub use ldap::MockLdapClient;
 #[cfg(feature = "ldap")]
 pub use ldap::{
-    LdapAuthResult, LdapAuthenticator, LdapConfig, LdapContextMapper, LdapError, MockLdapClient,
+    LdapAuthResult, LdapAuthenticator, LdapConfig, LdapContextMapper, LdapError, LdapOperations,
 };
 pub use login_attempt::{LoginAttempt, LoginAttemptGuard};
 pub use manager::{AuthenticationManager, AuthorizationManager};

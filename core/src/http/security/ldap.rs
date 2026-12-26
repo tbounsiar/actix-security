@@ -48,6 +48,7 @@
 //! would let anyone log in as any user. It also reports an unknown user as
 //! `AuthenticationFailed` so that callers cannot enumerate accounts.
 
+#[cfg(any(test, feature = "test-util"))]
 use crate::http::security::constant_time::constant_time_eq_str;
 use crate::http::security::user::User;
 use std::collections::HashMap;
@@ -55,6 +56,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Type alias for mock LDAP user store: (password, attributes, groups)
+#[cfg(any(test, feature = "test-util"))]
 type MockUserEntry = (String, HashMap<String, Vec<String>>, Vec<String>);
 
 /// Message returned for every credential failure, whatever its cause.
@@ -1021,11 +1023,17 @@ impl crate::http::security::AsyncAuthenticator for LdapAuthenticator {
 }
 
 /// Mock LDAP client for testing.
+///
+/// It keeps the passwords it is given in clear text and opens no connection.
+/// It needs the `test-util` feature, which `full` does not turn on: enable
+/// it from `[dev-dependencies]` only.
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Default)]
 pub struct MockLdapClient {
     users: std::sync::RwLock<HashMap<String, MockUserEntry>>,
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl MockLdapClient {
     /// Create a new mock client.
     pub fn new() -> Self {
@@ -1056,7 +1064,8 @@ impl MockLdapClient {
     }
 }
 
-#[cfg_attr(feature = "ldap", async_trait::async_trait)]
+#[cfg(any(test, feature = "test-util"))]
+#[async_trait::async_trait]
 impl LdapOperations for MockLdapClient {
     fn configure(&mut self, _config: Arc<LdapConfig>) -> Result<(), LdapError> {
         Ok(())

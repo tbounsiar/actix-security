@@ -63,6 +63,9 @@ user-details-cache = ["actix-security-core/user-details-cache"]
 ldap = ["actix-security-core/ldap"]
 saml = ["actix-security-core/saml"]
 
+# Test doubles (MockLdapClient). For dev-dependencies only: not part of `full`
+test-util = ["actix-security-core/test-util"]
+
 # Full feature set (includes all available features)
 full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "websocket", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "macros"]
 

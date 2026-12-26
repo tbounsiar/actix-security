@@ -319,6 +319,15 @@ document as is, so the provider must advertise an authorization endpoint
 browsers can reach and token and JWKS endpoints the application can reach
 (Keycloak 25 and later do this with <code>KC_HOSTNAME</code> set to the public URL and
 <code>KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true</code>).</p>
+<h3 id="requests-to-the-provider"><a class="header" href="#requests-to-the-provider">Requests to the provider</a></h3>
+<p>Each discovery, token and userinfo request ends after 10 seconds, the
+connection included, and a response over 512 KiB is refused: a provider that
+stops answering fails the login instead of holding it. Redirects are not
+followed.</p>
+<p><code>http://</code> endpoints are accepted, so that a provider on the development
+machine works. Nothing warns about one in production: use <code>https://</code> for every
+endpoint there, because the client secret, the authorization codes and the
+tokens go through these requests.</p>
 <h2 id="authorization-code-flow"><a class="header" href="#authorization-code-flow">Authorization Code Flow</a></h2>
 <h3 id="step-1-generate-authorization-url"><a class="header" href="#step-1-generate-authorization-url">Step 1: Generate Authorization URL</a></h3>
 <pre><code class="language-rust">use actix_web::{get, web, HttpResponse};

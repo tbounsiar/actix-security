@@ -259,8 +259,7 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 
     // Request settings
     .name_id_format(NameIdFormat::EmailAddress)
-    .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
-    .sign_authn_request(false)              // Sign outgoing AuthnRequest
+    .authn_context_class(AuthnContextClass::PasswordProtectedTransport) // Asked for, not checked (see below)
     .want_assertions_signed(true)           // Default: the assertion must carry a valid signature
     .want_response_signed(false)            // Default: a response signature is verified when present
     .allow_sha1(false)                      // Default: only rsa-sha256 / sha256
@@ -268,6 +267,13 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 
     // Attribute mapping
     .role_attribute("groups")               // Attribute containing roles</code></pre>
+<h3 id="options-with-a-limited-effect"><a class="header" href="#options-with-a-limited-effect">Options with a limited effect</a></h3>
+<ul>
+<li><code>authn_context_class</code> is sent to the IdP in the <code>AuthnRequest</code>. The class the IdP reports is not compared to it, so an accepted response does not prove that the user went through, say, MFA. To enforce a class, call <code>SamlResponse::from_base64</code> on the value that <code>process_response_for</code> has just accepted and check <code>authn_context_class</code> on its assertion.</li>
+<li><code>sign_authn_request</code> is not implemented: requests are sent unsigned, and the SP metadata says <code>AuthnRequestsSigned="false"</code> whatever the value. <code>true</code> only makes <code>sp_private_key</code> mandatory. An IdP that requires signed requests cannot be used.</li>
+<li><code>sp_private_key</code> and <code>sp_certificate</code> are not used for anything else, so leave them out. <code>Debug</code> output of the configuration hides the key.</li>
+<li><code>session_timeout</code> has no effect. Set the lifetime of the session where you create it, for instance on the <code>SessionMiddleware</code> of <code>actix-session</code>.</li>
+</ul>
 <h2 id="saml-routes"><a class="header" href="#saml-routes">SAML Routes</a></h2>
 <p>You need to set up routes to handle SAML flow:</p>
 <pre><code class="language-rust">use actix_security::http::security::SamlAuthenticator;
@@ -363,6 +369,8 @@ App::new()
         .route(web::post().to(saml_acs)),
 )</code></pre>
 <p><code>process_response_for</code> has its own limit, <code>max_response_size</code>, on the <code>SAMLResponse</code> value: see <a href="#limits-on-a-response">Limits on a response</a>.</p>
+<h3 id="pending-requests"><a class="header" href="#pending-requests">Pending Requests</a></h3>
+<p>The requests that wait for a response are kept in memory by the <code>SamlAuthenticator</code>, for 10 minutes at most and up to 100,000 of them. When the table is full, a new login takes the place of the oldest one, whose response is then rejected: that user has to log in again. Anyone can start logins, so limit the rate of the login route like that of the ACS (see <a href="#security-considerations">Security Considerations</a>). The relay state is stored with the request: keep it short.</p>
 <h2 id="sp-metadata-generation"><a class="header" href="#sp-metadata-generation">SP Metadata Generation</a></h2>
 <p>Generate SAML metadata for your IdP:</p>
 <pre><code class="language-rust">// Serve at /saml/metadata
@@ -376,7 +384,7 @@ async fn saml_metadata(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpRespo
 <p><code>process_response_for</code> runs these checks and fails closed on each of them:</p>
 <ul>
 <li><strong>Signature</strong>: with <code>want_assertions_signed(true)</code> (the default) the assertion must carry a valid enveloped XML signature; with <code>want_response_signed(true)</code> the response must. Every signature present is verified with the key from <code>idp_certificate</code> (<code>ds:KeyInfo</code> is ignored). An IdP that signs only the response needs <code>want_assertions_signed(false).want_response_signed(true)</code>. See <a href="#signature-verification">Signature verification</a>.</li>
-<li><strong>InResponseTo</strong>: must equal the request ID passed as <code>expected_request_id</code> (<a href="#tying-the-response-to-the-browser">Tying the Response to the Browser</a>) and name a request stored by <code>start_login</code> or <code>store_pending_request</code> less than 10 minutes ago. The stored request is removed once the signatures verify, whatever happens next, so a rejected signed response cannot be retried; an unsigned or wrongly signed response leaves it in place. A response without <code>InResponseTo</code> is rejected unless <code>allow_unsolicited_responses(true)</code> is set.</li>
+<li><strong>InResponseTo</strong>: must equal the request ID passed as <code>expected_request_id</code> (<a href="#tying-the-response-to-the-browser">Tying the Response to the Browser</a>) and name a request stored by <code>start_login</code> or <code>store_pending_request</code> less than 10 minutes ago. The stored request is removed once the signatures verify, whatever happens next, so a rejected signed response cannot be retried; an unsigned or wrongly signed response leaves it in place. A response without <code>InResponseTo</code> is rejected unless <code>allow_unsolicited_responses(true)</code> is set. Without that option, a signature must also cover the request ID: either the response itself is signed, or the signed assertion carries <code>InResponseTo</code> on a <code>SubjectConfirmationData</code>. The SAML Web Browser SSO profile requires the latter of every IdP that answers a request.</li>
 <li><strong>Status</strong>: must be <code>urn:oasis:names:tc:SAML:2.0:status:Success</code>.</li>
 <li><strong>Destination</strong>: required, must equal <code>acs_url</code>.</li>
 <li><strong>Issuer</strong>: the response and assertion issuer must equal <code>idp_entity_id</code> when it is configured.</li>
@@ -466,8 +474,8 @@ async fn saml_logout(saml: web::Data&lt;SamlAuthenticator&gt;) -&gt; HttpRespons
 <li><strong>Error responses</strong>: return a generic 401 and log the <code>SamlError</code>; its message names the failed check.</li>
 <li><strong>Certificate Management</strong>: Keep IdP certificates up to date; an IdP key rollover means updating <code>idp_certificate</code></li>
 <li><strong>Clock Synchronization</strong>: Ensure servers have synchronized time</li>
-<li><strong>Secure Storage</strong>: Protect SP private keys if using signed requests</li>
-<li><strong>Rate-limit the ACS URL</strong>: it accepts unauthenticated posts, and each one is parsed before its signature can be checked. The <a href="#limits-on-a-response">limits</a> bound the cost of one response, not their number. Put a <a href="./rate-limiting.html">rate limiter</a> or a reverse proxy limit in front of it.</li>
+<li><strong>Authentication level</strong>: requesting an <code>authn_context_class</code> does not enforce it. See <a href="#options-with-a-limited-effect">Options with a limited effect</a>.</li>
+<li><strong>Rate-limit the login route and the ACS URL</strong>: logins started fast enough push out those of other users (<a href="#pending-requests">Pending Requests</a>). The ACS accepts unauthenticated posts, and each one is parsed before its signature can be checked. The <a href="#limits-on-a-response">limits</a> bound the cost of one response, not their number. Put a <a href="./rate-limiting.html">rate limiter</a> or a reverse proxy limit in front of it.</li>
 </ol>
 
                     </main>

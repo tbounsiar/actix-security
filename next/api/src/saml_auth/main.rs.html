@@ -444,7 +444,7 @@
 <a href=#444 id=444 data-nosnippet>444</a>        .name_id_format(NameIdFormat::EmailAddress)
 <a href=#445 id=445 data-nosnippet>445</a>        .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
 <a href=#446 id=446 data-nosnippet>446</a>        .sso_binding(SamlBinding::HttpRedirect)
-<a href=#447 id=447 data-nosnippet>447</a>        .sign_authn_request(<span class="bool-val">false</span>); <span class="comment">// Set to true in production with proper certificates
+<a href=#447 id=447 data-nosnippet>447</a>        .sign_authn_request(<span class="bool-val">false</span>); <span class="comment">// Signing requests is not implemented
 <a href=#448 id=448 data-nosnippet>448</a>
 <a href=#449 id=449 data-nosnippet>449</a>    </span><span class="kw">if let </span><span class="prelude-val">Ok</span>(idp_entity_id) = env::var(<span class="string">"SAML_IDP_ENTITY_ID"</span>) {
 <a href=#450 id=450 data-nosnippet>450</a>        config = config.idp_entity_id(idp_entity_id);

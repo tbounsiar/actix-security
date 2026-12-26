@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["FrameOptions","ReferrerPolicy"],"struct":["SecurityHeaders","SecurityHeadersMiddleware"]};
+window.SIDEBAR_ITEMS = {"enum":["FrameOptions","ReferrerPolicy"],"struct":["InvalidSecurityHeader","SecurityHeaders","SecurityHeadersMiddleware"]};

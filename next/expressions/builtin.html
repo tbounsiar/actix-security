@@ -297,6 +297,9 @@ left are never read, since the client can write them.</p>
 <p>List the addresses of the proxies, not the network they are in. Every
 address of the list is believed: another host of a trusted network that
 reaches the application directly chooses the address it is seen under.</p>
+<p>A <code>SecurityTransform</code> nested in another one, on an inner scope for example,
+keeps the address the outer one resolved. Give it <code>trusted_proxies</code> only if it
+has to resolve the address itself, with a different list.</p>
 <p>When the address is unknown (no socket peer, which is every request of a Unix
 domain socket listener; a request from a trusted proxy without
 <code>X-Forwarded-For</code>; an entry from a trusted proxy that is not an IP address),

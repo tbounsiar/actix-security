@@ -297,6 +297,11 @@ too. A pattern without a wildcard still covers one spelling only. With
 <code>add_matcher("/health", ..)</code> and a catch-all, <code>/health/</code> matches no pattern, so
 it gets the catch-all as well as the rule of <code>/health</code>. Write <code>/health/?</code> to
 allow both spellings.</p>
+<p>The same goes for a plus sign sent as <code>%2B</code>. The router keeps <code>%2B</code> in the path
+it matches, while the <code>web::Path</code> extractor decodes it, so a handler gets the
+same name for <code>/files/a+b</code> and <code>/files/a%2Bb</code>. A request sent with <code>%2B</code> has to
+satisfy the rule for the path as sent and the pattern that matches it with <code>+</code>.
+Write <code>\+</code> in the pattern: <code>/files/a\+b</code> protects both spellings.</p>
 <h2 id="unauthenticated-requests"><a class="header" href="#unauthenticated-requests">Unauthenticated Requests</a></h2>
 <p>By default an unauthenticated request is redirected to the login URL.
 <code>http_basic()</code> answers <code>401</code> with <code>WWW-Authenticate: Basic</code> instead, and

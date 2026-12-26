@@ -1017,22 +1017,20 @@ impl AuthnRequest {
         xml
     }
 
-    /// Get the URL for HTTP Redirect binding (deflated and base64-encoded)
+    /// Get the URL for HTTP Redirect binding (deflated and base64-encoded).
+    ///
+    /// The query of [`destination`](Self::destination), if it has one, is
+    /// kept.
     pub fn to_redirect_url(&self, relay_state: Option<&str>) -> String {
         let xml = self.to_xml();
         let deflated = deflate_and_encode(&xml);
 
-        let mut url = format!(
-            "{}?SAMLRequest={}",
-            self.destination,
-            urlencoding::encode(&deflated)
-        );
-
+        let mut query = format!("SAMLRequest={}", urlencoding::encode(&deflated));
         if let Some(state) = relay_state {
-            url.push_str(&format!("&RelayState={}", urlencoding::encode(state)));
+            query.push_str(&format!("&RelayState={}", urlencoding::encode(state)));
         }
 
-        url
+        append_query(&self.destination, &query)
     }
 }
 
@@ -2084,10 +2082,9 @@ impl SamlAuthenticator {
         xml.push_str(r#"</samlp:LogoutRequest>"#);
 
         let deflated = deflate_and_encode(&xml);
-        Some(format!(
-            "{}?SAMLRequest={}",
+        Some(append_query(
             slo_url,
-            urlencoding::encode(&deflated)
+            &format!("SAMLRequest={}", urlencoding::encode(&deflated)),
         ))
     }
 }
@@ -2159,6 +2156,18 @@ fn generate_id() -> String {
         let _ = write!(id, "{:02x}", byte);
     }
     id
+}
+
+/// Adds `query` to an IdP URL, which may have a query of its own (the SSO URL
+/// of Google does) or a fragment.
+fn append_query(url: &str, query: &str) -> String {
+    let (target, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let separator = match target.split_once('?') {
+        None => "?",
+        Some((_, existing)) if existing.is_empty() || existing.ends_with('&') => "",
+        Some(_) => "&",
+    };
+    format!("{target}{separator}{query}{fragment}")
 }
 
 /// Current UTC time as an `xs:dateTime` with second precision.
@@ -4616,5 +4625,40 @@ mod tests {
         assert!(logout_url.is_some());
         let url = logout_url.unwrap();
         assert!(url.contains("SAMLRequest="));
+    }
+
+    #[test]
+    fn test_redirect_url_keeps_the_query_of_the_idp_url() {
+        let google = "https://accounts.google.com/o/saml2/idp";
+        for (configured, before, after) in [
+            ("", "?", ""),
+            ("?", "?", ""),
+            ("?idpid=C01abc", "?idpid=C01abc&", ""),
+            ("?idpid=C01abc&", "?idpid=C01abc&", ""),
+            ("?a=1&b=2", "?a=1&b=2&", ""),
+            ("#top", "?", "#top"),
+            ("?idpid=C01abc#top?x", "?idpid=C01abc&", "#top?x"),
+        ] {
+            let url = format!("{google}{configured}");
+            let config = unsigned_config().idp_sso_url(&url).idp_slo_url(&url);
+            let authenticator = SamlAuthenticator::new(config).unwrap();
+            let logins = [
+                authenticator
+                    .start_login(Some("/a?b=c#d"))
+                    .unwrap()
+                    .redirect_url,
+                authenticator.create_logout_request("alice", None).unwrap(),
+            ];
+            for (redirect, relay_state) in logins.iter().zip(["&RelayState=%2Fa%3Fb%3Dc%23d", ""]) {
+                let request = redirect
+                    .strip_prefix(&format!("{google}{before}SAMLRequest="))
+                    .and_then(|rest| rest.strip_suffix(&format!("{relay_state}{after}")))
+                    .unwrap_or_else(|| panic!("{configured}: {redirect}"));
+                assert!(
+                    !request.is_empty() && !request.contains(['?', '&', '#', '=']),
+                    "{redirect}"
+                );
+            }
+        }
     }
 }

@@ -137,7 +137,7 @@ async fn login(req: HttpRequest /* ... */) -> HttpResponse {
 }
 ```
 
-`regenerate_token` returns `Ok(None)` when no `CsrfProtection` middleware wraps the request.
+It also replaces the token on a path exempted with `ignore_path`, such as a callback an identity provider posts to. It returns `Ok(None)`, and replaces nothing, when no `CsrfProtection` middleware wraps the request.
 
 ## Token Repository
 

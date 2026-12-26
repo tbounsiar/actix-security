@@ -143,7 +143,10 @@ If your login code comes from `security_complete`, `session_auth`, `form_login`,
 - Add `.idp_entity_id("<entityID of the IdP metadata>")`. The Okta, Azure AD and ADFS presets set it, Google Workspace does not.
 - Delete the calls to `sign_authn_request`, `sp_private_key`, `sp_certificate`, `sso_binding` and `session_timeout`: they did nothing.
 - `start_login`, `store_pending_request` and `initiate_login` return a `Result`.
-- If you set `authn_context_class`, add `.accept_authn_context_class(..)` for each other class your IdP reports.
+- If you set `authn_context_class`, add `.accept_authn_context_class(..)` for each other class your IdP reports. A request with a class of its own, `request.authn_context = Some(class)`, needs exactly that one.
+- The `NameID` must have the format of `name_id_format`. The Okta, Azure AD and Google Workspace presets ask for `EmailAddress`: set it in the application at the IdP, or add `.accept_name_id_format(NameIdFormat::Unspecified)`. A login refused for this reason logs "the NameID has no Format, or an unspecified one".
+- With `force_authn(true)`, the IdP has to send `AuthnInstant`. Check that it writes the time of the authentication there: Keycloak 26.4 writes the time of the response, so the check proves nothing with it.
+- `assertion.audiences` becomes `assertion.audience_restrictions`, one list for each element, and each has to name you.
 - `.map_attribute(..)` accepts the field `email` only; `SamlAuthenticator::new` returns an error for any other, which had no effect.
 - Role values keep the case of their non-ASCII letters: `é` is no longer `É`.
 

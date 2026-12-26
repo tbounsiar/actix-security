@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OAuth2: `OAuth2User` carries the registration id and the issuer.
 - SAML: `SamlConfig::role_mapping(value, role)`. Once it is used, a value
   without a mapping gives no role.
+- SAML: `SamlConfig::accept_name_id_format(..)`, and `authn_context_class` and
+  `authn_instant` in `SamlAuthResult`.
 - SAML: `SamlConfig::accept_authn_context_class(..)` and
   `SamlAuthResult::session_not_on_or_after`.
 - LDAP: `LdapConfig::group_role_mapping(dn, role)`, `username_attribute(..)`
@@ -108,7 +110,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discovery document included, unless `dangerous_allow_http()` is called.
 - **Breaking:** SAML: `idp_entity_id` is required and is a `String`.
 - **Breaking:** SAML: the authentication context class of the assertion must
-  be the requested one or an accepted one.
+  be the configured one or one given to `accept_authn_context_class`. A
+  request that sets `authn_context` to another class needs exactly that class.
+- **Breaking:** SAML: with a `name_id_format` other than `Unspecified`, which
+  the Okta, Azure AD and Google Workspace presets set, the `NameID` of the
+  assertion must have that `Format`. Allow others, a missing one included,
+  with `accept_name_id_format`.
+- **Breaking:** SAML: the response to a request sent with `force_authn(true)`
+  must have an `AuthnInstant` no older than the request, within the clock skew.
+- **Breaking:** SAML: every `AudienceRestriction` must name `entity_id`.
+  `SamlAssertion::audiences` is replaced by `audience_restrictions`, one list
+  for each element.
 - **Breaking:** SAML: `start_login`, `store_pending_request` and
   `initiate_login` return a `Result`. A relay state over 1024 bytes is
   refused.
@@ -150,6 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `IdTokenClaims::nonce` and `at_hash` are filled. An `at_hash` that does not
   match the access token refuses the login.
 - The `openid` scope is sent once.
+- SAML: redirects keep the query of the IdP URL. With a URL such as
+  `https://accounts.google.com/o/saml2/idp?idpid=...` the request was lost.
 - `regenerate_token` replaces the CSRF token on a path exempted with
   `ignore_path`, where it did nothing.
 - `CachingUserDetailsService` keeps a user under the username the store
@@ -196,6 +210,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OAuth2: the `Debug` output of `AuthorizationRequestState` hides the state,
   the PKCE verifier and the nonce.
 - SAML: the issuer is always checked.
+- SAML: the request is not signed, so the user can change what it asks for in
+  the browser. The authentication context class, the `NameID` format and the
+  forced authentication are now checked on the assertion. An identity provider
+  that writes the time of the response in `AuthnInstant`, as Keycloak 26.4
+  does, defeats the last check.
 - SAML and LDAP: role names are put in upper case with ASCII rules only, so
   distinct names no longer become one role.
 

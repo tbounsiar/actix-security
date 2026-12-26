@@ -93,6 +93,8 @@ If your provider writes a `typ` of its own in access tokens, pass it to `require
 
 ### API keys
 
+Delete `.realm(..)` on `ApiKeyConfig`: it had no effect.
+
 The username of a request made with a key is the owner of the key, not its name:
 
 ```rust
@@ -103,6 +105,10 @@ ApiKey::new(key).name("orders").owner("orders-service")
 ```
 
 Without an owner the username is the id. It is random and changes at each restart and in each worker, unless you set `.id(..)`. Set the owner from the account that creates the key, not from what the user typed. Look at whatever used the old name: rules on the username, rate limits per user, audit searches, stored data.
+
+### Code copied from the examples
+
+If your login code comes from `security_complete`, `session_auth`, `form_login`, `jwt_auth`, `websocket_auth`, `oauth2_google` or `oidc_keycloak`, compare it with the new version: log in through `SessionAuthenticator::login` or `FormLoginHandler`, check passwords with an authenticator of the library, protect the login and logout forms with `CsrfProtection`, replace a signing secret copied from the source, and do not show the visitor the state of the lock.
 
 ### JWT
 
@@ -118,6 +124,9 @@ Without an owner the username is the id. It is random and changes at each restar
 - Delete `.jwk_set_uri(..)`. A client with an `issuer_uri` is built with `OAuth2Client::new(..).await`, and the nonce has to be passed to `exchange_code`.
 - `.authorization_param("max_age", "300")` becomes `.max_authentication_age(Duration::from_secs(300))`.
 - A provider in `http://`, such as a local Keycloak, needs `.dangerous_allow_http()`.
+- `.username_attribute(..)` was stored and never read. It takes effect now: remove it if you do not mean to rename your users. A value the user can change, such as `preferred_username`, does not identify an account, and `email` is refused.
+- The parameters given to `.authorization_param(..)` are sent now. The names the crate sets itself, such as `state` or `redirect_uri`, are refused.
+- `OAuth2User::username()` returns a `String`.
 - Users stored in sessions log in again.
 
 ### SAML
@@ -126,6 +135,7 @@ Without an owner the username is the id. It is random and changes at each restar
 - Delete the calls to `sign_authn_request`, `sp_private_key`, `sp_certificate`, `sso_binding` and `session_timeout`: they did nothing.
 - `start_login`, `store_pending_request` and `initiate_login` return a `Result`.
 - If you set `authn_context_class`, add `.accept_authn_context_class(..)` for each other class your IdP reports.
+- `.map_attribute(..)` accepts the field `email` only; `SamlAuthenticator::new` returns an error for any other, which had no effect.
 - Role values keep the case of their non-ASCII letters: `é` is no longer `É`.
 
 ### LDAP
@@ -134,6 +144,7 @@ Without an owner the username is the id. It is random and changes at each restar
 - `LdapAuthenticator::new` returns a `Result`.
 - A client implements `configure(&mut self, config: Arc<LdapConfig>)` and returns the `username_attribute` with the entry.
 - Roles come from the groups under `group_search_base` only. Set `base_dn` and `group_search_base` so that they cover your groups, or name each one with `.group_role_mapping("cn=admins,ou=apps,dc=example,dc=com", "ROLE_ADMINS")`. Active Directory groups are often outside the default `ou=groups`.
+- Role names keep the case of their non-ASCII letters, as with SAML.
 - Accounts stored under another spelling of the username have to be renamed.
 - Tests that use `MockLdapClient` enable the `test-util` feature in `[dev-dependencies]`.
 

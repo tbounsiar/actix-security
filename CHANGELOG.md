@@ -130,6 +130,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** OAuth2: `jwk_set_uri`. Discovery gives the keys.
 - **Breaking:** SAML: `sign_authn_request`, `sp_private_key`,
   `sp_certificate`, `sso_binding` and `session_timeout`. They had no effect.
+- **Breaking:** API keys: `ApiKeyConfig::realm` and `get_realm`. They had no
+  effect.
+- The `/saml/demo-response` route of the `saml_auth` example, which signed a
+  user in without a SAML response.
 
 ### Fixed
 - `CachingUserDetailsService` keeps a user under the username the store
@@ -151,6 +155,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   took a malformed `nbf` for a missing one (GHSA-h395-gr6q-cpjc in
   jsonwebtoken).
 - The name of an API key can no longer pass for a username in an access rule.
+- The login examples log in through the library: new session id, CSRF tokens,
+  password checks off the worker threads at the same cost for an unknown user,
+  no signing secret in the source. `security_complete` no longer tells the
+  visitor that an account is locked, and `oauth2_google` and `oidc_keycloak`
+  use `OAuth2Client` with PKCE, nonce and ID token validation. Compare the code
+  copied from an earlier version with the new one.
 - Refused credentials are logged as `AUTHENTICATION_FAILURE`, a warning with
   the fields `credential` and `reason`. They were logged like a request without
   credentials, at the debug level.

@@ -96,8 +96,7 @@ fn test_authenticator() -> ApiKeyAuthenticator<InMemoryApiKeyRepository> {
             .add_location(ApiKeyLocation::authorization("ApiKey"))
             .add_location(ApiKeyLocation::query("api_key"))
             .validate_expiration(true)
-            .validate_enabled(true)
-            .realm("Test API"),
+            .validate_enabled(true),
     )
 }
 

@@ -55,8 +55,6 @@ pub struct ApiKeyConfig {
     validate_expiration: bool,
     /// Whether to check if the key is enabled.
     validate_enabled: bool,
-    /// Realm for authentication challenges.
-    realm: String,
 }
 
 impl Default for ApiKeyConfig {
@@ -65,7 +63,6 @@ impl Default for ApiKeyConfig {
             locations: vec![ApiKeyLocation::default()],
             validate_expiration: true,
             validate_enabled: true,
-            realm: "API".to_string(),
         }
     }
 }
@@ -126,12 +123,6 @@ impl ApiKeyConfig {
         self
     }
 
-    /// Sets the realm for authentication challenges.
-    pub fn realm(mut self, realm: impl Into<String>) -> Self {
-        self.realm = realm.into();
-        self
-    }
-
     /// Returns the locations to check for the API key.
     pub fn get_locations(&self) -> &[ApiKeyLocation] {
         &self.locations
@@ -145,11 +136,6 @@ impl ApiKeyConfig {
     /// Returns whether to validate that keys are enabled.
     pub fn should_validate_enabled(&self) -> bool {
         self.validate_enabled
-    }
-
-    /// Returns the realm for authentication challenges.
-    pub fn get_realm(&self) -> &str {
-        &self.realm
     }
 }
 
@@ -167,7 +153,6 @@ mod tests {
         ));
         assert!(config.should_validate_expiration());
         assert!(config.should_validate_enabled());
-        assert_eq!(config.get_realm(), "API");
     }
 
     #[test]

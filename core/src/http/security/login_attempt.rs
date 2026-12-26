@@ -57,7 +57,8 @@
 //!
 //! `MemoryAuthenticator` knows a user by one exact name. `AccountLockManager`
 //! follows a name without surrounding spaces and in lower case: two users
-//! whose names differ by case only share one count.
+//! whose names differ by case only share one count, and so does a name that
+//! only differs that way from the one of a user.
 //! `UserDetailsAuthenticator` gives the guard the name its store returned the
 //! user under: a store that takes `Alice` and `alice` for one account has to
 //! return one name for both. Built from what the client typed, a name reaches
@@ -115,9 +116,9 @@ impl LoginAttempt {
 
     /// Marks the attempt as one for a user the store does not have.
     ///
-    /// No account stands behind such an attempt. `AccountLockManager` follows
-    /// it apart from the accounts, so that made-up usernames do not fill their
-    /// table.
+    /// No account stands behind such an attempt. `AccountLockManager` limits
+    /// it like any other and gives it no place among the accounts, so that
+    /// made-up usernames push none of them out.
     pub fn unknown_user(mut self) -> Self {
         self.unknown_user = true;
         self
@@ -184,6 +185,9 @@ impl LoginAttempt {
 ///   once.
 /// - Refuse when the answer cannot be had, from an unreachable store for
 ///   instance.
+/// - Treat an unknown user like an account, when an attempt has to wait as
+///   when it is refused, and count the spellings of one name together whether
+///   the store knows them or not: a difference tells which names exist.
 /// - Keep what is stored bounded: the names come from requests.
 /// - Do not block: the methods run on the threads that serve requests.
 /// - Expect a call that does not finish. The methods run in the future of

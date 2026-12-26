@@ -316,7 +316,7 @@ A field that has nothing to say is absent. `ip`, `path` and `method` are absent 
 
 In the `SecurityEvent`, `client_ip` is `ip_address`, and the fields without a place of their own, such as `reason` and `credential`, are in `details`.
 
-Passwords, tokens, keys, session identifiers, authorization codes and SAML documents are never written. A refused name may be a password typed in the wrong field, so `user` is written on a failure only when the user store knows the account. It is absent when nobody can tell: a directory that refuses a bind, a `CredentialAuthenticator`, a store that is down. `AccountLockManager` called by a handler writes the identifier it was given once it is locked. The `error` text comes from the store, the directory client or the permission evaluator: keep secrets out of it.
+Passwords, tokens, keys, session identifiers, authorization codes and SAML documents are never written. A refused name may be a password typed in the wrong field, so `user` is written on a failure only when the user store knows the account. It is absent when nobody can tell: a directory that refuses a bind, a `CredentialAuthenticator`, a store that is down. `AccountLockManager` called by a handler writes the identifier it was given once it is locked. As the guard of an authenticator, it names the account it follows when another spelling of the name locks it. The `error` text comes from the store, the directory client or the permission evaluator: keep secrets out of it.
 
 What a client sends (names, paths, origins) is cut to 256 or 512 bytes, quoted and escaped.
 

@@ -1135,6 +1135,58 @@ mod tests {
                     .is_some());
             }
 
+            /// Names the store compares exactly, and the guard does not: two
+            /// spellings sent together must not be checked together when the account
+            /// exists if they wait for each other when it does not.
+            #[actix_web::test]
+            async fn spellings_sent_together_are_checked_alike_whether_the_account_exists() {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                /// Encoder that remembers how many checks ran at once.
+                #[derive(Clone, Default)]
+                struct Overlap {
+                    running: Arc<AtomicUsize>,
+                    peak: Arc<AtomicUsize>,
+                    made: Arc<AtomicUsize>,
+                }
+
+                impl PasswordEncoder for Overlap {
+                    fn encode(&self, raw_password: &str) -> String {
+                        raw_password.to_string()
+                    }
+
+                    fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
+                        self.made.fetch_add(1, Ordering::SeqCst);
+                        let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                        self.peak.fetch_max(running, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        self.running.fetch_sub(1, Ordering::SeqCst);
+                        raw_password == encoded_password
+                    }
+                }
+
+                for existing in ["alice", "bob"] {
+                    let encoder = Overlap::default();
+                    let locks = AccountLockManager::new(LockConfig::new().max_attempts(5));
+                    let auth = MemoryAuthenticator::with_encoder(encoder.clone())
+                        .with_user(User::with_encoded_password(existing, "secret".to_string()))
+                        .password_check_limit(PasswordCheckLimit::new(4, 4))
+                        .login_attempt_guard(locks);
+
+                    for _ in 0..4 {
+                        let _ = auth.authenticate("ALICE", "wrong").await;
+                    }
+                    let _ = futures_util::future::join(
+                        auth.authenticate("ALICE", "wrong"),
+                        auth.authenticate("alice", "wrong"),
+                    )
+                    .await;
+
+                    assert_eq!(encoder.made.load(Ordering::SeqCst), 6);
+                    assert_eq!(encoder.peak.load(Ordering::SeqCst), 1, "{existing} exists");
+                }
+            }
+
             /// The passwords beyond the attempts cost a check, against a hash
             /// that belongs to nobody.
             #[actix_web::test]

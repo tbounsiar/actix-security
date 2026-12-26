@@ -44,11 +44,12 @@ What the authenticators do with it:
 - A locked account is answered like a wrong password, after the same password check. Neither the status nor the time taken tells a client that the account is locked, or that it exists.
 - A right password sent while the account is locked is refused. So is one whose check ends after the account was locked.
 - Requests sent in parallel share `max_attempts`, they do not get it each (see [Requests Sent in Parallel](#requests-sent-in-parallel)). The password of a request that finds the account locked is compared with a hash that belongs to nobody, not with the one of the account.
-- A failure for a user the authenticator does not have takes no place among the records of the accounts. The manager follows such names apart, at most `max_records` of them, so that they are refused after as many failures as an account and the time of an answer does not tell which names exist. `is_locked()`, `get_account_stats()` and `record_count()` do not show them.
+- A failure for a user the authenticator does not have takes no place among the records of the accounts. The manager follows such names too, at most `max_records` of them on top of the accounts, so that they wait and are refused after as many failures as an account and the time of an answer does not tell which names exist. `is_locked()`, `get_account_stats()` and `record_count()` do not show them.
+- Such a name can be another spelling of an account: with `MemoryAuthenticator`, `ALICE` is unknown and `alice` is not. The two share their attempts and their lock, whether `alice` exists or not (see [Which Names Are One Account](#which-names-are-one-account)).
 - A password check that was not made (the `PasswordCheckLimit` refused it, the store failed, the client went away) is neither a failure nor a success.
 - The client address kept with the record is the one `SecurityTransform` resolved with its `trusted_proxies`. A login handler gives it itself, with `authenticate_from` (see [The Address of the Client](#the-address-of-the-client)).
 - A right password clears the failures that came from its own address and leaves the others (see below).
-- With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning. A lock on a name that does not exist is logged with `unknown_user` and without the name.
+- With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning. A lock on a name that does not exist is logged with `unknown_user` and without the name. When failures sent under another spelling lock an account that the manager already follows, the event names the account.
 
 What to set up:
 
@@ -77,7 +78,11 @@ An attempt that finds them all taken waits for one to end, and goes on if the ac
 
 The manager follows a name without the spaces around it and in lower case: `Alice`, `alice` and ` ALICE ` share one count and one lock, in every method, `unlock` included. Counted by what was typed, each spelling would get `max_attempts`.
 
-A user store may take more than that for one account. The default collation of MySQL 8 ignores accents, the one of SQL Server ignores the width of letters. The best answer is to follow the name the store returned: `UserDetailsAuthenticator` does, and a login handler can load the user first. When only the typed name is known, give the manager a function that merges what the store merges:
+This includes the spellings the store refuses. Failures sent as `ALICE` count for `alice` and can lock it, even if the store takes `alice` only. Counted apart, the two would share their attempts when nobody is called `alice` and not when somebody is, and a client that sends both at once could tell which. An account is no easier to lock for it: whoever can send `ALICE` can send `alice`, and as many failures are needed. The failures sent before the first attempt on the account itself are not shown by `get_failed_attempts()` and the other methods until that attempt.
+
+A name can be tried, and locked, before somebody takes it. Call `unlock()` for an account that was just created: it clears what was sent before.
+
+A user store may take more than case and spaces for one account. The default collation of MySQL 8 ignores accents, the one of SQL Server ignores the width of letters. `UserDetailsAuthenticator` follows the name the store returned, so `elodie` and `élodie` have one count if one account answers to both, and a login handler can load the user first to do the same. That is not enough: a name the store does not have can only be followed as it was typed. The two spellings then share their attempts when the account exists and not when it does not, which tells that it does. Give the manager a function that merges what the store merges:
 
 ```rust
 use actix_security::http::security::{normalize_identifier, LockConfig};
@@ -88,7 +93,9 @@ let config = LockConfig::new().identifier_normalizer(|identifier| {
 });
 ```
 
-`fold_accents_and_width` is yours to write, with a Unicode normalization crate for example. Merging too much is the safe side: two accounts that share a count are locked together, and neither gets more attempts. This happens with `MemoryAuthenticator`, which tells `Alice` from `alice`: do not give two of its users names that differ by case only. `identifier_normalizer(str::to_string)` follows the exact name, as before 0.7.
+`fold_accents_and_width` is yours to write, with a Unicode normalization crate for example. Merging too much is the safe side: two accounts that share a count are locked together, and neither gets more attempts. This happens with `MemoryAuthenticator`, which tells `Alice` from `alice`: do not give two of its users names that differ by case only. `identifier_normalizer(str::to_string)` follows the exact name, as before 0.7: use it only with a store that compares names exactly.
+
+No function can merge names that have nothing in common. If users can log in with a username or an e-mail address, a client that has both can tell from parallel requests that they belong to one account.
 
 ## The Address of the Client
 
@@ -195,7 +202,7 @@ Give the address to `begin_attempt`: a success clears the failures of its own ad
 
 `authenticate` stands for the password check of the application. Check a password for a name that has no account too, against a hash kept for that purpose, and log in only a name that has an account: a name that is answered at once is a name that does not exist. Run the check with `PasswordCheckLimit::shared().run(...)` (see [Every request costs a password check](../authentication/http-basic.md#every-request-costs-a-password-check)). It takes the check off the worker thread and refuses it when too many are running or waiting, where `web::block` alone lets hundreds run at once. A refused check (`PasswordCheckError::Overloaded`) is answered `503`: drop the attempt, it is neither a failure nor a success. The built-in authenticators do all of this.
 
-This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below). Do not show the lock state or `get_remaining_attempts` from a manager that is also the guard of an authenticator: the guard keeps no record there for a user that does not exist, so these answers tell which names do.
+This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below). Do not show the lock state or `get_remaining_attempts` from a manager that is also the guard of an authenticator: the manager shows nothing for a user that does not exist, so these answers tell which names do.
 
 ## Configuration Options
 
@@ -233,10 +240,12 @@ When `max_records` is reached, a failure for a new identifier makes room by remo
 
 Failed logins on about nine tenths of the table therefore make it forget the failures and the locks of every account whose record is older than they are, not of one account: with the default 100,000 records, about 90,000 failed logins on as many identifiers. Two rules keep this out of reach:
 
-- record failures only for identifiers that belong to an account, as the built-in authenticators do. Made-up usernames then take no record, and the table holds at most one record per account;
+- record failures only for identifiers that belong to an account, as the built-in authenticators do. Made-up usernames then take no place among the accounts, and there is at most one record per account;
 - keep `max_records` above the number of accounts.
 
 The handler above records the failure of any name it is sent, so that its answers do not tell which names exist. It cannot follow the first rule: put a [rate limiter](./rate-limiting.md) in front of it. With the `audit` feature, an `ACCOUNT_LOCK_RECORDS_DROPPED` warning is logged each time records in use are removed.
+
+Made-up usernames sent to an authenticator push out one another, never an account. Whoever sends about `max_records` of them can therefore tell a locked account, whose lock stays, from a locked name that nobody has. This too is for a rate limiter to prevent.
 
 A ban set with `lock_permanently()` is outside all of this: its record does not count toward `max_records` and stays until `unlock()`.
 

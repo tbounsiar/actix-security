@@ -2,7 +2,7 @@
 
 SAML 2.0 (Security Assertion Markup Language) enables Single Sign-On (SSO) with enterprise identity providers like Okta, Azure AD, ADFS, and Google Workspace.
 
-`process_response_for` verifies the XML signature of the assertion (and of the response when present) with the configured `idp_certificate`, then checks status, `InResponseTo`, `Destination`, issuer, time conditions, audience, subject confirmation and replay. See [Assertion Validation](#assertion-validation) for the details and for what is not supported (`EncryptedAssertion`, non-RSA keys).
+`process_response_for` verifies the XML signature of the assertion (and of the response when present) with the configured `idp_certificate`, then checks status, `InResponseTo`, `Destination`, issuer, time conditions, audience, authentication context, subject confirmation and replay. See [Assertion Validation](#assertion-validation) for the details and for what is not supported (`EncryptedAssertion`, non-RSA keys).
 
 ## Enabling SAML Authentication
 

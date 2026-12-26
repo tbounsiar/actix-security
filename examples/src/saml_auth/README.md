@@ -92,6 +92,7 @@ User                    SP                      IdP
 let saml_config = SamlConfig::new()
     .entity_id("https://myapp.example.com/saml/metadata")
     .acs_url("http://localhost:8080/saml/acs")
+    .idp_entity_id("https://idp.example.com")
     .idp_sso_url("https://idp.example.com/saml/sso")
     .idp_certificate(certificate)
     .want_assertions_signed(true)
@@ -106,7 +107,7 @@ let saml_config = SamlConfig::new()
 | `entity_id` | SP entity ID | `https://myapp.example.com/saml/metadata` |
 | `acs_url` | Assertion Consumer Service URL | `http://localhost:8080/saml/acs` |
 | `idp_sso_url` | IdP SSO URL | `https://idp.example.com/saml/sso` |
-| `idp_entity_id` | IdP entity ID, checked against the response and assertion issuer | `https://idp.example.com` |
+| `idp_entity_id` | IdP entity ID (required), checked against the response and assertion issuer | `https://idp.example.com` |
 | `idp_certificate` | IdP X.509 certificate used to verify signatures (RSA, 2048 bits minimum) | PEM, or the base64 `X509Certificate` from the IdP metadata |
 | `name_id_format` | NameID format | `EmailAddress`, `Persistent`, `Transient` |
 | `authn_context_class` | Authentication context class asked for and required in the assertion | `PasswordProtectedTransport` |

@@ -77,7 +77,7 @@ pub use client_credentials::{
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -91,8 +91,8 @@ use openidconnect::core::{
     CoreAuthenticationFlow, CoreClient, CoreJsonWebKeySet, CoreProviderMetadata,
 };
 use openidconnect::{
-    ClientId as OidcClientId, ClientSecret as OidcClientSecret, IssuerUrl, Nonce,
-    RedirectUrl as OidcRedirectUrl, TokenResponse as OidcTokenResponse,
+    AuthenticationContextClass, ClientId as OidcClientId, ClientSecret as OidcClientSecret,
+    IssuerUrl, Nonce, RedirectUrl as OidcRedirectUrl, TokenResponse as OidcTokenResponse,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -139,8 +139,30 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// default of the resource server for them.
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
+/// Clock difference tolerated when the age of an authentication is checked.
+/// It also lets `max_age=0` work: the login ends some seconds before the ID
+/// token is read.
+const AUTH_TIME_LEEWAY_SECS: i64 = 60;
+
 /// Separates the registration id from the subject in the principal name.
 const PRINCIPAL_SEPARATOR: char = '|';
+
+/// Authorization request parameters set by the client itself. A second value
+/// would let a configuration replace the redirect URI, or turn the state, the
+/// nonce or PKCE into something the callback does not check.
+const RESERVED_AUTHORIZATION_PARAMS: [&str; 11] = [
+    "client_id",
+    "redirect_uri",
+    "response_type",
+    "response_mode",
+    "scope",
+    "state",
+    "nonce",
+    "code_challenge",
+    "code_challenge_method",
+    "request",
+    "request_uri",
+];
 
 const PKCE_VERIFIER_REQUIRED: &str =
     "PKCE is enabled: the verifier returned by authorization_url is required";
@@ -323,12 +345,10 @@ pub struct OAuth2Config {
     /// User info endpoint URL (unused with OIDC, where the user comes from the
     /// ID token)
     pub userinfo_uri: Option<String>,
-    /// OIDC issuer URL (for discovery)
+    /// OIDC issuer URL. Setting it turns on OIDC for any provider.
     pub issuer_uri: Option<String>,
     /// Issuer expected in ID tokens when it differs from `issuer_uri`
     pub public_issuer_uri: Option<String>,
-    /// JWK Set URI (for ID token validation)
-    pub jwk_set_uri: Option<String>,
     /// OAuth2 scopes
     pub scopes: Vec<String>,
     /// Use PKCE (Proof Key for Code Exchange). Enabled by default for every
@@ -342,6 +362,10 @@ pub struct OAuth2Config {
     pub use_email_as_username: bool,
     /// Leave the registration id out of the principal name
     pub use_bare_subject_as_username: bool,
+    /// `acr` values accepted in the ID token. Empty: not checked.
+    pub required_acr_values: Vec<String>,
+    /// Oldest authentication accepted, from `auth_time` in the ID token
+    pub max_authentication_age: Option<Duration>,
     /// Accept `http://` provider URLs
     pub allow_http: bool,
 }
@@ -359,7 +383,6 @@ impl fmt::Debug for OAuth2Config {
             .field("userinfo_uri", &self.userinfo_uri)
             .field("issuer_uri", &self.issuer_uri)
             .field("public_issuer_uri", &self.public_issuer_uri)
-            .field("jwk_set_uri", &self.jwk_set_uri)
             .field("scopes", &self.scopes)
             .field("use_pkce", &self.use_pkce)
             .field("authorization_params", &self.authorization_params)
@@ -369,6 +392,8 @@ impl fmt::Debug for OAuth2Config {
                 "use_bare_subject_as_username",
                 &self.use_bare_subject_as_username,
             )
+            .field("required_acr_values", &self.required_acr_values)
+            .field("max_authentication_age", &self.max_authentication_age)
             .field("allow_http", &self.allow_http)
             .finish()
     }
@@ -398,13 +423,14 @@ impl OAuth2Config {
             userinfo_uri: None,
             issuer_uri: None,
             public_issuer_uri: None,
-            jwk_set_uri: None,
             scopes: vec!["openid".to_string()],
             use_pkce: true,
             authorization_params: HashMap::new(),
             username_attribute: "sub".to_string(),
             use_email_as_username: false,
             use_bare_subject_as_username: false,
+            required_acr_values: Vec::new(),
+            max_authentication_age: None,
             allow_http: false,
         }
     }
@@ -478,7 +504,12 @@ impl OAuth2Config {
         self
     }
 
-    /// Set the OIDC issuer URL for auto-discovery
+    /// Set the OIDC issuer URL
+    ///
+    /// This turns on OIDC for any provider, [`OAuth2Provider::Custom`]
+    /// included: [`OAuth2Client::new`] reads the endpoints and the signing
+    /// keys from the discovery document, and logins need a nonce and a valid
+    /// ID token. [`OAuth2Client::new_basic`] refuses it.
     pub fn issuer_uri(mut self, uri: impl Into<String>) -> Self {
         self.issuer_uri = Some(uri.into());
         self
@@ -494,12 +525,6 @@ impl OAuth2Config {
     /// tokens must carry this issuer.
     pub fn public_issuer_uri(mut self, uri: impl Into<String>) -> Self {
         self.public_issuer_uri = Some(uri.into());
-        self
-    }
-
-    /// Set the JWK Set URI for ID token validation
-    pub fn jwk_set_uri(mut self, uri: impl Into<String>) -> Self {
-        self.jwk_set_uri = Some(uri.into());
         self
     }
 
@@ -525,7 +550,15 @@ impl OAuth2Config {
         self
     }
 
-    /// Add a custom authorization parameter
+    /// Add a parameter to the authorization URL, such as `prompt` or
+    /// `acr_values`
+    ///
+    /// The client refuses, when it is built, the parameters it sets itself:
+    /// `client_id`, `redirect_uri`, `response_type`, `response_mode`,
+    /// `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`,
+    /// `request` and `request_uri`. It also refuses `max_age`, which means
+    /// nothing unless the answer is checked: use
+    /// [`max_authentication_age`](Self::max_authentication_age).
     pub fn authorization_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.authorization_params.insert(key.into(), value.into());
         self
@@ -556,6 +589,32 @@ impl OAuth2Config {
     /// identifier at one of them gets the account of the other.
     pub fn use_bare_subject_as_username(mut self, enabled: bool) -> Self {
         self.use_bare_subject_as_username = enabled;
+        self
+    }
+
+    /// Require one of these `acr` values in the ID token
+    ///
+    /// A login whose ID token has another `acr`, or none, fails with
+    /// [`OAuth2Error::TokenValidation`]. The values are also sent as
+    /// `acr_values`, unless [`authorization_param`](Self::authorization_param)
+    /// sets that parameter. OIDC only.
+    pub fn required_acr_values<I, S>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.required_acr_values = values.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Refuse a login when the user authenticated at the provider longer ago
+    /// than this
+    ///
+    /// Sends `max_age`, in whole seconds, and requires an `auth_time` in the
+    /// ID token that is recent enough, with 60 seconds of tolerance. OIDC
+    /// only.
+    pub fn max_authentication_age(mut self, max_age: Duration) -> Self {
+        self.max_authentication_age = Some(max_age);
         self
     }
 
@@ -590,6 +649,11 @@ impl OAuth2Config {
         self
     }
 
+    /// Whether logins go through OIDC discovery and ID token validation.
+    fn uses_oidc(&self) -> bool {
+        self.issuer_uri.is_some() || self.provider.supports_oidc()
+    }
+
     fn validate(&self) -> Result<(), OAuth2Error> {
         if self.registration_id.is_empty() {
             return Err(configuration(
@@ -609,6 +673,24 @@ impl OAuth2Config {
         ] {
             if let Some(uri) = uri {
                 self.check_provider_uri(uri, what)?;
+            }
+        }
+
+        for name in self.authorization_params.keys() {
+            // Some servers match parameter names without their case.
+            if RESERVED_AUTHORIZATION_PARAMS
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+            {
+                return Err(configuration(&format!(
+                    "authorization_param cannot set `{name}`: the client controls it"
+                )));
+            }
+            if name.eq_ignore_ascii_case("max_age") {
+                return Err(configuration(
+                    "authorization_param cannot set `max_age`: \
+                     use max_authentication_age, which also checks auth_time",
+                ));
             }
         }
 
@@ -830,8 +912,15 @@ pub struct IdTokenClaims {
     pub exp: i64,
     /// Issued at time
     pub iat: i64,
-    /// Authentication time
+    /// When the user authenticated at the provider (Unix timestamp)
     pub auth_time: Option<i64>,
+    /// Authentication context class reference: the level of assurance the
+    /// provider declares. To require one, see
+    /// [`OAuth2Config::required_acr_values`].
+    pub acr: Option<String>,
+    /// Authentication methods, such as `pwd` or `otp`
+    #[serde(default)]
+    pub amr: Vec<String>,
     /// Nonce
     pub nonce: Option<String>,
     /// Access token hash
@@ -1013,18 +1102,20 @@ pub struct OAuth2Client {
 impl OAuth2Client {
     /// Create a new OAuth2 client from configuration
     ///
-    /// For OIDC providers (see [`OAuth2Provider::supports_oidc`]) this performs
-    /// discovery against `issuer_uri`, or the provider's well-known issuer when
-    /// none is configured. A discovery failure is returned as
+    /// With an [`issuer_uri`](OAuth2Config::issuer_uri), or an OIDC provider
+    /// (see [`OAuth2Provider::supports_oidc`]), this performs discovery against
+    /// `issuer_uri`, or the provider's well-known issuer when none is
+    /// configured. A discovery failure is returned as
     /// [`OAuth2Error::Discovery`]; the client never silently falls back to
     /// plain OAuth2, which would skip ID token and nonce validation. Use
     /// [`new_basic`](Self::new_basic) for a deliberate OAuth2-only client.
     ///
     /// Returns [`OAuth2Error::Configuration`] for a provider URL that is not
-    /// HTTPS (unless [`OAuth2Config::dangerous_allow_http`]) or a missing
-    /// registration id.
+    /// HTTPS (unless [`OAuth2Config::dangerous_allow_http`]), a missing
+    /// registration id, or a reserved
+    /// [`authorization_param`](OAuth2Config::authorization_param).
     pub async fn new(config: OAuth2Config) -> Result<Self, OAuth2Error> {
-        if !config.provider.supports_oidc() {
+        if !config.uses_oidc() {
             return Self::new_basic(config);
         }
         config.validate()?;
@@ -1054,8 +1145,32 @@ impl OAuth2Client {
     /// Create a new OAuth2 client without OIDC discovery (sync)
     ///
     /// Use this when you don't need OIDC features or want to avoid async initialization.
+    ///
+    /// There is no ID token then, so a configuration that relies on one
+    /// (`issuer_uri`, `public_issuer_uri`, `required_acr_values`,
+    /// `max_authentication_age`) is refused with
+    /// [`OAuth2Error::Configuration`], along with what [`new`](Self::new)
+    /// refuses.
     pub fn new_basic(config: OAuth2Config) -> Result<Self, OAuth2Error> {
         config.validate()?;
+        for (set, name) in [
+            (config.issuer_uri.is_some(), "issuer_uri"),
+            (config.public_issuer_uri.is_some(), "public_issuer_uri"),
+            (
+                !config.required_acr_values.is_empty(),
+                "required_acr_values",
+            ),
+            (
+                config.max_authentication_age.is_some(),
+                "max_authentication_age",
+            ),
+        ] {
+            if set {
+                return Err(configuration(&format!(
+                    "{name} needs OIDC: use OAuth2Client::new with an issuer_uri"
+                )));
+            }
+        }
         let oauth2_client = Self::build_oauth2_client(&config)?;
         let http_client = build_http_client()?;
 
@@ -1150,6 +1265,19 @@ impl OAuth2Client {
                     auth_request = auth_request.add_scope(openidconnect::Scope::new(scope.clone()));
                 }
 
+                for (name, value) in &self.config.authorization_params {
+                    auth_request = auth_request.add_extra_param(name.as_str(), value.as_str());
+                }
+                if !self.config.authorization_params.contains_key("acr_values") {
+                    for acr in &self.config.required_acr_values {
+                        auth_request = auth_request
+                            .add_auth_context_value(AuthenticationContextClass::new(acr.clone()));
+                    }
+                }
+                if let Some(max_age) = self.config.max_authentication_age {
+                    auth_request = auth_request.set_max_age(max_age);
+                }
+
                 // Add PKCE if enabled
                 let pkce_verifier = if self.config.use_pkce {
                     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
@@ -1169,6 +1297,10 @@ impl OAuth2Client {
                 // Add scopes
                 for scope in &self.config.scopes {
                     auth_request = auth_request.add_scope(Scope::new(scope.clone()));
+                }
+
+                for (name, value) in &self.config.authorization_params {
+                    auth_request = auth_request.add_extra_param(name.as_str(), value.as_str());
                 }
 
                 // Add PKCE if enabled
@@ -1257,6 +1389,15 @@ impl OAuth2Client {
                 let issuer = claims.issuer().as_str().to_string();
                 let exp = claims.expiration().timestamp();
                 let iat = claims.issue_time().timestamp();
+                let auth_time = claims.auth_time().map(|time| time.timestamp());
+                let acr = claims
+                    .auth_context_ref()
+                    .map(|acr| acr.as_str().to_string());
+                let amr = claims
+                    .auth_method_refs()
+                    .map(|methods| methods.iter().map(|m| m.as_str().to_string()).collect())
+                    .unwrap_or_default();
+                self.check_authentication(acr.as_deref(), auth_time)?;
 
                 let mut oauth2_user = self.new_user(subject.clone());
                 oauth2_user.issuer = Some(issuer.clone());
@@ -1289,7 +1430,9 @@ impl OAuth2Client {
                         aud: vec![self.config.client_id.clone()],
                         exp,
                         iat,
-                        auth_time: None,
+                        auth_time,
+                        acr,
+                        amr,
                         nonce: None,
                         at_hash: None,
                     }),
@@ -1325,6 +1468,44 @@ impl OAuth2Client {
                 Ok((oauth2_user, None))
             }
         }
+    }
+
+    /// Checks the claims about the authentication itself, once the ID token
+    /// is verified. A provider may ignore `acr_values` and `max_age`, so what
+    /// was asked for proves nothing.
+    fn check_authentication(
+        &self,
+        acr: Option<&str>,
+        auth_time: Option<i64>,
+    ) -> Result<(), OAuth2Error> {
+        let accepted = &self.config.required_acr_values;
+        if !accepted.is_empty() && !acr.is_some_and(|acr| accepted.iter().any(|a| a == acr)) {
+            return Err(OAuth2Error::TokenValidation(
+                "the ID token has no accepted acr value".to_string(),
+            ));
+        }
+
+        if let Some(max_age) = self.config.max_authentication_age {
+            let auth_time = auth_time.ok_or_else(|| {
+                OAuth2Error::TokenValidation("the ID token has no auth_time".to_string())
+            })?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+                .ok_or_else(|| {
+                    OAuth2Error::TokenValidation("the system clock is not usable".to_string())
+                })?;
+            let max_age = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
+            let age = now.saturating_sub(auth_time);
+            if age < -AUTH_TIME_LEEWAY_SECS || age > max_age.saturating_add(AUTH_TIME_LEEWAY_SECS) {
+                return Err(OAuth2Error::TokenValidation(
+                    "the authentication at the provider is too old, or dated in the future"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Copies the options that decide the principal name.
@@ -1750,6 +1931,53 @@ mod tests {
             Some(configuration("the issuer URI must use https"))
         );
         assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn authorization_params_reach_the_url() {
+        let config = github()
+            .authorization_param("prompt", "select_account")
+            .authorization_param("login", "octo cat&x=1");
+        let client = OAuth2Client::new_basic(config).unwrap();
+
+        let query: HashMap<_, _> = client
+            .authorization_url()
+            .0
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(query["prompt"], "select_account");
+        assert_eq!(query["login"], "octo cat&x=1");
+        assert_eq!(query["client_id"], "client-id");
+    }
+
+    #[test]
+    fn authorization_params_controlled_by_the_client_are_refused() {
+        for name in RESERVED_AUTHORIZATION_PARAMS {
+            assert_refused(github().authorization_param(name, "x"), name);
+        }
+        assert_refused(
+            github().authorization_param("Redirect_URI", "https://attacker.example.com"),
+            "Redirect_URI",
+        );
+        assert_refused(
+            github().authorization_param("max_age", "0"),
+            "max_authentication_age",
+        );
+    }
+
+    #[test]
+    fn basic_client_refuses_options_that_need_an_id_token() {
+        assert_refused(github().issuer_uri("https://idp.example.com"), "issuer_uri");
+        assert_refused(
+            github().public_issuer_uri("https://idp.example.com"),
+            "public_issuer_uri",
+        );
+        assert_refused(github().required_acr_values(["mfa"]), "required_acr_values");
+        assert_refused(
+            github().max_authentication_age(Duration::from_secs(60)),
+            "max_authentication_age",
+        );
     }
 
     #[test]
@@ -2464,7 +2692,6 @@ mod tests {
         use rsa::pkcs1::EncodeRsaPrivateKey;
         use serde_json::{json as value, Value};
         use std::sync::{Mutex, OnceLock};
-        use std::time::{SystemTime, UNIX_EPOCH};
 
         fn signing_key() -> &'static CoreRsaPrivateSigningKey {
             static KEY: OnceLock<CoreRsaPrivateSigningKey> = OnceLock::new();
@@ -2545,10 +2772,10 @@ mod tests {
                 Self { addr, claims }
             }
 
+            /// A custom provider, configured with nothing but its issuer.
             fn config(&self) -> OAuth2Config {
                 OAuth2Config::new("client-id", "secret", "http://localhost/callback")
                     .registration_id("corporate")
-                    .provider(OAuth2Provider::Keycloak)
                     .issuer_uri(format!("http://{}", self.addr))
                     .dangerous_allow_http()
             }
@@ -2574,8 +2801,13 @@ mod tests {
             }
         }
 
+        fn query(client: &OAuth2Client) -> HashMap<String, String> {
+            let (url, ..) = client.authorization_url();
+            url.query_pairs().into_owned().collect()
+        }
+
         #[actix_web::test]
-        async fn a_login_gives_the_issuer_and_the_registration_id() {
+        async fn issuer_uri_turns_on_oidc_for_a_custom_provider() {
             let provider = Provider::start();
             let client = OAuth2Client::new(provider.config()).await.unwrap();
             assert!(client.has_oidc());
@@ -2596,6 +2828,14 @@ mod tests {
         }
 
         #[actix_web::test]
+        async fn issuer_uri_turns_on_oidc_for_a_provider_without_it() {
+            let provider = Provider::start();
+            let config = provider.config().provider(OAuth2Provider::GitHub);
+            let client = OAuth2Client::new(config).await.unwrap();
+            assert!(client.has_oidc());
+        }
+
+        #[actix_web::test]
         async fn advertised_http_endpoints_need_the_opt_out() {
             for (scheme, allow_http) in [("http", false), ("ftp", true)] {
                 let provider = Provider::advertising(scheme);
@@ -2613,6 +2853,87 @@ mod tests {
                     }
                     other => panic!("expected a discovery error, got {other:?}"),
                 }
+            }
+        }
+
+        #[actix_web::test]
+        async fn authentication_claims_are_exposed() {
+            let provider = Provider::start();
+            let client = OAuth2Client::new(provider.config()).await.unwrap();
+
+            let claims =
+                value!({"acr": "silver", "amr": ["pwd", "otp"], "auth_time": 1_700_000_000});
+            let user = provider.login(&client, claims).await.unwrap();
+            let claims = user.id_token_claims.unwrap();
+            assert_eq!(claims.acr.as_deref(), Some("silver"));
+            assert_eq!(claims.amr, ["pwd", "otp"]);
+            assert_eq!(claims.auth_time, Some(1_700_000_000));
+
+            let user = provider.login(&client, value!({})).await.unwrap();
+            let claims = user.id_token_claims.unwrap();
+            assert_eq!((claims.acr, claims.auth_time), (None, None));
+            assert!(claims.amr.is_empty());
+        }
+
+        #[actix_web::test]
+        async fn required_acr_is_requested_and_checked() {
+            let provider = Provider::start();
+            let config = provider.config().required_acr_values(["gold", "platinum"]);
+            let client = OAuth2Client::new(config.clone()).await.unwrap();
+            assert_eq!(query(&client)["acr_values"], "gold platinum");
+
+            for acr in ["gold", "platinum"] {
+                let result = provider.login(&client, value!({ "acr": acr })).await;
+                assert!(result.is_ok(), "{acr}");
+            }
+            for claims in [
+                value!({}),
+                value!({"acr": "silver"}),
+                value!({"acr": "GOLD"}),
+            ] {
+                let result = provider.login(&client, claims.clone()).await;
+                assert!(
+                    matches!(result, Err(OAuth2Error::TokenValidation(_))),
+                    "{claims}"
+                );
+            }
+
+            let config = config.authorization_param("acr_values", "platinum");
+            let client = OAuth2Client::new(config).await.unwrap();
+            let (url, ..) = client.authorization_url();
+            let sent: Vec<_> = url
+                .query_pairs()
+                .filter(|(name, _)| name == "acr_values")
+                .map(|(_, value)| value.into_owned())
+                .collect();
+            assert_eq!(sent, ["platinum"]);
+        }
+
+        #[actix_web::test]
+        async fn authentication_age_is_requested_and_checked() {
+            let provider = Provider::start();
+            let config = provider
+                .config()
+                .max_authentication_age(Duration::from_secs(600));
+            let client = OAuth2Client::new(config).await.unwrap();
+            assert_eq!(query(&client)["max_age"], "600");
+
+            for auth_time in [now(), now() - 590] {
+                let result = provider
+                    .login(&client, value!({ "auth_time": auth_time }))
+                    .await;
+                assert!(result.is_ok());
+            }
+            for claims in [
+                value!({}),
+                value!({"auth_time": now() - 700}),
+                value!({"auth_time": now() + 120}),
+            ] {
+                let result = provider.login(&client, claims.clone()).await;
+                assert!(
+                    matches!(result, Err(OAuth2Error::TokenValidation(_))),
+                    "{claims}"
+                );
             }
         }
 

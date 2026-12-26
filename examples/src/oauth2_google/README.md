@@ -10,7 +10,7 @@ Add these dependencies to your `Cargo.toml`:
 [dependencies]
 actix-web = "4"
 actix-session = { version = "0.12", features = ["cookie-session"] }
-actix-security = { version = "0.6", features = ["oauth2", "session", "csrf"] }
+actix-security = { version = "0.7", features = ["oauth2", "session", "csrf"] }
 serde = { version = "1", features = ["derive"] }
 env_logger = "0.11"
 log = "0.4"

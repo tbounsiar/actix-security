@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.6", features = ["macros", "http-basic", "argon2"] }
+actix-security = { version = "0.7", features = ["macros", "http-basic", "argon2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 env_logger = "0.11"

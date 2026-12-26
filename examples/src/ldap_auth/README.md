@@ -11,7 +11,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.6", features = ["ldap", "test-util"] } # test-util: MockLdapClient, not for production
+actix-security = { version = "0.7", features = ["ldap", "test-util"] } # test-util: MockLdapClient, not for production
 env_logger = "0.11"
 serde_json = "1"
 ```

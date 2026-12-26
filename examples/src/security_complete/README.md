@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.6", features = [
+actix-security = { version = "0.7", features = [
     "form-login",
     "csrf",
     "rate-limit",

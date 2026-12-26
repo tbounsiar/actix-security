@@ -390,7 +390,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = "0.6"
+actix-security = "0.7"
 ```
 
 ### Step 2: Update Annotations

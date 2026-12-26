@@ -59,6 +59,7 @@
 //!
 //! let config = SamlConfig::new()
 //!     .entity_id("https://myapp.example.com/saml/metadata")
+//!     .idp_entity_id("https://idp.example.com")
 //!     .idp_sso_url("https://idp.example.com/saml/sso")
 //!     .idp_certificate(include_str!("../idp-cert.pem"))
 //!     .assertion_consumer_service_url("https://myapp.example.com/saml/acs");
@@ -297,8 +298,8 @@ pub struct SamlConfig {
     pub idp_sso_url: String,
     /// IdP Single Logout URL (optional)
     pub idp_slo_url: Option<String>,
-    /// IdP Entity ID
-    pub idp_entity_id: Option<String>,
+    /// IdP Entity ID (required), the issuer every response must carry
+    pub idp_entity_id: String,
     /// IdP certificate or public key used to verify signatures.
     ///
     /// PEM (`CERTIFICATE`, `PUBLIC KEY` or `RSA PUBLIC KEY`) or the bare
@@ -405,7 +406,7 @@ impl SamlConfig {
             entity_id: String::new(),
             idp_sso_url: String::new(),
             idp_slo_url: None,
-            idp_entity_id: None,
+            idp_entity_id: String::new(),
             idp_certificate: None,
             acs_url: String::new(),
             sls_url: None,
@@ -444,9 +445,13 @@ impl SamlConfig {
         self
     }
 
-    /// Set the IdP entity ID
+    /// Set the IdP entity ID.
+    ///
+    /// Required. The issuer of the response and of the assertion must equal
+    /// it: a certificate shared by several tenants or realms of one IdP does
+    /// not say which of them issued the assertion.
     pub fn idp_entity_id(mut self, entity_id: impl Into<String>) -> Self {
-        self.idp_entity_id = Some(entity_id.into());
+        self.idp_entity_id = entity_id.into();
         self
     }
 
@@ -670,6 +675,11 @@ impl SamlConfig {
     }
 
     /// Create configuration preset for Google Workspace
+    ///
+    /// Google gives each application its own SSO URL and entity ID, which end
+    /// with the same `idpid`: set both with
+    /// [`idp_sso_url`](Self::idp_sso_url) and
+    /// [`idp_entity_id`](Self::idp_entity_id).
     pub fn google_workspace(sp_entity_id: impl Into<String>, acs_url: impl Into<String>) -> Self {
         Self::new()
             .entity_id(sp_entity_id)
@@ -695,6 +705,9 @@ impl SamlConfig {
         }
         if self.idp_sso_url.is_empty() {
             return Err(SamlError::Configuration("idp_sso_url is required".into()));
+        }
+        if self.idp_entity_id.is_empty() {
+            return Err(SamlError::Configuration("idp_entity_id is required".into()));
         }
         if self.acs_url.is_empty() {
             return Err(SamlError::Configuration("acs_url is required".into()));
@@ -1055,12 +1068,10 @@ impl SamlAssertion {
             }
         }
 
-        if let Some(ref expected_issuer) = config.idp_entity_id {
-            if &self.issuer != expected_issuer {
-                return Err(SamlError::AssertionValidationFailed(
-                    "assertion issuer does not match idp_entity_id".into(),
-                ));
-            }
+        if self.issuer != config.idp_entity_id {
+            return Err(SamlError::AssertionValidationFailed(
+                "assertion issuer does not match idp_entity_id".into(),
+            ));
         }
 
         if self.name_id.is_empty() {
@@ -1755,12 +1766,10 @@ impl SamlAuthenticator {
             }
         }
 
-        if let Some(ref expected_issuer) = self.config.idp_entity_id {
-            if &response.issuer != expected_issuer {
-                return Err(SamlError::InvalidResponse(
-                    "response issuer does not match idp_entity_id".into(),
-                ));
-            }
+        if response.issuer != self.config.idp_entity_id {
+            return Err(SamlError::InvalidResponse(
+                "response issuer does not match idp_entity_id".into(),
+            ));
         }
 
         Ok(())
@@ -2433,10 +2442,17 @@ mod tests {
 
         let valid = SamlConfig::new()
             .entity_id("https://sp.example.com")
+            .idp_entity_id(IDP)
             .idp_sso_url("https://idp.example.com/sso")
             .acs_url("https://sp.example.com/acs")
             .want_assertions_signed(false);
         assert!(valid.validate().is_ok());
+
+        let missing_issuer = valid.clone().idp_entity_id("");
+        assert!(matches!(
+            missing_issuer.validate(),
+            Err(SamlError::Configuration(ref message)) if message.contains("idp_entity_id")
+        ));
 
         let missing_certificate = valid.clone().want_assertions_signed(true);
         assert!(matches!(
@@ -2516,6 +2532,7 @@ mod tests {
     fn test_authn_request_generation() {
         let config = SamlConfig::new()
             .entity_id("https://sp.example.com")
+            .idp_entity_id(IDP)
             .idp_sso_url("https://idp.example.com/sso")
             .acs_url("https://sp.example.com/acs")
             .name_id_format(NameIdFormat::EmailAddress);
@@ -2532,6 +2549,7 @@ mod tests {
     fn test_authn_request_url() {
         let config = SamlConfig::new()
             .entity_id("https://sp.example.com")
+            .idp_entity_id(IDP)
             .idp_sso_url("https://idp.example.com/sso")
             .acs_url("https://sp.example.com/acs");
 
@@ -2683,6 +2701,7 @@ mod tests {
     fn test_authenticator_creation() {
         let config = SamlConfig::new()
             .entity_id("https://sp.example.com")
+            .idp_entity_id(IDP)
             .idp_sso_url("https://idp.example.com/sso")
             .acs_url("https://sp.example.com/acs")
             .want_assertions_signed(false);
@@ -4114,6 +4133,7 @@ mod tests {
     fn test_metadata_generation() {
         let config = SamlConfig::new()
             .entity_id("https://sp.example.com")
+            .idp_entity_id(IDP)
             .idp_sso_url("https://idp.example.com/sso")
             .acs_url("https://sp.example.com/acs")
             .sls_url("https://sp.example.com/sls")
@@ -4207,6 +4227,7 @@ mod tests {
     fn test_logout_request() {
         let config = SamlConfig::new()
             .entity_id("https://sp.example.com")
+            .idp_entity_id(IDP)
             .idp_sso_url("https://idp.example.com/sso")
             .idp_slo_url("https://idp.example.com/slo")
             .acs_url("https://sp.example.com/acs")

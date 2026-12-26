@@ -433,8 +433,13 @@ fn create_saml_config() -> Result<SamlConfig, String> {
         )
     })?;
 
-    let mut config = SamlConfig::new()
+    // Without a real IdP the example runs in demo mode with this name.
+    let idp_entity_id =
+        env::var("SAML_IDP_ENTITY_ID").unwrap_or_else(|_| "https://idp.example.com".to_string());
+
+    Ok(SamlConfig::new()
         .entity_id(&entity_id)
+        .idp_entity_id(idp_entity_id)
         .idp_sso_url(&idp_sso_url)
         .assertion_consumer_service_url(&acs_url)
         .idp_certificate(certificate)
@@ -442,13 +447,7 @@ fn create_saml_config() -> Result<SamlConfig, String> {
         // Matches the role list mapper of the Keycloak realm in examples/keycloak/.
         .role_attribute("Role")
         .name_id_format(NameIdFormat::EmailAddress)
-        .authn_context_class(AuthnContextClass::PasswordProtectedTransport);
-
-    if let Ok(idp_entity_id) = env::var("SAML_IDP_ENTITY_ID") {
-        config = config.idp_entity_id(idp_entity_id);
-    }
-
-    Ok(config)
+        .authn_context_class(AuthnContextClass::PasswordProtectedTransport))
 }
 
 #[actix_web::main]

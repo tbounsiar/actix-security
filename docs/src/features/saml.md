@@ -77,6 +77,9 @@ let config = SamlConfig::google_workspace(
     "https://myapp.example.com",            // SP Entity ID
     "https://myapp.example.com/saml/acs",   // ACS URL
 )
+// Both from the Google admin console; they end with the same idpid
+.idp_sso_url("https://accounts.google.com/o/saml2/idp?idpid=C01abcdef")
+.idp_entity_id("https://accounts.google.com/o/saml2?idpid=C01abcdef")
 .idp_certificate(include_str!("google_cert.pem"));
 ```
 
@@ -260,7 +263,7 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 - **InResponseTo**: must equal the request ID passed as `expected_request_id` ([Tying the Response to the Browser](#tying-the-response-to-the-browser)) and name a request stored by `start_login` or `store_pending_request` less than 10 minutes ago. The stored request is removed once the signatures verify, whatever happens next, so a rejected signed response cannot be retried; an unsigned or wrongly signed response leaves it in place. A response without `InResponseTo` is rejected unless `allow_unsolicited_responses(true)` is set. Without that option, a signature must also cover the request ID: either the response itself is signed, or the signed assertion carries `InResponseTo` on a `SubjectConfirmationData`. The SAML Web Browser SSO profile requires the latter of every IdP that answers a request.
 - **Status**: must be `urn:oasis:names:tc:SAML:2.0:status:Success`.
 - **Destination**: required, must equal `acs_url`.
-- **Issuer**: the response and assertion issuer must equal `idp_entity_id` when it is configured.
+- **Issuer**: the response and assertion issuer must equal `idp_entity_id`, which is required.
 - **Timing**: `Conditions/NotOnOrAfter` is required. It, `NotBefore` and `SessionNotOnOrAfter` must be valid `xs:dateTime` values (`SamlError::InvalidTimestamp` otherwise) and hold at the current time, within `max_clock_skew`.
 - **Audience**: the assertion must list `entity_id` in an `AudienceRestriction`; an assertion without one is rejected.
 - **Subject confirmation**: at least one `SubjectConfirmation` must use the `bearer` method, with `SubjectConfirmationData` whose `Recipient` equals `acs_url` and whose `NotOnOrAfter` (required) and `NotBefore` hold at the current time. Other confirmations are ignored. Any `InResponseTo` on a confirmation must equal the response's.

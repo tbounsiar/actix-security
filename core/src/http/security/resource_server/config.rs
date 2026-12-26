@@ -131,7 +131,12 @@ impl JwkSetConfig {
         self
     }
 
-    /// Requires the `typ` header parameter to be `typ` (default: not checked).
+    /// Requires the `typ` header parameter to be `typ`.
+    ///
+    /// By default a token without `typ` is accepted, and one that has it must
+    /// say `JWT` or `at+jwt`: a logout token (`logout+jwt`) or a DPoP proof
+    /// (`dpop+jwt`) signed with the same keys is not an access token. A `typ`
+    /// set here replaces that rule, and the parameter becomes mandatory.
     ///
     /// With a provider that follows RFC 9068, `at+jwt` refuses anything that
     /// is not an access token, an ID token in particular. Many providers put

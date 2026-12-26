@@ -34,6 +34,9 @@
 //!   accepted. [`JwkSetDecoder::new`] fails otherwise, unless
 //!   [`JwkSetConfig::allow_any_issuer`] or
 //!   [`JwkSetConfig::allow_any_audience`] gives the check up.
+//! - A token whose `typ` header names something else than an access token,
+//!   such as `logout+jwt`, is refused. [`JwkSetConfig::required_typ`] sets
+//!   the only `typ` to accept.
 //! - RSA keys of less than 2048 bits are ignored.
 //! - The JWK Set URI must be HTTPS, redirects are not followed, and the
 //!   response size is capped.

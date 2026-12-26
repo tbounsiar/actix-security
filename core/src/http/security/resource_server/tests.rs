@@ -442,9 +442,53 @@ mod decoding {
     }
 
     #[actix_web::test]
-    async fn typ_is_checked_only_when_required() {
+    async fn typ_of_another_kind_of_token_is_rejected_by_default() {
         let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
-        let any = decoder(config(), &fetcher);
+        let decoder = decoder(config(), &fetcher);
+
+        let mut accepted = vec![json!({"alg": "RS256", "kid": "a"})];
+        for typ in [
+            "JWT",
+            "jwt",
+            "application/jwt",
+            "at+jwt",
+            "AT+JWT",
+            "application/at+jwt",
+        ] {
+            accepted.push(json!({"alg": "RS256", "kid": "a", "typ": typ}));
+        }
+        for header in accepted {
+            assert!(
+                decoder.decode(&sign_with_header(&header)).await.is_ok(),
+                "{header}"
+            );
+        }
+
+        for typ in [
+            json!("logout+jwt"),
+            json!("dpop+jwt"),
+            json!("secevent+jwt"),
+            json!("application/logout+jwt"),
+            json!("id_token"),
+            json!("JOSE"),
+            json!(""),
+            json!("application/"),
+            json!("text/jwt"),
+            json!(7),
+        ] {
+            let header = json!({"alg": "RS256", "kid": "a", "typ": typ});
+            assert_eq!(
+                decoder.decode(&sign_with_header(&header)).await,
+                Err(ResourceServerError::InvalidToken),
+                "{header}"
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn required_typ_replaces_the_default_rule() {
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
+        let custom = decoder(config().required_typ("example-at+jwt"), &fetcher);
         let access_only = decoder(config().required_typ("at+jwt"), &fetcher);
         let full_name = decoder(config().required_typ("application/at+jwt"), &fetcher);
 
@@ -458,6 +502,11 @@ mod decoding {
             assert!(access_only.decode(&token).await.is_ok(), "{typ}");
             assert!(full_name.decode(&token).await.is_ok(), "{typ}");
         }
+
+        let token = sign_with_header(&json!({"alg": "RS256", "kid": "a", "typ": "example-at+jwt"}));
+        assert!(custom.decode(&token).await.is_ok());
+        let token = sign(key_a(), "a", &claims());
+        assert!(custom.decode(&token).await.is_err());
 
         let untyped = json!({"alg": "RS256", "kid": "a"});
         let mut others = vec![untyped.clone()];
@@ -475,7 +524,6 @@ mod decoding {
         }
         for header in others {
             let token = sign_with_header(&header);
-            assert!(any.decode(&token).await.is_ok(), "{header}");
             assert_eq!(
                 access_only.decode(&token).await,
                 Err(ResourceServerError::InvalidToken),

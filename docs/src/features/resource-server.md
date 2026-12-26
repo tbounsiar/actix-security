@@ -77,7 +77,7 @@ A missing, malformed, expired or forged token leaves the request anonymous, so t
 - a key of the JWK Set matches its `kid` (a token without `kid` is accepted only when exactly one key fits) and verifies its signature;
 - `exp` is present and in the future, and `nbf`, when present, is in the past, give or take the leeway;
 - `iss` equals the configured issuer and `aud` contains a configured audience;
-- its header has the `typ` given to `required_typ`, when it is set;
+- its header has no `typ`, or one that says `JWT` or `at+jwt`; with `required_typ`, the one given there and nothing else;
 - its header has no `crit` parameter: it names extensions the recipient has to implement (RFC 7515), and none is implemented here;
 - it has no `cnf` claim: a token bound to a client certificate (RFC 8705) or a DPoP key (RFC 9449) is refused, since the binding cannot be checked here.
 
@@ -97,7 +97,11 @@ let config = JwkSetConfig::new("https://idp.example.com/jwks")
 
 Look at a token of your provider before doing so. With `allow_any_audience()`, whoever receives a token of your users, another API of the same provider for instance, can replay it on yours; check a claim such as `client_id`, `azp` or `scope` in the application. With `allow_any_issuer()`, any token signed by a key of the set is accepted, those of other tenants included.
 
-If the provider marks access tokens with `"typ": "at+jwt"` (RFC 9068), set `required_typ("at+jwt")` too: other tokens it signs with the same keys are then refused. The comparison ignores case and an `application/` prefix. It is not required by default because many providers write `JWT` in every token.
+### Kind of token
+
+A provider signs other things than access tokens with the same keys: ID tokens, logout tokens (`logout+jwt`), DPoP proofs (`dpop+jwt`). By default a token whose `typ` header is present and is neither `JWT` nor `at+jwt` is refused. The comparison ignores case and an `application/` prefix.
+
+If the provider marks access tokens with `"typ": "at+jwt"` (RFC 9068), set `required_typ("at+jwt")`: everything else is then refused, a token without `typ` included. It is not the default because many providers write `JWT` in every token, so that `typ` does not tell an ID token from an access token; the audience does. For a provider with a `typ` of its own, give that value to `required_typ`.
 
 ## Key Rotation
 
@@ -114,7 +118,7 @@ Fetches are spaced by at least `refresh_cooldown`, so clients sending made-up ke
 | `allow_any_issuer()` | off | Do not check `iss` |
 | `audience(aud)` | mandatory | Accepted `aud` value; call again to accept several |
 | `allow_any_audience()` | off | Do not check `aud` |
-| `required_typ(typ)` | none | Required `typ` header, e.g. `at+jwt` |
+| `required_typ(typ)` | `JWT`, `at+jwt` or absent | Only accepted `typ` header, e.g. `at+jwt` |
 | `algorithms(vec)` | `[RS256]` | Accepted signature algorithms (RSA, RSA-PSS, ECDSA, EdDSA) |
 | `leeway_secs(n)` | 60 | Clock skew tolerated on `exp` and `nbf` |
 | `cache_ttl(d)` | 5 minutes | How long fetched keys are used before fetching again |

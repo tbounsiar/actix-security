@@ -223,8 +223,8 @@ impl JwkSetDecoder {
         self.fetch_keys(generation, Fetch::Now).await.map(|_| ())
     }
 
-    /// Verifies the token signature and its `exp`, `nbf`, `iss` and `aud`
-    /// claims, and returns the claims.
+    /// Verifies the token signature, its `typ` header and its `exp`, `nbf`,
+    /// `iss` and `aud` claims, and returns the claims.
     ///
     /// A token with a `crit` header parameter or a `cnf` claim is refused:
     /// both ask for a check that this decoder does not make.
@@ -235,14 +235,8 @@ impl JwkSetDecoder {
         if !self.inner.config.algorithms.contains(&header.alg) {
             return Err(ResourceServerError::InvalidToken);
         }
-        if let Some(required) = &self.inner.config.required_typ {
-            if !header
-                .typ
-                .as_deref()
-                .is_some_and(|typ| is_same_typ(typ, required))
-            {
-                return Err(ResourceServerError::InvalidToken);
-            }
+        if !self.accepts_typ(header.typ.as_deref()) {
+            return Err(ResourceServerError::InvalidToken);
         }
         if has_critical_extensions(token) {
             return Err(ResourceServerError::InvalidToken);
@@ -260,6 +254,15 @@ impl JwkSetDecoder {
             return Err(ResourceServerError::InvalidToken);
         }
         Ok(claims)
+    }
+
+    /// Whether the `typ` header parameter may be the one of an access token.
+    fn accepts_typ(&self, typ: Option<&str>) -> bool {
+        match (&self.inner.config.required_typ, typ) {
+            (Some(required), typ) => typ.is_some_and(|typ| is_same_typ(typ, required)),
+            (None, Some(typ)) => ACCESS_TOKEN_TYPS.iter().any(|t| is_same_typ(typ, t)),
+            (None, None) => true,
+        }
     }
 
     fn validation(&self, alg: Algorithm) -> Validation {
@@ -430,6 +433,12 @@ enum Fetch {
 fn is_hmac(alg: Algorithm) -> bool {
     alg.family() == AlgorithmFamily::Hmac
 }
+
+/// `typ` values an access token may have when none is required: `at+jwt`
+/// (RFC 9068), and `JWT`, which says nothing about the kind of token but is
+/// what many providers write. The other registered types name something else
+/// (`logout+jwt`, `dpop+jwt`, `secevent+jwt`...).
+const ACCESS_TOKEN_TYPS: [&str; 2] = ["JWT", "at+jwt"];
 
 /// Compares two `typ` values as media types: without regard to case, and
 /// `application/` may be left out (RFC 7515, section 4.1.9).

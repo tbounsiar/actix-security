@@ -298,7 +298,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | [`security_headers`](./examples/src/security_headers/) | Security HTTP headers | (core) |
 | [`oidc_keycloak`](./examples/src/oidc_keycloak/) | OAuth2/OIDC with Keycloak | `oauth2` |
 | [`resource_server`](./examples/src/resource_server/) | API accepting Keycloak access tokens (JWK Set or introspection) | `resource-server` |
-| [`security_complete`](./examples/src/security_complete/) | All features combined | `full` |
+| [`security_complete`](./examples/src/security_complete/) | The main protections combined | `form-login`, `csrf`, `rate-limit`, `account-lock`, `audit` |
 
 ## Feature Flags
 

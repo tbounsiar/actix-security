@@ -11,6 +11,7 @@ Add these dependencies to your `Cargo.toml`:
 actix-web = "4"
 actix-security = { version = "0.6", features = ["resource-server"] }
 serde_json = "1"
+reqwest = { version = "0.12", default-features = false }  # parses the URLs, to allow plain HTTP on localhost only
 ```
 
 ## Features

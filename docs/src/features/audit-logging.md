@@ -268,7 +268,7 @@ The reasons of `AUTHENTICATION_FAILURE`:
 | `saml_response` | `invalid_signature`, `invalid_assertion`, `time_condition_not_met`, `wrong_audience`, `missing_attribute`, `refused_by_idp`, `decryption_failed`, `misconfigured`, `invalid_response` |
 | `oauth2_callback` | `invalid_state`, `code_exchange_failed`, `invalid_id_token`, `invalid_nonce`, `userinfo_failed` |
 
-`AccountLockManager::begin_attempt()` is for a handler that checks the password itself, and its `PendingAttempt` reports how the check ended. Around an authenticator of the crate, which reports too, each login would show twice: give the manager to the authenticator with `login_attempt_guard()` instead.
+`AccountLockManager::begin_attempt()` is for a handler that checks the password itself, and its `PendingAttempt` reports how the check ended. Around an authenticator of the crate, which reports too, each login would show twice, and could [wait for itself](./account-locking.md#in-a-login-handler): give the manager to the authenticator with `login_attempt_guard()` instead.
 
 With several authenticators, a token that one refuses and another accepts is not a failure. A token that all of them refuse is one event. A refused password is always reported, even if the request also has a valid session.
 

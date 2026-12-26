@@ -194,6 +194,11 @@ async fn login(
 
 `begin_attempt` returns a `PendingAttempt`. Call `succeed()` or `fail()` on it once the password is checked. Dropping it, by returning early with `?` or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it. With the `audit` feature it logs the success, the failure and the lock: do not log them again.
 
+**Never put `begin_attempt` around an authenticator that has the same manager as its login attempt guard.** The authenticator begins an attempt of its own. When the attempts of the handler hold all those the account has left, which one request does after `max_attempts - 1` failures, the inner attempt waits for the outer one, which waits for the authenticator: the request never ends, and neither does the next login of that account. Use one or the other:
+
+- the authenticator checks the password: give it the manager with `login_attempt_guard`, and call `authenticate_from` alone, as in [The Address of the Client](#the-address-of-the-client). It begins and ends the attempt;
+- the handler checks the password itself: call `begin_attempt` around the check, as above, with no authenticator in between.
+
 `check_login`, `is_locked`, `record_failure_with_ip` and `record_success_unless_locked` are for a failure or a success that is known at once. Around a password check they are not enough: requests sent together all find the account open before the first failure is recorded.
 
 Give a locked account one answer, whichever branch finds the lock: before the check, after a wrong password and after a right one. Passwords sent together are checked in parallel. If the right one is refused with another answer than the wrong ones that found the account locked, the client knows which password to send again once the lock has ended.

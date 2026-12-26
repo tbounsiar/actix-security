@@ -842,7 +842,9 @@ impl AccountLockManager {
     ///
     /// Hold the attempt for the time of the password check, not while the
     /// client still has something to send. Do not begin a second attempt on
-    /// an account in a task that holds one: it may wait for itself.
+    /// an account in a task that holds one: it may wait for itself, for ever.
+    /// An authenticator that has this manager as its login attempt guard
+    /// begins one: call it without this method.
     ///
     /// # Errors
     /// The status of the lock when the account is locked.

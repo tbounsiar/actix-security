@@ -42,7 +42,10 @@
 //!     // The answer of the refused login above: another one would tell which
 //!     // of the passwords sent together was the right one.
 //!     return Err(AuthError::AccountLocked);
+//! } else {
+//!     return Err(AuthError::BadCredentials);
 //! }
+//! // Only a login that stands gets here.
 //! ```
 //!
 //! An attempt that is dropped, because the client went away or the password

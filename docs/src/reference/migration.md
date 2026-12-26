@@ -28,9 +28,13 @@ URL patterns name decoded characters. Write `/files/a\+b` instead of `/files/a%2
 
 Built-in expression functions check their number of arguments. Write `hasAnyRole('A', 'B')`, not `hasRole('A', 'B')`. Read again each expression that stops compiling: the extra arguments were ignored, so the rule did not do what it said. A custom `ExpressionRoot` that answers a built-in name with another number of arguments has to rename its function. An exhaustive `match` on `ParseError` needs an arm for `InvalidArguments`.
 
+### Types with other fields
+
+`SamlConfig`, `SamlAssertion`, `SamlAuthResult`, `OAuth2Config`, `OAuth2User`, `IdTokenClaims` and `LdapConfig` have other public fields. Build the configurations with their constructors instead of a full struct literal. An exhaustive `match` on `SamlError` needs an arm for `RelayStateTooLong`.
+
 ### Passwords
 
-- bcrypt read the first 72 bytes of a password only. A user whose password is longer and was hashed with bcrypt cannot log in until they reset it. The new hashes of such passwords take 83 characters: check the width of the column.
+- bcrypt read the first 72 bytes of a password only. A user whose password is longer and was hashed with bcrypt cannot log in until they reset it. The new hashes of such passwords take 83 characters, 91 with the `{bcrypt}` prefix of `DelegatingPasswordEncoder`: check the width of the column.
 - Hashes made with lower costs still verify. Encode the password again at login when `upgrade_encoding` returns `true`.
 - A stored hash above the new maximum never matches again, and its user has to reset the password: bcrypt above cost 16, Argon2 above 256 MiB of memory, 64 lanes, or 1 GiB of memory times iterations. The first configuration of RFC 9106 (2 GiB) is above it. Look for such hashes before the upgrade.
 - `BCryptPasswordEncoder::with_cost` panics outside 10 to 16. `Pbkdf2PasswordEncoder::with_iterations` returns an error under 600,000, and `SCryptPasswordEncoder::with_params` for less than what OWASP recommends: the defaults of 0.6, 310,000 iterations and `(16, 8, 1)`, are refused. In tests, use `insecure_for_tests()`.
@@ -53,7 +57,10 @@ if password_ok {
     }
 } else if attempt.fail().is_locked() {
     return locked();
+} else {
+    return invalid_credentials();
 }
+// Only a login that stands gets here: create the session.
 ```
 
 The built-in authenticators do it already when the manager is their `login_attempt_guard`. Do not call `begin_attempt` around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own `LoginAttemptGuard` has to give back in `abandoned` what `permits` reserves.
@@ -144,7 +151,7 @@ If your login code comes from `security_complete`, `session_auth`, `form_login`,
 - Delete the calls to `sign_authn_request`, `sp_private_key`, `sp_certificate`, `sso_binding` and `session_timeout`: they did nothing.
 - `start_login`, `store_pending_request` and `initiate_login` return a `Result`.
 - If you set `authn_context_class`, add `.accept_authn_context_class(..)` for each other class your IdP reports. A request with a class of its own, `request.authn_context = Some(class)`, needs exactly that one.
-- The `NameID` must have the format of `name_id_format`. The Okta, Azure AD and Google Workspace presets ask for `EmailAddress`: set it in the application at the IdP, or add `.accept_name_id_format(NameIdFormat::Unspecified)`. A login refused for this reason logs "the NameID has no Format, or an unspecified one".
+- The `NameID` must have the format of `name_id_format`. The Okta, Azure AD and Google Workspace presets ask for `EmailAddress`: set it in the application at the IdP, or add `.accept_name_id_format(NameIdFormat::Unspecified)`. A login refused because the format is missing or unspecified returns a `SamlError` that says so; in the audit log its reason is `invalid_assertion`.
 - With `force_authn(true)`, the IdP has to send `AuthnInstant`. Check that it writes the time of the authentication there: Keycloak 26.4 writes the time of the response, so the check proves nothing with it.
 - `assertion.audiences` becomes `assertion.audience_restrictions`, one list for each element, and each has to name you.
 - `.map_attribute(..)` accepts the field `email` only; `SamlAuthenticator::new` returns an error for any other, which had no effect.

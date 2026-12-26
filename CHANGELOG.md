@@ -85,6 +85,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `DelegatingPasswordEncoder` refuses `{noop}` passwords unless
   `allow_plain_text_passwords()` is called. A `DefaultEncoder` variant exists
   only with the feature of its encoder.
+- **Breaking:** `SamlConfig`, `SamlAssertion`, `SamlAuthResult`,
+  `OAuth2Config`, `OAuth2User`, `IdTokenClaims` and `LdapConfig` have other
+  public fields, and `SamlError` a new variant, `RelayStateTooLong`: struct
+  literals and exhaustive matches need updating.
 - **Breaking:** `AccountLockManager` follows identifiers without surrounding
   spaces and in lower case, and counts every spelling of a name together,
   those the user store does not have included. Call `unlock()` for a new
@@ -191,8 +195,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   took a malformed `nbf` for a missing one (GHSA-h395-gr6q-cpjc in
   jsonwebtoken).
 - The name of an API key can no longer pass for a username in an access rule.
-- The login examples log in through the library: new session id, CSRF tokens,
-  password checks off the worker threads at the same cost for an unknown user,
+- The login examples log in through the library: new session id, CSRF tokens
+  in `form_login`, `security_complete` and the single sign-on ones, password
+  checks off the worker threads at the same cost for an unknown user,
   no signing secret in the source. `security_complete` no longer tells the
   visitor that an account is locked, and `oauth2_google` and `oidc_keycloak`
   use `OAuth2Client` with PKCE, nonce and ID token validation. Compare the code

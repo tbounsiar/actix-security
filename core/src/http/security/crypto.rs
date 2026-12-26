@@ -868,7 +868,8 @@ impl PasswordEncoder for SCryptPasswordEncoder {
 ///
 /// # Warning
 /// **NEVER use this in production!** This is only for testing/development.
-/// Passwords are stored in plain text without any hashing.
+/// Passwords are stored in plain text without any hashing. Nothing in this
+/// crate uses it unless it is given to it.
 ///
 /// # Example
 /// ```
@@ -893,27 +894,70 @@ impl PasswordEncoder for NoOpPasswordEncoder {
 }
 
 /// Default encoding algorithm for DelegatingPasswordEncoder.
-#[derive(Debug, Clone, Copy, Default)]
+///
+/// A variant exists when the feature of its encoder is enabled. The default is
+/// the first of Argon2, BCrypt, scrypt and PBKDF2 that is.
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultEncoder {
-    /// Use Argon2 (recommended)
-    #[default]
+    /// Use Argon2 (recommended, requires the `argon2` feature)
+    #[cfg(feature = "argon2")]
     Argon2,
-    /// Use BCrypt (compatible)
+    /// Use BCrypt (compatible, requires the `bcrypt` feature)
+    #[cfg(feature = "bcrypt")]
     BCrypt,
     /// Use PBKDF2-HMAC-SHA256 (requires the `pbkdf2` feature)
+    #[cfg(feature = "pbkdf2")]
     Pbkdf2,
     /// Use scrypt (requires the `scrypt` feature)
+    #[cfg(feature = "scrypt")]
     Scrypt,
 }
 
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
+impl Default for DefaultEncoder {
+    fn default() -> Self {
+        #[cfg(feature = "argon2")]
+        return Self::Argon2;
+        #[cfg(all(feature = "bcrypt", not(feature = "argon2")))]
+        return Self::BCrypt;
+        #[cfg(all(feature = "scrypt", not(any(feature = "argon2", feature = "bcrypt"))))]
+        return Self::Scrypt;
+        #[cfg(all(
+            feature = "pbkdf2",
+            not(any(feature = "argon2", feature = "bcrypt", feature = "scrypt"))
+        ))]
+        return Self::Pbkdf2;
+    }
+}
+
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 impl DefaultEncoder {
     /// The `{id}` prefix written in front of hashes from this encoder.
-    #[cfg(feature = "argon2")]
     fn id(self) -> &'static str {
         match self {
+            #[cfg(feature = "argon2")]
             DefaultEncoder::Argon2 => "argon2",
+            #[cfg(feature = "bcrypt")]
             DefaultEncoder::BCrypt => "bcrypt",
+            #[cfg(feature = "pbkdf2")]
             DefaultEncoder::Pbkdf2 => "pbkdf2",
+            #[cfg(feature = "scrypt")]
             DefaultEncoder::Scrypt => "scrypt",
         }
     }
@@ -928,11 +972,13 @@ impl DefaultEncoder {
 /// by detecting the encoding format from a prefix in the stored hash.
 ///
 /// Supported formats:
-/// - `{argon2}hash` - Argon2 encoded password
+/// - `{argon2}hash` - Argon2 encoded password (requires the `argon2` feature)
 /// - `{bcrypt}hash` - BCrypt encoded password (requires the `bcrypt` feature)
 /// - `{pbkdf2}hash` - PBKDF2 PHC string (requires the `pbkdf2` feature)
 /// - `{scrypt}hash` - scrypt PHC string (requires the `scrypt` feature)
-/// - `{noop}plain` - Plain text (for testing only!)
+/// - `{noop}plain` - Plain text, refused unless
+///   [`allow_plain_text_passwords`](Self::allow_plain_text_passwords) is called
+///   (for testing only!)
 /// - `{null}` - A password that never matches (external accounts such as
 ///   SAML, OAuth2 or LDAP users)
 ///
@@ -943,8 +989,10 @@ impl DefaultEncoder {
 /// `DelegatingPasswordEncoder` which throws for an unknown id.
 ///
 /// # Feature Flag
-/// Requires the `argon2` feature (enabled by default). A default encoder whose
-/// feature is disabled falls back to Argon2.
+/// Requires one of the `argon2` (enabled by default), `bcrypt`, `pbkdf2` and
+/// `scrypt` features. New passwords are encoded with the first of Argon2, BCrypt,
+/// scrypt and PBKDF2 that is enabled, unless
+/// [`default_encoder`](Self::default_encoder) says otherwise.
 ///
 /// # Example
 /// ```
@@ -955,19 +1003,23 @@ impl DefaultEncoder {
 /// // Encode with default (argon2)
 /// let hash = encoder.encode("password");
 /// assert!(hash.starts_with("{argon2}"));
-///
-/// // Can verify both formats
 /// assert!(encoder.matches("password", &hash));
-/// assert!(encoder.matches("plain", "{noop}plain"));
 ///
-/// // Unknown formats never match
+/// // Plain text and unknown formats never match
+/// assert!(!encoder.matches("plain", "{noop}plain"));
 /// assert!(!encoder.matches("plain", "plain"));
 /// assert!(!encoder.matches("", ""));
 /// assert!(!encoder.matches("{null}", "{null}"));
 /// ```
-#[cfg(feature = "argon2")]
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 #[derive(Clone)]
 pub struct DelegatingPasswordEncoder {
+    #[cfg(feature = "argon2")]
     argon2: Argon2PasswordEncoder,
     #[cfg(feature = "bcrypt")]
     bcrypt: BCryptPasswordEncoder,
@@ -976,14 +1028,22 @@ pub struct DelegatingPasswordEncoder {
     #[cfg(feature = "scrypt")]
     scrypt: SCryptPasswordEncoder,
     default_encoder: DefaultEncoder,
+    plain_text: bool,
 }
 
-#[cfg(feature = "argon2")]
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 impl DelegatingPasswordEncoder {
     /// Creates a new delegating password encoder.
-    /// Default encoding is Argon2.
+    /// Default encoding is Argon2, or the next algorithm that is enabled
+    /// (see [`DefaultEncoder`]).
     pub fn new() -> Self {
         DelegatingPasswordEncoder {
+            #[cfg(feature = "argon2")]
             argon2: Argon2PasswordEncoder::new(),
             #[cfg(feature = "bcrypt")]
             bcrypt: BCryptPasswordEncoder::new(),
@@ -991,8 +1051,30 @@ impl DelegatingPasswordEncoder {
             pbkdf2: Pbkdf2PasswordEncoder::new(),
             #[cfg(feature = "scrypt")]
             scrypt: SCryptPasswordEncoder::new(),
-            default_encoder: DefaultEncoder::Argon2,
+            default_encoder: DefaultEncoder::default(),
+            plain_text: false,
         }
+    }
+
+    /// Accepts `{noop}` passwords: the text after the prefix is the password
+    /// itself.
+    ///
+    /// # Warning
+    /// **NEVER use this in production!** Whoever reads the user store can log
+    /// in as any user whose password is stored that way. It is off by
+    /// default, and a warning is printed when it is turned on.
+    pub fn allow_plain_text_passwords(mut self) -> Self {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        // Once: `SecurityTransform` builds an authenticator, and with it an
+        // encoder, for each worker thread.
+        WARNED.call_once(|| {
+            eprintln!(
+                "Warning: DelegatingPasswordEncoder accepts plain-text {{noop}} passwords, \
+                 do not use it in production"
+            );
+        });
+        self.plain_text = true;
+        self
     }
 
     /// Set the default encoder to use for new passwords.
@@ -1020,6 +1102,7 @@ impl DelegatingPasswordEncoder {
     }
 
     /// Replace the Argon2 encoder, for example to change its parameters.
+    #[cfg(feature = "argon2")]
     pub fn argon2_encoder(mut self, encoder: Argon2PasswordEncoder) -> Self {
         self.argon2 = encoder;
         self
@@ -1046,23 +1129,10 @@ impl DelegatingPasswordEncoder {
         self
     }
 
-    /// The encoder used for new passwords: the configured one, or Argon2 when
-    /// its feature is disabled.
-    fn effective_default(&self) -> DefaultEncoder {
-        match self.default_encoder {
-            #[cfg(feature = "bcrypt")]
-            DefaultEncoder::BCrypt => DefaultEncoder::BCrypt,
-            #[cfg(feature = "pbkdf2")]
-            DefaultEncoder::Pbkdf2 => DefaultEncoder::Pbkdf2,
-            #[cfg(feature = "scrypt")]
-            DefaultEncoder::Scrypt => DefaultEncoder::Scrypt,
-            _ => DefaultEncoder::Argon2,
-        }
-    }
-
     /// The encoder registered under `id`, if its feature is enabled.
     fn encoder_for(&self, id: &str) -> Option<&dyn PasswordEncoder> {
         match id {
+            #[cfg(feature = "argon2")]
             "argon2" => Some(&self.argon2),
             #[cfg(feature = "bcrypt")]
             "bcrypt" => Some(&self.bcrypt),
@@ -1075,29 +1145,40 @@ impl DelegatingPasswordEncoder {
     }
 }
 
-#[cfg(feature = "argon2")]
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 impl Default for DelegatingPasswordEncoder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(feature = "argon2")]
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 impl PasswordEncoder for DelegatingPasswordEncoder {
     fn encode(&self, raw_password: &str) -> String {
-        let id = self.effective_default().id();
+        let id = self.default_encoder.id();
         let encoder = self
             .encoder_for(id)
-            .expect("the effective default encoder is always enabled");
+            .expect("a default encoder exists only when its feature is enabled");
         format!("{{{id}}}{}", encoder.encode(raw_password))
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        if let Some(plain) = encoded_password.strip_prefix("{noop}") {
-            return constant_time_eq_str(raw_password, plain);
-        }
         if let Some((id, hash)) = split_id(encoded_password) {
-            // `{null}` and unknown ids have no encoder: never a match.
+            if id == "noop" && self.plain_text {
+                return constant_time_eq_str(raw_password, hash);
+            }
+            // `{null}`, `{noop}` when it is not allowed and unknown ids have
+            // no encoder: never a match.
             return self
                 .encoder_for(id)
                 .is_some_and(|encoder| encoder.matches(raw_password, hash));
@@ -1110,7 +1191,7 @@ impl PasswordEncoder for DelegatingPasswordEncoder {
     }
 
     fn upgrade_encoding(&self, encoded_password: &str) -> bool {
-        let default_id = self.effective_default().id();
+        let default_id = self.default_encoder.id();
         match split_id(encoded_password) {
             Some((id, hash)) if id == default_id => self
                 .encoder_for(id)
@@ -1121,7 +1202,12 @@ impl PasswordEncoder for DelegatingPasswordEncoder {
 }
 
 /// Splits `{id}hash` into its id and hash.
-#[cfg(feature = "argon2")]
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 fn split_id(encoded_password: &str) -> Option<(&str, &str)> {
     let rest = encoded_password.strip_prefix('{')?;
     let end = rest.find('}')?;
@@ -1129,7 +1215,12 @@ fn split_id(encoded_password: &str) -> Option<(&str, &str)> {
 }
 
 /// The encoder id of an un-prefixed hash, recognised by its own format.
-#[cfg(feature = "argon2")]
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 fn bare_hash_id(encoded_password: &str) -> Option<&'static str> {
     if encoded_password.starts_with("$argon2") {
         Some("argon2")
@@ -1183,13 +1274,27 @@ mod tests {
         assert!(hash.starts_with("{argon2}"));
         assert!(encoder.matches("password", &hash));
 
-        // Test noop format
-        assert!(encoder.matches("plain", "{noop}plain"));
-        assert!(!encoder.matches("other", "{noop}plain"));
-
         // Un-prefixed argon2 hash is accepted for migration
         let bare = hash.trim_start_matches("{argon2}");
         assert!(encoder.matches("password", bare));
+    }
+
+    #[test]
+    fn plain_text_is_refused_unless_allowed() {
+        let encoder = DelegatingPasswordEncoder::new();
+        assert!(!encoder.matches("plain", "{noop}plain"));
+        assert!(!encoder.matches("", "{noop}"));
+
+        let encoder = encoder.allow_plain_text_passwords();
+        assert!(encoder.matches("plain", "{noop}plain"));
+        assert!(!encoder.matches("other", "{noop}plain"));
+        assert!(encoder.clone().matches("plain", "{noop}plain"));
+        // Read, never written, and still to be replaced.
+        assert!(encoder.encode("plain").starts_with("{argon2}"));
+        assert!(encoder.upgrade_encoding("{noop}plain"));
+        // The rest stays refused.
+        assert!(!encoder.matches("plain", "plain"));
+        assert!(!encoder.matches("{null}", "{null}"));
     }
 
     #[test]
@@ -1210,6 +1315,39 @@ mod tests {
 
         // Test upgrade recommendation
         assert!(encoder.upgrade_encoding("{noop}plain"));
+        assert!(!encoder.upgrade_encoding(&hash));
+    }
+}
+
+/// Run with one hash feature at a time: `--no-default-features --features ..`.
+#[cfg(all(
+    test,
+    any(
+        feature = "argon2",
+        feature = "bcrypt",
+        feature = "pbkdf2",
+        feature = "scrypt"
+    )
+))]
+mod default_encoder_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_the_first_enabled_hash() {
+        let expected = if cfg!(feature = "argon2") {
+            "argon2"
+        } else if cfg!(feature = "bcrypt") {
+            "bcrypt"
+        } else if cfg!(feature = "scrypt") {
+            "scrypt"
+        } else {
+            "pbkdf2"
+        };
+        let encoder = DelegatingPasswordEncoder::new();
+        let hash = encoder.encode("secret");
+        assert!(hash.starts_with(&format!("{{{expected}}}$")), "{hash}");
+        assert!(encoder.matches("secret", &hash));
+        assert!(!encoder.matches("wrong", &hash));
         assert!(!encoder.upgrade_encoding(&hash));
     }
 }

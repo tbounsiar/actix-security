@@ -28,6 +28,8 @@ let authenticator = AuthenticationManager::in_memory_authentication()
     );
 ```
 
+`in_memory_authentication()` starts with a `DelegatingPasswordEncoder`, and `password_encoder` replaces it. `MemoryAuthenticator::with_encoder(encoder)` takes the encoder at once; it is the only constructor when no password hash feature is enabled (see [Minimal Installation](../getting-started/installation.md#minimal-installation)). A password is never stored or compared as plain text unless the encoder is one that does so.
+
 ## Creating Users
 
 ### With Roles Only

@@ -19,7 +19,7 @@ use actix_security::http::security::middleware::SecurityTransform;
 use actix_security::http::security::permission::BoxFuture;
 use actix_security::http::security::web::{MemoryAuthenticator, RequestMatcherAuthorizer};
 use actix_security::http::security::{
-    AuthenticatedUser, AuthenticationManager, DenyAllPermissionEvaluator, PermissionError,
+    AuthenticatedUser, DelegatingPasswordEncoder, DenyAllPermissionEvaluator, PermissionError,
     PermissionEvaluator, User,
 };
 use actix_security::pre_authorize;
@@ -75,7 +75,7 @@ impl PermissionEvaluator for PostPermissions {
 }
 
 fn authenticator() -> MemoryAuthenticator {
-    AuthenticationManager::in_memory_authentication()
+    MemoryAuthenticator::with_encoder(DelegatingPasswordEncoder::new().allow_plain_text_passwords())
         .with_user(
             User::with_encoded_password("alice", "{noop}alice".into()).roles(&["USER".into()]),
         )

@@ -11,7 +11,7 @@
 //! # Usage
 //!
 //! ```
-//! # #[cfg(feature = "account-lock")]
+//! # #[cfg(all(feature = "account-lock", feature = "argon2"))]
 //! # {
 //! use std::sync::LazyLock;
 //!

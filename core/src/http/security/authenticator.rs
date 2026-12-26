@@ -14,10 +14,13 @@ use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
 
 use crate::http::security::config::{AsyncAuthenticator, AuthenticationUnavailable};
-#[cfg(feature = "argon2")]
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 use crate::http::security::crypto::DelegatingPasswordEncoder;
-#[cfg(not(feature = "argon2"))]
-use crate::http::security::crypto::NoOpPasswordEncoder;
 use crate::http::security::crypto::PasswordEncoder;
 use crate::http::security::ip_address::client_address;
 use crate::http::security::login_attempt::{AttemptGuard, LoginAttempt, LoginAttemptGuard};
@@ -74,19 +77,31 @@ pub struct MemoryAuthenticator {
 impl MemoryAuthenticator {
     /// Creates a new in-memory authenticator with no users.
     ///
-    /// The default password encoder is [`DelegatingPasswordEncoder`] (with
-    /// the `argon2` feature), so stored passwords must carry an `{id}` prefix
-    /// such as `{argon2}` or `{noop}`; a bare value never matches.
+    /// The default password encoder is [`DelegatingPasswordEncoder`], so
+    /// stored passwords must carry an `{id}` prefix such as `{argon2}`; a
+    /// bare value never matches, and neither does a `{noop}` one.
+    ///
+    /// Exists with one of the `argon2`, `bcrypt`, `scrypt` and `pbkdf2`
+    /// features. Without a password hash there is no safe default: use
+    /// [`with_encoder`](Self::with_encoder).
+    #[cfg(any(
+        feature = "argon2",
+        feature = "bcrypt",
+        feature = "pbkdf2",
+        feature = "scrypt"
+    ))]
     pub fn new() -> Self {
-        #[cfg(feature = "argon2")]
-        let encoder: Arc<dyn PasswordEncoder> = Arc::new(DelegatingPasswordEncoder::new());
-        #[cfg(not(feature = "argon2"))]
-        let encoder: Arc<dyn PasswordEncoder> = Arc::new(NoOpPasswordEncoder);
+        Self::with_encoder(DelegatingPasswordEncoder::new())
+    }
+
+    /// Creates a new in-memory authenticator with no users, that verifies
+    /// passwords with `encoder`.
+    pub fn with_encoder<E: PasswordEncoder + 'static>(encoder: E) -> Self {
         let dummy_hash = encoder.encode("dummy-password-for-timing-mitigation");
         MemoryAuthenticator {
             users: Arc::new(HashMap::new()),
             logged_users: HashMap::new(),
-            password_encoder: encoder,
+            password_encoder: Arc::new(encoder),
             dummy_hash: dummy_hash.into(),
             allow_header_credentials: false,
             password_checks: PasswordCheckLimit::shared(),
@@ -162,8 +177,9 @@ impl MemoryAuthenticator {
     ///
     /// # Example
     /// ```ignore
-    /// let authenticator = MemoryAuthenticator::new()
-    ///     .with_user(User::new("admin".into(), "password".into()));
+    /// let encoder = Argon2PasswordEncoder::new();
+    /// let authenticator = MemoryAuthenticator::with_encoder(encoder.clone())
+    ///     .with_user(User::with_encoded_password("admin", encoder.encode("password")));
     /// ```
     pub fn with_user(mut self, user: User) -> Self {
         use std::collections::hash_map::Entry;
@@ -303,6 +319,12 @@ impl MemoryAuthenticator {
     }
 }
 
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 impl Default for MemoryAuthenticator {
     fn default() -> Self {
         Self::new()
@@ -375,9 +397,26 @@ impl AsyncAuthenticator for MemoryAuthenticator {
     }
 }
 
+/// Without a password hash there is no default encoder to fall back to:
+///
+/// ```compile_fail,E0599
+/// actix_security_core::http::security::MemoryAuthenticator::new();
+/// ```
+#[cfg(all(
+    doctest,
+    not(any(
+        feature = "argon2",
+        feature = "bcrypt",
+        feature = "pbkdf2",
+        feature = "scrypt"
+    ))
+))]
+struct NoDefaultEncoderWithoutHash;
+
 #[cfg(all(test, feature = "http-basic"))]
 mod tests {
     use super::*;
+    use crate::http::security::crypto::NoOpPasswordEncoder;
     use actix_web::test::TestRequest;
     use base64::prelude::*;
     use std::sync::Mutex;
@@ -411,8 +450,7 @@ mod tests {
     }
 
     fn authenticator(encoder: &Recording) -> MemoryAuthenticator {
-        MemoryAuthenticator::new()
-            .password_encoder(encoder.clone())
+        MemoryAuthenticator::with_encoder(encoder.clone())
             .password_check_limit(PasswordCheckLimit::new(2, 2))
             .with_user(
                 User::with_encoded_password("alice", encoder.encode("secret"))
@@ -660,8 +698,7 @@ mod tests {
     #[actix_web::test]
     async fn check_that_does_not_finish_accepts_nothing() {
         let limit = PasswordCheckLimit::new(1, 0);
-        let authenticator = MemoryAuthenticator::new()
-            .password_encoder(Panicking)
+        let authenticator = MemoryAuthenticator::with_encoder(Panicking)
             .password_check_limit(limit.clone())
             .with_user(User::with_encoded_password("alice", "secret".to_string()));
 
@@ -682,7 +719,7 @@ mod tests {
     #[test]
     fn passwords_go_through_the_limit_of_the_process_by_default() {
         let encoder = Recording::default();
-        let by_default = MemoryAuthenticator::new().password_encoder(encoder.clone());
+        let by_default = MemoryAuthenticator::with_encoder(encoder.clone());
         assert!(by_default
             .password_checks
             .same_as(&PasswordCheckLimit::shared()));
@@ -797,7 +834,7 @@ mod tests {
     #[actix_web::test]
     async fn changing_the_encoder_changes_the_dummy_hash() {
         let encoder = Recording::default();
-        let authenticator = MemoryAuthenticator::new()
+        let authenticator = MemoryAuthenticator::with_encoder(NoOpPasswordEncoder)
             .password_check_limit(PasswordCheckLimit::new(1, 0))
             .password_encoder(encoder.clone());
 
@@ -807,6 +844,27 @@ mod tests {
             encoder.checks()[0].1,
             encoder.encode("dummy-password-for-timing-mitigation")
         );
+    }
+
+    #[cfg(any(
+        feature = "argon2",
+        feature = "bcrypt",
+        feature = "pbkdf2",
+        feature = "scrypt"
+    ))]
+    #[actix_web::test]
+    async fn plain_text_passwords_never_match_by_default() {
+        let authenticator = MemoryAuthenticator::new()
+            .with_user(User::with_encoded_password("alice", "secret".to_string()))
+            .with_user(User::with_encoded_password(
+                "bob",
+                "{noop}secret".to_string(),
+            ));
+
+        for username in ["alice", "bob"] {
+            let found = authenticator.authenticate(username, "secret").await;
+            assert!(found.expect("checked").is_none(), "{username}");
+        }
     }
 
     #[test]
@@ -947,8 +1005,7 @@ mod tests {
         #[actix_web::test]
         async fn check_that_does_not_finish_is_not_reported_to_the_guard() {
             let guard = Arc::new(RecordingGuard::default());
-            let authenticator = MemoryAuthenticator::new()
-                .password_encoder(Panicking)
+            let authenticator = MemoryAuthenticator::with_encoder(Panicking)
                 .password_check_limit(PasswordCheckLimit::new(1, 0))
                 .with_user(User::with_encoded_password("alice", "secret".to_string()))
                 .login_attempt_guard(Arc::clone(&guard));
@@ -1101,8 +1158,7 @@ mod tests {
                     proceed: Mutex::new(gate),
                 };
                 let locks = locks(2);
-                let authenticator = MemoryAuthenticator::new()
-                    .password_encoder(encoder)
+                let authenticator = MemoryAuthenticator::with_encoder(encoder)
                     .password_check_limit(PasswordCheckLimit::new(1, 0))
                     .with_user(User::with_encoded_password(
                         "alice",

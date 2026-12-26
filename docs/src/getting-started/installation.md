@@ -15,6 +15,9 @@ actix-security = "0.6"
 |---------|---------|-------------|
 | `macros` | ✓ | Procedural macros (`#[secured]`, `#[pre_authorize]`, etc.) |
 | `argon2` | ✓ | Enables Argon2 password encoding |
+| `bcrypt` | | Enables BCrypt password encoding |
+| `pbkdf2` | | Enables PBKDF2 password encoding |
+| `scrypt` | | Enables scrypt password encoding |
 | `http-basic` | ✓ | Enables HTTP Basic authentication |
 | `jwt` | | Enables JWT authentication |
 | `session` | | Enables Session-based authentication |
@@ -29,6 +32,21 @@ For a minimal installation without optional features:
 [dependencies]
 actix-security = { version = "0.6", default-features = false }
 ```
+
+This leaves out every password hash. `MemoryAuthenticator::new()`,
+`AuthenticationManager::in_memory_authentication()` and
+`DelegatingPasswordEncoder` then do not exist: there is no fallback to plain-text
+passwords. Enable one hash to get them back, and new passwords are encoded with
+it:
+
+```toml
+[dependencies]
+actix-security = { version = "0.6", default-features = false, features = ["bcrypt", "http-basic"] }
+```
+
+With several, the first of Argon2, BCrypt, scrypt and PBKDF2 is the default. To
+verify passwords with an encoder of your own, build the authenticator with
+`MemoryAuthenticator::with_encoder(encoder)`, which needs no feature.
 
 ### Full Installation
 

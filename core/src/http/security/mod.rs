@@ -35,7 +35,7 @@
 //! - `channel` - Channel security (HTTPS enforcement)
 //!
 //! # Feature Flags
-//! - `argon2`: Enables `Argon2PasswordEncoder` and `DelegatingPasswordEncoder`
+//! - `argon2`: Enables `Argon2PasswordEncoder`. This one and the three below also enable `DelegatingPasswordEncoder` and `MemoryAuthenticator::new`
 //! - `bcrypt`: Enables `BCryptPasswordEncoder`
 //! - `pbkdf2`: Enables `Pbkdf2PasswordEncoder`
 //! - `scrypt`: Enables `SCryptPasswordEncoder`
@@ -76,6 +76,8 @@ pub use channel::{ChannelRequirement, ChannelSecurity, ChannelSecurityConfig, Po
 pub use config::{AsyncAuthenticator, AuthenticationUnavailable, Authenticator, Authorizer};
 pub use constant_time::{constant_time_eq, constant_time_eq_str};
 pub use context::SecurityContext;
+#[cfg(feature = "argon2")]
+pub use crypto::Argon2PasswordEncoder;
 #[cfg(feature = "bcrypt")]
 pub use crypto::BCryptPasswordEncoder;
 #[cfg(any(feature = "argon2", feature = "pbkdf2", feature = "scrypt"))]
@@ -84,8 +86,13 @@ pub use crypto::InvalidEncoderParams;
 pub use crypto::Pbkdf2PasswordEncoder;
 #[cfg(feature = "scrypt")]
 pub use crypto::SCryptPasswordEncoder;
-#[cfg(feature = "argon2")]
-pub use crypto::{Argon2PasswordEncoder, DefaultEncoder, DelegatingPasswordEncoder};
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
+pub use crypto::{DefaultEncoder, DelegatingPasswordEncoder};
 pub use crypto::{NoOpPasswordEncoder, PasswordEncoder};
 #[cfg(feature = "csrf")]
 pub use csrf::{

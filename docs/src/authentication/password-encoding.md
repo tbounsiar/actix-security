@@ -207,7 +207,9 @@ assert!(encoder.matches("password", "password"));
 
 Verifies passwords stored in several formats, selected by an `{id}` prefix on
 the stored hash, and encodes new passwords with Argon2 by default. It is the
-default encoder of `MemoryAuthenticator`.
+default encoder of `MemoryAuthenticator`. Without the `argon2` feature, new
+passwords are encoded with the first of bcrypt, scrypt and PBKDF2 whose feature
+is enabled; with none of them the type does not exist.
 
 ```rust
 use actix_security::http::security::{DelegatingPasswordEncoder, PasswordEncoder};
@@ -219,28 +221,36 @@ let hash = encoder.encode("password");
 assert!(hash.starts_with("{argon2}"));
 assert!(encoder.matches("password", &hash));
 
-// Explicitly marked formats are accepted
-assert!(encoder.matches("old_password", "{noop}old_password"));   // testing only
+// Hashes of the other algorithms are accepted
 assert!(encoder.matches("password", "{bcrypt}$2b$12$..."));        // bcrypt feature
 assert!(encoder.matches("password", "{pbkdf2}$pbkdf2-sha256$..."));  // pbkdf2 feature
 assert!(encoder.matches("password", "{scrypt}$scrypt$..."));         // scrypt feature
 
 // Anything else never matches: no plain-text fallback
 assert!(!encoder.matches("password", "password"));
+assert!(!encoder.matches("password", "{noop}password"));
 assert!(!encoder.matches("{null}", "{null}"));
 ```
 
-Supported prefixes: `{argon2}`, `{bcrypt}` (with the `bcrypt` feature),
-`{pbkdf2}` (with the `pbkdf2` feature), `{scrypt}` (with the `scrypt`
-feature), `{noop}` (plain text, for tests) and `{null}` (never matches, for
-accounts that authenticate externally through SAML, OAuth2 or LDAP).
-Un-prefixed `$argon2...`, `$2...`, `$pbkdf2-...` and `$scrypt$...` hashes are
-accepted to ease migration of existing stores. Any other stored value is rejected, as Spring's
-`DelegatingPasswordEncoder` does for an unknown id.
+Supported prefixes: `{argon2}`, `{bcrypt}`, `{pbkdf2}` and `{scrypt}`, each with
+the feature of the same name, and `{null}` (never matches, for accounts that
+authenticate externally through SAML, OAuth2 or LDAP). Un-prefixed
+`$argon2...`, `$2...`, `$bcrypt-sha256$...`, `$pbkdf2-...` and `$scrypt$...`
+hashes are accepted to ease migration of existing stores. Any other stored
+value is rejected, as Spring's `DelegatingPasswordEncoder` does for an unknown
+id.
+
+`{noop}` marks a plain-text password. It is rejected like an unknown prefix
+unless the encoder is told to accept it, which prints a warning:
+
+```rust
+// For tests and demos: whoever reads the store has the passwords
+let encoder = DelegatingPasswordEncoder::new().allow_plain_text_passwords();
+assert!(encoder.matches("password", "{noop}password"));
+```
 
 New passwords can be encoded with another algorithm, and the encoders can be
-replaced to change their parameters. A default whose feature is disabled
-falls back to Argon2.
+replaced to change their parameters.
 
 ```rust
 let encoder = DelegatingPasswordEncoder::new()
@@ -281,7 +291,7 @@ It returns `true` for a hash of another encoder than the default one, and for a
 hash that is weaker than what the default encoder makes: fewer iterations or
 less memory, a lower bcrypt cost, Argon2i or Argon2d, an old version of Argon2.
 
-It knows the built-in encoders only (`argon2`, `bcrypt`, `pbkdf2`, `scrypt`, each behind its feature). To pick another default, use `default_encoder(DefaultEncoder::BCrypt)` or `use_bcrypt()`, `use_pbkdf2()`, `use_scrypt()`.
+It knows the built-in encoders only (`argon2`, `bcrypt`, `pbkdf2`, `scrypt`, each behind its feature). To pick another default, use `default_encoder(DefaultEncoder::BCrypt)` or `use_bcrypt()`, `use_pbkdf2()`, `use_scrypt()`: each exists with the feature of its encoder.
 
 ### 3. Never Log or Display Passwords
 

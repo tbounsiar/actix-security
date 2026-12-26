@@ -1188,14 +1188,14 @@ mod tests {
     mod challenge {
         use super::*;
         use crate::http::security::middleware::SecurityTransform;
-        use crate::http::security::{AuthenticationManager, MemoryAuthenticator};
+        use crate::http::security::{MemoryAuthenticator, NoOpPasswordEncoder};
         use actix_web::http::header::{LOCATION, WWW_AUTHENTICATE};
         use actix_web::http::StatusCode;
         use actix_web::test::{call_service, init_service, TestRequest};
         use actix_web::{web, App};
 
         fn authenticator() -> MemoryAuthenticator {
-            AuthenticationManager::in_memory_authentication()
+            MemoryAuthenticator::with_encoder(NoOpPasswordEncoder)
         }
 
         fn redirect() -> RequestMatcherAuthorizer {

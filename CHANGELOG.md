@@ -14,6 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ParseError::InvalidArguments`.
 - `JwkSetConfig::allow_any_issuer()` and `allow_any_audience()` give up the
   check of the `iss` or `aud` claim.
+- `AccountLockManager::begin_attempt` and `PendingAttempt`: a login attempt
+  that counts from before its password check. `LoginAttemptGuard::abandoned`
+  is called when a permitted attempt ends without an answer.
+- `LockConfig::identifier_normalizer(..)` and `normalize_identifier`.
+- `MemoryAuthenticator::with_encoder(..)`, available without any password hash
+  feature.
+- `Argon2PasswordEncoder::with_params(memory, iterations, parallelism)`, and
+  `upgrade_encoding` for Argon2.
+- `DelegatingPasswordEncoder::argon2_encoder(..)`, `bcrypt_encoder(..)` and
+  `allow_plain_text_passwords()`.
+- `insecure_for_tests()` on the four password encoders.
 - OAuth2: `OAuth2Config::required_acr_values(..)` and
   `max_authentication_age(..)` ask the provider for a kind of authentication
   and check the ID token. `acr`, `amr` and `auth_time` are exposed.
@@ -51,6 +62,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule.
 - **Breaking:** the username of an API key is its owner, or its id without
   one. It was its name.
+- **Breaking:** `BCryptPasswordEncoder` accepts a cost from 10 to 16, PBKDF2
+  from 600,000 to 2,000,000 iterations, and scrypt the parameters OWASP
+  recommends or more, N=2^17, r=8, p=1 by default. Weaker stored hashes still
+  verify, and `upgrade_encoding` reports them.
+- **Breaking:** `MemoryAuthenticator::new()` and
+  `AuthenticationManager::in_memory_authentication()` use the first enabled
+  hash of Argon2, BCrypt, scrypt and PBKDF2, and do not exist without one.
+- **Breaking:** `DelegatingPasswordEncoder` refuses `{noop}` passwords unless
+  `allow_plain_text_passwords()` is called. A `DefaultEncoder` variant exists
+  only with the feature of its encoder.
+- **Breaking:** `AccountLockManager` follows identifiers without surrounding
+  spaces and in lower case. `LockConfig` has a new public field.
+- Login attempts on one account beyond `max_attempts` in progress wait for one
+  to end.
 - **Breaking:** OAuth2: the username is `<registration id>|<subject>`, and
   `OAuth2User::username()` returns a `String`.
   `use_bare_subject_as_username(true)` keeps the subject alone.
@@ -92,6 +117,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sp_certificate`, `sso_binding` and `session_timeout`. They had no effect.
 
 ### Fixed
+- `CachingUserDetailsService` keeps a user under the username the store
+  returned: a write or an `invalidate` that names another spelling reaches the
+  cached entry.
+- A user loaded before a cache invalidation is not cached after it, and a
+  write whose request is dropped invalidates the cache.
 - OAuth2: `authorization_param` and `username_attribute` are honored. They
   were stored and ignored.
 - OAuth2: a user with provider attributes can be read back from a session.
@@ -106,6 +136,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   took a malformed `nbf` for a missing one (GHSA-h395-gr6q-cpjc in
   jsonwebtoken).
 - The name of an API key can no longer pass for a username in an access rule.
+- Wrong passwords sent in parallel share `max_attempts`. Each of them was
+  checked.
+- **Breaking:** bcrypt no longer ignores what follows the 72nd byte of a
+  password. A longer password is stored in the `$bcrypt-sha256$` format and
+  never matches a plain bcrypt hash.
+- A stored password hash with an excessive cost is refused before it is
+  computed.
+- Built without `argon2`, `MemoryAuthenticator::new()` no longer keeps and
+  compares passwords as plain text.
 - OAuth2: the same identifier at two providers is no longer the same user, and
   `login`, which users can change, is no longer an identifier.
 - OAuth2: the `Debug` output of `AuthorizationRequestState` hides the state,

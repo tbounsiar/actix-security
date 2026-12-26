@@ -28,6 +28,35 @@ URL patterns name decoded characters. Write `/files/a\+b` instead of `/files/a%2
 
 Built-in expression functions check their number of arguments. Write `hasAnyRole('A', 'B')`, not `hasRole('A', 'B')`. Read again each expression that stops compiling: the extra arguments were ignored, so the rule did not do what it said. A custom `ExpressionRoot` that answers a built-in name with another number of arguments has to rename its function.
 
+### Passwords
+
+- bcrypt read the first 72 bytes of a password only. A user whose password is longer and was hashed with bcrypt cannot log in until they reset it. The new hashes of such passwords take 83 characters: check the width of the column.
+- Hashes made with lower costs still verify. Encode the password again at login when `upgrade_encoding` returns `true`.
+- `BCryptPasswordEncoder::with_cost` panics outside 10 to 16. In tests, use `insecure_for_tests()`.
+- `{noop}` passwords need `DelegatingPasswordEncoder::new().allow_plain_text_passwords()`.
+- Without a password hash feature, replace `MemoryAuthenticator::new()` with `MemoryAuthenticator::with_encoder(encoder)`, or enable a hash.
+
+### Account locking
+
+`check_login` followed by `record_failure_with_ip` or `record_success_unless_locked` still compiles, but does not bound the attempts sent in parallel. In a login handler, begin the attempt before the check:
+
+```rust
+let Ok(attempt) = locks.begin_attempt(name, ip).await else {
+    return locked();
+};
+if password_ok {
+    if !attempt.succeed() {
+        return locked();
+    }
+} else if attempt.fail().is_locked() {
+    return locked();
+}
+```
+
+The built-in authenticators do it already. Your own `LoginAttemptGuard` has to give back in `abandoned` what `permits` reserves.
+
+`Alice` and `alice` share one lock. To follow the exact name, call `LockConfig::new().identifier_normalizer(str::to_string)`. A `LockConfig { .. }` literal needs `..LockConfig::default()`.
+
 ### Security headers
 
 `SecurityHeaders::strict()` has a stricter policy. Set your own with `content_security_policy(..)`, which replaces the whole policy, if your pages:

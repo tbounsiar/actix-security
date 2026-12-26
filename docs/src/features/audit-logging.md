@@ -11,7 +11,7 @@ Add the `audit` feature to your `Cargo.toml`:
 actix-security = { version = "0.6", features = ["audit"] }
 ```
 
-With the feature on, the components of the crate report their events by themselves: see [Built-in Events](#built-in-events). They need a `tracing` subscriber, or a [global logger](#global-logger), to go anywhere.
+With the feature on, the components of the crate report their events by themselves: see [Built-in Events](#built-in-events). They go to the `tracing` subscriber. Without one, they go to the logger of the `log` crate, such as `env_logger`. A [global logger](#global-logger) receives them as well.
 
 ## Basic Usage
 

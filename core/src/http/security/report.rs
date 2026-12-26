@@ -220,12 +220,17 @@ mod enabled {
         /// Whether anyone listens. Nothing is formatted otherwise.
         fn is_wanted(self) -> bool {
             let level = self.level();
+            // Without a subscriber, `tracing` hands its events to the `log`
+            // crate, and `tracing::enabled!` does not tell.
             let traced = if level == Level::DEBUG {
                 tracing::enabled!(target: TARGET, Level::DEBUG)
+                    || log::log_enabled!(target: TARGET, log::Level::Debug)
             } else if level == Level::INFO {
                 tracing::enabled!(target: TARGET, Level::INFO)
+                    || log::log_enabled!(target: TARGET, log::Level::Info)
             } else {
                 tracing::enabled!(target: TARGET, Level::WARN)
+                    || log::log_enabled!(target: TARGET, log::Level::Warn)
             };
             traced || listens(self.severity())
         }

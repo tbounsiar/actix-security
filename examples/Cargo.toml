@@ -97,7 +97,7 @@ actix-http = "3"
 actix-web = { version = "4", features = ["macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies"] }
-jsonwebtoken = "9"
+jsonwebtoken = "10"
 rsa = "0.9"
 
 # Integration test files

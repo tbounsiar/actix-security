@@ -92,7 +92,7 @@ scrypt = { version = "0.12.0", default-features = false, features = ["phc", "get
 base64 = { version = "0.22", optional = true }
 
 # JWT Authentication (optional)
-jsonwebtoken = { version = "9", optional = true }
+jsonwebtoken = { version = "10", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 

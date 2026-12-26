@@ -18,7 +18,6 @@ actix-security = { version = "0.6", features = [
     "argon2"
 ] }
 actix-session = { version = "0.12", features = ["cookie-session"] }
-tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ```
 
@@ -26,7 +25,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 - **Rate Limiting**: 5 logins per minute for each client address
 - **Account Locking**: 3 failed attempts = 15 minute lock, twice as long each time, at most 24 hours
-- **Audit Logging**: Security events logged to console
+- **Audit Logging**: The events that the library reports, on the console
 - **Form Login**: HTML form, one answer for every refused login
 - **CSRF Protection**: `POST /login` and `POST /logout` need the token of the form
 - **Password Encoding**: Argon2, checked off the worker threads
@@ -119,18 +118,35 @@ The logins of the sections above count too. `X-RateLimit-Remaining` in the respo
 
 ### 4. Audit Logging
 
-The console shows the events of a login of `admin`, then of three wrong passwords for `user` (without the timestamps):
+The library reports the events itself: the example only sets up a `tracing` subscriber. The console shows, without the timestamps, a login form without its token, a login of `admin`, a page, a logout, then three wrong passwords for `user` and the right one:
 
 ```text
- INFO actix_security::audit: Security event event_type=AUTHENTICATION_SUCCESS user="admin" ip="127.0.0.1" path="-" method="-"
+ WARN actix_security::audit: Request refused: no CSRF token event_type="CSRF_TOKEN_MISSING" ip=127.0.0.1 client_ip=127.0.0.1 path="/login" method=POST reason=token_missing
+ INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" client_ip=127.0.0.1 credential=password
+ INFO actix_security::audit: User logged in: session created event_type="SESSION_CREATED" user="admin" client_ip=-
  INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip=127.0.0.1 client_ip=127.0.0.1 path="/" method=GET
-ERROR actix_security::audit: Security error event_type=AUTHENTICATION_FAILURE user="user" ip="127.0.0.1" path="-" method="-" error="Invalid credentials or locked account"
-ERROR actix_security::audit: Security error event_type=AUTHENTICATION_FAILURE user="user" ip="127.0.0.1" path="-" method="-" error="Invalid credentials or locked account"
+ INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip=127.0.0.1 client_ip=127.0.0.1 path="/logout" method=POST
+ INFO actix_security::audit: User logged out event_type="LOGOUT" user="admin" client_ip=-
+ WARN actix_security::audit: Authentication failed: credentials refused event_type="AUTHENTICATION_FAILURE" user="user" client_ip=127.0.0.1 reason=bad_credentials credential=password
+ WARN actix_security::audit: Authentication failed: credentials refused event_type="AUTHENTICATION_FAILURE" user="user" client_ip=127.0.0.1 reason=bad_credentials credential=password
  WARN actix_security::audit: Account locked after repeated failed logins event_type="ACCOUNT_LOCKED" user="user" client_ip=127.0.0.1 permanent=false
-ERROR actix_security::audit: Security error event_type=AUTHENTICATION_FAILURE user="user" ip="127.0.0.1" path="-" method="-" error="Invalid credentials or locked account"
+ WARN actix_security::audit: Authentication failed: credentials refused event_type="AUTHENTICATION_FAILURE" user="user" client_ip=127.0.0.1 reason=bad_credentials credential=password
+ WARN actix_security::audit: Authentication failed: credentials refused event_type="AUTHENTICATION_FAILURE" user="user" client_ip=127.0.0.1 reason=account_locked credential=password
 ```
 
-The login handler logs the first line and the `AUTHENTICATION_FAILURE` ones through an `AuditLogger`. The library logs the others: `SecurityTransform` one line for each request of a logged-in user, the `AccountLockManager` each lock. Refusals by the rate limiter or for a missing CSRF token are not logged.
+One more login in the same minute is refused by the rate limiter:
+
+```text
+ INFO actix_security::audit: Request refused: rate limit exceeded event_type="RATE_LIMIT_EXCEEDED" ip=127.0.0.1 client_ip=127.0.0.1 path="/login" method=POST retry_after=47
+```
+
+A login with a name that has no account is reported without the name, which may be a password typed in the wrong field:
+
+```text
+ WARN actix_security::audit: Authentication failed: credentials refused event_type="AUTHENTICATION_FAILURE" unknown_user=true client_ip=127.0.0.1 reason=bad_credentials credential=password
+```
+
+`RUST_LOG=actix_security::audit=warn` keeps the refusals and the locks only. To store the events, see the [audit_logging](../audit_logging/README.md) example.
 
 ### 5. Security Headers
 

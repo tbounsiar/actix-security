@@ -3,7 +3,7 @@
 //! This example demonstrates several security features working together:
 //! - Rate Limiting (of the login, by client address)
 //! - Account Locking (failed attempts)
-//! - Audit Logging (security events)
+//! - Audit Logging (the events that the library reports)
 //! - Form Login with CSRF protection
 //! - Sessions that expire and can be ended on the server
 //! - Security Headers, with a policy that refuses inline styles and scripts
@@ -22,12 +22,11 @@
 
 use actix_security::http::security::{
     client_address, middleware::SecurityTransform, Access, AccountLockManager,
-    Argon2PasswordEncoder, AuditLogger, AuthenticatedUser, AuthenticationManager,
-    AuthorizationManager, ConcurrentSessionControl, CsrfConfig, CsrfProtection, CsrfToken,
-    FormLoginConfig, FormLoginHandler, InMemorySessionRegistry, IpAddressMatcher, LockConfig,
-    LoginForm, MemoryAuthenticator, PasswordCheckError, PasswordEncoder, RateLimitConfig,
-    RateLimiter, RequestMatcherAuthorizer, SecurityEvent, SecurityEventType, SecurityHeaders,
-    SessionAuthenticator, SessionConfig, TracingHandler, User,
+    Argon2PasswordEncoder, AuthenticatedUser, AuthenticationManager, AuthorizationManager,
+    ConcurrentSessionControl, CsrfConfig, CsrfProtection, CsrfToken, FormLoginConfig,
+    FormLoginHandler, InMemorySessionRegistry, IpAddressMatcher, LockConfig, LoginForm,
+    MemoryAuthenticator, PasswordCheckError, PasswordEncoder, RateLimitConfig, RateLimiter,
+    RequestMatcherAuthorizer, SecurityHeaders, SessionAuthenticator, SessionConfig, User,
 };
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{
@@ -94,15 +93,6 @@ fn csrf_token(req: &HttpRequest) -> String {
         .get::<CsrfToken>()
         .map(|t| t.value().to_string())
         .unwrap_or_default()
-}
-
-/// The address of the client, as text for the audit log.
-///
-/// `SecurityTransform` has resolved it with its trusted proxies. A header
-/// such as `X-Forwarded-For` alone is whatever the client wrote. A handler
-/// outside the middleware calls `resolve_client_address`.
-fn client_ip(req: &HttpRequest) -> String {
-    client_address(req).map_or_else(|| "unknown".to_string(), |address| address.to_string())
 }
 
 /// For text written into a page: a username may hold markup.
@@ -203,57 +193,37 @@ async fn login(
     form: web::Form<LoginForm>,
     users: web::Data<MemoryAuthenticator>,
     form_login: web::Data<FormLoginHandler>,
-    audit_logger: web::Data<AuditLogger>,
 ) -> impl Responder {
     // Counts the attempt before it checks the password, off the worker
     // thread. The address says whose failures a right password clears.
+    // `SecurityTransform` has resolved it with its trusted proxies: a handler
+    // outside the middleware calls `resolve_client_address`.
+    //
+    // The library reports how each login ended. Do not log the name that a
+    // refused visitor typed: it may be a password in the wrong field.
     match users
         .authenticate_from(&form.username, &form.password, client_address(&req))
         .await
     {
-        Ok(Some(user)) => {
-            audit_logger.log_login_success(user.get_username(), &client_ip(&req));
-            // `SessionAuthenticator::login` (new session id), a new CSRF
-            // token, then a redirect to "/"
-            form_login.on_authentication_success(&req, &user, None)
-        }
+        // `SessionAuthenticator::login` (new session id), a new CSRF token,
+        // then a redirect to "/"
+        Ok(Some(user)) => form_login.on_authentication_success(&req, &user, None),
         // A wrong password, an unknown user or a locked account: one answer,
         // after the same time. Which one it was is not for the visitor.
-        Ok(None) => {
-            audit_logger.log_login_failure(
-                &form.username,
-                &client_ip(&req),
-                "Invalid credentials or locked account",
-            );
-            form_login.on_authentication_failure()
-        }
+        Ok(None) => form_login.on_authentication_failure(),
         // Too many checks at once: this password was not looked at.
         Err(PasswordCheckError::Overloaded) => HttpResponse::ServiceUnavailable()
             .insert_header(("Retry-After", "1"))
             .finish(),
         // Answered like a wrong password: the check may have failed on the
         // stored hash of this account alone
-        Err(error) => {
-            tracing::error!("the password check of a login did not finish: {error}");
-            form_login.on_authentication_failure()
-        }
+        Err(_) => form_login.on_authentication_failure(),
     }
 }
 
 /// Logout handler
 #[post("/logout")]
-async fn logout(
-    req: HttpRequest,
-    user: AuthenticatedUser,
-    session: Session,
-    form_login: web::Data<FormLoginHandler>,
-    audit_logger: web::Data<AuditLogger>,
-) -> impl Responder {
-    audit_logger.log(
-        SecurityEvent::new(SecurityEventType::Logout)
-            .username(user.get_username())
-            .ip_address(client_ip(&req)),
-    );
+async fn logout(session: Session, form_login: web::Data<FormLoginHandler>) -> impl Responder {
     form_login.on_logout(&session)
 }
 
@@ -309,9 +279,6 @@ pub fn run(
         SESSION_CONFIG.clone(),
     ));
 
-    // To the `tracing` target of the events that the library logs itself
-    let audit_logger = web::Data::new(AuditLogger::new().add_handler(TracingHandler::new()));
-
     // A lock stops the guesses on one account. This stops the client that
     // tries one password on many accounts.
     let login_limiter = RateLimiter::new(RateLimitConfig::new().requests_per_minute(5))
@@ -326,7 +293,6 @@ pub fn run(
         App::new()
             .app_data(users.clone())
             .app_data(form_login.clone())
-            .app_data(audit_logger.clone())
             // Public routes: outside the scope below, and before it
             .service(health)
             .service(style)
@@ -373,6 +339,9 @@ pub fn run(
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    // The library writes its events to the `tracing` target
+    // `actix_security::audit`. The audit_logging example shows how to store
+    // them.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

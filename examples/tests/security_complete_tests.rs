@@ -3,6 +3,8 @@
 
 use actix_security::http::security::IpAddressMatcher;
 use reqwest::Client;
+use std::io::Write;
+use std::sync::{LazyLock, Mutex};
 
 #[path = "../src/security_complete/main.rs"]
 #[allow(dead_code)]
@@ -199,4 +201,59 @@ async fn pages_fit_the_strict_policy() {
         }
         assert!(html.contains(r#"href="/style.css""#));
     }
+}
+
+/// What the process logs, for all the tests of this file.
+static LOG: LazyLock<&'static Mutex<Vec<u8>>> = LazyLock::new(|| {
+    struct Log(&'static Mutex<Vec<u8>>);
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log: &'static Mutex<Vec<u8>> = Box::leak(Box::default());
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || Log(log))
+        .init();
+    log
+});
+
+fn log_lines() -> Vec<String> {
+    let log = String::from_utf8(LOG.lock().unwrap().clone()).unwrap();
+    log.lines().map(str::to_string).collect()
+}
+
+/// The library reports each login. A second report by the example would show
+/// here, and so would the name that the visitor typed.
+#[actix_web::test]
+async fn each_login_is_reported_once_without_a_name_that_has_no_account() {
+    LazyLock::force(&LOG);
+    // The other tests log too: these addresses are only used here
+    let url = start(&["127.0.0.1"]);
+    let client = support::browser();
+    let typed = "typed-in-the-wrong-field";
+
+    for (address, username, password, event, user) in [
+        ("198.51.100.1", "admin", "wrong", "FAILURE", true),
+        ("198.51.100.2", typed, "wrong", "FAILURE", false),
+        ("198.51.100.3", "admin", "admin", "SUCCESS", true),
+    ] {
+        login_from(&client, &url, address, username, password).await;
+
+        let lines: Vec<_> = log_lines()
+            .into_iter()
+            .filter(|line| line.contains("AUTHENTICATION_FAILURE") || line.contains("_SUCCESS"))
+            .filter(|line| line.contains(address))
+            .collect();
+        assert_eq!(lines.len(), 1, "{address}: {lines:#?}");
+        assert!(lines[0].contains(&format!("AUTHENTICATION_{event}")));
+        assert_eq!(lines[0].contains(r#"user="admin""#), user, "{}", lines[0]);
+    }
+    assert!(!log_lines().iter().any(|line| line.contains(typed)));
 }

@@ -78,7 +78,7 @@ pub use constant_time::{constant_time_eq, constant_time_eq_str};
 pub use context::SecurityContext;
 #[cfg(feature = "bcrypt")]
 pub use crypto::BCryptPasswordEncoder;
-#[cfg(any(feature = "pbkdf2", feature = "scrypt"))]
+#[cfg(any(feature = "argon2", feature = "pbkdf2", feature = "scrypt"))]
 pub use crypto::InvalidEncoderParams;
 #[cfg(feature = "pbkdf2")]
 pub use crypto::Pbkdf2PasswordEncoder;

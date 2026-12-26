@@ -50,6 +50,10 @@ pub trait PasswordEncoder: Send + Sync {
 
     /// Returns true if the encoded password should be upgraded for better security.
     ///
+    /// The built-in encoders answer `true` for a hash that is weaker than
+    /// what [`encode`](Self::encode) makes in any of its parameters, and for
+    /// one they cannot read.
+    ///
     /// # Spring Equivalent
     /// `PasswordEncoder.upgradeEncoding(String encodedPassword)`
     fn upgrade_encoding(&self, _encoded_password: &str) -> bool {
@@ -64,6 +68,14 @@ pub trait PasswordEncoder: Send + Sync {
 ///
 /// Argon2 is the winner of the Password Hashing Competition and is recommended
 /// by OWASP for password storage.
+///
+/// New hashes are Argon2id version 1.3. Verification reads the variant, the
+/// version and the cost from the stored hash, so that hashes made with other
+/// parameters keep working. It refuses, before computing anything, a hash
+/// that asks for more than [`MAX_MEMORY_KIB`](Self::MAX_MEMORY_KIB),
+/// [`MAX_WORK`](Self::MAX_WORK) or [`MAX_PARALLELISM`](Self::MAX_PARALLELISM):
+/// whoever can write a hash into the user store must not be able to tie up
+/// the server with it.
 ///
 /// # Feature Flag
 /// Requires the `argon2` feature (enabled by default).
@@ -80,6 +92,10 @@ pub trait PasswordEncoder: Send + Sync {
 ///
 /// // Verify wrong password
 /// assert!(!encoder.matches("wrong_password", &hash));
+///
+/// // More memory: 64 MiB, 3 iterations, 4 lanes
+/// let stronger = Argon2PasswordEncoder::with_params(64 * 1024, 3, 4).unwrap();
+/// assert!(stronger.upgrade_encoding(&hash));
 /// ```
 #[cfg(feature = "argon2")]
 #[derive(Clone)]
@@ -89,11 +105,112 @@ pub struct Argon2PasswordEncoder {
 
 #[cfg(feature = "argon2")]
 impl Argon2PasswordEncoder {
-    /// Creates a new Argon2 password encoder with default settings.
+    /// Default memory, in KiB (19 MiB).
+    pub const DEFAULT_MEMORY_KIB: u32 = argon2::Params::DEFAULT_M_COST;
+    /// Default number of iterations.
+    pub const DEFAULT_ITERATIONS: u32 = argon2::Params::DEFAULT_T_COST;
+    /// Default number of lanes.
+    pub const DEFAULT_PARALLELISM: u32 = argon2::Params::DEFAULT_P_COST;
+    /// Lowest memory accepted when building an encoder, in KiB: the OWASP
+    /// minimum for 2 iterations, which is also the default.
+    pub const MIN_MEMORY_KIB: u32 = Self::DEFAULT_MEMORY_KIB;
+    /// Lowest number of iterations accepted when building an encoder.
+    pub const MIN_ITERATIONS: u32 = Self::DEFAULT_ITERATIONS;
+    /// Highest memory accepted (256 MiB), when building an encoder and when
+    /// verifying a stored hash.
+    pub const MAX_MEMORY_KIB: u32 = 256 * 1024;
+    /// Highest work accepted (memory in KiB times iterations), when building
+    /// an encoder and when verifying a stored hash: about 27 times the
+    /// default, or 4 iterations over the highest memory.
+    pub const MAX_WORK: u64 = 1 << 20;
+    /// Highest number of lanes accepted, when building an encoder and when
+    /// verifying a stored hash.
+    pub const MAX_PARALLELISM: u32 = 64;
+    const HASH_LENGTH: usize = argon2::Params::DEFAULT_OUTPUT_LEN;
+
+    /// Creates a new Argon2 password encoder with default settings:
+    /// Argon2id, 19 MiB of memory, 2 iterations, 1 lane.
     pub fn new() -> Self {
         Argon2PasswordEncoder {
             argon2: Argon2::default(),
         }
+    }
+
+    /// Creates an encoder with custom parameters: the memory in KiB, the
+    /// number of iterations and the number of lanes.
+    ///
+    /// Each password check takes that much memory, and several run at once
+    /// (see [`PasswordCheckLimit`](crate::http::security::PasswordCheckLimit)).
+    /// The lanes are computed one after the other: more of them do not make
+    /// a check faster.
+    ///
+    /// # Errors
+    /// When the memory is outside [`MIN_MEMORY_KIB`](Self::MIN_MEMORY_KIB)..=[`MAX_MEMORY_KIB`](Self::MAX_MEMORY_KIB),
+    /// the iterations are below [`MIN_ITERATIONS`](Self::MIN_ITERATIONS),
+    /// memory times iterations exceeds [`MAX_WORK`](Self::MAX_WORK), or the
+    /// lanes are outside 1..=[`MAX_PARALLELISM`](Self::MAX_PARALLELISM).
+    pub fn with_params(
+        memory_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+    ) -> Result<Self, InvalidEncoderParams> {
+        if memory_kib < Self::MIN_MEMORY_KIB || iterations < Self::MIN_ITERATIONS {
+            return Err(InvalidEncoderParams {
+                reason: "Argon2 needs at least 19456 KiB of memory and 2 iterations",
+            });
+        }
+        if !Self::within_limits(memory_kib, iterations, parallelism) {
+            return Err(InvalidEncoderParams {
+                reason: "Argon2 parameters above the supported maximum, or no lane",
+            });
+        }
+        Ok(Self::build(memory_kib, iterations, parallelism))
+    }
+
+    /// An encoder that is fast because it protects nothing, for the tests of
+    /// an application: 8 KiB of memory, 1 iteration.
+    ///
+    /// # Warning
+    /// **NEVER use this in production!** Its hashes are cracked at the speed
+    /// of a plain digest.
+    pub fn insecure_for_tests() -> Self {
+        Self::build(argon2::Params::MIN_M_COST, 1, 1)
+    }
+
+    fn build(memory_kib: u32, iterations: u32, parallelism: u32) -> Self {
+        let params = argon2::Params::new(memory_kib, iterations, parallelism, None)
+            .expect("Argon2 parameters are checked by the caller");
+        Self {
+            argon2: Argon2::from(params),
+        }
+    }
+
+    fn within_limits(memory_kib: u32, iterations: u32, parallelism: u32) -> bool {
+        memory_kib <= Self::MAX_MEMORY_KIB
+            && (1..=Self::MAX_PARALLELISM).contains(&parallelism)
+            && u64::from(memory_kib) * u64::from(iterations) <= Self::MAX_WORK
+    }
+
+    /// Parses a stored hash and checks its parameters are within limits.
+    fn parse(encoded_password: &str) -> Option<(PasswordHash<'_>, argon2::Params)> {
+        let hash = PasswordHash::new(encoded_password).ok()?;
+        argon2::Algorithm::try_from(hash.algorithm).ok()?;
+        // Checked on the raw values, before `argon2::Params` sees them: its
+        // constructor multiplies the lanes without an overflow check, which
+        // panics in debug builds on hostile values.
+        let value = |name: &str, default: u32| match hash.params.get(name) {
+            Some(value) => value.decimal().ok(),
+            None => Some(default),
+        };
+        if !Self::within_limits(
+            value("m", Self::DEFAULT_MEMORY_KIB)?,
+            value("t", Self::DEFAULT_ITERATIONS)?,
+            value("p", Self::DEFAULT_PARALLELISM)?,
+        ) {
+            return None;
+        }
+        let params = argon2::Params::try_from(&hash).ok()?;
+        Some((hash, params))
     }
 }
 
@@ -115,12 +232,27 @@ impl PasswordEncoder for Argon2PasswordEncoder {
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        match PasswordHash::new(encoded_password) {
-            Ok(parsed_hash) => self
+        match Self::parse(encoded_password) {
+            Some((parsed_hash, _)) => self
                 .argon2
                 .verify_password(raw_password.as_bytes(), &parsed_hash)
                 .is_ok(),
-            Err(_) => false,
+            None => false,
+        }
+    }
+
+    fn upgrade_encoding(&self, encoded_password: &str) -> bool {
+        match Self::parse(encoded_password) {
+            Some((hash, params)) => {
+                let current = self.argon2.params();
+                hash.algorithm != argon2::ARGON2ID_IDENT
+                    || hash.version != Some(argon2::Version::V0x13.into())
+                    || params.m_cost() < current.m_cost()
+                    || params.t_cost() < current.t_cost()
+                    || params.p_cost() < current.p_cost()
+                    || hash.hash.is_none_or(|h| h.len() < Self::HASH_LENGTH)
+            }
+            None => true,
         }
     }
 }
@@ -146,6 +278,13 @@ impl PasswordEncoder for Argon2PasswordEncoder {
 /// A `$2b$` hash never matches a password over 72 bytes: it was made from
 /// the first 72 bytes alone, and any other ending would match as well.
 ///
+/// # Cost
+/// Verification reads the cost from the stored hash. A low one still
+/// verifies ([`upgrade_encoding`](PasswordEncoder::upgrade_encoding) tells
+/// when to replace the hash); one above [`MAX_COST`](Self::MAX_COST) is
+/// refused before anything is computed, since each step doubles the time and
+/// a hash planted in the store could keep a thread busy for days.
+///
 /// # Feature Flag
 /// Requires the `bcrypt` feature.
 ///
@@ -170,23 +309,50 @@ impl BCryptPasswordEncoder {
     /// Longest password, in bytes, that bcrypt reads whole.
     const MAX_PLAIN_LEN: usize = 72;
 
+    /// Default cost.
+    pub const DEFAULT_COST: u32 = 12;
+    /// Lowest cost accepted when building an encoder.
+    pub const MIN_COST: u32 = 10;
+    /// Highest cost accepted, when building an encoder and when verifying a
+    /// stored hash: 16 times the work of the default.
+    pub const MAX_COST: u32 = 16;
+
     /// Creates a new BCrypt password encoder with default cost (12).
     pub fn new() -> Self {
-        Self { cost: 12 }
+        Self {
+            cost: Self::DEFAULT_COST,
+        }
     }
 
     /// Creates a new BCrypt password encoder with custom cost.
     ///
-    /// Cost should be between 4 and 31. Higher values are more secure
-    /// but slower. Default is 12.
+    /// Each step doubles the time of a password check. Default is 12.
+    ///
+    /// # Panics
+    /// If `cost` is outside [`MIN_COST`](Self::MIN_COST)..=[`MAX_COST`](Self::MAX_COST).
     pub fn with_cost(cost: u32) -> Self {
-        let cost = cost.clamp(4, 31);
+        assert!(
+            (Self::MIN_COST..=Self::MAX_COST).contains(&cost),
+            "BCryptPasswordEncoder::with_cost takes a cost from {} to {}, not {cost}; \
+             tests can use BCryptPasswordEncoder::insecure_for_tests()",
+            Self::MIN_COST,
+            Self::MAX_COST,
+        );
         Self { cost }
+    }
+
+    /// An encoder that is fast because it protects little, for the tests of
+    /// an application: cost 4.
+    ///
+    /// # Warning
+    /// **NEVER use this in production!**
+    pub fn insecure_for_tests() -> Self {
+        Self { cost: 4 }
     }
 
     /// Create encoder with strength level.
     ///
-    /// - `weak`: cost 10 (fast, for development)
+    /// - `weak`: cost 10 (the lowest accepted)
     /// - `default`: cost 12 (balanced)
     /// - `strong`: cost 14 (secure, slower)
     pub fn with_strength(strength: &str) -> Self {
@@ -222,29 +388,30 @@ impl StoredBcrypt {
     const SHA256_PREFIX: &'static str = "$bcrypt-sha256$v=2,t=2b,r=";
     const SALT_LEN: usize = 22;
 
+    /// Parses a stored hash and checks its cost is within limits.
     fn parse(encoded_password: &str) -> Option<Self> {
-        let Some(rest) = encoded_password.strip_prefix(Self::SHA256_PREFIX) else {
-            return Some(Self {
-                cost: encoded_password
-                    .parse::<bcrypt::HashParts>()
-                    .ok()?
-                    .get_cost(),
-                bcrypt: encoded_password.to_string(),
-                hmac_key: None,
-            });
+        let (bcrypt, hmac_key) = match encoded_password.strip_prefix(Self::SHA256_PREFIX) {
+            Some(rest) => {
+                let mut parts = rest.split('$');
+                let (cost, salt, digest) = (parts.next()?, parts.next()?, parts.next()?);
+                if parts.next().is_some() || salt.len() != Self::SALT_LEN {
+                    return None;
+                }
+                let cost: u32 = cost.parse().ok()?;
+                (
+                    format!("$2b${cost:02}${salt}{digest}"),
+                    Some(salt.to_string()),
+                )
+            }
+            None => (encoded_password.to_string(), None),
         };
-        let mut parts = rest.split('$');
-        let (cost, salt, digest) = (parts.next()?, parts.next()?, parts.next()?);
-        if parts.next().is_some() || salt.len() != Self::SALT_LEN {
-            return None;
-        }
-        let cost = cost.parse().ok()?;
-        let bcrypt = format!("$2b${cost:02}${salt}{digest}");
-        bcrypt.parse::<bcrypt::HashParts>().ok()?;
-        Some(Self {
+        // The parser `bcrypt::verify` uses: the cost checked here is the one
+        // it goes by.
+        let cost = bcrypt.parse::<bcrypt::HashParts>().ok()?.get_cost();
+        (cost <= BCryptPasswordEncoder::MAX_COST).then_some(Self {
             cost,
             bcrypt,
-            hmac_key: Some(salt.to_string()),
+            hmac_key,
         })
     }
 }
@@ -313,7 +480,8 @@ impl PasswordEncoder for BCryptPasswordEncoder {
 
     fn upgrade_encoding(&self, encoded_password: &str) -> bool {
         match StoredBcrypt::parse(encoded_password) {
-            Some(stored) => stored.cost < self.cost,
+            // `$2x$` marks the hashes of a crypt_blowfish bug.
+            Some(stored) => stored.cost < self.cost || stored.bcrypt.starts_with("$2x$"),
             None => true, // Invalid hash or unable to parse, recommend re-encoding
         }
     }
@@ -321,7 +489,7 @@ impl PasswordEncoder for BCryptPasswordEncoder {
 
 /// Error returned when a password encoder is built with parameters outside
 /// the supported range.
-#[cfg(any(feature = "pbkdf2", feature = "scrypt"))]
+#[cfg(any(feature = "argon2", feature = "pbkdf2", feature = "scrypt"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::Error)]
 #[display("invalid password encoder parameters: {reason}")]
 pub struct InvalidEncoderParams {
@@ -331,9 +499,10 @@ pub struct InvalidEncoderParams {
 /// PBKDF2 password encoder (PBKDF2-HMAC-SHA256).
 ///
 /// # Spring Security Equivalent
-/// `Pbkdf2PasswordEncoder` with `SecretKeyFactoryAlgorithm.PBKDF2WithHmacSHA256`
-/// and the `SPRING_SECURITY_v5_8` defaults: 310,000 iterations, a 16-byte random
-/// salt and a 256-bit hash.
+/// `Pbkdf2PasswordEncoder` with `SecretKeyFactoryAlgorithm.PBKDF2WithHmacSHA256`,
+/// a 16-byte random salt and a 256-bit hash, as with its `SPRING_SECURITY_v5_8`
+/// defaults. The iteration count is higher: 600,000, the OWASP minimum, where
+/// Spring has 310,000.
 ///
 /// Use it when a policy asks for the password hashing function that NIST
 /// approves (SP 800-132). Otherwise prefer [`Argon2PasswordEncoder`]. The
@@ -341,12 +510,14 @@ pub struct InvalidEncoderParams {
 /// encoder alone does not make an application FIPS 140 compliant.
 ///
 /// Hashes are written in the PHC string format
-/// (`$pbkdf2-sha256$i=310000,l=32$<salt>$<hash>`), not in Spring's hex format,
+/// (`$pbkdf2-sha256$i=600000,l=32$<salt>$<hash>`), not in Spring's hex format,
 /// so hashes produced by Spring's `Pbkdf2PasswordEncoder` cannot be verified.
 ///
 /// Verification reads the iteration count from the stored hash and refuses
 /// hashes above [`Pbkdf2PasswordEncoder::MAX_ITERATIONS`], so the work a
-/// tampered hash can cause is bounded to a few times the default. `$pbkdf2-sha512$` hashes are verified too.
+/// tampered hash can cause is bounded to a few times the default. Hashes with
+/// fewer iterations than [`Pbkdf2PasswordEncoder::MIN_ITERATIONS`] still
+/// verify. `$pbkdf2-sha512$` hashes are verified too.
 ///
 /// # Feature Flag
 /// Requires the `pbkdf2` feature.
@@ -358,7 +529,7 @@ pub struct InvalidEncoderParams {
 /// let encoder = Pbkdf2PasswordEncoder::new();
 /// let hash = encoder.encode("secret_password");
 ///
-/// assert!(hash.starts_with("$pbkdf2-sha256$i=310000,l=32$"));
+/// assert!(hash.starts_with("$pbkdf2-sha256$i=600000,l=32$"));
 /// assert!(encoder.matches("secret_password", &hash));
 /// assert!(!encoder.matches("wrong_password", &hash));
 /// ```
@@ -370,16 +541,17 @@ pub struct Pbkdf2PasswordEncoder {
 
 #[cfg(feature = "pbkdf2")]
 impl Pbkdf2PasswordEncoder {
-    /// Default iteration count (Spring's `SPRING_SECURITY_v5_8` value).
-    pub const DEFAULT_ITERATIONS: u32 = 310_000;
-    /// Lowest iteration count accepted when building an encoder.
-    pub const MIN_ITERATIONS: u32 = pbkdf2::Params::MIN_ROUNDS;
+    /// Default iteration count.
+    pub const DEFAULT_ITERATIONS: u32 = 600_000;
+    /// Lowest iteration count accepted when building an encoder: the OWASP
+    /// minimum for HMAC-SHA256, which is also the default.
+    pub const MIN_ITERATIONS: u32 = 600_000;
     /// Highest iteration count accepted, when building an encoder and when
     /// verifying a stored hash.
     pub const MAX_ITERATIONS: u32 = 2_000_000;
     const HASH_LENGTH: usize = 32;
 
-    /// Creates an encoder with Spring's defaults (310,000 iterations).
+    /// Creates an encoder with the default iteration count (600,000).
     pub fn new() -> Self {
         Self {
             iterations: Self::DEFAULT_ITERATIONS,
@@ -394,10 +566,21 @@ impl Pbkdf2PasswordEncoder {
     pub fn with_iterations(iterations: u32) -> Result<Self, InvalidEncoderParams> {
         if !(Self::MIN_ITERATIONS..=Self::MAX_ITERATIONS).contains(&iterations) {
             return Err(InvalidEncoderParams {
-                reason: "PBKDF2 iterations out of range",
+                reason: "PBKDF2 takes from 600000 to 2000000 iterations",
             });
         }
         Ok(Self { iterations })
+    }
+
+    /// An encoder that is fast because it protects little, for the tests of
+    /// an application: 1,000 iterations.
+    ///
+    /// # Warning
+    /// **NEVER use this in production!**
+    pub fn insecure_for_tests() -> Self {
+        Self {
+            iterations: pbkdf2::Params::MIN_ROUNDS,
+        }
     }
 
     /// The iteration count used for new hashes.
@@ -464,12 +647,17 @@ impl PasswordEncoder for Pbkdf2PasswordEncoder {
 /// scrypt password encoder.
 ///
 /// # Spring Security Equivalent
-/// `SCryptPasswordEncoder` with the `SPRING_SECURITY_v5_8` defaults:
-/// CPU cost N = 65536 (`ln=16`), memory cost r = 8, parallelization p = 1,
-/// a 32-byte key and a 16-byte random salt.
+/// `SCryptPasswordEncoder` with memory cost r = 8, parallelization p = 1, a
+/// 32-byte key and a 16-byte random salt, as with its `SPRING_SECURITY_v5_8`
+/// defaults. The CPU cost is higher: N = 131072 (`ln=17`), the OWASP
+/// recommendation, where Spring has 65536.
+///
+/// Each password check takes 128 MiB of memory with the default parameters,
+/// and several run at once (see
+/// [`PasswordCheckLimit`](crate::http::security::PasswordCheckLimit)).
 ///
 /// Hashes are written in the PHC string format
-/// (`$scrypt$ln=16,r=8,p=1$<salt>$<hash>`), not in Spring's own format, so
+/// (`$scrypt$ln=17,r=8,p=1$<salt>$<hash>`), not in Spring's own format, so
 /// hashes produced by Spring's `SCryptPasswordEncoder` cannot be verified.
 ///
 /// Verification reads the cost parameters from the stored hash and refuses,
@@ -478,7 +666,8 @@ impl PasswordEncoder for Pbkdf2PasswordEncoder {
 /// exceeds [`SCryptPasswordEncoder::MAX_WORK`], or whose r or p exceed
 /// [`SCryptPasswordEncoder::MAX_BLOCK_SIZE`] and
 /// [`SCryptPasswordEncoder::MAX_PARALLELISM`]. A tampered hash can therefore
-/// cost at most about 256 MiB and 8 times the default work.
+/// cost at most about 256 MiB and 4 times the default work. Hashes with lower
+/// costs than an encoder can be built with still verify.
 ///
 /// # Feature Flag
 /// Requires the `scrypt` feature.
@@ -490,7 +679,7 @@ impl PasswordEncoder for Pbkdf2PasswordEncoder {
 /// let encoder = SCryptPasswordEncoder::new();
 /// let hash = encoder.encode("secret_password");
 ///
-/// assert!(hash.starts_with("$scrypt$ln=16,r=8,p=1$"));
+/// assert!(hash.starts_with("$scrypt$ln=17,r=8,p=1$"));
 /// assert!(encoder.matches("secret_password", &hash));
 /// assert!(!encoder.matches("wrong_password", &hash));
 /// ```
@@ -502,18 +691,18 @@ pub struct SCryptPasswordEncoder {
 
 #[cfg(feature = "scrypt")]
 impl SCryptPasswordEncoder {
-    /// Default CPU cost as a power of two (N = 2^16 = 65536).
-    pub const DEFAULT_LOG_N: u8 = 16;
+    /// Default CPU cost as a power of two (N = 2^17 = 131072).
+    pub const DEFAULT_LOG_N: u8 = 17;
     /// Default memory cost (block size).
     pub const DEFAULT_R: u32 = 8;
     /// Default parallelization.
     pub const DEFAULT_P: u32 = 1;
     /// Highest size of the main buffer (128 * r * N bytes) accepted, when
     /// building an encoder and when verifying a stored hash. The default
-    /// parameters use 64 MiB.
+    /// parameters use 128 MiB.
     pub const MAX_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
     /// Highest work (N * r * p) accepted, when building an encoder and when
-    /// verifying a stored hash: 8 times the default 2^16 * 8 * 1.
+    /// verifying a stored hash: 4 times the default 2^17 * 8 * 1.
     pub const MAX_WORK: u64 = 1 << 22;
     /// Highest block size r accepted. With [`MAX_PARALLELISM`](Self::MAX_PARALLELISM)
     /// it keeps the second buffer scrypt allocates (128 * r * p bytes) at
@@ -522,9 +711,13 @@ impl SCryptPasswordEncoder {
     /// Highest parallelization accepted, when building an encoder and when
     /// verifying a stored hash.
     pub const MAX_PARALLELISM: u32 = 16;
+    /// The least parallelization that goes with each N, for r = 8: less
+    /// memory has to be paid for with more passes. These are the settings
+    /// OWASP lists as equivalent.
+    const MIN_P_FOR_LOG_N: [(u8, u32); 5] = [(17, 1), (16, 2), (15, 3), (14, 5), (13, 10)];
     const KEY_LENGTH: usize = 32;
 
-    /// Creates an encoder with Spring's defaults (N = 65536, r = 8, p = 1).
+    /// Creates an encoder with the default costs (N = 131072, r = 8, p = 1).
     pub fn new() -> Self {
         Self::with_params(Self::DEFAULT_LOG_N, Self::DEFAULT_R, Self::DEFAULT_P)
             .expect("default scrypt parameters are valid")
@@ -533,21 +726,47 @@ impl SCryptPasswordEncoder {
     /// Creates an encoder with custom cost parameters. `log_n` is the base-2
     /// logarithm of the CPU cost N.
     ///
+    /// The lowest settings accepted are the ones OWASP lists, each with r = 8
+    /// or more: N = 2^17 with p = 1, 2^16 with p = 2, 2^15 with p = 3, 2^14
+    /// with p = 5, 2^13 with p = 10. The memory of a check is 128 * r * N
+    /// bytes, whatever p is.
+    ///
     /// # Errors
-    /// When the parameters are invalid for scrypt (`log_n` of 0, `r` or `p`
-    /// of 0) or exceed [`MAX_MEMORY_BYTES`](Self::MAX_MEMORY_BYTES),
+    /// When the parameters are below these settings or exceed [`MAX_MEMORY_BYTES`](Self::MAX_MEMORY_BYTES),
     /// [`MAX_WORK`](Self::MAX_WORK), [`MAX_BLOCK_SIZE`](Self::MAX_BLOCK_SIZE)
     /// or [`MAX_PARALLELISM`](Self::MAX_PARALLELISM).
     pub fn with_params(log_n: u8, r: u32, p: u32) -> Result<Self, InvalidEncoderParams> {
         let invalid = InvalidEncoderParams {
-            reason: "scrypt parameters out of range",
+            reason: "scrypt parameters above the supported maximum",
         };
+        let strong_enough = r >= Self::DEFAULT_R
+            && Self::MIN_P_FOR_LOG_N
+                .iter()
+                .any(|(min_log_n, min_p)| log_n >= *min_log_n && p >= *min_p);
+        if !strong_enough {
+            return Err(InvalidEncoderParams {
+                reason: "scrypt needs r = 8 and N = 2^17 with p = 1, 2^16 with p = 2, \
+                         2^15 with p = 3, 2^14 with p = 5 or 2^13 with p = 10, or more",
+            });
+        }
         if !Self::within_limits(log_n, r, p) {
             return Err(invalid);
         }
         let params = scrypt::Params::new_with_output_len(log_n, r, p, Self::KEY_LENGTH)
             .map_err(|_| invalid)?;
         Ok(Self { params })
+    }
+
+    /// An encoder that is fast because it protects little, for the tests of
+    /// an application: N = 1024, r = 8, p = 1.
+    ///
+    /// # Warning
+    /// **NEVER use this in production!**
+    pub fn insecure_for_tests() -> Self {
+        Self {
+            params: scrypt::Params::new_with_output_len(10, 8, 1, Self::KEY_LENGTH)
+                .expect("valid scrypt parameters"),
+        }
     }
 
     /// Also keeps `r * p` (at most 1024 here) far below the `u32` overflow
@@ -800,6 +1019,19 @@ impl DelegatingPasswordEncoder {
         self.default_encoder(DefaultEncoder::Scrypt)
     }
 
+    /// Replace the Argon2 encoder, for example to change its parameters.
+    pub fn argon2_encoder(mut self, encoder: Argon2PasswordEncoder) -> Self {
+        self.argon2 = encoder;
+        self
+    }
+
+    /// Replace the BCrypt encoder, for example to change its cost.
+    #[cfg(feature = "bcrypt")]
+    pub fn bcrypt_encoder(mut self, encoder: BCryptPasswordEncoder) -> Self {
+        self.bcrypt = encoder;
+        self
+    }
+
     /// Replace the PBKDF2 encoder, for example to change its iteration count.
     #[cfg(feature = "pbkdf2")]
     pub fn pbkdf2_encoder(mut self, encoder: Pbkdf2PasswordEncoder) -> Self {
@@ -982,6 +1214,158 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "argon2"))]
+mod argon2_tests {
+    use super::*;
+
+    const SALT_AND_HASH: &str =
+        "c29tZXNhbHRzb21lc2FsdA$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+    /// Reference implementation (test.c), password "password": m = 65536,
+    /// t = 2, p = 1, salt "somesalt".
+    const KNOWN_ARGON2ID: &str = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ\
+        $CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+    /// Same source, m = 256, version 1.0 of the algorithm.
+    const KNOWN_ARGON2I_V16: &str = "$argon2i$v=16$m=256,t=2,p=1$c29tZXNhbHQ\
+        $/U3YPXYsSb3q9XxHvc0MLxur+GP960kN9j7emXX8zwY";
+
+    fn hash(params: &str) -> String {
+        format!("$argon2id$v=19${params}${SALT_AND_HASH}")
+    }
+
+    #[test]
+    fn known_answer_vectors() {
+        let encoder = Argon2PasswordEncoder::new();
+        for known in [KNOWN_ARGON2ID, KNOWN_ARGON2I_V16] {
+            assert!(encoder.matches("password", known), "{known}");
+            assert!(!encoder.matches("passworD", known), "{known}");
+        }
+    }
+
+    #[test]
+    fn encodes_with_the_given_parameters() {
+        let hash = Argon2PasswordEncoder::new().encode("secret");
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+            "{hash}"
+        );
+
+        let encoder = Argon2PasswordEncoder::with_params(20_000, 3, 2).unwrap();
+        let hash = encoder.encode("secret");
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=20000,t=3,p=2$"),
+            "{hash}"
+        );
+        assert!(encoder.matches("secret", &hash));
+        assert!(!encoder.matches("secreT", &hash));
+        assert!(!encoder.upgrade_encoding(&hash));
+        assert!(Argon2PasswordEncoder::new().matches("secret", &hash));
+
+        let hash = Argon2PasswordEncoder::insecure_for_tests().encode("secret");
+        assert!(hash.starts_with("$argon2id$v=19$m=8,t=1,p=1$"), "{hash}");
+        assert!(Argon2PasswordEncoder::new().matches("secret", &hash));
+    }
+
+    #[test]
+    fn param_bounds_are_enforced() {
+        for (m, t, p) in [
+            (19_455, 2, 1),
+            (19_456, 1, 1),
+            (u32::MAX, 2, 1),
+            (262_145, 2, 1),
+            (262_144, 5, 1),
+            (19_456, 54, 1),
+            (19_456, u32::MAX, 1),
+            (19_456, 2, 0),
+            (19_456, 2, 65),
+            (19_456, 2, u32::MAX),
+        ] {
+            assert!(
+                Argon2PasswordEncoder::with_params(m, t, p).is_err(),
+                "m={m},t={t},p={p}"
+            );
+        }
+        for (m, t, p) in [
+            (19_456, 2, 1),
+            (65_536, 3, 4),
+            (262_144, 4, 64),
+            (19_456, 53, 1),
+        ] {
+            let encoder = Argon2PasswordEncoder::with_params(m, t, p).unwrap();
+            // Whatever an encoder can be built with has to be readable.
+            let hash = hash(&format!("m={m},t={t},p={p}"));
+            assert!(Argon2PasswordEncoder::parse(&hash).is_some(), "{hash}");
+            assert!(!encoder.upgrade_encoding(&hash), "{hash}");
+        }
+    }
+
+    #[test]
+    fn excessive_costs_are_refused_without_hashing() {
+        let encoder = Argon2PasswordEncoder::new();
+        for params in [
+            "m=4194304,t=1,p=1",
+            "m=4294967295,t=1,p=1",
+            "m=262145,t=1,p=1",
+            "m=262144,t=5,p=1",
+            "m=8,t=4294967295,p=1",
+            "m=8,t=131073,p=1",
+            "m=19456,t=2,p=65",
+            "m=19456,t=2,p=4294967295",
+            "t=54",
+            "m=99999999999,t=1,p=1",
+            "m=19456,t=2,p=0",
+        ] {
+            let hash = hash(params);
+            assert!(Argon2PasswordEncoder::parse(&hash).is_none(), "{hash}");
+            assert!(!encoder.matches("password", &hash), "{hash}");
+            assert!(encoder.upgrade_encoding(&hash), "{hash}");
+        }
+    }
+
+    #[test]
+    fn upgrade_when_anything_is_below_the_current_parameters() {
+        let encoder = Argon2PasswordEncoder::with_params(20_000, 3, 2).unwrap();
+        assert!(!encoder.upgrade_encoding(&hash("m=20000,t=3,p=2")));
+        assert!(!encoder.upgrade_encoding(&hash("m=65536,t=4,p=4")));
+        for weaker in ["m=19999,t=3,p=2", "m=20000,t=2,p=2", "m=20000,t=3,p=1"] {
+            assert!(encoder.upgrade_encoding(&hash(weaker)), "{weaker}");
+        }
+
+        let current = hash("m=20000,t=3,p=2");
+        for weaker in [
+            current.replace("argon2id", "argon2i"),
+            current.replace("argon2id", "argon2d"),
+            current.replace("v=19", "v=16"),
+            current.replace("$v=19", ""),
+            // A 16-byte hash.
+            current.replace(
+                "CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+                "CTFhFdXPJO1aFaMaO6Mm5Q",
+            ),
+        ] {
+            assert!(
+                Argon2PasswordEncoder::parse(&weaker).is_some(),
+                "still verified: {weaker}"
+            );
+            assert!(encoder.upgrade_encoding(&weaker), "{weaker}");
+        }
+        assert!(encoder.upgrade_encoding("secret"));
+        assert!(encoder.upgrade_encoding(""));
+    }
+
+    #[test]
+    fn delegating_encoder_goes_by_the_parameters_of_its_encoder() {
+        let hash = DelegatingPasswordEncoder::new()
+            .argon2_encoder(Argon2PasswordEncoder::insecure_for_tests())
+            .encode("secret");
+        assert!(hash.starts_with("{argon2}$argon2id$v=19$m=8,"), "{hash}");
+
+        let encoder = DelegatingPasswordEncoder::new();
+        assert!(encoder.matches("secret", &hash));
+        assert!(encoder.upgrade_encoding(&hash));
+        assert!(encoder.upgrade_encoding(&format!("{{argon2}}{KNOWN_ARGON2I_V16}")));
+    }
+}
+
 #[cfg(all(test, feature = "bcrypt"))]
 mod bcrypt_tests {
     use super::*;
@@ -994,7 +1378,7 @@ mod bcrypt_tests {
     const KNOWN_HASH: &str = "$2a$06$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i";
 
     fn fast() -> BCryptPasswordEncoder {
-        BCryptPasswordEncoder { cost: 4 }
+        BCryptPasswordEncoder::insecure_for_tests()
     }
 
     #[test]
@@ -1062,6 +1446,59 @@ mod bcrypt_tests {
         }
     }
 
+    #[test]
+    fn lowest_and_highest_costs() {
+        assert_eq!(BCryptPasswordEncoder::with_cost(10).cost, 10);
+        assert_eq!(BCryptPasswordEncoder::with_cost(16).cost, 16);
+        assert_eq!(BCryptPasswordEncoder::with_strength("weak").cost, 10);
+    }
+
+    #[test]
+    #[should_panic(expected = "takes a cost from 10 to 16, not 9")]
+    fn cost_below_the_minimum_panics() {
+        BCryptPasswordEncoder::with_cost(9);
+    }
+
+    #[test]
+    #[should_panic(expected = "takes a cost from 10 to 16, not 17")]
+    fn cost_above_the_maximum_panics() {
+        BCryptPasswordEncoder::with_cost(17);
+    }
+
+    /// Both formats: the cost is refused, not computed.
+    #[test]
+    fn excessive_cost_is_refused_without_hashing() {
+        let encoder = fast();
+        for cost in [17, 31, 32, 99] {
+            for hash in [
+                KNOWN_HASH.replace("$06$", &format!("${cost}$")),
+                KNOWN_SHA256_HASH.replace("r=12", &format!("r={cost}")),
+            ] {
+                assert!(StoredBcrypt::parse(&hash).is_none(), "{hash}");
+                assert!(!encoder.matches("password", &hash), "{hash}");
+                assert!(encoder.upgrade_encoding(&hash), "{hash}");
+            }
+        }
+        for hash in [
+            KNOWN_HASH.replace("$06$", "$16$"),
+            KNOWN_SHA256_HASH.replace("r=12", "r=16"),
+        ] {
+            assert!(StoredBcrypt::parse(&hash).is_some(), "{hash}");
+        }
+    }
+
+    #[test]
+    fn upgrade_when_the_cost_is_lower() {
+        let encoder = BCryptPasswordEncoder::with_cost(12);
+        assert!(encoder.upgrade_encoding(KNOWN_HASH));
+        assert!(!encoder.upgrade_encoding(&KNOWN_HASH.replace("$06$", "$12$")));
+        assert!(!encoder.upgrade_encoding(&KNOWN_HASH.replace("$06$", "$13$")));
+        assert!(encoder.upgrade_encoding(&KNOWN_HASH.replace("$2a$06$", "$2x$12$")));
+        assert!(!encoder.upgrade_encoding(KNOWN_SHA256_HASH));
+        assert!(BCryptPasswordEncoder::with_cost(13).upgrade_encoding(KNOWN_SHA256_HASH));
+        assert!(encoder.upgrade_encoding("secret"));
+    }
+
     /// What bcrypt is given for a long password is not itself a password.
     #[test]
     fn reduced_password_is_not_a_password() {
@@ -1119,13 +1556,13 @@ mod pbkdf2_tests {
     const KNOWN_HASH_4096: &str = "$pbkdf2-sha256$i=4096,l=40\
         $c2FsdFNBTFRzYWx0U0FMVHNhbHRTQUxUc2FsdFNBTFRzYWx0\
         $NIyJ28vTKy8y2BS4EW6EzysXNH68GAAYHE4qH7jdU+HGNVGMfaxH6Q";
-    /// Spring's defaults (c = 310000, dkLen = 32) for P = "password",
+    /// Spring's defaults, and ours before 0.7 (c = 310000, dkLen = 32) for P = "password",
     /// S = "saltSALTsaltSALT", computed with OpenSSL.
-    const KNOWN_HASH_DEFAULTS: &str = "$pbkdf2-sha256$i=310000,l=32\
+    const KNOWN_HASH_SPRING: &str = "$pbkdf2-sha256$i=310000,l=32\
         $c2FsdFNBTFRzYWx0U0FMVA$UGjxXYfPSI1yBu4Pg8LMH9O3fugNapmmHukhaXL8eeY";
 
     fn fast() -> Pbkdf2PasswordEncoder {
-        Pbkdf2PasswordEncoder::with_iterations(Pbkdf2PasswordEncoder::MIN_ITERATIONS).unwrap()
+        Pbkdf2PasswordEncoder::insecure_for_tests()
     }
 
     #[test]
@@ -1133,15 +1570,16 @@ mod pbkdf2_tests {
         let encoder = Pbkdf2PasswordEncoder::new();
         assert!(encoder.matches("passwordPASSWORDpassword", KNOWN_HASH_4096));
         assert!(!encoder.matches("passwordPASSWORDpassworD", KNOWN_HASH_4096));
-        assert!(encoder.matches("password", KNOWN_HASH_DEFAULTS));
-        assert!(!encoder.matches("Password", KNOWN_HASH_DEFAULTS));
+        assert!(encoder.matches("password", KNOWN_HASH_SPRING));
+        assert!(!encoder.matches("Password", KNOWN_HASH_SPRING));
+        assert!(encoder.upgrade_encoding(KNOWN_HASH_SPRING));
     }
 
     #[test]
-    fn encode_uses_spring_defaults_and_round_trips() {
+    fn encode_uses_the_defaults_and_round_trips() {
         let encoder = Pbkdf2PasswordEncoder::new();
         let hash = encoder.encode("secret");
-        assert!(hash.starts_with("$pbkdf2-sha256$i=310000,l=32$"), "{hash}");
+        assert!(hash.starts_with("$pbkdf2-sha256$i=600000,l=32$"), "{hash}");
         assert!(encoder.matches("secret", &hash));
         assert!(!encoder.matches("secreT", &hash));
         assert!(!encoder.upgrade_encoding(&hash));
@@ -1215,17 +1653,28 @@ mod pbkdf2_tests {
 
     #[test]
     fn iteration_bounds_are_enforced() {
-        assert!(Pbkdf2PasswordEncoder::with_iterations(999).is_err());
+        assert!(Pbkdf2PasswordEncoder::with_iterations(1000).is_err());
+        assert!(Pbkdf2PasswordEncoder::with_iterations(599_999).is_err());
+        assert!(
+            Pbkdf2PasswordEncoder::with_iterations(Pbkdf2PasswordEncoder::MIN_ITERATIONS).is_ok()
+        );
         assert!(
             Pbkdf2PasswordEncoder::with_iterations(Pbkdf2PasswordEncoder::MAX_ITERATIONS + 1)
                 .is_err()
         );
         assert_eq!(
-            Pbkdf2PasswordEncoder::with_iterations(5000)
+            Pbkdf2PasswordEncoder::with_iterations(Pbkdf2PasswordEncoder::MAX_ITERATIONS)
                 .unwrap()
                 .iterations(),
-            5000
+            2_000_000
         );
+    }
+
+    /// Whatever an encoder can be built with has to be readable.
+    #[test]
+    fn hash_of_the_highest_iteration_count_is_read() {
+        let hash = KNOWN_HASH_SPRING.replace("310000", "2000000");
+        assert!(Pbkdf2PasswordEncoder::parse(&hash).is_some());
     }
 
     #[test]
@@ -1242,7 +1691,8 @@ mod scrypt_tests {
     use super::*;
 
     /// passlib's scrypt example (N = 65536, r = 8, p = 1), password "password".
-    const KNOWN_HASH_DEFAULTS: &str =
+    /// These were our defaults before 0.7.
+    const KNOWN_HASH_LN16: &str =
         "$scrypt$ln=16,r=8,p=1$aM15713r3Xsvxbi31lqr1Q$nFNh2CVHVjNldFVKDHDlm4CbdRSCdEBsjjJxD+iCs5E";
     /// N = 1024, r = 8, p = 16, P = "password", S = "saltSALTsaltSALT",
     /// computed with OpenSSL.
@@ -1250,23 +1700,24 @@ mod scrypt_tests {
         "$scrypt$ln=10,r=8,p=16$c2FsdFNBTFRzYWx0U0FMVA$umtjgSPOPS39QLBNw4matTPPlcEZbLyZwvk5XMLvCPU";
 
     fn fast() -> SCryptPasswordEncoder {
-        SCryptPasswordEncoder::with_params(10, 8, 1).unwrap()
+        SCryptPasswordEncoder::insecure_for_tests()
     }
 
     #[test]
     fn known_answer_vectors() {
         let encoder = fast();
-        assert!(encoder.matches("password", KNOWN_HASH_DEFAULTS));
-        assert!(!encoder.matches("passworD", KNOWN_HASH_DEFAULTS));
+        assert!(encoder.matches("password", KNOWN_HASH_LN16));
+        assert!(!encoder.matches("passworD", KNOWN_HASH_LN16));
+        assert!(SCryptPasswordEncoder::new().upgrade_encoding(KNOWN_HASH_LN16));
         assert!(encoder.matches("password", KNOWN_HASH_P16));
         assert!(!encoder.matches("passworD", KNOWN_HASH_P16));
     }
 
     #[test]
-    fn encode_uses_spring_defaults_and_round_trips() {
+    fn encode_uses_the_defaults_and_round_trips() {
         let encoder = SCryptPasswordEncoder::new();
         let hash = encoder.encode("secret");
-        assert!(hash.starts_with("$scrypt$ln=16,r=8,p=1$"), "{hash}");
+        assert!(hash.starts_with("$scrypt$ln=17,r=8,p=1$"), "{hash}");
         assert!(encoder.matches("secret", &hash));
         assert!(!encoder.matches("secreT", &hash));
         assert!(!encoder.upgrade_encoding(&hash));
@@ -1355,16 +1806,46 @@ mod scrypt_tests {
 
     #[test]
     fn param_bounds_are_enforced() {
-        assert!(SCryptPasswordEncoder::with_params(0, 8, 1).is_err());
-        assert!(SCryptPasswordEncoder::with_params(10, 0, 1).is_err());
-        assert!(SCryptPasswordEncoder::with_params(10, 8, 0).is_err());
-        assert!(SCryptPasswordEncoder::with_params(10, 8, 17).is_err());
-        assert!(SCryptPasswordEncoder::with_params(18, 16, 1).is_err());
-        assert!(SCryptPasswordEncoder::with_params(64, 8, 1).is_err());
-        assert!(SCryptPasswordEncoder::with_params(14, 64, 16).is_err());
-        assert!(SCryptPasswordEncoder::with_params(10, 65, 1).is_err());
-        assert!(SCryptPasswordEncoder::with_params(14, 64, 4).is_ok());
-        assert!(SCryptPasswordEncoder::with_params(18, 8, 1).is_ok());
+        for (log_n, r, p) in [
+            (0, 8, 1),
+            (17, 0, 1),
+            (17, 8, 0),
+            (17, 8, 17),
+            (18, 16, 1),
+            (64, 8, 1),
+            (14, 64, 16),
+            (17, 65, 1),
+            // Weaker than what OWASP lists.
+            (10, 8, 1),
+            (16, 8, 1),
+            (15, 8, 2),
+            (14, 8, 4),
+            (13, 8, 9),
+            (12, 8, 16),
+            (17, 7, 1),
+        ] {
+            assert!(
+                SCryptPasswordEncoder::with_params(log_n, r, p).is_err(),
+                "ln={log_n},r={r},p={p}"
+            );
+        }
+        for (log_n, r, p) in [
+            (17, 8, 1),
+            (16, 8, 2),
+            (15, 8, 3),
+            (14, 8, 5),
+            (13, 8, 10),
+            (18, 8, 1),
+            (17, 16, 1),
+            (17, 8, 4),
+        ] {
+            let encoder = SCryptPasswordEncoder::with_params(log_n, r, p);
+            assert!(encoder.is_ok(), "ln={log_n},r={r},p={p}");
+            // Whatever an encoder can be built with has to be readable.
+            let hash = KNOWN_HASH_LN16.replace("ln=16,r=8,p=1", &format!("ln={log_n},r={r},p={p}"));
+            assert!(SCryptPasswordEncoder::parse(&hash).is_some(), "{hash}");
+            assert!(!encoder.unwrap().upgrade_encoding(&hash), "{hash}");
+        }
     }
 
     #[test]
@@ -1381,8 +1862,8 @@ mod delegating_kdf_tests {
 
     fn encoder() -> DelegatingPasswordEncoder {
         DelegatingPasswordEncoder::new()
-            .pbkdf2_encoder(Pbkdf2PasswordEncoder::with_iterations(1000).unwrap())
-            .scrypt_encoder(SCryptPasswordEncoder::with_params(10, 8, 1).unwrap())
+            .pbkdf2_encoder(Pbkdf2PasswordEncoder::insecure_for_tests())
+            .scrypt_encoder(SCryptPasswordEncoder::insecure_for_tests())
     }
 
     #[test]
@@ -1414,12 +1895,8 @@ mod delegating_kdf_tests {
     #[test]
     fn accepts_bare_hashes_for_migration() {
         let encoder = encoder();
-        let pbkdf2 = Pbkdf2PasswordEncoder::with_iterations(1000)
-            .unwrap()
-            .encode("secret");
-        let scrypt = SCryptPasswordEncoder::with_params(10, 8, 1)
-            .unwrap()
-            .encode("secret");
+        let pbkdf2 = Pbkdf2PasswordEncoder::insecure_for_tests().encode("secret");
+        let scrypt = SCryptPasswordEncoder::insecure_for_tests().encode("secret");
         assert!(encoder.matches("secret", &pbkdf2));
         assert!(encoder.matches("secret", &scrypt));
         assert!(!encoder.matches("wrong", &pbkdf2));

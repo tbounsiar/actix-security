@@ -196,7 +196,7 @@ This rests on the IdP writing the time of the authentication in `AuthnInstant`. 
 
 ### NameID Format
 
-`name_id_format` is sent in the `AuthnRequest`, and the `NameID` of the assertion must have the same `Format`. Another format, `unspecified` or no `Format` at all fails with `SamlError::AssertionValidationFailed`. `Unspecified` is the default and accepts any format.
+`name_id_format` is sent in the `AuthnRequest`, and the `NameID` of the assertion must have the same `Format`. Another format, `unspecified` or no `Format` at all fails with `SamlError::AssertionValidationFailed`. `Unspecified` is the default and accepts any format. Set another one when the username matters to your application: the request is not signed, so the browser can ask for a format of its own, and some IdPs then give the same person another name.
 
 The Okta, Azure AD and Google Workspace presets ask for `EmailAddress`. Some IdPs take the format from the settings of the application on their side and not from the request, and answer `unspecified` until it is set there. Set it at the IdP first. If you cannot, name what it sends:
 

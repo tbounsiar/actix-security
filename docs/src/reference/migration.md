@@ -1,5 +1,15 @@
 # Migration Guide
 
+## Upgrading from 0.6.0 to 0.6.1
+
+0.6.1 is a security release without breaking API changes. It requires actix-web 4.15. These configurations worked with 0.6.0 and are refused now:
+
+- A JWT key that does not fit the algorithm panics at startup: a PEM key with HS256, HS384 or HS512, or an HMAC secret with any other algorithm. Set the algorithm of the key.
+- The resource server refuses a JWT with a `cnf` claim (bound to a client certificate or a DPoP key) or a `crit` header: it does not check them.
+- A SAML IdP that signs only the assertion has to put `InResponseTo` on the `SubjectConfirmationData`. Otherwise have it sign the response.
+
+`RateLimiter` counts IPv6 clients by /64 network. Behind a proxy that appends to `X-Forwarded-For`, replace `trust_proxy_headers(true)` with `trusted_proxies`: see [Rate Limiting](../features/rate-limiting.md).
+
 ## Upgrading from 0.5 to 0.6
 
 0.6 fixes the most serious findings of a security audit; work on the others continues. Several fixes change a default, a signature or what a rule means. `CHANGELOG.md` has the full list; this section covers what can break a 0.5 application or change how it behaves.

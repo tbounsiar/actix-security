@@ -160,6 +160,10 @@ name = "oidc_login_tests"
 path = "tests/oidc_login_tests.rs"
 
 [[test]]
+name = "saml_tests"
+path = "tests/saml_tests.rs"
+
+[[test]]
 name = "ldap_tests"
 path = "tests/ldap_tests.rs"
 

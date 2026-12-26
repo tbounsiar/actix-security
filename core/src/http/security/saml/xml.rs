@@ -414,6 +414,9 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
     let session_index = authn_statement
         .and_then(|s| unqualified_attribute(s, "SessionIndex"))
         .map(String::from);
+    let authn_instant = authn_statement
+        .and_then(|s| unqualified_attribute(s, "AuthnInstant"))
+        .map(String::from);
     let session_not_on_or_after = authn_statement
         .and_then(|s| unqualified_attribute(s, "SessionNotOnOrAfter"))
         .map(String::from);
@@ -448,6 +451,7 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
         name_id_format,
         subject_confirmations,
         session_index,
+        authn_instant,
         session_not_on_or_after,
         not_before,
         not_on_or_after,

@@ -856,6 +856,11 @@ impl SamlConfig {
         Ok(())
     }
 
+    /// The clock skew in whole seconds.
+    fn skew_secs(&self) -> i64 {
+        i64::try_from(self.max_clock_skew.as_secs()).unwrap_or(i64::MAX)
+    }
+
     /// Whether at least one signature is required.
     fn wants_signature(&self) -> bool {
         self.want_assertions_signed || self.want_response_signed
@@ -995,7 +1000,8 @@ pub struct AuthnRequest {
     /// class out of the request, not what the configuration requires of the
     /// response.
     pub authn_context: Option<AuthnContextClass>,
-    /// Force re-authentication
+    /// Force re-authentication. See
+    /// [`force_authn`](Self::force_authn()).
     pub force_authn: bool,
     /// Passive authentication (no user interaction)
     pub is_passive: bool,
@@ -1018,7 +1024,18 @@ impl AuthnRequest {
         }
     }
 
-    /// Set force re-authentication
+    /// Ask the IdP to authenticate the user again, rather than reuse the
+    /// session it has with them.
+    ///
+    /// Set it before [`SamlAuthenticator::store_pending_request`], which
+    /// records it. The response must then have an `AuthnInstant` no older
+    /// than the request, within [`SamlConfig::max_clock_skew`], and not in
+    /// the future. Asking proves nothing by itself: the request is not
+    /// signed, and the browser it goes through can take `ForceAuthn` out.
+    ///
+    /// The check is worth what the IdP writes there. One that puts the time
+    /// of the response, whenever the user signed in, defeats it: Keycloak
+    /// 26.4 does.
     pub fn force_authn(mut self, force: bool) -> Self {
         self.force_authn = force;
         self
@@ -1128,6 +1145,8 @@ pub struct SamlAssertion {
     pub subject_confirmations: Vec<SubjectConfirmationData>,
     /// Session index
     pub session_index: Option<String>,
+    /// When the IdP authenticated the user (`AuthnInstant`)
+    pub authn_instant: Option<String>,
     /// Session not on or after
     pub session_not_on_or_after: Option<String>,
     /// Not before condition
@@ -1172,8 +1191,9 @@ impl SamlAssertion {
     /// `InResponseTo` is checked by [`SamlAuthenticator::process_response`].
     /// The authentication context class must be one the configuration allows.
     pub fn validate(&self, config: &SamlConfig) -> Result<(), SamlError> {
-        self.validate_at(config, OffsetDateTime::now_utc().unix_timestamp())?;
-        self.check_requested(&Requested::default(), config)
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        self.validate_at(config, now)?;
+        self.check_requested(&Requested::default(), config, now)
     }
 
     /// Checks what the request asked the IdP for, and what the configuration
@@ -1181,7 +1201,12 @@ impl SamlAssertion {
     ///
     /// The request goes through the browser unsigned, so its user can change
     /// what it asks for. Only the signed assertion says what was granted.
-    fn check_requested(&self, requested: &Requested, config: &SamlConfig) -> Result<(), SamlError> {
+    fn check_requested(
+        &self,
+        requested: &Requested,
+        config: &SamlConfig,
+        now: i64,
+    ) -> Result<(), SamlError> {
         let classes = allowed_urns(
             requested.authn_context.as_ref().map(|class| class.as_urn()),
             config
@@ -1226,6 +1251,28 @@ impl SamlAssertion {
                 .into(),
             ));
         }
+
+        if let Some(forced_at) = requested.forced_at {
+            let instant = self.authn_instant.as_deref().ok_or_else(|| {
+                SamlError::AssertionValidationFailed(
+                    "AuthnInstant is missing, and the request asked for a new authentication"
+                        .into(),
+                )
+            })?;
+            let instant = parse_saml_instant(instant, "AuthnInstant")?.unix_timestamp();
+            let skew = config.skew_secs();
+            if instant < forced_at.saturating_sub(skew) {
+                return Err(SamlError::TimeConditionNotMet(
+                    "the authentication is older than the request, which asked for a new one"
+                        .into(),
+                ));
+            }
+            if instant > now.saturating_add(skew) {
+                return Err(SamlError::TimeConditionNotMet(
+                    "AuthnInstant is in the future".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1233,7 +1280,7 @@ impl SamlAssertion {
     /// time after which the assertion can no longer pass this check, clock
     /// skew included: the replay cache must remember its ID until then.
     fn validate_at(&self, config: &SamlConfig, now: i64) -> Result<i64, SamlError> {
-        let skew = i64::try_from(config.max_clock_skew.as_secs()).unwrap_or(i64::MAX);
+        let skew = config.skew_secs();
 
         if let Some(ref not_before) = self.not_before {
             let nb_time = parse_saml_instant(not_before, "NotBefore")?.unix_timestamp();
@@ -1436,13 +1483,20 @@ struct Requested {
     authn_context: Option<AuthnContextClass>,
     /// `NameID` format, `Unspecified` when any will do
     name_id_format: NameIdFormat,
+    /// When the request was stored (Unix seconds), if it asked for a new
+    /// authentication
+    forced_at: Option<i64>,
 }
 
 impl Requested {
+    /// What `request`, stored now, asks for.
     fn by(request: &AuthnRequest) -> Self {
         Self {
             authn_context: request.authn_context.clone(),
             name_id_format: request.name_id_format.clone(),
+            forced_at: request
+                .force_authn
+                .then(|| OffsetDateTime::now_utc().unix_timestamp()),
         }
     }
 }
@@ -1644,6 +1698,12 @@ impl SamlAuthenticator {
     /// `/dashboard`); never store a value taken from the request without
     /// checking it, or the ACS becomes an open redirect.
     ///
+    /// What the request asks for is recorded here and required of the
+    /// response: [`AuthnRequest::authn_context`],
+    /// [`AuthnRequest::name_id_format`] and
+    /// [`AuthnRequest::force_authn`](AuthnRequest::force_authn()). Change the
+    /// request before this call.
+    ///
     /// A request waits 10 minutes for its response. At most 100 000 wait at
     /// a time, in memory with their relay state: past that, the oldest is
     /// dropped, its response is rejected and the user has to log in again.
@@ -1742,8 +1802,9 @@ impl SamlAuthenticator {
     /// [`SamlConfig::want_response_signed`] (every signature present is
     /// verified). Once the signatures verify, the pending request is removed
     /// whatever the outcome of the remaining checks: `Destination`, issuer,
-    /// the assertion's conditions, bearer subject confirmation and
-    /// authentication context class, that a
+    /// the assertion's conditions, bearer subject confirmation,
+    /// authentication context class, `NameID` format and, for a
+    /// [forced](AuthnRequest::force_authn()) request, `AuthnInstant`, that a
     /// signature covers `InResponseTo` (see
     /// [`SamlConfig::allow_unsolicited_responses`]), and that
     /// neither the response ID nor the assertion ID was consumed before. A
@@ -1861,7 +1922,7 @@ impl SamlAuthenticator {
             .as_ref()
             .map(|request| request.requested.clone())
             .unwrap_or_default();
-        assertion.check_requested(&requested, &self.config)?;
+        assertion.check_requested(&requested, &self.config, now)?;
 
         for confirmation in &assertion.subject_confirmations {
             if confirmation.in_response_to.is_some()
@@ -1914,6 +1975,11 @@ impl SamlAuthenticator {
             session_index: assertion.session_index.clone(),
             session_not_on_or_after,
             authn_context_class: assertion.authn_context_class.clone(),
+            authn_instant: assertion
+                .authn_instant
+                .as_deref()
+                .and_then(|instant| parse_saml_instant(instant, "AuthnInstant").ok())
+                .and_then(to_system_time),
             name_id: assertion.name_id.clone(),
             name_id_format: assertion.name_id_format.clone(),
             attributes: assertion.attributes.clone(),
@@ -2223,6 +2289,13 @@ pub struct SamlAuthResult {
     /// `AuthnContextClassRef`), if any. Compare it with
     /// [`AuthnContextClass::as_urn`].
     pub authn_context_class: Option<String>,
+    /// When the user authenticated, according to the IdP (`AuthnInstant`).
+    ///
+    /// It can be long before the login: the IdP reuses its own session.
+    /// `None` when the assertion has none that can be read, which only the
+    /// response to a [forced](AuthnRequest::force_authn()) request is
+    /// refused for.
+    pub authn_instant: Option<SystemTime>,
     /// Name ID from assertion
     pub name_id: String,
     /// Name ID format, `Unspecified` when the assertion gives none
@@ -2320,6 +2393,17 @@ fn saml_instant_now() -> String {
 fn parse_saml_instant(value: &str, attribute: &str) -> Result<OffsetDateTime, SamlError> {
     OffsetDateTime::parse(value, &Rfc3339)
         .map_err(|_| SamlError::InvalidTimestamp(attribute.to_string()))
+}
+
+/// `None` for a date `SystemTime` cannot hold: the conversion of the `time`
+/// crate panics on a date before 1601 on Windows.
+fn to_system_time(instant: OffsetDateTime) -> Option<SystemTime> {
+    let since_epoch = instant - OffsetDateTime::UNIX_EPOCH;
+    if since_epoch.is_negative() {
+        SystemTime::UNIX_EPOCH.checked_sub(since_epoch.unsigned_abs())
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(since_epoch.unsigned_abs())
+    }
 }
 
 /// Escape text for use as XML character data or attribute value.
@@ -2518,6 +2602,7 @@ mod tests {
         extra_response_content: String,
         /// Raw XML inserted at the end of the assertion
         extra_assertion_content: String,
+        authn_instant: Option<String>,
         sign_assertion: bool,
         sign_response: bool,
         signing_key: &'static RsaPrivateKey,
@@ -2539,6 +2624,7 @@ mod tests {
                 subject_confirmation: Some(bearer_confirmation(in_response_to)),
                 extra_response_content: String::new(),
                 extra_assertion_content: String::new(),
+                authn_instant: Some(instant(0)),
                 sign_assertion: false,
                 sign_response: false,
                 signing_key: idp_key(),
@@ -2620,7 +2706,7 @@ mod tests {
 <{s}Issuer>{idp}</{s}Issuer>{assertion_marker}
 <{s}Subject><{s}NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{name_id}</{s}NameID>{subject_confirmation}</{s}Subject>
 <{s}Conditions NotBefore="{nb}"{noa}>{audience}</{s}Conditions>
-<{s}AuthnStatement SessionIndex="_sess1"><{s}AuthnContext><{s}AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</{s}AuthnContextClassRef></{s}AuthnContext></{s}AuthnStatement>
+<{s}AuthnStatement{authn_instant} SessionIndex="_sess1"><{s}AuthnContext><{s}AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</{s}AuthnContextClassRef></{s}AuthnContext></{s}AuthnStatement>
 <{s}AttributeStatement>
 <{s}Attribute Name="groups"><{s}AttributeValue>admins</{s}AttributeValue><{s}AttributeValue>devs</{s}AttributeValue></{s}Attribute>
 </{s}AttributeStatement>{extra_assertion}
@@ -2638,6 +2724,7 @@ mod tests {
                 assertion_marker = ASSERTION_MARKER,
                 name_id = self.name_id,
                 nb = instant(-60),
+                authn_instant = attr("AuthnInstant", &self.authn_instant),
                 noa = attr("NotOnOrAfter", &self.not_on_or_after),
                 extra_assertion = self.extra_assertion_content,
             )
@@ -2945,6 +3032,7 @@ mod tests {
             name_id_format: NameIdFormat::EmailAddress,
             subject_confirmations: vec![bearer_confirmation(None)],
             session_index: Some("_session123".to_string()),
+            authn_instant: None,
             session_not_on_or_after: None,
             not_before,
             not_on_or_after,
@@ -4718,6 +4806,85 @@ mod tests {
         // Asking for nothing does not lift the configured one.
         let config = signed_config().name_id_format(Persistent);
         assert!(respond(&config, Unspecified).is_err());
+    }
+
+    #[test]
+    fn test_forced_request_needs_a_new_authentication() {
+        // Generated now: it can take longer than the margins below.
+        idp_key();
+        let respond = |skew: u64, force: bool, authn_instant: Option<String>| {
+            let config = signed_config().max_clock_skew(Duration::from_secs(skew));
+            let authenticator = SamlAuthenticator::new(config).unwrap();
+            let request = authenticator.create_authn_request().force_authn(force);
+            authenticator.store_pending_request(&request, None).unwrap();
+            let mut builder = ResponseBuilder::signed(&request.id);
+            builder.authn_instant = authn_instant;
+            authenticator.process_response_for(&builder.encoded(), Some(&request.id))
+        };
+
+        assert!(respond(30, true, Some(instant(0))).is_ok());
+        assert!(respond(120, true, Some(instant(-60))).is_ok());
+        assert!(respond(120, true, Some(instant(60))).is_ok());
+        for (skew, offset) in [(0, -10), (120, -130), (120, 200)] {
+            let result = respond(skew, true, Some(instant(offset)));
+            assert!(
+                matches!(result, Err(SamlError::TimeConditionNotMet(_))),
+                "{offset}: {result:?}"
+            );
+        }
+        let result = respond(120, true, None);
+        assert!(
+            matches!(result, Err(SamlError::AssertionValidationFailed(ref message))
+                if message.contains("AuthnInstant")),
+            "{result:?}"
+        );
+        let date_only = instant(0)[..10].to_string();
+        for unreadable in ["", "yesterday", &date_only] {
+            let result = respond(120, true, Some(unreadable.to_string()));
+            assert!(
+                matches!(result, Err(SamlError::InvalidTimestamp(ref name)) if name == "AuthnInstant"),
+                "{result:?}"
+            );
+        }
+
+        // Without `force_authn` the IdP may reuse its session. The time is
+        // only reported.
+        let earlier = instant(-7200);
+        let expected = SystemTime::from(parse_saml_instant(&earlier, "t").unwrap());
+        let result = respond(120, false, Some(earlier)).unwrap();
+        assert_eq!(result.authn_instant, Some(expected));
+        for unreadable in [None, Some("yesterday".to_string())] {
+            assert_eq!(respond(120, false, unreadable).unwrap().authn_instant, None);
+        }
+        // The date of an uninitialised field, before what `SystemTime` can
+        // hold on some systems.
+        let first = Some("0001-01-01T00:00:00Z".to_string());
+        assert!(respond(120, false, first).is_ok());
+    }
+
+    /// The user may take a while to sign in: the authentication has to be
+    /// newer than the request, not than the response.
+    #[test]
+    fn test_forced_authentication_is_compared_with_the_date_of_the_request() {
+        let config = signed_config().max_clock_skew(Duration::from_secs(0));
+        let respond = |offset: i64| {
+            let authenticator = SamlAuthenticator::new(config.clone()).unwrap();
+            let requested = Requested {
+                forced_at: Some(OffsetDateTime::now_utc().unix_timestamp() - 300),
+                ..Requested::default()
+            };
+            authenticator.pending_requests.write().unwrap().insert(
+                "_req".into(),
+                Instant::now(),
+                None,
+                requested,
+            );
+            let mut builder = ResponseBuilder::signed("_req");
+            builder.authn_instant = Some(instant(offset));
+            authenticator.process_response_for(&builder.encoded(), Some("_req"))
+        };
+        assert!(respond(-290).is_ok());
+        assert!(respond(-310).is_err());
     }
 
     #[test]

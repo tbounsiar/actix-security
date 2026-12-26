@@ -150,6 +150,24 @@ Its response must report that class, and no other. The classes given to `accept_
 
 The user of the browser decides which login to complete. Before an operation that needs the stronger one, look at `authn_context_class` in the result, not at the fact that a login was started for it.
 
+### Forcing a New Authentication
+
+An IdP reuses the session it has with the user, so a login says that they signed in there at some point, maybe hours ago. `force_authn` asks the IdP to authenticate them again, before a sensitive operation for example:
+
+```rust
+let request = saml.create_authn_request().force_authn(true);
+saml.store_pending_request(&request, Some("/admin".to_string()))?;
+
+let redirect_url = request.to_redirect_url(Some("/admin"));
+// Keep request.id in the cookie, as with start_login
+```
+
+The browser can take `ForceAuthn` out of the request on its way to the IdP. So the response to such a request must have an `AuthnInstant` no older than the request, and not in the future, both within `max_clock_skew` (2 minutes by default). Without one it fails with `SamlError::AssertionValidationFailed`, with one that cannot be read with `InvalidTimestamp`, and with an older one with `TimeConditionNotMet`.
+
+This rests on the IdP writing the time of the authentication in `AuthnInstant`. Keycloak 26.4 writes the time of the response, even when it reuses its session, so the check always passes there and proves nothing. To see what yours does, sign in twice in the same browser and compare `SamlAuthResult::authn_instant`: the second value must be the first one. With Keycloak, use OpenID Connect and [`max_authentication_age`](../authentication/oauth2.md) when the date of the authentication matters.
+
+`authn_instant` is `None` when the assertion has no date that can be read, which only the response to a forced request is refused for. As with the class, look at it in the result before the sensitive operation: the user of the browser may complete another login than the one you started for it. A response to no request (`allow_unsolicited_responses(true)`) is held to none of what a request asks for; its `in_response_to` is `None`.
+
 ### NameID Format
 
 `name_id_format` is sent in the `AuthnRequest`, and the `NameID` of the assertion must have the same `Format`. Another format, `unspecified` or no `Format` at all fails with `SamlError::AssertionValidationFailed`. `Unspecified` is the default and accepts any format.
@@ -322,6 +340,7 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 - **Timing**: `Conditions/NotOnOrAfter` is required. It, `NotBefore` and `SessionNotOnOrAfter` must be valid `xs:dateTime` values (`SamlError::InvalidTimestamp` otherwise) and hold at the current time, within `max_clock_skew`.
 - **Audience**: the assertion must have an `AudienceRestriction`, and `entity_id` must be one of the audiences of each of them.
 - **Authentication context**: the class must be the configured one or an accepted one, when there is one, or the class this request asked for when it is another. See [Authentication Level](#authentication-level).
+- **New authentication**: the response to a request sent with `force_authn(true)` must have an `AuthnInstant` no older than that request. See [Forcing a New Authentication](#forcing-a-new-authentication).
 - **NameID format**: the `Format` must be the configured one or an accepted one, unless the configured one is `Unspecified`. See [NameID Format](#nameid-format).
 - **Subject confirmation**: at least one `SubjectConfirmation` must use the `bearer` method, with `SubjectConfirmationData` whose `Recipient` equals `acs_url` and whose `NotOnOrAfter` (required) and `NotBefore` hold at the current time. Other confirmations are ignored. Any `InResponseTo` on a confirmation must equal the response's.
 - **Replay**: the response ID and the assertion ID are remembered until the assertion's `NotOnOrAfter` plus `max_clock_skew`, and a second response reusing either is rejected. Unexpired IDs are never evicted: when the cache (100,000 entries) is full, responses are rejected. The cache lives in the `SamlAuthenticator`, so it is per process; several instances behind a load balancer need sticky sessions or a shared replay store.
@@ -373,9 +392,9 @@ match result {
     Err(SamlError::InvalidResponse(msg)) => {}             // size, InResponseTo, Destination, issuer, replay
     Err(SamlError::XmlParsingError(msg)) => {}             // malformed XML, a limit exceeded, required element missing
     Err(SamlError::InvalidTimestamp(attribute)) => {}      // NotBefore/NotOnOrAfter not an xs:dateTime
-    Err(SamlError::TimeConditionNotMet(msg)) => {}         // assertion expired or not yet valid
+    Err(SamlError::TimeConditionNotMet(msg)) => {}         // assertion expired or not yet valid, authentication too old
     Err(SamlError::AudienceRestrictionNotMet(msg)) => {}   // entity_id not an audience
-    Err(SamlError::AssertionValidationFailed(msg)) => {}   // missing NotOnOrAfter or NameID, issuer mismatch
+    Err(SamlError::AssertionValidationFailed(msg)) => {}   // missing NotOnOrAfter, issuer, class or NameID format mismatch
     Err(SamlError::IdpError(SamlStatusCode::AuthnFailed, message)) => {} // IdP status
     // Err(SamlError::RelayStateTooLong) comes from start_login
     Err(other) => {}

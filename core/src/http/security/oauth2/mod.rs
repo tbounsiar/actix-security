@@ -684,7 +684,9 @@ impl OidcUser {
 }
 
 /// Authorization request state (stored in session)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` does not print the state, the PKCE verifier or the nonce.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthorizationRequestState {
     /// CSRF state token
     pub state: String,
@@ -698,6 +700,22 @@ pub struct AuthorizationRequestState {
     pub registration_id: String,
     /// Timestamp when the request was created
     pub created_at: i64,
+}
+
+impl fmt::Debug for AuthorizationRequestState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizationRequestState")
+            .field("state", &REDACTED)
+            .field(
+                "pkce_verifier",
+                &self.pkce_verifier.as_ref().map(|_| REDACTED),
+            )
+            .field("nonce", &self.nonce.as_ref().map(|_| REDACTED))
+            .field("redirect_uri", &self.redirect_uri)
+            .field("registration_id", &self.registration_id)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 /// `BasicClient` with the authorization and token endpoints set, as built from
@@ -1359,6 +1377,23 @@ mod tests {
         assert!(!debug.contains("ya29.access-token"));
         assert!(!debug.contains("1//refresh-token"));
         assert!(!debug.contains("eyJ.id-token"));
+    }
+
+    #[test]
+    fn authorization_request_state_debug_redacts_secrets() {
+        let state = AuthorizationRequestState {
+            state: "state-value".to_string(),
+            pkce_verifier: Some("verifier-value".to_string()),
+            nonce: Some("nonce-value".to_string()),
+            redirect_uri: Some("/account".to_string()),
+            registration_id: "google".to_string(),
+            created_at: 1,
+        };
+        let debug = format!("{state:?}");
+        for secret in ["state-value", "verifier-value", "nonce-value"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        assert!(debug.contains("google") && debug.contains("/account"));
     }
 
     #[test]

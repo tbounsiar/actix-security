@@ -218,21 +218,27 @@ Do not log a login, a refusal or a lock that the crate reports itself: the globa
 
 ## JSON Output
 
-Events can be serialized to JSON when serde is available (via `jwt`, `session`, or `oauth2` features):
+`SecurityEvent` implements `serde::Serialize` when serde is available (via `jwt`, `session`, or `oauth2` features), and `to_json()` returns the text. For the event of [Creating Events](#creating-events):
 
 ```json
 {
-  "event_type": "AuthenticationFailure",
-  "severity": "Warning",
-  "timestamp": "2024-01-15T10:30:00Z",
+  "id": "60ef97ef69a00-9f1c2b7d",
+  "timestamp": 1705314600000,
+  "event_type": "AUTHENTICATION_FAILURE",
+  "severity": "WARNING",
   "username": "admin",
   "ip_address": "192.168.1.1",
-  "error": "Invalid credentials",
+  "user_agent": null,
+  "path": "/admin/dashboard",
+  "method": null,
   "details": {
     "attempt_number": "3"
-  }
+  },
+  "error": "Invalid credentials"
 }
 ```
+
+`timestamp` is in milliseconds since the Unix epoch. A field that is not set is `null`. Without any of these features, `to_json()` returns the line of `to_log_line()`.
 
 ## Built-in Events
 
@@ -360,27 +366,32 @@ tracing_subscriber::fmt()
 Implement `SecurityEventHandler` for external log services:
 
 ```rust
-use actix_security::http::security::{SecurityEventHandler, SecurityEvent};
+use actix_security::http::security::{SecurityEvent, SecurityEventHandler};
+use tokio::sync::mpsc;
 
 struct ElasticsearchHandler {
-    client: elasticsearch::Elasticsearch,
+    // Bounded. A task of yours receives the documents and sends them
+    documents: mpsc::Sender<serde_json::Value>,
 }
 
 impl SecurityEventHandler for ElasticsearchHandler {
     fn handle(&self, event: &SecurityEvent) {
-        // Convert to JSON and send to Elasticsearch
-        let doc = serde_json::json!({
+        let document = serde_json::json!({
+            // Milliseconds since the Unix epoch
             "@timestamp": event.timestamp,
-            "event_type": format!("{:?}", event.event_type),
-            "severity": format!("{:?}", event.severity),
+            "event_type": event.event_type.to_string(),
+            "severity": event.severity.to_string(),
             "user": event.username,
             "ip": event.ip_address,
-            "resource": event.resource,
+            "path": event.path,
+            "error": event.error,
             "details": event.details,
         });
 
-        // Send async (you'd use a channel in practice)
-        let _ = self.client.index(/* ... */);
+        // Does not wait: this runs on the thread that serves the request
+        if self.documents.try_send(document).is_err() {
+            // The channel is full or closed: count the event as lost
+        }
     }
 }
 ```
@@ -391,9 +402,9 @@ Combine handlers for different purposes:
 
 ```rust
 let logger = AuditLogger::new()
-    .add_handler(TracingHandler::new())      // Local logging
-    .add_handler(ElasticsearchHandler::new()) // Centralized logs
-    .add_handler(AlertHandler::new());        // Alerts for critical events
+    .add_handler(TracingHandler::new())              // Local logging
+    .add_handler(ElasticsearchHandler { documents }) // Centralized logs
+    .add_handler(AlertHandler::new());               // Alerts for critical events
 ```
 
 ### Structured Logging with JSON

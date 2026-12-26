@@ -48,7 +48,7 @@ What the authenticators do with it:
 - A password check that was not made (the `PasswordCheckLimit` refused it, the store failed, the client went away) is neither a failure nor a success.
 - The client address kept with the record is the one `SecurityTransform` resolved with its `trusted_proxies`. A login handler gives it itself, with `authenticate_from` (see [The Address of the Client](#the-address-of-the-client)).
 - A right password clears the failures that came from its own address and leaves the others (see below).
-- With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning.
+- With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning. A lock on a name that does not exist is logged with `unknown_user` and without the name.
 
 What to set up:
 
@@ -185,7 +185,7 @@ async fn login(
 }
 ```
 
-`begin_attempt` returns a `PendingAttempt`. Call `succeed()` or `fail()` on it once the password is checked. Dropping it, by returning early with `?` or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it.
+`begin_attempt` returns a `PendingAttempt`. Call `succeed()` or `fail()` on it once the password is checked. Dropping it, by returning early with `?` or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it. With the `audit` feature it logs the success, the failure and the lock: do not log them again.
 
 `check_login`, `is_locked`, `record_failure_with_ip` and `record_success_unless_locked` are for a failure or a success that is known at once. Around a password check they are not enough: requests sent together all find the account open before the first failure is recorded.
 

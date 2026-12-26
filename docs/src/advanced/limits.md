@@ -66,7 +66,7 @@ A restart empties them. With several instances behind a load balancer each has i
 
 ## Audit Events
 
-With the `audit` feature the middleware emits `tracing` events under the target `actix_security::audit`. Nothing is written unless the application installs a `tracing` subscriber, and keeping the logs, protecting them and sending them somewhere is its job. The events carry usernames, client addresses and paths: handle the logs as personal data.
+With the `audit` feature the components emit `tracing` events under the target `actix_security::audit`. Nothing is written unless the application installs a `tracing` subscriber or gives a logger to `init_global_logger()`, and keeping the logs, protecting them and sending them somewhere is its job. The events carry usernames, client addresses and paths: handle the logs as personal data.
 
 ## LDAP
 

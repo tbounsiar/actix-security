@@ -6,11 +6,11 @@
 //! # Features
 //!
 //! - **SAML AuthnRequest Generation**: Create authentication requests to IdP
-//!   (HTTP-Redirect binding with DEFLATE, or HTTP-POST)
+//!   (HTTP-Redirect binding with DEFLATE, not signed)
 //! - **SAML Response Validation**: namespace-aware parsing, XML signature
 //!   verification against the configured IdP certificate, status,
 //!   `InResponseTo`, `Destination`, issuer, time conditions, audience,
-//!   subject confirmation and replay checks
+//!   authentication context class, subject confirmation and replay checks
 //! - **Assertion Processing**: Extract user information from SAML assertions
 //! - **Metadata Support**: Generate SP metadata
 //!
@@ -64,7 +64,7 @@
 //!     .idp_certificate(include_str!("../idp-cert.pem"))
 //!     .assertion_consumer_service_url("https://myapp.example.com/saml/acs");
 //!
-//! let authenticator = SamlAuthenticator::new(config);
+//! let authenticator = SamlAuthenticator::new(config)?;
 //! ```
 //!
 //! # SAML Flow
@@ -94,7 +94,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rand::RngCore;
 use time::format_description::well_known::Rfc3339;
@@ -1748,10 +1748,17 @@ impl SamlAuthenticator {
             )?;
 
         let user = self.map_assertion_to_user(assertion)?;
+        let session_not_on_or_after = assertion
+            .session_not_on_or_after
+            .as_deref()
+            .map(|end| parse_saml_instant(end, "SessionNotOnOrAfter"))
+            .transpose()?
+            .map(SystemTime::from);
 
         Ok(SamlAuthResult {
             user,
             session_index: assertion.session_index.clone(),
+            session_not_on_or_after,
             name_id: assertion.name_id.clone(),
             name_id_format: assertion.name_id_format.clone(),
             attributes: assertion.attributes.clone(),
@@ -2051,6 +2058,13 @@ pub struct SamlAuthResult {
     pub user: User,
     /// Session index from IdP
     pub session_index: Option<String>,
+    /// When the IdP wants the session to end (`SessionNotOnOrAfter`), if it
+    /// says so.
+    ///
+    /// It is in the future, within the clock skew, when the response is
+    /// accepted. Ending the session of the application by then is up to the
+    /// application.
+    pub session_not_on_or_after: Option<SystemTime>,
     /// Name ID from assertion
     pub name_id: String,
     /// Name ID format
@@ -4398,6 +4412,32 @@ mod tests {
             config.validate(),
             Err(SamlError::Configuration(ref message)) if message.contains("role_attribute")
         ));
+    }
+
+    #[test]
+    fn test_session_end_is_exposed() {
+        let respond = |session_end: Option<String>| {
+            let authenticator = SamlAuthenticator::new(unsigned_config()).unwrap();
+            let request = authenticator.create_authn_request();
+            authenticator.store_pending_request(&request, None).unwrap();
+            let mut xml = ResponseBuilder::new(Some(&request.id)).xml();
+            if let Some(end) = session_end {
+                xml = xml.replace(
+                    r#"SessionIndex="_sess1""#,
+                    &format!(r#"SessionIndex="_sess1" SessionNotOnOrAfter="{end}""#),
+                );
+            }
+            authenticator.process_response_for(&STANDARD.encode(xml), Some(&request.id))
+        };
+
+        let end = instant(3600);
+        let expected = SystemTime::from(parse_saml_instant(&end, "t").unwrap());
+        let result = respond(Some(end)).unwrap();
+        assert_eq!(result.session_not_on_or_after, Some(expected));
+
+        assert_eq!(respond(None).unwrap().session_not_on_or_after, None);
+        assert!(respond(Some(instant(-3600))).is_err());
+        assert!(respond(Some("tomorrow".into())).is_err());
     }
 
     #[test]

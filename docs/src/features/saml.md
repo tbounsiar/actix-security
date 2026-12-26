@@ -200,8 +200,8 @@ async fn saml_acs(
 
     match saml.process_response_for(&form.saml_response, expected_request_id) {
         Ok(auth_result) => {
-            // auth_result contains: user, session_index, name_id, attributes,
-            // relay_state, in_response_to. Store the user in the session,
+            // auth_result contains: user, session_index, session_not_on_or_after,
+            // name_id, attributes, relay_state, in_response_to. Store the user in the session,
             // then redirect to the stored relay state after checking it is a
             // relative path.
             let target = auth_result
@@ -257,6 +257,10 @@ App::new().service(
 ```
 
 `process_response_for` has its own limit, `max_response_size`, on the `SAMLResponse` value: see [Limits on a response](#limits-on-a-response).
+
+### Session Lifetime
+
+`SamlAuthResult::session_not_on_or_after` is the time at which the IdP wants the session to end, when it sends one (`SessionNotOnOrAfter`). The library refuses a response past it, and does not end your session later: store it with the user and log the user out by then.
 
 ### Pending Requests
 

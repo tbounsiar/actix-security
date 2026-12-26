@@ -160,7 +160,8 @@ made with a lower cost than an encoder can be built with keep working, and
 
 A hash that asks for more than the highest cost of its encoder never matches,
 and nothing is computed for it: whoever can write into the user store could
-otherwise tie up the server with one login.
+otherwise tie up the server with one login. A hash that gives a parameter twice
+is refused as well.
 
 | Algorithm | Refused above |
 |-----------|---------------|

@@ -61,6 +61,20 @@ pub trait PasswordEncoder: Send + Sync {
     }
 }
 
+/// Whether a parameter is given twice. Such a hash is ambiguous: the limits
+/// would be checked on one value and the hash computed with the other.
+#[cfg(any(feature = "argon2", feature = "pbkdf2"))]
+fn repeats<T: PartialEq>(names: impl Iterator<Item = T>) -> bool {
+    let mut seen = Vec::new();
+    for name in names {
+        if seen.contains(&name) {
+            return true;
+        }
+        seen.push(name);
+    }
+    false
+}
+
 /// Argon2 password encoder - the recommended encoder for new applications.
 ///
 /// # Spring Security Equivalent
@@ -195,6 +209,9 @@ impl Argon2PasswordEncoder {
     fn parse(encoded_password: &str) -> Option<(PasswordHash<'_>, argon2::Params)> {
         let hash = PasswordHash::new(encoded_password).ok()?;
         argon2::Algorithm::try_from(hash.algorithm).ok()?;
+        if repeats(hash.params.iter().map(|(name, _)| name)) {
+            return None;
+        }
         // Checked on the raw values, before `argon2::Params` sees them: its
         // constructor multiplies the lanes without an overflow check, which
         // panics in debug builds on hostile values.
@@ -597,6 +614,9 @@ impl Pbkdf2PasswordEncoder {
     fn parse(encoded_password: &str) -> Option<(pbkdf2::phc::PasswordHash, pbkdf2::Params)> {
         let hash = pbkdf2::phc::PasswordHash::new(encoded_password).ok()?;
         pbkdf2::Algorithm::new(hash.algorithm.as_str()).ok()?;
+        if repeats(hash.params.iter().map(|(name, _)| name)) {
+            return None;
+        }
         let params = pbkdf2::Params::try_from(&hash).ok()?;
         if params.rounds() > Self::MAX_ITERATIONS {
             return None;
@@ -1456,6 +1476,13 @@ mod argon2_tests {
             "t=54",
             "m=99999999999,t=1,p=1",
             "m=19456,t=2,p=0",
+            // The limits must not be checked on another value than the one
+            // the hash is computed with.
+            "m=19456,m=4194304,t=2,p=1",
+            "m=4194304,m=19456,t=2,p=1",
+            "m=19456,t=2,t=4294967295,p=1",
+            "m=19456,t=2,p=1,p=65",
+            "m=19456,m=19456,t=2,p=1",
         ] {
             let hash = hash(params);
             assert!(Argon2PasswordEncoder::parse(&hash).is_none(), "{hash}");
@@ -1792,6 +1819,17 @@ mod pbkdf2_tests {
         assert!(!encoder.matches("password", &hash));
         let just_above = hash.replace(&u32::MAX.to_string(), "2000001");
         assert!(Pbkdf2PasswordEncoder::parse(&just_above).is_none());
+        for params in [
+            "i=1000,i=2000001,l=32",
+            "i=2000001,i=1000,l=32",
+            "i=1000,l=32,l=32",
+        ] {
+            let repeated = hash.replace(&format!("i={},l=32", u32::MAX), params);
+            assert!(
+                Pbkdf2PasswordEncoder::parse(&repeated).is_none(),
+                "{repeated}"
+            );
+        }
     }
 
     #[test]

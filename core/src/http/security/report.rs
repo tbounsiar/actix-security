@@ -363,6 +363,7 @@ mod enabled {
         concurrent,
         waiting,
         jwk_set_uri,
+        issuer,
     );
 
     /// A security event being described. Empty when nobody listens.

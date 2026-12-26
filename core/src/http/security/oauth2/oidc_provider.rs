@@ -11,6 +11,7 @@ use openidconnect::{
 
 use super::http::HttpClient;
 use super::{DiscoveredCoreClient, OAuth2Client, OAuth2Config, OAuth2Error};
+use crate::http::security::report::{Event, Report};
 
 /// When discovery runs again, and how long its last result may be used.
 #[derive(Clone, Copy, Debug)]
@@ -227,13 +228,10 @@ impl OidcProvider {
             discovered.fetched_at = Instant::now();
             discovered.generation += 1;
         } else {
-            #[cfg(feature = "audit")]
-            tracing::warn!(
-                target: "actix_security::audit",
-                event_type = "JWKS_REFRESH_FAILED",
-                issuer = ?self.issuer,
-                "OIDC discovery failed; the former signing keys stay in use for a limited time"
-            );
+            drop(discovered);
+            Report::new(Event::JwksRefreshFailed)
+                .untrusted("issuer", &self.issuer)
+                .emit();
         }
     }
 
@@ -709,6 +707,30 @@ mod tests {
             set_limits(&mut client, cooled_down());
             login(&client).await.unwrap();
         }
+    }
+
+    #[cfg(feature = "audit")]
+    #[actix_web::test]
+    async fn failed_refresh_is_reported_once() {
+        use crate::http::security::audit::testing::Captured;
+
+        let provider = Provider::start();
+        let client = provider
+            .client(RefreshLimits {
+                ttl: Duration::ZERO,
+                ..cooled_down()
+            })
+            .await;
+        provider.state().fault = Fault::Down;
+        let captured = Captured::start();
+
+        login(&client).await.unwrap();
+
+        let events = captured.of_type("JWKS_REFRESH_FAILED");
+        assert_eq!(events.len(), 1);
+        assert!(events[0]
+            .field("issuer")
+            .contains(&provider.addr.to_string()));
     }
 
     #[actix_web::test]

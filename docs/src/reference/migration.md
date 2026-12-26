@@ -134,6 +134,8 @@ If your login code comes from `security_complete`, `session_auth`, `form_login`,
 - `.username_attribute(..)` was stored and never read. It takes effect now: remove it if you do not mean to rename your users. A value the user can change, such as `preferred_username`, does not identify an account, and `email` is refused.
 - The parameters given to `.authorization_param(..)` are sent now. The names the crate sets itself, such as `state` or `redirect_uri`, are refused.
 - `OAuth2User::username()` returns a `String`.
+- Microsoft needs `.issuer_uri("https://login.microsoftonline.com/<tenant id>/v2.0")`, with the id of the tenant.
+- The discovery document of the provider has to stay reachable while the application runs: the signing keys are read again, and the former ones serve for one hour at most. `exchange_code` can return `OAuth2Error::Discovery`.
 - Users stored in sessions log in again.
 
 ### SAML

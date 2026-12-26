@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DelegatingPasswordEncoder::argon2_encoder(..)`, `bcrypt_encoder(..)` and
   `allow_plain_text_passwords()`.
 - `insecure_for_tests()` on the four password encoders.
+- `oauth2::Nonce` and `oauth2::PkceCodeVerifier` are exported: calling
+  `exchange_code` no longer takes a dependency on `openidconnect`.
 - OAuth2: `OAuth2Config::required_acr_values(..)` and
   `max_authentication_age(..)` ask the provider for a kind of authentication
   and check the ID token. `acr`, `amr` and `auth_time` are exposed.
@@ -138,6 +140,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user in without a SAML response.
 
 ### Fixed
+- `OAuth2Client` reads the signing keys of an OIDC provider again after a
+  rotation, without a restart. A key the provider withdrew stops being
+  accepted. While discovery fails, the former keys serve for one hour.
+- `OAuth2Client`, `ClientCredentialsManager`, `JwkSetDecoder` and the token
+  introspection send a `User-Agent`. GitHub refuses a request without one.
+- `OAuth2Provider::Microsoft` without the `issuer_uri` of a tenant returns
+  `OAuth2Error::Configuration`, which names the option, before any request.
+- `IdTokenClaims::nonce` and `at_hash` are filled. An `at_hash` that does not
+  match the access token refuses the login.
+- The `openid` scope is sent once.
+- `regenerate_token` replaces the CSRF token on a path exempted with
+  `ignore_path`, where it did nothing.
 - `CachingUserDetailsService` keeps a user under the username the store
   returned: a write or an `invalidate` that names another spelling reaches the
   cached entry.

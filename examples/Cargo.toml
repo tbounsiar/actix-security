@@ -92,6 +92,7 @@ futures-util = "0.3"
 base64 = "0.23"
 urlencoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+openidconnect = { version = "4", default-features = false }
 
 [dev-dependencies]
 actix-http = "3"
@@ -99,7 +100,7 @@ actix-web = { version = "4", features = ["macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies"] }
 jsonwebtoken = "12"
-rsa = "0.9"
+rsa = { version = "0.9", features = ["sha2"] }
 
 # Integration test files
 [[test]]
@@ -153,6 +154,10 @@ path = "tests/websocket_tests.rs"
 [[test]]
 name = "oauth2_tests"
 path = "tests/oauth2_tests.rs"
+
+[[test]]
+name = "oidc_login_tests"
+path = "tests/oidc_login_tests.rs"
 
 [[test]]
 name = "ldap_tests"

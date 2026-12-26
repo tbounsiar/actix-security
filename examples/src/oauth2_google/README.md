@@ -1,6 +1,6 @@
-# Google OAuth2 Authentication Example
+# Google Login Example
 
-This example demonstrates OAuth2 authentication with Google for social login.
+This example signs users in with their Google account, with `OAuth2Client` (OpenID Connect) and a session.
 
 ## Quick Start
 
@@ -10,39 +10,39 @@ Add these dependencies to your `Cargo.toml`:
 [dependencies]
 actix-web = "4"
 actix-session = { version = "0.10", features = ["cookie-session"] }
-actix-security = { version = "0.6", features = ["oauth2"] }
-reqwest = { version = "0.12", features = ["json"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+actix-security = { version = "0.6", features = ["oauth2", "session", "csrf"] }
+openidconnect = { version = "4", default-features = false } # Nonce, PkceCodeVerifier
+serde = { version = "1", features = ["derive"] }
+env_logger = "0.11"
+log = "0.4"
 ```
 
 ## Prerequisites
 
 1. Create a Google Cloud project at https://console.cloud.google.com
-2. Enable the Google+ API or Google Identity API
-3. Create OAuth2 credentials (Web application type)
-4. Add authorized redirect URI: `http://localhost:8080/auth/callback`
+2. Create OAuth2 credentials (Web application type)
+3. Add the authorized redirect URI: `http://localhost:8080/auth/callback`
 
 ## Features
 
-- Google OAuth2 / OpenID Connect
-- PKCE (Proof Key for Code Exchange)
-- CSRF state protection
-- Session-based user storage
-- User profile and picture display
+- OpenID Connect discovery: Google's endpoints and signing keys are read at startup
+- PKCE, `state` and nonce, new for each login, kept in the encrypted session cookie and removed at the first callback
+- ID token validation: signature, issuer, audience, expiry, nonce
+- Login through `SessionAuthenticator::login`, which starts from an empty session and applies the default limits: 30 minutes without a request, 12 hours in all
+- CSRF token on the login and logout forms
+
+The principal is `google|<sub>`. The email address is only displayed, and only when Google says it is verified. The access token is not kept.
 
 ## Running the Example
 
 ```bash
-# Set environment variables
-export GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
-export GOOGLE_CLIENT_SECRET=your-client-secret
+export GOOGLE_CLIENT_ID=<client id>
+export GOOGLE_CLIENT_SECRET=<client secret>
 
-# From the project root
-cargo run --bin oauth2_google
-
-# Or from the examples directory
 cargo run -p actix-security-examples --bin oauth2_google
 ```
+
+The example stops with a message when a variable is missing or when Google cannot be reached. `REDIRECT_URI` replaces the default `http://localhost:8080/auth/callback`.
 
 The server will start at `http://localhost:8080`.
 
@@ -50,80 +50,67 @@ The server will start at `http://localhost:8080`.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/` | GET | Home page / user profile |
-| `/auth/login` | GET | Start OAuth2 login flow |
-| `/auth/callback` | GET | OAuth2 callback |
-| `/logout` | GET | Clear session |
+| `/` | GET | Sign-in button, or the user's principal and email |
+| `/auth/login` | POST | Start a login: redirect to Google. Needs the CSRF token |
+| `/auth/callback` | GET | Check the state, exchange the code, open the session |
+| `/logout` | POST | Close the session. Needs the CSRF token |
 
-## OAuth2 Flow
-
-1. User clicks "Sign in with Google"
-2. Server generates authorization URL with state
-3. User authenticates at Google
-4. Google redirects back with authorization code
-5. Server exchanges code for tokens
-6. Server fetches user info with access token
-7. User profile stored in session
+The callback answers `400` when this browser has no login in progress or the state is not the one of that login, and `401` when Google refused the login or the code or the ID token is not valid. The reason goes to the log, not to the browser.
 
 ## Testing
 
 1. Open http://localhost:8080 in your browser
 2. Click "Sign in with Google"
 3. Authenticate with your Google account
-4. View your profile on the home page
-5. Click "Logout" to sign out
+4. The home page shows your principal and email
+5. Click "Logout". You stay signed in at Google
 
-## Scopes Requested
+`examples/tests/oidc_login_tests.rs` runs these routes against a local provider:
 
-| Scope | Description |
-|-------|-------------|
-| `openid` | OpenID Connect |
-| `email` | User's email address |
-| `profile` | User's name and picture |
+```bash
+cargo test -p actix-security-examples --test oidc_login_tests
+```
 
 ## Code Overview
 
 ```rust
-// Configure OAuth2 using actix-security
-let oauth2_config = OAuth2Config::new(
-    &config.client_id,
-    &config.client_secret,
-    &config.redirect_uri,
+// Discovery; an error here stops the application
+let client = OAuth2Client::new(
+    OAuth2Config::new(client_id, client_secret, redirect_uri)
+        .provider(OAuth2Provider::Google)
+        .scopes(vec!["openid", "email"]),
 )
-.provider(OAuth2Provider::Google)
-.scopes(vec!["openid", "email", "profile"]);
+.await?;
 
-// Build authorization URL
-let auth_url = format!(
-    "https://accounts.google.com/o/oauth2/v2/auth?\
-    client_id={}&redirect_uri={}&response_type=code&\
-    scope=openid%20email%20profile&state={}",
-    client_id, redirect_uri, state
-);
+// POST /auth/login: keep the three values in the session, redirect to `url`
+let (url, state, pkce_verifier, nonce) = client.authorization_url();
 
-// Exchange code for tokens
-let tokens = client
-    .post("https://oauth2.googleapis.com/token")
-    .form(&[("client_id", id), ("code", code), ...])
-    .send().await?;
+// GET /auth/callback: take them out of the session, then
+if !validate_state(expected_state, query.state.as_deref()) {
+    return HttpResponse::BadRequest().finish();
+}
+let (user, _) = client
+    .exchange_code(code, pkce_verifier, nonce.as_ref())
+    .await?;
+SessionAuthenticator::login(&session, &user.to_user(), &SESSION_CONFIG)?;
 ```
 
-## Security Best Practices
+## Before Production
 
-1. **Always validate state** - Prevents CSRF attacks
-2. **Use HTTPS in production** - Protects tokens in transit
-3. **Store secrets securely** - Use environment variables
-4. **Validate redirect URIs** - Prevent open redirects
-5. **Use PKCE** - Prevents authorization code interception
+- Serve the application over HTTPS and set an `https://` redirect URI: the session cookie is then `Secure`. With the `http://` one of this example, it is not.
+- Load the session key from your secret store. The example generates one at startup, so a restart ends every session and two instances cannot share them.
+- The state of a cookie session is in the browser: a copy of the cookie made before the logout works until a limit ends it. Use a store on the server if that matters to you.
+- The signing keys are read once. When Google replaces them, logins fail until the client is built again: restart the application, or build a new `OAuth2Client` from time to time.
 
 ## Spring Security Comparison
 
 | Spring Security | Actix Security |
 |-----------------|----------------|
-| `OAuth2LoginConfigurer` | `OAuth2Config` |
+| `oauth2Login()` | The `login` and `callback` handlers of this example |
 | `CommonOAuth2Provider.GOOGLE` | `OAuth2Provider::Google` |
-| `OAuth2AuthorizedClientService` | Session-based storage |
-| `@EnableOAuth2Client` | Feature flag `oauth2` |
+| `HttpSessionOAuth2AuthorizationRequestRepository` | `PendingLogin` in the session |
+| `OidcAuthorizationCodeAuthenticationProvider` | `OAuth2Client::exchange_code` |
+| `sessionFixation().newSession()` | `SessionFixationStrategy::NewSession` |
 
 ## Related Examples
 

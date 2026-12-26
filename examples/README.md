@@ -89,7 +89,7 @@ cargo test -p actix-security-examples -- --nocapture
 | [`session_auth`](src/session_auth/) | Session-based authentication | `session` | 8080 |
 | [`form_login`](src/form_login/) | Form-based login with redirect | `form-login`, `csrf` | 8080 |
 | [`security_headers`](src/security_headers/) | Security HTTP headers | (core) | 8080 |
-| [`oidc_keycloak`](src/oidc_keycloak/) | OIDC with Keycloak | `oauth2` | 8081 |
+| [`oidc_keycloak`](src/oidc_keycloak/) | OIDC with Keycloak | `oauth2`, `resource-server`, `session`, `csrf` | 8081 |
 | [`security_complete`](src/security_complete/) | All features combined | `full` | 8082 |
 
 ## Example Details
@@ -179,7 +179,7 @@ OIDC authentication with Keycloak identity provider.
 # Keycloak with the actix-demo realm imported on startup
 docker compose -f examples/keycloak/compose.yaml up -d --wait
 
-cargo run --bin oidc_keycloak
+KEYCLOAK_CLIENT_SECRET=actix-app-local cargo run --bin oidc_keycloak
 
 # Open in browser, sign in as alice / password
 open http://localhost:8081

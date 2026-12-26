@@ -1,24 +1,10 @@
 # Complete Security Example
 
-This example demonstrates all major security features of actix-security working together.
+This example demonstrates the main protections of actix-security working together in a small web application with a login form.
 
 ## Quick Start
 
 Add these dependencies to your `Cargo.toml`:
-
-```toml
-[dependencies]
-actix-web = "4"
-actix-security = { version = "0.6", features = ["full"] }
-actix-session = { version = "0.10", features = ["cookie-session"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-log = "0.4"
-env_logger = "0.11"
-```
-
-Or with only the specific features used:
 
 ```toml
 [dependencies]
@@ -32,41 +18,49 @@ actix-security = { version = "0.6", features = [
     "argon2"
 ] }
 actix-session = { version = "0.10", features = ["cookie-session"] }
-serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ```
 
 ## Features
 
-- **Rate Limiting**: Brute-force protection (5 requests/minute)
-- **Account Locking**: 3 failed attempts = 15 minute lock
+- **Rate Limiting**: 5 logins per minute for each client address
+- **Account Locking**: 3 failed attempts = 15 minute lock, twice as long each time, at most 24 hours
 - **Audit Logging**: Security events logged to console
-- **Form Login**: HTML form-based authentication
-- **CSRF Protection**: Cross-site request forgery protection
-- **Password Encoding**: Argon2 password hashing
-- **Security Headers**: X-Frame-Options, CSP, HSTS, etc.
-- **Session Management**: Secure cookie-based sessions
+- **Form Login**: HTML form, one answer for every refused login
+- **CSRF Protection**: `POST /login` and `POST /logout` need the token of the form
+- **Password Encoding**: Argon2, checked off the worker threads
+- **Security Headers**: `SecurityHeaders::strict()`, on every response
+- **Session Management**: New session id at login, sessions ended after 30 minutes without a request or 12 hours after the login, logout that ends the copies of the cookie too
+- **URL Rules**: Everything needs a login except the public routes, `/admin` needs a role
 
 ## Running the Example
 
 ```bash
-# From the project root
-cargo run --bin security_complete
-
-# Or from the examples directory
 cargo run -p actix-security-examples --bin security_complete
 ```
 
 The server will start at `http://localhost:8082`.
 
+Behind a reverse proxy, give its address, or a list of addresses and CIDR ranges separated by commas. `X-Forwarded-For` is then believed when it comes from there, and only then:
+
+```bash
+TRUSTED_PROXIES=10.0.0.5 cargo run -p actix-security-examples --bin security_complete
+```
+
 ## Endpoints
 
 | Endpoint | Method | Authorization | Description |
 |----------|--------|---------------|-------------|
-| `/` | GET | None | Home/Login page |
-| `/login` | POST | None | Process login |
-| `/logout` | POST | Authenticated | Logout |
-| `/health` | GET | None | Health check (no rate limit) |
+| `/` | GET | Authenticated | Home page |
+| `/admin` | GET | Role: ADMIN | Admin area |
+| `/login` | GET | None | Login page (redirects to `/` when logged in) |
+| `/login` | POST | None, CSRF token | Process login |
+| `/logout` | POST | Authenticated, CSRF token | Logout |
+| `/style.css` | GET | None | Style sheet |
+| `/health` | GET | None | Health check |
+
+An anonymous request to a route that needs a login is redirected to `/login`.
 
 ## Test Users
 
@@ -77,170 +71,194 @@ The server will start at `http://localhost:8082`.
 
 ## Security Features in Action
 
-### 1. Rate Limiting
+The commands below log in with this shell function. It loads the login page for the session cookie and the CSRF token, then sends the form:
 
 ```bash
-# Make 6 rapid requests - 6th will be blocked
-for i in {1..6}; do
-  curl -X POST http://localhost:8082/login \
-    -d "username=admin&password=wrong" 2>/dev/null
-  echo "Request $i"
-done
-# Output: Request 6 returns 429 Too Many Requests
+login() {
+  TOKEN=$(curl -s -c cookies.txt http://localhost:8082/login \
+    | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p')
+  curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
+    -b cookies.txt -c cookies.txt http://localhost:8082/login \
+    -d "username=$1&password=$2&_csrf=$TOKEN"
+}
+```
+
+### 1. CSRF Protection
+
+```bash
+# Without the token of the form: 403, whatever the password
+curl -i http://localhost:8082/login -d "username=admin&password=admin"
+
+login admin admin
+# 302 http://localhost:8082/
 ```
 
 ### 2. Account Locking
 
 ```bash
 # 3 failed login attempts lock the account
-curl -X POST http://localhost:8082/login -d "username=admin&password=wrong1"
-curl -X POST http://localhost:8082/login -d "username=admin&password=wrong2"
-curl -X POST http://localhost:8082/login -d "username=admin&password=wrong3"
-# Account is now locked for 15 minutes
-curl -X POST http://localhost:8082/login -d "username=admin&password=admin"
-# Returns: "Account is locked. Please try again later."
+login user wrong1
+login user wrong2
+login user wrong3
+# The account is now locked for 15 minutes: the right password is refused
+login user user
+# 302 http://localhost:8082/login?error
 ```
 
-### 3. Audit Logging
+The answer is the same for a wrong password, an unknown name and a locked account, after the same password check. The visitor learns neither that the account exists, nor that it is locked, nor how many attempts remain. The audit log says it.
 
-Check console output for security events:
-
-```
-[INFO] SECURITY_EVENT: {
-  "event_type": "AuthenticationSuccess",
-  "severity": "Info",
-  "username": "admin",
-  "ip_address": "127.0.0.1",
-  "timestamp": "2024-01-15T10:30:00Z"
-}
-
-[WARN] SECURITY_EVENT: {
-  "event_type": "AuthenticationFailure",
-  "severity": "Warning",
-  "username": "admin",
-  "ip_address": "127.0.0.1",
-  "error": "Invalid credentials",
-  "timestamp": "2024-01-15T10:30:05Z"
-}
-
-[ERROR] SECURITY_EVENT: {
-  "event_type": "AccountLocked",
-  "severity": "Error",
-  "username": "admin",
-  "ip_address": "127.0.0.1",
-  "timestamp": "2024-01-15T10:30:10Z"
-}
-```
-
-### 4. Security Headers
+### 3. Rate Limiting
 
 ```bash
-curl -I http://localhost:8082/
+# The 6th login within a minute is refused, right password included
+for i in {1..6}; do login "someone$i" wrong; done
+# The last line is "429"
+```
+
+The logins of the sections above count too. `X-RateLimit-Remaining` in the responses says what is left.
+
+### 4. Audit Logging
+
+The console shows the events of a login of `admin`, then of three wrong passwords for `user` (without the timestamps):
+
+```text
+ INFO actix_security::audit: Security event event_type=AUTHENTICATION_SUCCESS user="admin" ip="127.0.0.1" path="-" method="-"
+ INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip=127.0.0.1 client_ip=127.0.0.1 path="/" method=GET
+ERROR actix_security::audit: Security error event_type=AUTHENTICATION_FAILURE user="user" ip="127.0.0.1" path="-" method="-" error="Invalid credentials or locked account"
+ERROR actix_security::audit: Security error event_type=AUTHENTICATION_FAILURE user="user" ip="127.0.0.1" path="-" method="-" error="Invalid credentials or locked account"
+ WARN actix_security::audit: Account locked after repeated failed logins event_type="ACCOUNT_LOCKED" user="user" client_ip=127.0.0.1 permanent=false
+ERROR actix_security::audit: Security error event_type=AUTHENTICATION_FAILURE user="user" ip="127.0.0.1" path="-" method="-" error="Invalid credentials or locked account"
+```
+
+The login handler logs the first line and the `AUTHENTICATION_FAILURE` ones through an `AuditLogger`. The library logs the others: `SecurityTransform` one line for each request of a logged-in user, the `AccountLockManager` each lock. Refusals by the rate limiter or for a missing CSRF token are not logged.
+
+### 5. Security Headers
+
+```bash
+curl -s -o /dev/null -D - http://localhost:8082/login
 # X-Frame-Options: DENY
 # X-Content-Type-Options: nosniff
-# Content-Security-Policy: default-src 'self'
+# X-XSS-Protection: 0
+# Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
 # Strict-Transport-Security: max-age=31536000; includeSubDomains
+# Referrer-Policy: no-referrer
+# Permissions-Policy: geolocation=(), microphone=(), camera=()
+# Cache-Control: no-cache, no-store, must-revalidate
 ```
+
+The policy refuses inline styles, so the CSS of the pages is served from `/style.css`.
 
 ## Code Overview
 
 ```rust
-// Password encoder
-let encoder = Argon2PasswordEncoder::new();
-
-// Create users with encoded passwords
-let users = vec![
-    User::with_encoded_password("admin", encoder.encode("admin"))
-        .roles(&["ADMIN".into(), "USER".into()]),
-    User::with_encoded_password("user", encoder.encode("user"))
-        .roles(&["USER".into()]),
-];
-
-// Account lock manager (3 attempts, 15 min lock)
-let lock_manager = AccountLockManager::new(
+// The manager is asked before each password check, and told the outcome
+let locks = AccountLockManager::new(
     LockConfig::new()
         .max_attempts(3)
         .lockout_duration(Duration::from_secs(15 * 60))
         .progressive_lockout(true),
 );
+let users = AuthenticationManager::in_memory_authentication()
+    .password_encoder(encoder.clone())
+    .login_attempt_guard(locks);
+    // .with_user(...)
 
-// Audit logger
-let audit_logger = AuditLogger::new()
-    .add_handler(StdoutHandler::new());
+// Sessions known to the server, so that a logout ends the copies
+let session_config = SessionConfig::new()
+    .idle_timeout(Duration::from_secs(30 * 60))
+    .max_lifetime(Duration::from_secs(12 * 60 * 60))
+    .concurrent_sessions(
+        ConcurrentSessionControl::new(Arc::new(InMemorySessionRegistry::new()))
+            .maximum_sessions(5),
+    );
 
-// Rate limiter (5 requests/minute)
-let rate_limiter = RateLimiter::new(
-    RateLimitConfig::new()
-        .requests_per_minute(5)
-        .exclude_paths(vec!["/health"]),
-);
+// By client address
+let login_limiter = RateLimiter::new(RateLimitConfig::new().requests_per_minute(5))
+    .trusted_proxies(trusted_proxies.clone());
 
-// Security headers
-let security_headers = SecurityHeaders::strict();
-
-// Application setup
 App::new()
-    .wrap(security_headers)
-    .wrap(rate_limiter)
-    .wrap(SessionMiddleware::new(...))
-    .app_data(web::Data::new(state))
+    // Public routes: outside the scope, and before it
+    .service(health)
+    .service(style)
+    .service(
+        // Reverse registration order: the session is loaded, the user is
+        // read from it, then the CSRF token of a POST is checked
+        web::scope("")
+            .wrap(CsrfProtection::new(CsrfConfig::new()))
+            .wrap(SecurityTransform::new()
+                .config_authenticator(session_authenticator)
+                .config_authorizer(authorizer)
+                .trusted_proxies(trusted_proxies.clone()))
+            .wrap(session_middleware) // SessionMiddleware, see main.rs
+            .service(login_page)
+            .service(web::resource("/login")
+                .guard(guard::Post())
+                .wrap(login_limiter.clone())
+                .to(login)),
+    )
+    .wrap(SecurityHeaders::strict())
+
+// In the login handler. `client_address` is the address that
+// SecurityTransform resolved with its trusted proxies
+match users
+    .authenticate_from(&form.username, &form.password, client_address(&req))
+    .await
+{
+    Ok(Some(user)) => form_login.on_authentication_success(&req, &user, None),
+    Ok(None) => form_login.on_authentication_failure(),
+    // ... 503 when too many checks are running, see main.rs
+}
 ```
+
+`FormLoginHandler::on_authentication_success` calls `SessionAuthenticator::login`, regenerates the CSRF token and redirects.
 
 ## Testing with Browser
 
 1. Open `http://localhost:8082`
-2. You'll see the login form
-3. Enter invalid credentials 3 times to trigger account lock
-4. Wait 15 minutes or restart server to unlock
-5. Login with valid credentials
+2. You'll be redirected to the login form
+3. Log in as `user`, open the admin area (`403`), go back and log out
+4. Enter invalid credentials 3 times to trigger the account lock: the right password no longer works
+5. Wait 15 minutes or restart the server to unlock
 6. Check console for audit logs
 
-## Configuration Summary
+## Before Production
 
-| Feature | Configuration |
-|---------|---------------|
-| Rate Limit | 5 requests/minute |
-| Account Lock | 3 attempts, 15 min lockout |
-| Password Hash | Argon2 |
-| HSTS Max Age | 1 year |
+- Remove `cookie_secure(false)` and serve the application over HTTPS.
+- Load the cookie key from a secret store. The example generates one at each start, which logs everyone out.
+- Load the users from a store instead of writing them in the source.
+- Set `TRUSTED_PROXIES` to your reverse proxies. Without it, all the clients behind one share the 5 logins per minute.
+- The locks, the sessions and the rate limits live in the process: a restart forgets them, and several instances do not share them. `LoginAttemptGuard` and `SessionRegistry` are the traits to implement over a shared store.
+- Anyone who knows a username can lock its account with a few wrong passwords. Choose the thresholds with that in mind; see [Account Locking](../../../docs/src/features/account-locking.md) in the guide.
 
 ## Spring Security Equivalent
 
 ```java
 @Configuration
 @EnableWebSecurity
-public class SecurityConfig extends WebSecurityConfigurerAdapter {
-    @Override
-    protected void configure(HttpSecurity http) throws Exception {
+public class SecurityConfig {
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http
-            .headers()
-                .frameOptions().deny()
-                .contentSecurityPolicy("default-src 'self'")
-                .and()
-                .httpStrictTransportSecurity()
-                    .maxAgeInSeconds(31536000)
-            .and()
-            .sessionManagement()
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/health", "/style.css").permitAll()
+                .requestMatchers("/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated())
+            .formLogin(form -> form
+                .loginPage("/login").permitAll()
+                .defaultSuccessUrl("/"))
+            .logout(logout -> logout.logoutSuccessUrl("/login"))
+            .sessionManagement(session -> session
                 .sessionFixation().migrateSession()
-            .and()
-            .formLogin()
-                .loginPage("/login")
-                .defaultSuccessUrl("/")
-            .and()
-            .csrf();
-    }
-
-    @Bean
-    public RateLimitingFilter rateLimitFilter() {
-        return new RateLimitingFilter(5, Duration.ofMinutes(1));
-    }
-
-    @Bean
-    public AccountLockingService accountLocking() {
-        return new AccountLockingService(3, Duration.ofMinutes(15));
+                .maximumSessions(5))
+            .headers(headers -> headers
+                .contentSecurityPolicy(csp -> csp.policyDirectives("default-src 'self'; ...")))
+            .csrf(Customizer.withDefaults());
+        return http.build();
     }
 }
 ```
+
+Spring Security has no rate limiter and no account locking of its own: both are filters or listeners the application writes.
 
 ## Related Examples
 

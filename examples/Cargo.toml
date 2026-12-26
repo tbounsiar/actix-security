@@ -170,3 +170,7 @@ path = "tests/ldap_tests.rs"
 [[test]]
 name = "resource_server_tests"
 path = "tests/resource_server_tests.rs"
+
+[[test]]
+name = "security_complete_tests"
+path = "tests/security_complete_tests.rs"

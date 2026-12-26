@@ -75,7 +75,7 @@ A missing, malformed, expired or forged token leaves the request anonymous, so t
 
 - its header names an algorithm from `JwkSetConfig::algorithms` (default `RS256`);
 - a key of the JWK Set matches its `kid` (a token without `kid` is accepted only when exactly one key fits) and verifies its signature;
-- `exp` is present and in the future, and `nbf`, when present, is in the past, give or take the leeway;
+- `exp` is present and in the future, and `nbf`, when present, is in the past, give or take the leeway (a value that is not a number is refused);
 - `iss` equals the configured issuer and `aud` contains a configured audience;
 - its header has no `typ`, or one that says `JWT` or `at+jwt`; with `required_typ`, the one given there and nothing else;
 - its header has no `crit` parameter: it names extensions the recipient has to implement (RFC 7515), and none is implemented here;

@@ -341,6 +341,34 @@ mod decoding {
     }
 
     #[actix_web::test]
+    async fn dates_that_are_not_numbers_are_rejected() {
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
+        let decoder = decoder(config(), &fetcher);
+        let mut dated = claims();
+        dated["nbf"] = json!(now() - 60);
+        assert!(decoder.decode(&sign(key_a(), "a", &dated)).await.is_ok());
+
+        for name in ["exp", "nbf"] {
+            for value in [
+                json!(now().to_string()),
+                json!("never"),
+                json!(true),
+                json!(null),
+                json!([now()]),
+                json!({ "at": now() }),
+            ] {
+                let mut claims = dated.clone();
+                claims[name] = value;
+                assert_eq!(
+                    decoder.decode(&sign(key_a(), "a", &claims)).await,
+                    Err(ResourceServerError::InvalidToken),
+                    "{claims}"
+                );
+            }
+        }
+    }
+
+    #[actix_web::test]
     async fn algorithm_outside_the_allow_list_is_rejected() {
         let fetcher = FakeFetcher::serving(jwk_set(vec![json!({
             "kty": "RSA",

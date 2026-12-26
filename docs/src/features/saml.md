@@ -133,9 +133,22 @@ SamlConfig::new()
     .accept_authn_context_class(AuthnContextClass::MultiFactor)
 ```
 
-`AuthnContextClass::Custom` takes any other URN. Accepting `Unspecified` accepts whatever the IdP does not describe, so it enforces nothing.
+`AuthnContextClass::Custom` takes any other URN. Accepting `Unspecified` accepts whatever the IdP does not describe, so it enforces nothing. The class the IdP reported is in `SamlAuthResult::authn_context_class`.
 
-To ask more of one login, set `authn_context` on the request from `create_authn_request()` before `store_pending_request()`: its response is checked against that class.
+To ask more of one login, set `authn_context` on its request:
+
+```rust
+let mut request = saml.create_authn_request();
+request.authn_context = Some(AuthnContextClass::MultiFactor);
+saml.store_pending_request(&request, Some("/admin".to_string()))?;
+
+let redirect_url = request.to_redirect_url(Some("/admin"));
+// Keep request.id in the cookie, as with start_login
+```
+
+Its response must report that class, and no other. The classes given to `accept_authn_context_class` stand in for the configured class only: accepted for an ordinary login, they do not answer a request that asks for more. Change the request before `store_pending_request`, which records what it asks for.
+
+The user of the browser decides which login to complete. Before an operation that needs the stronger one, look at `authn_context_class` in the result, not at the fact that a login was started for it.
 
 ### Request Signing
 
@@ -291,7 +304,7 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 - **Issuer**: the response and assertion issuer must equal `idp_entity_id`, which is required.
 - **Timing**: `Conditions/NotOnOrAfter` is required. It, `NotBefore` and `SessionNotOnOrAfter` must be valid `xs:dateTime` values (`SamlError::InvalidTimestamp` otherwise) and hold at the current time, within `max_clock_skew`.
 - **Audience**: the assertion must have an `AudienceRestriction`, and `entity_id` must be one of the audiences of each of them.
-- **Authentication context**: the class must be the requested one or an accepted one, when one is configured. See [Authentication Level](#authentication-level).
+- **Authentication context**: the class must be the configured one or an accepted one, when there is one, or the class this request asked for when it is another. See [Authentication Level](#authentication-level).
 - **Subject confirmation**: at least one `SubjectConfirmation` must use the `bearer` method, with `SubjectConfirmationData` whose `Recipient` equals `acs_url` and whose `NotOnOrAfter` (required) and `NotBefore` hold at the current time. Other confirmations are ignored. Any `InResponseTo` on a confirmation must equal the response's.
 - **Replay**: the response ID and the assertion ID are remembered until the assertion's `NotOnOrAfter` plus `max_clock_skew`, and a second response reusing either is rejected. Unexpired IDs are never evicted: when the cache (100,000 entries) is full, responses are rejected. The cache lives in the `SamlAuthenticator`, so it is per process; several instances behind a load balancer need sticky sessions or a shared replay store.
 

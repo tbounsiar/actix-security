@@ -530,18 +530,24 @@ impl SamlConfig {
     /// one with
     /// [`accept_authn_context_class`](Self::accept_authn_context_class).
     ///
-    /// A request changed by the application ([`AuthnRequest::authn_context`])
-    /// has its response checked against the class it asked for.
+    /// A request can ask for another class
+    /// ([`AuthnRequest::authn_context`]). Its response must then carry that
+    /// class exactly: the accepted ones stand in for the configured class
+    /// only.
     pub fn authn_context_class(mut self, class: AuthnContextClass) -> Self {
         self.authn_context_class = Some(class);
         self
     }
 
-    /// Accept this class in the assertion, besides the requested one. Can be
-    /// called several times.
+    /// Accept this class in the assertion in place of the
+    /// [configured one](Self::authn_context_class). Can be called several
+    /// times.
     ///
-    /// Without [`authn_context_class`](Self::authn_context_class) nothing is
-    /// asked of the IdP, and only the accepted classes pass.
+    /// Without a configured class nothing is asked of the IdP, and only the
+    /// accepted classes pass.
+    ///
+    /// It has no effect on a request that asks for a class of its own with
+    /// [`AuthnRequest::authn_context`].
     ///
     /// # Security
     /// Accepting [`AuthnContextClass::Unspecified`] accepts any kind of
@@ -931,8 +937,13 @@ pub struct AuthnRequest {
     pub protocol_binding: SamlBinding,
     /// Name ID policy format
     pub name_id_format: NameIdFormat,
-    /// Requested authentication context. The assertion must carry it, see
-    /// [`SamlConfig::authn_context_class`].
+    /// Requested authentication context.
+    ///
+    /// When it is not the [configured one](SamlConfig::authn_context_class),
+    /// the assertion must carry this very class, whatever
+    /// [`SamlConfig::accept_authn_context_class`] allows. `None` leaves the
+    /// class out of the request, not what the configuration requires of the
+    /// response.
     pub authn_context: Option<AuthnContextClass>,
     /// Force re-authentication
     pub force_authn: bool,
@@ -1112,30 +1123,38 @@ impl SamlAssertion {
     /// The authentication context class must be one the configuration allows.
     pub fn validate(&self, config: &SamlConfig) -> Result<(), SamlError> {
         self.validate_at(config, OffsetDateTime::now_utc().unix_timestamp())?;
-        self.check_authn_context(config.authn_context_class.as_ref(), config)
+        self.check_requested(&Requested::default(), config)
     }
 
-    /// Checks the authentication context class against the `requested` one
-    /// and the ones accepted on top of it.
-    fn check_authn_context(
-        &self,
-        requested: Option<&AuthnContextClass>,
-        config: &SamlConfig,
-    ) -> Result<(), SamlError> {
-        let mut allowed = requested
-            .into_iter()
-            .chain(&config.accepted_authn_context_classes)
-            .peekable();
-        if allowed.peek().is_none() {
-            return Ok(());
+    /// Checks what the request asked the IdP for, and what the configuration
+    /// requires when it asked for nothing.
+    ///
+    /// The request goes through the browser unsigned, so its user can change
+    /// what it asks for. Only the signed assertion says what was granted.
+    fn check_requested(&self, requested: &Requested, config: &SamlConfig) -> Result<(), SamlError> {
+        let classes = allowed_urns(
+            requested.authn_context.as_ref().map(|class| class.as_urn()),
+            config
+                .authn_context_class
+                .as_ref()
+                .map(|class| class.as_urn()),
+            config
+                .accepted_authn_context_classes
+                .iter()
+                .map(|class| class.as_urn()),
+        );
+        if !classes.is_empty()
+            && !self
+                .authn_context_class
+                .as_deref()
+                .is_some_and(|class| classes.contains(&class))
+        {
+            return Err(SamlError::AssertionValidationFailed(
+                "AuthnContextClassRef is not the class asked for, nor one accepted in its place"
+                    .into(),
+            ));
         }
-        let class = self.authn_context_class.as_deref();
-        if allowed.any(|allowed| Some(allowed.as_urn()) == class) {
-            return Ok(());
-        }
-        Err(SamlError::AssertionValidationFailed(
-            "AuthnContextClassRef is not a requested or accepted class".into(),
-        ))
+        Ok(())
     }
 
     /// [`SamlAssertion::validate`] at `now` (Unix seconds). Returns the Unix
@@ -1338,6 +1357,21 @@ pub struct SamlAuthenticator {
     consumed_ids: Arc<Mutex<ConsumedIds>>,
 }
 
+/// What a request asks of the IdP and its response has to show.
+#[derive(Debug, Clone, Default)]
+struct Requested {
+    /// Authentication context class, `None` when the request names none
+    authn_context: Option<AuthnContextClass>,
+}
+
+impl Requested {
+    fn by(request: &AuthnRequest) -> Self {
+        Self {
+            authn_context: request.authn_context.clone(),
+        }
+    }
+}
+
 /// A pending authentication request
 #[derive(Debug, Clone)]
 struct PendingRequest {
@@ -1345,8 +1379,8 @@ struct PendingRequest {
     created_at: Instant,
     /// Relay state (redirect path after auth)
     relay_state: Option<String>,
-    /// Class the request asked for
-    authn_context: Option<AuthnContextClass>,
+    /// What its response is checked against
+    requested: Requested,
     /// Key of the request in [`PendingRequests::by_arrival`]
     arrival: u64,
 }
@@ -1391,7 +1425,7 @@ impl PendingRequests {
         id: String,
         created_at: Instant,
         relay_state: Option<String>,
-        authn_context: Option<AuthnContextClass>,
+        requested: Requested,
     ) {
         self.remove(&id);
         while self.oldest().is_some_and(PendingRequest::is_expired) {
@@ -1410,7 +1444,7 @@ impl PendingRequests {
             PendingRequest {
                 created_at,
                 relay_state,
-                authn_context,
+                requested,
                 arrival,
             },
         );
@@ -1568,7 +1602,7 @@ impl SamlAuthenticator {
             request.id.clone(),
             Instant::now(),
             relay_state,
-            request.authn_context.clone(),
+            Requested::by(request),
         );
         Ok(())
     }
@@ -1746,13 +1780,13 @@ impl SamlAuthenticator {
 
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let replay_expiry = assertion.validate_at(&self.config, now)?;
-        // The class this very request asked for. A request without one does
-        // not lift what the configuration requires.
+        // An unsolicited response answers no request: the configuration alone
+        // decides.
         let requested = pending
             .as_ref()
-            .and_then(|request| request.authn_context.as_ref())
-            .or(self.config.authn_context_class.as_ref());
-        assertion.check_authn_context(requested, &self.config)?;
+            .map(|request| request.requested.clone())
+            .unwrap_or_default();
+        assertion.check_requested(&requested, &self.config)?;
 
         for confirmation in &assertion.subject_confirmations {
             if confirmation.in_response_to.is_some()
@@ -1804,6 +1838,7 @@ impl SamlAuthenticator {
             user,
             session_index: assertion.session_index.clone(),
             session_not_on_or_after,
+            authn_context_class: assertion.authn_context_class.clone(),
             name_id: assertion.name_id.clone(),
             name_id_format: assertion.name_id_format.clone(),
             attributes: assertion.attributes.clone(),
@@ -2109,6 +2144,10 @@ pub struct SamlAuthResult {
     /// accepted. Ending the session of the application by then is up to the
     /// application.
     pub session_not_on_or_after: Option<SystemTime>,
+    /// Authentication context class the IdP reports (the URN in
+    /// `AuthnContextClassRef`), if any. Compare it with
+    /// [`AuthnContextClass::as_urn`].
+    pub authn_context_class: Option<String>,
     /// Name ID from assertion
     pub name_id: String,
     /// Name ID format
@@ -2162,6 +2201,23 @@ fn generate_id() -> String {
         let _ = write!(id, "{:02x}", byte);
     }
     id
+}
+
+/// The values accepted in an assertion for something a request can ask for.
+/// An empty list accepts anything.
+///
+/// The accepted values were chosen as substitutes for the configured one. A
+/// request that asks for something else gets exactly that: with them, a login
+/// that asks for a stronger authentication would settle for the usual one.
+fn allowed_urns<'a>(
+    requested: Option<&'a str>,
+    configured: Option<&'a str>,
+    accepted: impl Iterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    match requested {
+        Some(requested) if configured != Some(requested) => vec![requested],
+        _ => configured.into_iter().chain(accepted).collect(),
+    }
 }
 
 /// Adds `query` to an IdP URL, which may have a query of its own (the SSO URL
@@ -2584,7 +2640,7 @@ mod tests {
             request_id.to_string(),
             Instant::now(),
             None,
-            None,
+            Requested::default(),
         );
         authenticator.process_response_for(&STANDARD.encode(xml), Some(request_id))
     }
@@ -3978,7 +4034,7 @@ mod tests {
             "_old".into(),
             created_at,
             None,
-            None,
+            Requested::default(),
         );
 
         let result = authenticator.process_response(&ResponseBuilder::new(Some("_old")).encoded());
@@ -4025,7 +4081,7 @@ mod tests {
         let mut pending = authenticator.pending_requests.write().unwrap();
         let now = Instant::now();
         for i in 0..PENDING_REQUEST_CAPACITY + 10 {
-            pending.insert(format!("_{i}"), now, None, None);
+            pending.insert(format!("_{i}"), now, None, Requested::default());
         }
         assert_eq!(pending.by_id.len(), PENDING_REQUEST_CAPACITY);
         assert_eq!(pending.by_arrival.len(), PENDING_REQUEST_CAPACITY);
@@ -4044,16 +4100,21 @@ mod tests {
         };
 
         for id in ["_a", "_b", "_c"] {
-            pending.insert(id.into(), now, None, None);
+            pending.insert(id.into(), now, None, Requested::default());
         }
         // An answered request leaves its place to the next one.
         assert!(pending.remove("_b").is_some());
         assert!(pending.remove("_b").is_none());
-        pending.insert("_d".into(), now, None, None);
+        pending.insert("_d".into(), now, None, Requested::default());
         assert_eq!(ids(&pending), ["_a", "_c", "_d"]);
 
         // A request stored again counts from then, and takes no other place.
-        pending.insert("_a".into(), now, Some("/again".into()), None);
+        pending.insert(
+            "_a".into(),
+            now,
+            Some("/again".into()),
+            Requested::default(),
+        );
         assert_eq!(ids(&pending), ["_c", "_d", "_a"]);
         assert_eq!(
             pending.get("_a").unwrap().relay_state.as_deref(),
@@ -4065,9 +4126,9 @@ mod tests {
         };
         let mut pending = PendingRequests::with_capacity(10);
         for id in ["_a", "_b"] {
-            pending.insert(id.into(), long_ago, None, None);
+            pending.insert(id.into(), long_ago, None, Requested::default());
         }
-        pending.insert("_c".into(), now, None, None);
+        pending.insert("_c".into(), now, None, Requested::default());
         assert_eq!(ids(&pending), ["_c"]);
     }
 
@@ -4449,15 +4510,24 @@ mod tests {
         assert!(without_class.validate(&config).is_ok());
     }
 
+    /// Signs in with a request changed by the application. The IdP reports
+    /// the `Password` class, whatever it was asked for.
+    fn respond_to(
+        config: SamlConfig,
+        change: impl FnOnce(&mut AuthnRequest),
+    ) -> Result<SamlAuthResult, SamlError> {
+        let authenticator = SamlAuthenticator::new(config).unwrap();
+        let mut request = authenticator.create_authn_request();
+        change(&mut request);
+        authenticator.store_pending_request(&request, None).unwrap();
+        let response = ResponseBuilder::signed(&request.id).encoded();
+        authenticator.process_response_for(&response, Some(&request.id))
+    }
+
     #[test]
     fn test_class_asked_by_one_request_is_enforced() {
         let respond = |config: SamlConfig, class: Option<AuthnContextClass>| {
-            let authenticator = SamlAuthenticator::new(config).unwrap();
-            let mut request = authenticator.create_authn_request();
-            request.authn_context = class;
-            authenticator.store_pending_request(&request, None).unwrap();
-            let response = ResponseBuilder::signed(&request.id).encoded();
-            authenticator.process_response_for(&response, Some(&request.id))
+            respond_to(config, |request| request.authn_context = class)
         };
 
         let step_up = Some(AuthnContextClass::MultiFactor);
@@ -4467,6 +4537,37 @@ mod tests {
         // Clearing it on the request does not lift the configured one.
         let config = signed_config().authn_context_class(AuthnContextClass::MultiFactor);
         assert!(respond(config, None).is_err());
+    }
+
+    #[test]
+    fn test_accepted_classes_do_not_answer_a_request_for_another_class() {
+        use AuthnContextClass::{Custom, MultiFactor, Password, PasswordProtectedTransport};
+        let respond = |config: &SamlConfig, class: AuthnContextClass| {
+            respond_to(config.clone(), |request| {
+                request.authn_context = Some(class);
+            })
+        };
+
+        // The IdP reports `Password` for an ordinary login, and this
+        // application is fine with it.
+        let lenient = signed_config().accept_authn_context_class(Password);
+        let config = lenient
+            .clone()
+            .authn_context_class(PasswordProtectedTransport);
+        for config in [&lenient, &config] {
+            assert!(respond(config, MultiFactor).is_err());
+            assert!(respond(config, Password).is_ok());
+        }
+        assert!(respond(&config, PasswordProtectedTransport).is_ok());
+        // The same class under another name is still the configured one.
+        let urn = PasswordProtectedTransport.as_urn().to_string();
+        assert!(respond(&config, Custom(urn)).is_ok());
+
+        let result = process(config, ResponseBuilder::signed).unwrap();
+        assert_eq!(
+            result.authn_context_class.as_deref(),
+            Some(Password.as_urn())
+        );
     }
 
     #[test]

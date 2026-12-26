@@ -79,7 +79,7 @@ path = "src/resource_server/main.rs"
 actix-security = { path = "../actix-security", features = ["full"] }
 actix-web = "4"
 actix-ws = "0.3"
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 actix-rt = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

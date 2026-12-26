@@ -97,7 +97,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
 # Session Authentication (optional)
-actix-session = { version = "0.10", optional = true }
+actix-session = { version = "0.12", optional = true }
 
 # OAuth2/OIDC Authentication (optional)
 oauth2 = { version = "5", optional = true }
@@ -123,7 +123,7 @@ sha1 = { version = "0.11", optional = true }
 flate2 = { version = "1", optional = true }
 
 [dev-dependencies]
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 base64 = "0.23"
 rsa = "0.9"
 tokio = { version = "1", features = ["macros", "rt"] }

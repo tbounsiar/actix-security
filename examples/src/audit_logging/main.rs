@@ -1,6 +1,9 @@
 //! Audit Logging Example
 //!
-//! This example demonstrates security audit logging with tracing integration.
+//! The library reports logins, refusals and locks by itself. This example
+//! shows what is left to the application: a global logger with a handler that
+//! does not block the requests, a minimum severity, and an event that only the
+//! application can know.
 //!
 //! ## Running the example
 //!
@@ -14,29 +17,114 @@
 //! # Public endpoint (outside the middleware: no event)
 //! curl http://127.0.0.1:8080/public
 //!
-//! # Successful authentication (watch the console for an INFO line)
+//! # No credentials (a DEBUG event: under the minimum severity, not written)
+//! curl http://127.0.0.1:8080/api/data
+//!
+//! # Successful authentication
 //! curl -u admin:admin http://127.0.0.1:8080/api/data
 //!
-//! # Failed authentication (DEBUG lines: an anonymous request, refused)
+//! # Wrong password
 //! curl -u admin:wrong http://127.0.0.1:8080/api/data
 //!
-//! # Access denied (a WARN line)
+//! # Unknown account: the event does not have the name
+//! curl -u nobody:wrong http://127.0.0.1:8080/api/data
+//!
+//! # Access denied
 //! curl -u user:user http://127.0.0.1:8080/admin
 //!
-//! # Admin access (successful)
-//! curl -u admin:admin http://127.0.0.1:8080/admin
+//! # The event of the application
+//! curl -u admin:admin http://127.0.0.1:8080/api/export
 //! ```
 
 use actix_security::http::security::middleware::SecurityTransform;
 use actix_security::http::security::web::{Access, MemoryAuthenticator, RequestMatcherAuthorizer};
 use actix_security::http::security::{
-    Argon2PasswordEncoder, AuditLogger, AuthenticatedUser, AuthenticationManager,
-    AuthorizationManager, PasswordEncoder, SecurityEvent, SecurityEventType, StdoutHandler,
-    TracingHandler, User,
+    audit_log, client_address, init_global_logger, Argon2PasswordEncoder, AuditLogger,
+    AuthenticatedUser, AuthenticationManager, AuthorizationManager, PasswordEncoder, SecurityEvent,
+    SecurityEventHandler, SecurityEventSeverity, SecurityEventType, User,
 };
-use actix_web::{dev::Server, get, web, App, HttpResponse, HttpServer, Responder};
+use actix_web::{dev::Server, get, web, App, HttpRequest, HttpResponse, HttpServer, Responder};
+use std::io::Write;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
+
+/// Hands the events to the thread that writes them.
+///
+/// The library calls `handle` on the thread that serves the request, before
+/// the response is sent, so it must not wait for a disk or a database.
+pub struct ChannelHandler {
+    events: SyncSender<SecurityEvent>,
+    lost: Arc<AtomicU64>,
+}
+
+impl SecurityEventHandler for ChannelHandler {
+    fn handle(&self, event: &SecurityEvent) {
+        // Clients decide how many events there are. When the writer cannot
+        // follow, an event is lost and counted: a channel without a bound
+        // would fill the memory, and waiting would stop the application.
+        if self.events.try_send(event.clone()).is_err() {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The other end of the channel.
+pub struct AuditTrail {
+    events: Receiver<SecurityEvent>,
+    lost: Arc<AtomicU64>,
+}
+
+impl AuditTrail {
+    /// Writes the events until the handler is gone.
+    pub fn write_to(self, mut out: impl Write) {
+        for event in self.events {
+            let lost = self.lost.swap(0, Ordering::Relaxed);
+            let written = if lost > 0 {
+                writeln!(out, "{} {lost} audit events lost", event.timestamp)
+            } else {
+                Ok(())
+            }
+            // `to_log_line` quotes and escapes what came from the client
+            .and_then(|()| writeln!(out, "{} {}", event.timestamp, event.to_log_line()));
+            if let Err(error) = written {
+                tracing::error!("audit event not written: {error}");
+            }
+        }
+    }
+}
+
+/// A handler, and what it hands over: at most `capacity` events wait.
+pub fn channel(capacity: usize) -> (ChannelHandler, AuditTrail) {
+    let (sender, receiver) = sync_channel(capacity);
+    let lost = Arc::new(AtomicU64::new(0));
+    let handler = ChannelHandler {
+        events: sender,
+        lost: lost.clone(),
+    };
+    let trail = AuditTrail {
+        events: receiver,
+        lost,
+    };
+    (handler, trail)
+}
+
+/// Sends the events of the library and of the application to `out`. Call it
+/// once, before the server starts.
+pub fn init_audit(out: impl Write + Send + 'static) {
+    let (handler, trail) = channel(1024);
+    std::thread::spawn(move || trail.write_to(out));
+
+    init_global_logger(
+        AuditLogger::new()
+            // Without the events of the ordinary requests, which are `Debug`
+            .min_severity(SecurityEventSeverity::Info)
+            .add_handler(handler),
+    )
+    .expect("the global audit logger is set once");
+}
 
 /// Public endpoint - no authentication required
 #[get("/public")]
@@ -67,24 +155,24 @@ async fn admin_endpoint(user: AuthenticatedUser) -> impl Responder {
     }))
 }
 
-/// Endpoint that manually logs an audit event
-#[get("/api/action")]
-async fn perform_action(
-    user: AuthenticatedUser,
-    audit_logger: web::Data<AuditLogger>,
-) -> impl Responder {
-    // Log a custom security event
-    audit_logger.log(
-        SecurityEvent::new(SecurityEventType::Custom("ACTION_PERFORMED".to_string()))
-            .username(user.get_username())
-            .path("/api/action")
-            .detail("action", "data_export"),
-    );
+/// An export of data: the library knows who sent the request, not what the
+/// answer gives away.
+#[get("/api/export")]
+async fn export(req: HttpRequest, user: AuthenticatedUser) -> impl Responder {
+    let customers = ["Alice", "Bob"];
 
-    HttpResponse::Ok().json(serde_json::json!({
-        "message": "Action performed",
-        "user": user.get_username()
-    }))
+    let mut event = SecurityEvent::new(SecurityEventType::Custom("DATA_EXPORTED".to_string()))
+        .username(user.get_username())
+        .method(req.method().as_str())
+        .path(req.path())
+        .detail("data", "customers")
+        .detail("rows", customers.len().to_string());
+    if let Some(address) = client_address(&req) {
+        event = event.ip_address(address.to_string());
+    }
+    audit_log(event);
+
+    HttpResponse::Ok().json(customers)
 }
 
 /// Health check
@@ -119,18 +207,8 @@ fn authorizer() -> RequestMatcherAuthorizer {
 
 /// Builds the server on a listener, so that the tests can pick a free port.
 pub fn run(listener: TcpListener) -> std::io::Result<Server> {
-    // Create audit logger with multiple handlers
-    let audit_logger = web::Data::new(
-        AuditLogger::new()
-            // TracingHandler emits events through the tracing crate
-            .add_handler(TracingHandler::new())
-            // StdoutHandler prints formatted events (optional, for demo)
-            .add_handler(StdoutHandler::new()),
-    );
-
-    let server = HttpServer::new(move || {
+    let server = HttpServer::new(|| {
         App::new()
-            .app_data(audit_logger.clone())
             // Public routes: outside the scope below, and before it
             .service(public_endpoint)
             .service(health)
@@ -143,7 +221,7 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
                     )
                     .service(api_data)
                     .service(admin_endpoint)
-                    .service(perform_action),
+                    .service(export),
             )
     })
     .listen(listener)?
@@ -153,15 +231,20 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    // The library logs to the target `actix_security::audit`: successes at
-    // INFO, refusals of a known user at WARN, the rest at DEBUG. RUST_LOG
+    // Every event of the library is also in the `tracing` target
+    // `actix_security::audit`, at WARN at most. The trail has them already:
+    // the one ERROR of this target says that a handler panicked. RUST_LOG
     // replaces this filter.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,actix_security::audit=debug")),
+                .unwrap_or_else(|_| EnvFilter::new("info,actix_security::audit=error")),
         )
         .init();
+
+    // A real application writes to a file, a database or a log collector
+    init_audit(std::io::stdout());
 
     println!("=== Audit Logging Example ===");
     println!("Server running at http://127.0.0.1:8080");
@@ -170,15 +253,14 @@ async fn main() -> std::io::Result<()> {
     println!("  admin:admin - Roles: [ADMIN, USER]");
     println!("  user:user   - Roles: [USER]");
     println!();
-    println!("Watch the console for security audit events!");
+    println!("The audit events are written below, one per line.");
     println!();
     println!("Try:");
     println!("  curl http://127.0.0.1:8080/public              # Public (no auth)");
     println!("  curl -u admin:admin http://127.0.0.1:8080/api/data  # Success");
     println!("  curl -u admin:wrong http://127.0.0.1:8080/api/data  # Auth failure");
     println!("  curl -u user:user http://127.0.0.1:8080/admin       # Access denied");
-    println!("  curl -u admin:admin http://127.0.0.1:8080/admin     # Admin access");
-    println!("  curl -u admin:admin http://127.0.0.1:8080/api/action # Custom event");
+    println!("  curl -u admin:admin http://127.0.0.1:8080/api/export # Event of the application");
     println!();
 
     run(TcpListener::bind("127.0.0.1:8080")?)?.await

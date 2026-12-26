@@ -219,8 +219,38 @@ fn test_in_memory_store_without_runtime() {
 mod example;
 mod support;
 
+/// Collects what the example writes.
+#[derive(Clone, Default)]
+struct Trail(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Trail {
+    /// The lines written so far, without the time.
+    fn lines(&self) -> Vec<String> {
+        let bytes = self.0.lock().unwrap().clone();
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| line.split_once(' ').unwrap().1.to_string())
+            .collect()
+    }
+}
+
+impl std::io::Write for Trail {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One test for the answers and the events: the global logger of the example
+/// is the one of the process.
 #[actix_web::test]
-async fn example_answers_as_documented() {
+async fn example_answers_and_reports_as_documented() {
+    let trail = Trail::default();
+    example::init_audit(trail.clone());
     let url = support::start(example::run);
     let client = support::browser();
 
@@ -229,9 +259,10 @@ async fn example_answers_as_documented() {
         ("/health", None, 200),
         ("/api/data", None, 401),
         ("/api/data", Some(("admin", "wrong")), 401),
-        ("/api/action", Some(("user", "user")), 200),
+        ("/api/data", Some(("typed-by-mistake", "wrong")), 401),
         ("/admin", Some(("user", "user")), 403),
         ("/admin", Some(("admin", "admin")), 200),
+        ("/api/export", Some(("user", "user")), 200),
     ] {
         let mut request = client.get(format!("{url}{path}"));
         if let Some((username, password)) = credentials {
@@ -240,4 +271,61 @@ async fn example_answers_as_documented() {
         let response = request.send().await.unwrap();
         assert_eq!(response.status(), expected, "{path} {credentials:?}");
     }
+
+    // Another thread writes. The events keep their order, and the export is
+    // the last one.
+    for _ in 0..500 {
+        if trail.lines().iter().any(|l| l.contains("DATA_EXPORTED")) {
+            break;
+        }
+        actix_web::rt::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let lines = trail.lines();
+    let types: Vec<_> = lines
+        .iter()
+        .map(|line| line.split(['[', ']']).nth(3).unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            // One event for each refused login, none for the anonymous request
+            "AUTHENTICATION_FAILURE",
+            "AUTHENTICATION_FAILURE",
+            "AUTHENTICATION_SUCCESS",
+            "ACCESS_DENIED",
+            "AUTHENTICATION_SUCCESS",
+            "AUTHENTICATION_SUCCESS",
+            "CUSTOM_DATA_EXPORTED",
+        ],
+        "{lines:#?}"
+    );
+    assert!(lines[0].contains("user=admin"), "{}", lines[0]);
+    assert!(lines[1].contains("unknown_user=true"), "{}", lines[1]);
+    assert!(!lines[1].contains(" user="), "{}", lines[1]);
+    assert!(lines[6].contains("user=user ip=127.0.0.1 path=/api/export"));
+    let written = lines.join("\n");
+    assert!(!written.contains("typed-by-mistake") && !written.contains("wrong"));
+}
+
+/// A writer that does not follow costs events, never a request.
+#[test]
+fn example_counts_the_events_it_loses() {
+    use actix_security::http::security::SecurityEventHandler;
+
+    let (handler, events) = example::channel(2);
+    for n in 0..5 {
+        handler.handle(&SecurityEvent::login_success(
+            &format!("user-{n}"),
+            "127.0.0.1",
+        ));
+    }
+    drop(handler);
+
+    let trail = Trail::default();
+    events.write_to(trail.clone());
+    let lines = trail.lines();
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert_eq!(lines[0], "3 audit events lost");
+    assert!(lines[1].contains("user-0") && lines[2].contains("user-1"));
 }

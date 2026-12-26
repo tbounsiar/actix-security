@@ -435,8 +435,13 @@ fn bcrypt_sha256_input(raw_password: &str, salt: &str) -> String {
 #[cfg(feature = "bcrypt")]
 impl PasswordEncoder for BCryptPasswordEncoder {
     fn encode(&self, raw_password: &str) -> String {
-        use base64::Engine;
+        use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
+        use base64::{alphabet, Engine};
         use rand::RngCore;
+
+        // Not `bcrypt::BASE_64`: its type comes from the `base64` release that
+        // crate depends on, which is not always ours.
+        const BCRYPT_BASE64: GeneralPurpose = GeneralPurpose::new(&alphabet::BCRYPT, NO_PAD);
 
         if raw_password.len() <= Self::MAX_PLAIN_LEN {
             return bcrypt::hash(raw_password, self.cost)
@@ -445,7 +450,7 @@ impl PasswordEncoder for BCryptPasswordEncoder {
 
         let mut salt = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut salt);
-        let key = bcrypt::BASE_64.encode(salt);
+        let key = BCRYPT_BASE64.encode(salt);
         let hash = bcrypt::hash_with_salt(bcrypt_sha256_input(raw_password, &key), self.cost, salt)
             .expect("Failed to hash password with bcrypt")
             .format_for_version(bcrypt::Version::TwoB);

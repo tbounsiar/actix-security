@@ -817,11 +817,9 @@ mod tests {
                     .wrap(ChannelSecurity::new(require_https()))
                     .route("/admin", web::get().to(HttpResponse::Ok)),
                 |_| {
-                    actix_web::dev::AppConfig::__priv_test_new(
-                        true,
-                        "example.com".into(),
-                        "127.0.0.1:443".parse().unwrap(),
-                    )
+                    actix_web::dev::AppConfig::new("127.0.0.1:443".parse().unwrap())
+                        .with_secure(true)
+                        .with_host("example.com")
                 },
             ))
             .await;

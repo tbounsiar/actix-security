@@ -59,7 +59,7 @@ fn saml_response(request_id: &str) -> String {
     );
     let tail = format!(
         concat!(
-            r#"<saml:Subject><saml:NameID>{user}</saml:NameID>"#,
+            r#"<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{user}</saml:NameID>"#,
             r#"<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">"#,
             r#"<saml:SubjectConfirmationData InResponseTo="{request_id}" NotOnOrAfter="{after}" Recipient="{acs}"></saml:SubjectConfirmationData>"#,
             r#"</saml:SubjectConfirmation></saml:Subject>"#,

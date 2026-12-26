@@ -120,7 +120,8 @@ let saml_config = SamlConfig::new()
 | `idp_sso_url` | IdP SSO URL | `https://idp.example.com/saml/sso` |
 | `idp_entity_id` | IdP entity ID (required), checked against the response and assertion issuer | `https://idp.example.com` |
 | `idp_certificate` | IdP X.509 certificate used to verify signatures (RSA, 2048 bits minimum) | PEM, or the base64 `X509Certificate` from the IdP metadata |
-| `name_id_format` | NameID format | `EmailAddress`, `Persistent`, `Transient` |
+| `name_id_format` | NameID format asked for and required in the assertion | `EmailAddress`, `Persistent`, `Transient` |
+| `accept_name_id_format` | Another format accepted in the assertion | `Unspecified`, for an IdP that does not say. Keycloak sends the format asked for |
 | `authn_context_class` | Authentication context class asked for and required in the assertion | `PasswordProtectedTransport` |
 | `accept_authn_context_class` | Another class accepted in the assertion | `Unspecified`, the one Keycloak reports |
 | `want_assertions_signed` | Require a valid signature on the assertion (default `true`) | `false` only with `want_response_signed(true)` or on a development machine |

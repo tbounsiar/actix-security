@@ -110,7 +110,7 @@ SamlConfig::new()
     .idp_certificate("-----BEGIN CERTIFICATE-----...") // or the bare base64 from the IdP metadata
 
     // Request settings
-    .name_id_format(NameIdFormat::EmailAddress)
+    .name_id_format(NameIdFormat::EmailAddress) // Asked for and required (see below)
     .authn_context_class(AuthnContextClass::PasswordProtectedTransport) // Asked for and required (see below)
     .want_assertions_signed(true)           // Default: the assertion must carry a valid signature
     .want_response_signed(false)            // Default: a response signature is verified when present
@@ -149,6 +149,23 @@ let redirect_url = request.to_redirect_url(Some("/admin"));
 Its response must report that class, and no other. The classes given to `accept_authn_context_class` stand in for the configured class only: accepted for an ordinary login, they do not answer a request that asks for more. Change the request before `store_pending_request`, which records what it asks for.
 
 The user of the browser decides which login to complete. Before an operation that needs the stronger one, look at `authn_context_class` in the result, not at the fact that a login was started for it.
+
+### NameID Format
+
+`name_id_format` is sent in the `AuthnRequest`, and the `NameID` of the assertion must have the same `Format`. Another format, `unspecified` or no `Format` at all fails with `SamlError::AssertionValidationFailed`. `Unspecified` is the default and accepts any format.
+
+The Okta, Azure AD and Google Workspace presets ask for `EmailAddress`. Some IdPs take the format from the settings of the application on their side and not from the request, and answer `unspecified` until it is set there. Set it at the IdP first. If you cannot, name what it sends:
+
+```rust
+SamlConfig::new()
+    // ...
+    .name_id_format(NameIdFormat::EmailAddress)
+    .accept_name_id_format(NameIdFormat::Unspecified)
+```
+
+The `NameID` becomes the username, so accept only a format whose values you know: `Unspecified` says nothing about what the IdP puts there.
+
+A format set on one request (`request.name_id_format`) follows the rule of `authn_context`: its response must have that format, whatever is accepted for the configured one.
 
 ### Request Signing
 
@@ -305,6 +322,7 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 - **Timing**: `Conditions/NotOnOrAfter` is required. It, `NotBefore` and `SessionNotOnOrAfter` must be valid `xs:dateTime` values (`SamlError::InvalidTimestamp` otherwise) and hold at the current time, within `max_clock_skew`.
 - **Audience**: the assertion must have an `AudienceRestriction`, and `entity_id` must be one of the audiences of each of them.
 - **Authentication context**: the class must be the configured one or an accepted one, when there is one, or the class this request asked for when it is another. See [Authentication Level](#authentication-level).
+- **NameID format**: the `Format` must be the configured one or an accepted one, unless the configured one is `Unspecified`. See [NameID Format](#nameid-format).
 - **Subject confirmation**: at least one `SubjectConfirmation` must use the `bearer` method, with `SubjectConfirmationData` whose `Recipient` equals `acs_url` and whose `NotOnOrAfter` (required) and `NotBefore` hold at the current time. Other confirmations are ignored. Any `InResponseTo` on a confirmation must equal the response's.
 - **Replay**: the response ID and the assertion ID are remembered until the assertion's `NotOnOrAfter` plus `max_clock_skew`, and a second response reusing either is rejected. Unexpired IDs are never evicted: when the cache (100,000 entries) is full, responses are rejected. The cache lives in the `SamlAuthenticator`, so it is per process; several instances behind a load balancer need sticky sessions or a shared replay store.
 

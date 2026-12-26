@@ -172,6 +172,11 @@ impl NameIdFormat {
         }
     }
 
+    /// The URN, unless it is `unspecified`: that one asks for nothing.
+    fn asked_for(&self) -> Option<&str> {
+        Some(self.as_urn()).filter(|urn| *urn != NameIdFormat::Unspecified.as_urn())
+    }
+
     /// Parse a name ID format from URN
     pub fn from_urn(urn: &str) -> Self {
         match urn {
@@ -321,8 +326,12 @@ pub struct SamlConfig {
     pub sls_url: Option<String>,
     /// Binding of the Single Logout Service in the SP metadata
     pub slo_binding: SamlBinding,
-    /// Name ID format to request
+    /// Name ID format to request, and to find in the assertion. See
+    /// [`SamlConfig::name_id_format`].
     pub name_id_format: NameIdFormat,
+    /// Other formats accepted in the assertion. See
+    /// [`SamlConfig::accept_name_id_format`].
+    pub accepted_name_id_formats: Vec<NameIdFormat>,
     /// Authentication context class to request, and to find in the assertion.
     /// See [`SamlConfig::authn_context_class`].
     pub authn_context_class: Option<AuthnContextClass>,
@@ -375,6 +384,7 @@ impl std::fmt::Debug for SamlConfig {
             sls_url,
             slo_binding,
             name_id_format,
+            accepted_name_id_formats,
             authn_context_class,
             accepted_authn_context_classes,
             want_assertions_signed,
@@ -400,6 +410,7 @@ impl std::fmt::Debug for SamlConfig {
             .field("sls_url", sls_url)
             .field("slo_binding", slo_binding)
             .field("name_id_format", name_id_format)
+            .field("accepted_name_id_formats", accepted_name_id_formats)
             .field("authn_context_class", authn_context_class)
             .field(
                 "accepted_authn_context_classes",
@@ -434,6 +445,7 @@ impl SamlConfig {
             sls_url: None,
             slo_binding: SamlBinding::HttpRedirect,
             name_id_format: NameIdFormat::Unspecified,
+            accepted_name_id_formats: Vec::new(),
             authn_context_class: None,
             accepted_authn_context_classes: Vec::new(),
             want_assertions_signed: true,
@@ -515,9 +527,41 @@ impl SamlConfig {
         self
     }
 
-    /// Set the Name ID format
+    /// Set the Name ID format to require.
+    ///
+    /// It is sent in the `NameIDPolicy` of the request, and the `Format` of
+    /// the assertion's `NameID` must be the same: an assertion with another
+    /// format is rejected. So is one without a `Format`, which SAML reads as
+    /// `unspecified`. Some IdPs leave it out or answer `unspecified` until
+    /// the format is set on their side; when that is not possible, allow
+    /// each other format with
+    /// [`accept_name_id_format`](Self::accept_name_id_format).
+    ///
+    /// With [`NameIdFormat::Unspecified`], the default, any format passes.
+    ///
+    /// A request can ask for another format
+    /// ([`AuthnRequest::name_id_format`]). Its response must then carry that
+    /// format exactly.
     pub fn name_id_format(mut self, format: NameIdFormat) -> Self {
         self.name_id_format = format;
+        self
+    }
+
+    /// Accept this format for the `NameID`, in place of the
+    /// [configured one](Self::name_id_format). Can be called several times.
+    ///
+    /// With `Unspecified` as the configured format nothing is asked of the
+    /// IdP, and only the accepted formats pass.
+    ///
+    /// It has no effect on a request that asks for a format of its own with
+    /// [`AuthnRequest::name_id_format`].
+    ///
+    /// # Security
+    /// The `NameID` is the username. Accepting
+    /// [`NameIdFormat::Unspecified`] accepts whatever the IdP puts there,
+    /// such as a login name that is reused or that the user can change.
+    pub fn accept_name_id_format(mut self, format: NameIdFormat) -> Self {
+        self.accepted_name_id_formats.push(format);
         self
     }
 
@@ -935,7 +979,13 @@ pub struct AuthnRequest {
     pub acs_url: String,
     /// Protocol binding for response
     pub protocol_binding: SamlBinding,
-    /// Name ID policy format
+    /// Name ID policy format.
+    ///
+    /// When it is not the [configured one](SamlConfig::name_id_format), the
+    /// assertion must carry this very format, whatever
+    /// [`SamlConfig::accept_name_id_format`] allows. `Unspecified` asks for
+    /// nothing, and does not lift what the configuration requires of the
+    /// response.
     pub name_id_format: NameIdFormat,
     /// Requested authentication context.
     ///
@@ -1072,7 +1122,7 @@ pub struct SamlAssertion {
     pub issuer: String,
     /// Subject NameID
     pub name_id: String,
-    /// Subject NameID format
+    /// Subject NameID format, `Unspecified` when the assertion gives none
     pub name_id_format: NameIdFormat,
     /// `SubjectConfirmation` elements, in document order
     pub subject_confirmations: Vec<SubjectConfirmationData>,
@@ -1152,6 +1202,28 @@ impl SamlAssertion {
             return Err(SamlError::AssertionValidationFailed(
                 "AuthnContextClassRef is not the class asked for, nor one accepted in its place"
                     .into(),
+            ));
+        }
+
+        let formats = allowed_urns(
+            requested.name_id_format.asked_for(),
+            config.name_id_format.asked_for(),
+            config
+                .accepted_name_id_formats
+                .iter()
+                .map(|format| format.as_urn()),
+        );
+        if !formats.is_empty() && !formats.contains(&self.name_id_format.as_urn()) {
+            return Err(SamlError::AssertionValidationFailed(
+                if self.name_id_format.asked_for().is_none() {
+                    "the NameID has no Format, or an unspecified one; set the format at the \
+                     IdP, or allow it with \
+                     SamlConfig::accept_name_id_format(NameIdFormat::Unspecified)"
+                } else {
+                    "the Format of the NameID is not the one asked for; set the format at the \
+                     IdP, or allow the one it sends with SamlConfig::accept_name_id_format"
+                }
+                .into(),
             ));
         }
         Ok(())
@@ -1362,12 +1434,15 @@ pub struct SamlAuthenticator {
 struct Requested {
     /// Authentication context class, `None` when the request names none
     authn_context: Option<AuthnContextClass>,
+    /// `NameID` format, `Unspecified` when any will do
+    name_id_format: NameIdFormat,
 }
 
 impl Requested {
     fn by(request: &AuthnRequest) -> Self {
         Self {
             authn_context: request.authn_context.clone(),
+            name_id_format: request.name_id_format.clone(),
         }
     }
 }
@@ -2150,7 +2225,7 @@ pub struct SamlAuthResult {
     pub authn_context_class: Option<String>,
     /// Name ID from assertion
     pub name_id: String,
-    /// Name ID format
+    /// Name ID format, `Unspecified` when the assertion gives none
     pub name_id_format: NameIdFormat,
     /// All attributes from assertion
     pub attributes: HashMap<String, Vec<String>>,
@@ -4568,6 +4643,81 @@ mod tests {
             result.authn_context_class.as_deref(),
             Some(Password.as_urn())
         );
+    }
+
+    /// The builder's assertions carry the `EmailAddress` format.
+    #[test]
+    fn test_name_id_format_is_enforced() {
+        use NameIdFormat::{Custom, EmailAddress, Persistent, Transient, Unspecified};
+        const FORMAT: &str = r#" Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress""#;
+
+        let respond = |config: SamlConfig, format: Option<&str>| {
+            let format = format
+                .map(|urn| format!(r#" Format="{urn}""#))
+                .unwrap_or_default();
+            let xml = ResponseBuilder::new(Some("_req")).xml();
+            assert!(xml.contains(FORMAT));
+            process_xml(config, &xml.replace(FORMAT, &format))
+        };
+        let email = Some(EmailAddress.as_urn());
+        let unspecified = Some(Unspecified.as_urn());
+
+        let any = unsigned_config();
+        for format in [email, unspecified, Some(Persistent.as_urn()), None] {
+            assert!(respond(any.clone(), format).is_ok(), "{format:?}");
+        }
+
+        let configured = unsigned_config().name_id_format(EmailAddress);
+        assert!(respond(configured.clone(), email).is_ok());
+        for format in [unspecified, None, Some(Persistent.as_urn()), Some("")] {
+            let result = respond(configured.clone(), format);
+            assert!(
+                matches!(result, Err(SamlError::AssertionValidationFailed(ref message))
+                    if message.contains("SamlConfig::accept_name_id_format")),
+                "{format:?}: {result:?}"
+            );
+        }
+
+        let lenient = configured.clone().accept_name_id_format(Unspecified);
+        for format in [email, unspecified, None] {
+            assert!(respond(lenient.clone(), format).is_ok(), "{format:?}");
+        }
+        assert!(respond(lenient, Some(Persistent.as_urn())).is_err());
+
+        // Accepted formats are enforced even when none is configured.
+        let accepted = unsigned_config().accept_name_id_format(Persistent);
+        assert!(respond(accepted.clone(), Some(Persistent.as_urn())).is_ok());
+        assert!(respond(accepted, email).is_err());
+
+        let custom = unsigned_config().name_id_format(Custom(EmailAddress.as_urn().into()));
+        assert!(respond(custom.clone(), email).is_ok());
+        assert!(respond(custom, None).is_err());
+
+        let direct = assertion(None, Some(instant(300)));
+        assert!(direct.validate(&configured).is_ok());
+        assert!(direct
+            .validate(&unsigned_config().name_id_format(Transient))
+            .is_err());
+    }
+
+    #[test]
+    fn test_name_id_format_asked_by_one_request_is_enforced() {
+        use NameIdFormat::{EmailAddress, Persistent, Unspecified};
+        let respond = |config: &SamlConfig, format: NameIdFormat| {
+            respond_to(config.clone(), |request| request.name_id_format = format)
+        };
+
+        let any = signed_config();
+        assert!(respond(&any, Persistent).is_err());
+        assert!(respond(&any, EmailAddress).is_ok());
+
+        // The accepted format stands in for the configured one only.
+        let lenient = signed_config().accept_name_id_format(EmailAddress);
+        assert!(respond(&lenient, Persistent).is_err());
+
+        // Asking for nothing does not lift the configured one.
+        let config = signed_config().name_id_format(Persistent);
+        assert!(respond(&config, Unspecified).is_err());
     }
 
     #[test]

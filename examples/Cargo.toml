@@ -174,3 +174,7 @@ path = "tests/resource_server_tests.rs"
 [[test]]
 name = "security_complete_tests"
 path = "tests/security_complete_tests.rs"
+
+[[test]]
+name = "custom_expressions_tests"
+path = "tests/custom_expressions_tests.rs"

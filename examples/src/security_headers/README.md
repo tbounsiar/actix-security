@@ -10,7 +10,8 @@ Add these dependencies to your `Cargo.toml`:
 [dependencies]
 actix-web = "4"
 actix-security = "0.6"  # Security headers are always available (no feature flag needed)
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde_json = "1"
+env_logger = "0.11"
 ```
 
 ## Features
@@ -21,15 +22,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 - Strict-Transport-Security (HSTS)
 - Referrer-Policy
 - Permissions-Policy
-- Cache-Control for sensitive content
+- Cache-Control
 
 ## Running the Example
 
 ```bash
-# From the project root
-cargo run --bin security_headers
-
-# Or from the examples directory
 cargo run -p actix-security-examples --bin security_headers
 ```
 
@@ -39,7 +36,7 @@ The server will start at `http://localhost:8080`.
 
 | Endpoint | Description |
 |----------|-------------|
-| `/` | Home page with all headers |
+| `/` | JSON message, with all headers |
 | `/api/data` | API endpoint, same headers |
 
 ## Testing
@@ -54,10 +51,10 @@ curl -s -o /dev/null -D - http://localhost:8080/
 # X-Frame-Options: DENY
 # X-Content-Type-Options: nosniff
 # X-XSS-Protection: 0
-# Content-Security-Policy: default-src 'self'; ...
+# Content-Security-Policy: default-src 'self'; img-src 'self' https://images.example.com; ...
 # Strict-Transport-Security: max-age=31536000; includeSubDomains
 # Referrer-Policy: no-referrer
-# Permissions-Policy: geolocation=(), camera=(), microphone=()
+# Permissions-Policy: geolocation=(), camera=(), microphone=(), payment=()
 # Cache-Control: no-cache, no-store, must-revalidate
 ```
 
@@ -74,15 +71,21 @@ curl -s -o /dev/null -D - http://localhost:8080/
 ```rust
 use actix_security::http::security::headers::{FrameOptions, ReferrerPolicy, SecurityHeaders};
 
-// Strict security headers
-let headers = SecurityHeaders::strict();
+// The example: strict security headers, with two of them replaced. A policy
+// replaces the one of the preset whole.
+let headers = SecurityHeaders::strict()
+    .content_security_policy(
+        "default-src 'self'; img-src 'self' https://images.example.com; object-src 'none'; \
+         base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    )
+    .permissions_policy("geolocation=(), camera=(), microphone=(), payment=()");
 
 // Or choose each header
 let headers = SecurityHeaders::new()
     .frame_options(FrameOptions::Deny)
     .content_security_policy(
         "default-src 'self'; script-src 'self' https://trusted.cdn.com; \
-         style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; object-src 'none'; \
+         img-src 'self' data: https:; object-src 'none'; \
          base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     )
     .hsts(true, 31_536_000)
@@ -92,6 +95,8 @@ let headers = SecurityHeaders::new()
 
 // Apply to app
 App::new()
+    // Registered last when there are other middlewares, so that their
+    // responses carry the headers too
     .wrap(headers)
 ```
 
@@ -115,19 +120,22 @@ Controls which resources the browser can load.
 Content-Security-Policy:
   default-src 'self';
   script-src 'self' https://trusted.cdn.com;
-  style-src 'self' 'unsafe-inline';
   img-src 'self' data: https:;
-  font-src 'self' https://fonts.googleapis.com;
   connect-src 'self' https://api.example.com;
-  frame-ancestors 'none'
+  object-src 'none';
+  base-uri 'none';
+  frame-ancestors 'none';
+  form-action 'self'
 ```
+
+This policy refuses inline scripts and styles. Serve them from a URL instead of adding `'unsafe-inline'`, which gives up most of the protection against injected markup; the [form_login](../form_login/README.md) example does that for its CSS.
 
 ### Strict-Transport-Security (HSTS)
 
-Forces HTTPS connections.
+Forces HTTPS connections. Browsers ignore the header over plain HTTP, so it has no effect on `http://localhost:8080`.
 
 ```
-Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+Strict-Transport-Security: max-age=31536000; includeSubDomains
 ```
 
 ### Referrer-Policy
@@ -159,7 +167,6 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
         http
             .headers()
                 .frameOptions().deny()
-                .xssProtection().block(true)
                 .contentTypeOptions()
                 .and()
                 .contentSecurityPolicy("default-src 'self'")
@@ -168,9 +175,9 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
                     .maxAgeInSeconds(31536000)
                     .includeSubDomains(true)
                 .and()
-                .referrerPolicy(ReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN)
+                .referrerPolicy(ReferrerPolicy.NO_REFERRER)
                 .and()
-                .permissionsPolicy(policy -> policy.policy("camera=(), microphone=()"));
+                .permissionsPolicy(policy -> policy.policy("geolocation=(), camera=(), microphone=(), payment=()"));
     }
 }
 ```
@@ -187,4 +194,4 @@ See the [Security Headers](../../../docs/src/features/security-headers.md) page 
 ## Related Examples
 
 - [Security Complete](../security_complete/README.md) - All features combined
-- [Form Login](../form_login/README.md) - Form-based authentication with headers
+- [Form Login](../form_login/README.md) - Pages that fit the strict policy

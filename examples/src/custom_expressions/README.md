@@ -9,25 +9,22 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.6", features = ["macros", "argon2"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+actix-security = { version = "0.6", features = ["macros", "http-basic", "argon2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+env_logger = "0.11"
 ```
 
 ## Features
 
 - Custom authorization functions
 - Parameter references (`#tenant_id`, `#query`, `#body`)
-- Combined expressions (`hasRole('ADMIN') || is_tenant_admin(#id)`)
-- Path, query, and JSON body parameter extraction
-- Rust-style expression syntax
+- Combined expressions (`hasRole('ADMIN') OR is_tenant_admin(#tenant_id)`)
+- Path, query, and JSON body parameters
 
 ## Running the Example
 
 ```bash
-# From the project root
-cargo run --bin custom_expressions
-
-# Or from the examples directory
 cargo run -p actix-security-examples --bin custom_expressions
 ```
 
@@ -35,20 +32,25 @@ The server will start at `http://localhost:8080`.
 
 ## Test Users
 
-| Username | Password | Roles | Tenant ID |
-|----------|----------|-------|-----------|
-| admin | admin | ADMIN | - |
-| user | user | USER | 1 |
+| Username | Password | Roles | Authorities | Can do |
+|----------|----------|-------|-------------|--------|
+| admin | admin | ADMIN, USER | users:read, users:write | Everything |
+| user | user | USER | users:read | Tenant 1 |
+| premium | premium | USER | users:read, premium:access | Search at any price |
+| guest | guest | GUEST | - | Public resources, search and orders under the limits |
 
 ## Endpoints and Access Rules
 
 | Endpoint | Rule | Description |
 |----------|------|-------------|
-| `/tenants/{id}` | `is_tenant_admin(#id)` | Tenant access |
-| `/tenants/{id}/settings` | `hasRole('ADMIN') \|\| is_tenant_admin(#id)` | Tenant settings |
-| `/resources/{name}` | `can_access_resource(#name)` | Resource access |
-| `/products/search?min_price=X` | `can_search_with_price(#query)` | Search filtering |
+| `/tenants/{tenant_id}` | `is_tenant_admin(#tenant_id)` | Tenant access |
+| `/tenants/{tenant_id}/settings` | `hasRole('ADMIN') OR is_tenant_admin(#tenant_id)` | Tenant settings |
+| `/resources/{resource_id}` | `can_access_resource(#resource_id)` | Resource access |
+| `/products/search?min_price=N` | `can_search_premium(#query)` | Search filtering |
 | `POST /orders` | `can_create_order(#body)` | Order creation |
+| `POST /orders/bulk` | `hasRole('ADMIN') OR can_create_order(#body)` | Order creation |
+
+A request without valid credentials gets `401`, one that its rule refuses `403`.
 
 ## Testing
 
@@ -58,7 +60,7 @@ The server will start at `http://localhost:8080`.
 # Admin can access any tenant
 curl -u admin:admin http://localhost:8080/tenants/123
 
-# User can only access their own tenant (ID: 1)
+# User can only access tenant 1
 curl -u user:user http://localhost:8080/tenants/1       # OK
 curl -u user:user http://localhost:8080/tenants/2       # 403 Forbidden
 ```
@@ -80,14 +82,15 @@ curl -u user:user http://localhost:8080/tenants/2/settings      # 403
 # User can search with low prices
 curl -u user:user "http://localhost:8080/products/search?min_price=50"
 
-# High price search requires premium (403)
-curl -u user:user "http://localhost:8080/products/search?min_price=500"
+# High price search requires the premium:access authority
+curl -u user:user "http://localhost:8080/products/search?min_price=500"        # 403
+curl -u premium:premium "http://localhost:8080/products/search?min_price=500"  # OK
 ```
 
 ### JSON Body Extraction
 
 ```bash
-# User can create orders up to $1000
+# User can create orders up to 1000
 curl -u user:user -X POST http://localhost:8080/orders \
      -H "Content-Type: application/json" \
      -d '{"amount": 100}'   # OK
@@ -102,27 +105,28 @@ curl -u user:user -X POST http://localhost:8080/orders \
 
 ### Custom Authorization Function
 
+An expression calls a function of the module: `async`, with the user first, then the values of the parameters.
+
 ```rust
-/// Custom authorization function for tenant access
-fn is_tenant_admin(user: &User, tenant_id: &str) -> bool {
-    // Admin can access any tenant
+/// Custom authorization function: checks if user is admin of a specific tenant.
+pub async fn is_tenant_admin(user: &User, tenant_id: i64) -> bool {
+    // Admin user can access all tenants
     if user.has_role("ADMIN") {
         return true;
     }
-    // Users can only access their assigned tenant
-    user.get_metadata("tenant_id") == Some(&tenant_id.to_string())
+    // User "user" is admin of tenant 1 only
+    user.get_username() == "user" && tenant_id == 1
 }
 ```
 
 ### Using in Handler
 
+The handler needs an `AuthenticatedUser` parameter.
+
 ```rust
-#[pre_authorize(is_tenant_admin(#tenant_id))]
+#[pre_authorize("is_tenant_admin(#tenant_id)")]
 #[get("/tenants/{tenant_id}")]
-async fn get_tenant(
-    user: AuthenticatedUser,
-    tenant_id: web::Path<String>,
-) -> impl Responder {
+pub async fn get_tenant(tenant_id: web::Path<i64>, user: AuthenticatedUser) -> impl Responder {
     // Handler code
 }
 ```
@@ -130,29 +134,31 @@ async fn get_tenant(
 ### Combined Expressions
 
 ```rust
-#[pre_authorize(hasRole('ADMIN') || is_tenant_admin(#tenant_id))]
+#[pre_authorize("hasRole('ADMIN') OR is_tenant_admin(#tenant_id)")]
 #[get("/tenants/{tenant_id}/settings")]
-async fn get_tenant_settings(...) -> impl Responder {
+pub async fn get_tenant_settings(...) -> impl Responder {
     // Handler code
 }
 ```
 
 ## Parameter Reference Syntax
 
-| Syntax | Source | Example |
-|--------|--------|---------|
-| `#path_param` | Path parameter | `#tenant_id` from `/{tenant_id}` |
-| `#query` | Query struct | `#query.min_price` |
-| `#body` | JSON body | `#body.amount` |
+`#name` is the handler parameter called `name`. The function receives a clone of what the extractor holds, so the type has to be `Clone`.
+
+| Handler parameter | Reference | Argument of the function |
+|-------------------|-----------|--------------------------|
+| `tenant_id: web::Path<i64>` | `#tenant_id` | `i64` |
+| `query: web::Query<SearchQuery>` | `#query` | `SearchQuery` |
+| `body: web::Json<CreateOrderRequest>` | `#body` | `CreateOrderRequest` |
 
 ## Spring Security Comparison
 
 | Spring Security | Actix Security |
 |-----------------|----------------|
-| `@PreAuthorize("hasRole('ADMIN')")` | `#[pre_authorize(hasRole('ADMIN'))]` |
-| `@PreAuthorize("#id == principal.id")` | `#[pre_authorize(is_owner(#id))]` |
-| SpEL expressions | Rust-style expressions |
-| `SecurityExpressionRoot` | Custom functions |
+| `@PreAuthorize("hasRole('ADMIN')")` | `#[pre_authorize("hasRole('ADMIN')")]` |
+| `@PreAuthorize("#id == principal.id")` | `#[pre_authorize("is_owner(#id)")]` |
+| SpEL expressions | Expressions checked at compile time |
+| Beans called with `@bean.method(...)` | Custom functions |
 
 ## Related Examples
 

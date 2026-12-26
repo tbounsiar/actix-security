@@ -185,3 +185,43 @@ async fn test_custom_csp() {
         .unwrap()
         .contains("default-src 'none'"));
 }
+
+// =============================================================================
+// The example itself
+// =============================================================================
+
+#[path = "../src/security_headers/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
+#[actix_web::test]
+async fn example_sends_the_headers_it_announces() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    // A route that does not exist gets them as well
+    for (path, status) in [("/", 200), ("/api/data", 200), ("/missing", 404)] {
+        let response = support::get(&client, format!("{url}{path}")).await;
+        assert_eq!(response.status(), status, "{path}");
+        for (name, value) in [
+            ("x-frame-options", "DENY"),
+            ("x-content-type-options", "nosniff"),
+            ("x-xss-protection", "0"),
+            ("content-security-policy", example::POLICY),
+            (
+                "strict-transport-security",
+                "max-age=31536000; includeSubDomains",
+            ),
+            ("referrer-policy", "no-referrer"),
+            (
+                "permissions-policy",
+                "geolocation=(), camera=(), microphone=(), payment=()",
+            ),
+            ("cache-control", "no-cache, no-store, must-revalidate"),
+        ] {
+            assert_eq!(response.headers()[name], value, "{path} {name}");
+        }
+    }
+    assert!(!example::POLICY.contains("unsafe-inline"));
+}

@@ -5,7 +5,7 @@
 //!
 //! # Run
 //! ```bash
-//! cargo run --bin custom_expressions
+//! cargo run -p actix-security-examples --bin custom_expressions
 //! ```
 //!
 //! # Test
@@ -49,8 +49,9 @@ use actix_security::http::security::{
     PasswordEncoder, User,
 };
 use actix_security::pre_authorize;
-use actix_web::{get, post, web, App, HttpResponse, HttpServer, Responder};
+use actix_web::{dev::Server, get, post, web, App, HttpResponse, HttpServer, Responder};
 use serde::Deserialize;
+use std::net::TcpListener;
 
 // =============================================================================
 // Custom Authorization Functions
@@ -126,7 +127,8 @@ pub struct CreateOrderRequest {
 // Authentication/Authorization Configuration
 // =============================================================================
 
-/// Creates the authenticator with users stored in memory.
+/// Creates the authenticator with users stored in memory. Demo accounts: a
+/// real application loads its users from a store.
 fn authenticator() -> MemoryAuthenticator {
     let encoder = Argon2PasswordEncoder::new();
 
@@ -256,6 +258,27 @@ pub async fn create_bulk_orders(
 // Main
 // =============================================================================
 
+/// Builds the server on a listener, so that the tests can pick a free port.
+pub fn run(listener: TcpListener) -> std::io::Result<Server> {
+    let server = HttpServer::new(move || {
+        App::new()
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(authenticator)
+                    .config_authorizer(authorizer),
+            )
+            .service(get_tenant)
+            .service(get_tenant_settings)
+            .service(get_resource)
+            .service(search_products)
+            .service(create_order)
+            .service(create_bulk_orders)
+    })
+    .listen(listener)?
+    .run();
+    Ok(server)
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
@@ -275,10 +298,10 @@ async fn main() -> std::io::Result<()> {
         "  GET  /tenants/{{tenant_id}}/settings - hasRole('ADMIN') OR is_tenant_admin(#tenant_id)"
     );
     println!("  GET  /resources/{{resource_id}}      - can_access_resource(#resource_id)");
-    println!("  GET  /products/search?min_price=N    - can_search_premium(#min_price)");
-    println!("  POST /orders                         - can_create_order(#amount)");
+    println!("  GET  /products/search?min_price=N    - can_search_premium(#query)");
+    println!("  POST /orders                         - can_create_order(#body)");
     println!(
-        "  POST /orders/bulk                    - hasRole('ADMIN') OR can_create_order(#amount)"
+        "  POST /orders/bulk                    - hasRole('ADMIN') OR can_create_order(#body)"
     );
     println!();
     println!("Try:");
@@ -292,21 +315,5 @@ async fn main() -> std::io::Result<()> {
     println!("  curl -u user:user -X POST http://localhost:8080/orders -H 'Content-Type: application/json' -d '{{\"amount\": 100}}'");
     println!();
 
-    HttpServer::new(move || {
-        App::new()
-            .wrap(
-                SecurityTransform::new()
-                    .config_authenticator(authenticator)
-                    .config_authorizer(authorizer),
-            )
-            .service(get_tenant)
-            .service(get_tenant_settings)
-            .service(get_resource)
-            .service(search_products)
-            .service(create_order)
-            .service(create_bulk_orders)
-    })
-    .bind("127.0.0.1:8080")?
-    .run()
-    .await
+    run(TcpListener::bind("127.0.0.1:8080")?)?.await
 }

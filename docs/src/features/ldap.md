@@ -165,7 +165,9 @@ LdapConfig::new("ldaps://ldap.example.com")
     .group_search_base("ou=groups")
     .group_search_filter("(member={0})")
 
-    // Role configuration
+    // Role configuration: named groups only...
+    .group_role_mapping("cn=erp-admins,ou=apps,dc=example,dc=com", "ADMIN")
+    // ...or, without any mapping, the names of the groups under the base
     .role_prefix("ROLE_")
     .convert_to_uppercase(true)
 
@@ -193,6 +195,8 @@ This configures:
 - User search filter: `(sAMAccountName={0})`
 - Group search filter: `(member:1.2.840.113556.1.4.1941:={0})`, which also finds the groups a user belongs to through other groups
 
+The group search base stays `ou=groups`. Groups are often elsewhere in Active Directory (`cn=Users`, or a unit per department): name them with `group_role_mapping`, or set `group_search_base`.
+
 ## User Attributes
 
 The attribute names are public fields of `LdapConfig`. Set them on the value the builder returns:
@@ -209,18 +213,37 @@ The authenticated `User` gets one role per group (see below), an `email:<address
 
 ## Group to Role Mapping
 
-Each group of the user becomes a role: the value of the leading `cn` of the group DN, in upper case, behind the role prefix. A member of `cn=admins,ou=groups,dc=example,dc=com` gets the role `ROLE_ADMINS`.
+Name the groups you trust, by their full DN, with the role each one gives:
+
+```rust
+let config = LdapConfig::new("ldaps://ldap.example.com")
+    // ... base configuration
+    .group_role_mapping("cn=erp-admins,ou=apps,dc=example,dc=com", "ADMIN")
+    .group_role_mapping("cn=erp-users,ou=apps,dc=example,dc=com", "USER");
+```
+
+The whole DN is compared. Two spellings of one DN are equal: escapes (`\,` and `\2c`), spaces around the separators, the order of the parts of a multi-valued RDN and the case of ASCII letters do not count. The case of other letters does, so write them as the directory returns them. The role is used as written, without the role prefix. Call the method again for a group that gives several roles. Once one mapping is set, a group without a mapping gives no role.
+
+Without a mapping, the roles come from the names of the groups under the group search base (`group_search_base` followed by `base_dn`): the value of the leading `cn`, in upper case, behind the role prefix. With `base_dn("dc=example,dc=com")` and the default `group_search_base` of `ou=groups`, a member of `cn=admins,ou=groups,dc=example,dc=com` gets the role `ROLE_ADMINS`.
 
 ```rust
 let config = LdapConfig::new("ldaps://ldap.example.com")
     // ... base configuration
     .role_prefix("")                // Default: "ROLE_"
-    .convert_to_uppercase(false);   // Default: true
+    .convert_to_uppercase(false);   // Default: true, ASCII letters only
 
 // cn=admins,ou=groups,dc=example,dc=com now gives the role "admins"
 ```
 
-There is no table from group names to role names: name the roles of your access rules after the groups. A group whose DN does not start with the `group_role_attribute` gives no role.
+These groups give no role:
+
+- a group outside the base, and any group when neither `base_dn` nor `group_search_base` is set;
+- a group whose DN does not start with the `group_role_attribute`, or starts with a multi-valued RDN such as `cn=admins+ou=sales`;
+- a group whose DN cannot be parsed.
+
+Groups in the units below the base count, so whoever may create a group named `admins` in one of them grants `ROLE_ADMINS`. Use the mapping when the administration of groups is delegated.
+
+`LdapAuthenticator::new` refuses a mapping or a group search base that is not a valid DN.
 
 ## Testing with MockLdapClient
 
@@ -272,6 +295,7 @@ match result {
 | `LdapContextSource` | `LdapConfig` |
 | `LdapUserSearch` | `.user_search_filter()` |
 | `DefaultLdapAuthoritiesPopulator` | `.group_search_base()`, `.group_search_filter()`, `.role_prefix()` |
+| `GrantedAuthoritiesMapper` | `.group_role_mapping()` |
 | `ActiveDirectoryLdapAuthenticationProvider` | `LdapConfig::active_directory()` |
 
 ## Best Practices

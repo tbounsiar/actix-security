@@ -120,85 +120,145 @@ pub fn escape_dn(value: &str) -> String {
     out
 }
 
-/// Split a DN into its RDNs on commas that are not backslash-escaped.
-fn split_dn(dn: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut escaped = false;
-    for (i, c) in dn.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match c {
-            '\\' => escaped = true,
-            ',' => {
-                parts.push(&dn[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&dn[start..]);
-    parts
-}
+/// Attribute type (in lower case) and value (unescaped) of an RDN.
+type Ava = (String, String);
 
-/// Remove RFC 4514 escapes (`\,` and `\2c` forms) from an RDN value.
-fn unescape_dn_value(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// Parse a DN (RFC 4514) into its RDNs, escapes resolved and spaces around the
+/// separators dropped.
+///
+/// Returns `None` for anything it is not sure to read as the directory does:
+/// quoted values, `#` hexadecimal values, unknown escapes, bytes that are not
+/// UTF-8. A DN that cannot be read must not match one that can.
+fn parse_dn(dn: &str) -> Option<Vec<Vec<Ava>>> {
+    let bytes = dn.as_bytes();
+    let mut rdns = Vec::new();
+    let mut rdn = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            // `from_str_radix` would accept a leading `+`, so require two hex
-            // digits explicitly (`\+b` is an escaped plus, not `\x0b`).
-            if i + 2 < bytes.len()
-                && bytes[i + 1].is_ascii_hexdigit()
-                && bytes[i + 2].is_ascii_hexdigit()
-            {
-                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                    if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                        out.push(byte);
-                        i += 3;
-                        continue;
+    loop {
+        let equals = i + dn[i..].find('=')?;
+        let attribute = dn[i..equals].trim_matches(' ');
+        if attribute.is_empty()
+            || !attribute
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+
+        i = equals + 1;
+        while bytes.get(i) == Some(&b' ') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'#') {
+            return None;
+        }
+        let mut value = Vec::new();
+        // Length without the trailing spaces that are not escaped.
+        let mut end = 0;
+        while let Some(&byte) = bytes.get(i) {
+            match byte {
+                b',' | b'+' => break,
+                b'"' | b';' | b'<' | b'>' | 0 => return None,
+                b'\\' => {
+                    let escaped = *bytes.get(i + 1)?;
+                    if b" \"#+,;<=>\\".contains(&escaped) {
+                        value.push(escaped);
+                        i += 1;
+                    } else {
+                        let hex = |b: u8| (b as char).to_digit(16);
+                        let byte = hex(escaped)? * 16 + hex(*bytes.get(i + 2)?)?;
+                        value.push(byte as u8);
+                        i += 2;
+                    }
+                    end = value.len();
+                }
+                _ => {
+                    value.push(byte);
+                    if byte != b' ' {
+                        end = value.len();
                     }
                 }
             }
-            out.push(bytes[i + 1]);
-            i += 2;
-            continue;
+            i += 1;
         }
-        out.push(bytes[i]);
+        value.truncate(end);
+        let value = String::from_utf8(value).ok()?;
+        rdn.push((attribute.to_ascii_lowercase(), value));
+
+        let separator = bytes.get(i);
+        if separator != Some(&b'+') {
+            rdns.push(std::mem::take(&mut rdn));
+        }
+        if separator.is_none() {
+            return Some(rdns);
+        }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Value of the leading RDN of `dn` when its attribute is `attribute`
-/// (case-insensitive), unescaped.
-fn leading_rdn_value(dn: &str, attribute: &str) -> Option<String> {
-    let rdn = split_dn(dn).into_iter().next()?.trim();
-    let (attr, value) = rdn.split_once('=')?;
-    if !attr.trim().eq_ignore_ascii_case(attribute) {
-        return None;
-    }
-    Some(unescape_dn_value(value.trim()))
-}
-
-/// Map group DNs to role names using the configured role attribute, prefix and case rule.
-fn roles_from_groups(groups: &[String], config: &LdapConfig) -> Vec<String> {
-    groups
-        .iter()
-        .filter_map(|group_dn| leading_rdn_value(group_dn, &config.group_role_attribute))
-        .map(|name| {
-            let role = if config.convert_to_uppercase {
-                name.to_uppercase()
-            } else {
-                name
-            };
-            format!("{}{}", config.role_prefix, role)
+/// Two DNs name the same entry when their keys are equal: ASCII letters in
+/// lower case, the parts of a multi-valued RDN sorted.
+fn dn_key(rdns: &[Vec<Ava>]) -> Vec<Vec<Ava>> {
+    rdns.iter()
+        .map(|rdn| {
+            let mut rdn: Vec<Ava> = rdn
+                .iter()
+                .map(|(attribute, value)| (attribute.clone(), value.to_ascii_lowercase()))
+                .collect();
+            rdn.sort();
+            rdn
         })
         .collect()
+}
+
+/// Map group DNs to role names: through the mapping when there is one, else
+/// from the name of the groups under the group search base.
+fn roles_from_groups(groups: &[String], config: &LdapConfig) -> Vec<String> {
+    let groups = groups.iter().filter_map(|group| parse_dn(group));
+
+    if !config.group_role_mappings.is_empty() {
+        let groups: Vec<_> = groups.map(|group| dn_key(&group)).collect();
+        let mut roles = Vec::new();
+        for (group, role) in &config.group_role_mappings {
+            let mapped = parse_dn(group).is_some_and(|group| groups.contains(&dn_key(&group)));
+            if mapped && !roles.contains(role) {
+                roles.push(role.clone());
+            }
+        }
+        return roles;
+    }
+
+    // Without a base, a group named `admins` anywhere in the directory would
+    // give the role.
+    let Some(base) = parse_dn(&config.full_group_search_base()) else {
+        return Vec::new();
+    };
+    let base = dn_key(&base);
+    let mut roles = Vec::new();
+    for group in groups {
+        if group.len() <= base.len() || !dn_key(&group).ends_with(&base) {
+            continue;
+        }
+        // `cn=admins+ou=x` is another group than `cn=admins`.
+        let [(attribute, name)] = group[0].as_slice() else {
+            continue;
+        };
+        if !attribute.eq_ignore_ascii_case(&config.group_role_attribute) || name.is_empty() {
+            continue;
+        }
+        let name = if config.convert_to_uppercase {
+            // Unicode rules would merge names the directory keeps apart,
+            // such as `ß` and `ss`.
+            name.to_ascii_uppercase()
+        } else {
+            name.clone()
+        };
+        let role = format!("{}{}", config.role_prefix, name);
+        if !roles.contains(&role) {
+            roles.push(role);
+        }
+    }
+    roles
 }
 
 /// LDAP connection configuration.
@@ -215,12 +275,15 @@ pub struct LdapConfig {
     pub user_search_base: String,
     /// User search filter (use {0} for username placeholder)
     pub user_search_filter: String,
-    /// Group search base (relative to base_dn)
+    /// Group search base (relative to base_dn). Without a group mapping,
+    /// only the groups under it give a role.
     pub group_search_base: String,
     /// Group search filter (use {0} for user DN placeholder)
     pub group_search_filter: String,
     /// Group role attribute (e.g., "cn")
     pub group_role_attribute: String,
+    /// Pairs of group DN and role. See [`LdapConfig::group_role_mapping`].
+    pub group_role_mappings: Vec<(String, String)>,
     /// Bind DN for searching (optional, for bind-then-search)
     pub bind_dn: Option<String>,
     /// Bind password
@@ -260,6 +323,7 @@ impl std::fmt::Debug for LdapConfig {
             .field("group_search_base", &self.group_search_base)
             .field("group_search_filter", &self.group_search_filter)
             .field("group_role_attribute", &self.group_role_attribute)
+            .field("group_role_mappings", &self.group_role_mappings)
             .field("bind_dn", &self.bind_dn)
             .field(
                 "bind_password",
@@ -290,6 +354,7 @@ impl Default for LdapConfig {
             group_search_base: "ou=groups".to_string(),
             group_search_filter: "(member={0})".to_string(),
             group_role_attribute: "cn".to_string(),
+            group_role_mappings: Vec::new(),
             bind_dn: None,
             bind_password: None,
             user_dn_pattern: None,
@@ -358,6 +423,11 @@ impl LdapConfig {
     }
 
     /// Set the group search base (relative to base DN).
+    ///
+    /// Without [`group_role_mapping`](Self::group_role_mapping), a role is
+    /// derived only from the groups under this base. The names of those
+    /// groups are then the roles of the application: whoever may create one
+    /// there, in a sub-unit included, grants the role.
     pub fn group_search_base(mut self, base: impl Into<String>) -> Self {
         self.group_search_base = base.into();
         self
@@ -366,6 +436,26 @@ impl LdapConfig {
     /// Set the group search filter.
     pub fn group_search_filter(mut self, filter: impl Into<String>) -> Self {
         self.group_search_filter = filter.into();
+        self
+    }
+
+    /// Give `role` to the members of the group whose DN is `group_dn`.
+    ///
+    /// Call it once per pair; a group may give several roles. The whole DN
+    /// is compared, after normalization: escapes, spaces around the
+    /// separators and the case of ASCII letters do not count. `role` is used
+    /// as written, without the role prefix.
+    ///
+    /// Once a mapping is set, a group without one gives no role, wherever it
+    /// is. A DN that cannot be parsed is refused by
+    /// [`validate`](Self::validate).
+    pub fn group_role_mapping(
+        mut self,
+        group_dn: impl Into<String>,
+        role: impl Into<String>,
+    ) -> Self {
+        self.group_role_mappings
+            .push((group_dn.into(), role.into()));
         self
     }
 
@@ -437,7 +527,9 @@ impl LdapConfig {
     /// - the URL is not `ldaps://`, `ldapi://` or `ldap://`;
     /// - it is `ldap://` without [`use_starttls`](Self::use_starttls) or
     ///   [`dangerous_allow_cleartext`](Self::dangerous_allow_cleartext);
-    /// - [`operation_timeout`](Self::operation_timeout) is zero.
+    /// - [`operation_timeout`](Self::operation_timeout) is zero;
+    /// - a DN of [`group_role_mapping`](Self::group_role_mapping), or the
+    ///   group search base when there is no mapping, is not a valid DN.
     pub fn validate(&self) -> Result<(), LdapError> {
         let scheme = self.url.split_once("://").map(|(scheme, _)| scheme);
         match scheme.map(str::to_ascii_lowercase).as_deref() {
@@ -462,16 +554,36 @@ impl LdapConfig {
                 "operation_timeout must not be zero".into(),
             ));
         }
+        for (group, _) in &self.group_role_mappings {
+            if parse_dn(group).is_none() {
+                return Err(LdapError::ConfigurationError(format!(
+                    "group_role_mapping: {group:?} is not a valid DN"
+                )));
+            }
+        }
+        let group_base = self.full_group_search_base();
+        if self.group_role_mappings.is_empty()
+            && !group_base.is_empty()
+            && parse_dn(&group_base).is_none()
+        {
+            return Err(LdapError::ConfigurationError(format!(
+                "the group search base {group_base:?} is not a valid DN"
+            )));
+        }
         Ok(())
     }
 
-    /// Set the role prefix.
+    /// Set the prefix of the roles derived from group names. The roles of
+    /// [`group_role_mapping`](Self::group_role_mapping) do not get it.
     pub fn role_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.role_prefix = prefix.into();
         self
     }
 
-    /// Set whether to convert roles to uppercase.
+    /// Set whether the roles derived from group names are in upper case.
+    ///
+    /// Only ASCII letters are converted, so that two names the directory
+    /// tells apart do not become one role.
     pub fn convert_to_uppercase(mut self, convert: bool) -> Self {
         self.convert_to_uppercase = convert;
         self
@@ -492,6 +604,8 @@ impl LdapConfig {
     pub fn full_user_search_base(&self) -> String {
         if self.user_search_base.is_empty() {
             self.base_dn.clone()
+        } else if self.base_dn.is_empty() {
+            self.user_search_base.clone()
         } else {
             format!("{},{}", self.user_search_base, self.base_dn)
         }
@@ -501,6 +615,8 @@ impl LdapConfig {
     pub fn full_group_search_base(&self) -> String {
         if self.group_search_base.is_empty() {
             self.base_dn.clone()
+        } else if self.base_dn.is_empty() {
+            self.group_search_base.clone()
         } else {
             format!("{},{}", self.group_search_base, self.base_dn)
         }
@@ -1167,8 +1283,11 @@ mod tests {
                 "ou=not-a-group,dc=example,dc=com",
             ],
         );
-        let authenticator =
-            LdapAuthenticator::new(LdapConfig::new("ldaps://localhost"), client).unwrap();
+        let authenticator = LdapAuthenticator::new(
+            LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com"),
+            client,
+        )
+        .unwrap();
 
         let user = authenticator
             .authenticate("john", "password123")
@@ -1384,50 +1503,184 @@ mod tests {
         assert!(matches!(result, Err(LdapError::Timeout)));
     }
 
+    fn same_entry(a: &str, b: &str) -> bool {
+        match (parse_dn(a), parse_dn(b)) {
+            (Some(a), Some(b)) => dn_key(&a) == dn_key(&b),
+            _ => false,
+        }
+    }
+
     #[test]
-    fn test_split_dn_respects_escaped_commas() {
+    fn test_parse_dn() {
+        let ava = |attribute: &str, value: &str| (attribute.to_string(), value.to_string());
+
         assert_eq!(
-            split_dn("cn=a\\,b,ou=groups,dc=example,dc=com"),
-            vec!["cn=a\\,b", "ou=groups", "dc=example", "dc=com"]
+            parse_dn("CN = Sales\\, EMEA , ou=a\\2cb+l=x\\ ,dc=com").unwrap(),
+            vec![
+                vec![ava("cn", "Sales, EMEA")],
+                vec![ava("ou", "a,b"), ava("l", "x ")],
+                vec![ava("dc", "com")],
+            ]
         );
-        assert_eq!(split_dn("cn=only"), vec!["cn=only"]);
-        assert_eq!(split_dn("cn=trailing\\"), vec!["cn=trailing\\"]);
+        assert_eq!(
+            parse_dn("cn=J\\c3\\b6\\+rn").unwrap(),
+            vec![vec![ava("cn", "J\u{f6}+rn")]]
+        );
+        assert_eq!(
+            parse_dn("cn=a\\,ou\\=groups").unwrap(),
+            vec![vec![ava("cn", "a,ou=groups")]]
+        );
+
+        for bad in [
+            "",
+            "admins",
+            "cn=a,",
+            "cn=a,,dc=com",
+            "=a",
+            "c n=a",
+            "cn=a+",
+            "cn=trailing\\",
+            "cn=a\\2",
+            "cn=a\\zz",
+            "cn=a\\ff",
+            "cn=\"a,ou=groups\"",
+            "cn=#0403616263",
+            "cn=a;ou=b",
+            "cn=\u{e9}\\",
+        ] {
+            assert!(parse_dn(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]
-    fn test_unescape_dn_value() {
-        assert_eq!(unescape_dn_value("a\\,b"), "a,b");
-        assert_eq!(unescape_dn_value("a\\2cb"), "a,b");
-        assert_eq!(unescape_dn_value("a\\\\b"), "a\\b");
-        assert_eq!(unescape_dn_value("plain"), "plain");
-        assert_eq!(unescape_dn_value("end\\"), "end\\");
+    fn test_dn_comparison() {
+        let group = "cn=Sales\\, EMEA,ou=groups,dc=example,dc=com";
+        assert!(same_entry(
+            group,
+            "CN=sales\\2C emea, OU=Groups, DC=Example, DC=com"
+        ));
+        assert!(same_entry("cn=a+uid=b,dc=com", "UID=b + cn=A,dc=com"));
+
+        assert!(!same_entry(group, "cn=Sales\\, EMEA,dc=example,dc=com"));
+        // The separators of one are text in the other.
+        assert!(!same_entry("cn=a\\,ou\\=b,dc=com", "cn=a,ou=b,dc=com"));
+        assert!(!same_entry("cn=a\\+uid\\=b,dc=com", "cn=a+uid=b,dc=com"));
+        // Two entries of a directory: only ASCII case is folded.
+        assert!(!same_entry("cn=gro\u{df}", "cn=gross"));
+        assert!(!same_entry("cn=\u{c9}t\u{e9}", "cn=\u{e9}t\u{e9}"));
+        assert!(!same_entry("cn=a\\ ", "cn=a"));
+    }
+
+    fn roles(config: &LdapConfig, groups: &[&str]) -> Vec<String> {
+        let groups: Vec<String> = groups.iter().map(|group| group.to_string()).collect();
+        roles_from_groups(&groups, config)
     }
 
     #[test]
-    fn test_roles_from_groups_with_escaped_commas() {
-        let config = LdapConfig::new("ldap://localhost");
-        let groups = vec![
-            "cn=Sales\\, EMEA,ou=groups,dc=example,dc=com".to_string(),
-            "cn=dev\\2cops,ou=groups,dc=example,dc=com".to_string(),
-            "ou=groups,dc=example,dc=com".to_string(),
-            "garbage".to_string(),
+    fn test_roles_from_group_names() {
+        let config = LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com");
+        let groups = [
+            "cn=Sales\\, EMEA,ou=groups,dc=example,dc=com",
+            "cn=dev\\2cops,ou=groups,dc=example,dc=com",
+            "cn=gro\u{df},ou=groups,dc=example,dc=com",
+            "ou=groups,dc=example,dc=com",
+            "ou=unit,ou=groups,dc=example,dc=com",
+            "garbage",
         ];
 
         assert_eq!(
-            roles_from_groups(&groups, &config),
-            vec!["ROLE_SALES, EMEA", "ROLE_DEV,OPS"]
+            roles(&config, &groups),
+            ["ROLE_SALES, EMEA", "ROLE_DEV,OPS", "ROLE_GRO\u{df}"]
         );
-
         let config = config.role_prefix("").convert_to_uppercase(false);
         assert_eq!(
-            roles_from_groups(&groups, &config),
-            vec!["Sales, EMEA", "dev,ops"]
+            roles(&config, &groups),
+            ["Sales, EMEA", "dev,ops", "gro\u{df}"]
         );
+    }
+
+    #[test]
+    fn test_only_groups_under_the_base_give_a_role() {
+        let config = LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com");
+        assert_eq!(
+            roles(&config, &["CN=Admins, OU=Groups, DC=example, DC=com"]),
+            ["ROLE_ADMINS"]
+        );
+        for elsewhere in [
+            "cn=admins,ou=self-service,dc=example,dc=com",
+            "cn=admins,dc=example,dc=com",
+            "cn=admins,ou=groups,dc=evil,dc=com",
+            // The base is part of a value.
+            "cn=admins\\,ou\\=groups\\,dc\\=example\\,dc\\=com",
+            "cn=admins,ou=x\\,ou\\=groups,dc=example,dc=com",
+            // Another entry than cn=admins, under the base.
+            "cn=admins+uid=mallory,ou=groups,dc=example,dc=com",
+        ] {
+            assert!(roles(&config, &[elsewhere]).is_empty(), "{elsewhere}");
+        }
+
+        // No base DN, then no base at all.
+        let config = LdapConfig::new("ldaps://localhost");
+        let group = ["cn=admins,ou=groups,dc=example,dc=com"];
+        assert!(roles(&config, &group).is_empty());
+        assert!(roles(&config.clone().group_search_base(""), &group).is_empty());
+        assert_eq!(
+            roles(
+                &config.group_search_base("ou=groups,dc=example,dc=com"),
+                &group
+            ),
+            ["ROLE_ADMINS"]
+        );
+    }
+
+    #[test]
+    fn test_group_role_mapping() {
+        let config = LdapConfig::new("ldaps://localhost")
+            .base_dn("dc=example,dc=com")
+            .group_role_mapping("cn=erp-admins,ou=apps,dc=example,dc=com", "ADMIN")
+            .group_role_mapping("cn=erp-admins,ou=apps,dc=example,dc=com", "Auditor")
+            .group_role_mapping("cn=staff,ou=groups,dc=example,dc=com", "ADMIN");
+        assert!(config.validate().is_ok());
+
+        assert_eq!(
+            roles(
+                &config,
+                &[
+                    "CN=ERP-Admins, OU=Apps, DC=example, DC=com",
+                    "cn=staff,ou=groups,dc=example,dc=com",
+                ]
+            ),
+            ["ADMIN", "Auditor"]
+        );
+        // Unmapped groups give nothing, under the base or not.
+        assert!(roles(
+            &config,
+            &[
+                "cn=admin,ou=groups,dc=example,dc=com",
+                "cn=erp-admins,ou=groups,dc=example,dc=com",
+                "cn=erp-admins+uid=mallory,ou=apps,dc=example,dc=com",
+            ]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn test_invalid_group_dns_are_refused() {
+        let config = LdapConfig::new("ldaps://localhost");
+        let refused =
+            |config: LdapConfig| matches!(config.validate(), Err(LdapError::ConfigurationError(_)));
+
+        assert!(refused(
+            config.clone().group_role_mapping("erp-admins", "ADMIN")
+        ));
+        assert!(refused(config.clone().base_dn("example.com")));
+        assert!(!refused(config.clone()));
+        assert!(!refused(config.group_search_base("")));
     }
 
     #[test]
     fn test_default_context_mapper() {
-        let config = LdapConfig::new("ldap://localhost");
+        let config = LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com");
         let result = LdapAuthResult::success("uid=john,dc=example,dc=com".into(), HashMap::new())
             .with_groups(vec!["cn=admins,ou=groups,dc=example,dc=com".into()]);
 

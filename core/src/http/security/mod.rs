@@ -57,6 +57,7 @@
 #[cfg(feature = "account-lock")]
 pub use account::{
     check_login, AccountLockManager, AccountStats, LockConfig, LockStatus, LoginCheckResult,
+    PendingAttempt,
 };
 pub use ant_matcher::{AntMatcher, AntMatcherBuilder, AntMatchers, IntoAntMatcher};
 #[cfg(feature = "api-key")]

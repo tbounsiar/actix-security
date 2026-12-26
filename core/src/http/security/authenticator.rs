@@ -285,12 +285,7 @@ impl MemoryAuthenticator {
         remote_address: Option<IpAddr>,
     ) -> impl Future<Output = Result<Option<User>, PasswordCheckError>> + 'static {
         let user = self.users.get(username).cloned();
-        // Spend the same time as a real verification so response timing
-        // does not reveal whether the username exists.
-        let hash = match &user {
-            Some(user) => user.get_password().to_string(),
-            None => self.dummy_hash.to_string(),
-        };
+        let dummy_hash = Arc::clone(&self.dummy_hash);
         let attempt = LoginAttempt::new(username, remote_address);
         let admission = self.login_attempts.admit(match &user {
             Some(_) => attempt,
@@ -300,9 +295,10 @@ impl MemoryAuthenticator {
         let limit = self.password_checks.clone();
         async move {
             let admission = admission.await;
-            // An attempt the guard refused is checked all the same: without
-            // the check, the time taken would tell a locked account from a
-            // wrong password.
+            // Spend the same time as a real verification for an unknown user
+            // and for an attempt the guard refused: without the check, the
+            // response time would tell them from a wrong password.
+            let hash = admission.hash_to_check(user.as_ref().map(User::get_password), &dummy_hash);
             let matched = limit.run(move || encoder.matches(&password, &hash)).await?;
             Ok(admission.settle(user.filter(|_| matched)).await)
         }
@@ -929,7 +925,11 @@ mod tests {
 
             let checks = encoder.checks();
             assert_eq!(checks.len(), 2, "a refused attempt costs the same check");
-            assert_eq!(checks[0].1, encoder.encode("secret"));
+            assert_eq!(
+                checks[0].1,
+                encoder.encode("dummy-password-for-timing-mitigation"),
+                "but not against the hash of the account"
+            );
             assert_eq!(guard.names(), ["permits", "permits"]);
         }
 
@@ -997,7 +997,7 @@ mod tests {
             assert!(unavailable);
             assert_eq!(
                 guard.names(),
-                ["permits"],
+                ["permits", "abandoned"],
                 "neither a failure nor a success"
             );
         }
@@ -1014,7 +1014,7 @@ mod tests {
                 authenticator.authenticate("alice", "secret").await.err(),
                 Some(PasswordCheckError::Interrupted)
             );
-            assert_eq!(guard.names(), ["permits"]);
+            assert_eq!(guard.names(), ["permits", "abandoned"]);
         }
 
         #[actix_web::test]
@@ -1079,6 +1079,7 @@ mod tests {
         mod with_account_locks {
             use super::*;
             use crate::http::security::account::{AccountLockManager, LockConfig};
+            use futures_util::future::join_all;
             use std::time::Duration;
 
             fn locks(max_attempts: u32) -> AccountLockManager {
@@ -1112,6 +1113,81 @@ mod tests {
                 assert!(request(&authenticator, &[basic("alice", "secret")])
                     .await
                     .is_some());
+            }
+
+            /// The passwords beyond the attempts cost a check, against a hash
+            /// that belongs to nobody.
+            #[actix_web::test]
+            async fn parallel_wrong_passwords_share_the_attempts() {
+                let encoder = Recording::default();
+                let locks = locks(5);
+                let authenticator = authenticator(&encoder)
+                    .password_check_limit(PasswordCheckLimit::new(16, 100))
+                    .login_attempt_guard(locks.clone());
+
+                let guesses: Vec<String> = (0..50).map(|i| format!("guess-{i}")).collect();
+                let outcomes = join_all(
+                    guesses
+                        .iter()
+                        .map(|guess| authenticator.authenticate("alice", guess)),
+                )
+                .await;
+
+                assert!(outcomes.into_iter().all(|o| o.expect("checked").is_none()));
+                let stored = encoder.encode("secret");
+                let checks = encoder.checks();
+                let reached = checks.iter().filter(|check| check.1 == stored).count();
+                assert_eq!(reached, 5);
+                assert_eq!(checks.len(), 50, "each costs the same check");
+                assert!(locks.is_locked("alice").await);
+            }
+
+            #[actix_web::test]
+            async fn parallel_requests_of_the_owner_all_get_through() {
+                let encoder = Recording::default();
+                let authenticator = authenticator(&encoder)
+                    .password_check_limit(PasswordCheckLimit::new(16, 100))
+                    .login_attempt_guard(locks(2));
+
+                let outcomes =
+                    join_all((0..30).map(|_| authenticator.authenticate("alice", "secret"))).await;
+
+                assert!(outcomes.into_iter().all(|o| o.expect("checked").is_some()));
+            }
+
+            /// Actix drops the future of a request whose client went away.
+            #[actix_web::test]
+            async fn request_that_is_dropped_leaves_no_attempt_behind() {
+                let (started, mut has_started) = tokio::sync::mpsc::unbounded_channel();
+                let (proceed, gate) = std::sync::mpsc::channel();
+                let locks = locks(1);
+                let authenticator = MemoryAuthenticator::with_encoder(Gated {
+                    started,
+                    proceed: Mutex::new(gate),
+                })
+                .password_check_limit(PasswordCheckLimit::new(2, 0))
+                .with_user(User::with_encoded_password(
+                    "alice",
+                    "encoded:secret".to_string(),
+                ))
+                .login_attempt_guard(locks.clone());
+
+                {
+                    let gone = authenticator.authenticate("alice", "wrong");
+                    let started = has_started.recv();
+                    futures_util::pin_mut!(gone, started);
+                    let first = futures_util::future::select(gone, started).await;
+                    assert!(
+                        matches!(first, futures_util::future::Either::Right(_)),
+                        "dropped in the middle of its check"
+                    );
+                }
+
+                proceed.send(()).unwrap();
+                proceed.send(()).unwrap();
+                let found = authenticator.authenticate("alice", "secret").await;
+                assert!(found.expect("checked").is_some());
+                assert_eq!(locks.get_failed_attempts("alice").await, 0);
             }
 
             #[actix_web::test]

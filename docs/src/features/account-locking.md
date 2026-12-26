@@ -13,7 +13,7 @@ actix-security = { version = "0.6", features = ["account-lock"] }
 
 ## With the Built-in Authenticators
 
-`MemoryAuthenticator` and `UserDetailsAuthenticator` take the manager as a login attempt guard. They ask it before each password check, tell it about a wrong password, and ask it again before they accept a right one. This covers HTTP Basic, where the password is checked inside `SecurityTransform`, and `authenticate` called from a login handler.
+`MemoryAuthenticator` and `UserDetailsAuthenticator` take the manager as a login attempt guard. They ask it before each password check, tell it about a wrong password, ask it again before they accept a right one, and tell it when a request ends without an answer. This covers HTTP Basic, where the password is checked inside `SecurityTransform`, and `authenticate` called from a login handler.
 
 ```rust
 use std::sync::LazyLock;
@@ -42,9 +42,10 @@ fn authenticator() -> MemoryAuthenticator {
 What the authenticators do with it:
 
 - A locked account is answered like a wrong password, after the same password check. Neither the status nor the time taken tells a client that the account is locked, or that it exists.
-- A right password sent while the account is locked is refused. So is one whose check ends after the failures of other requests locked the account: requests sent in parallel share `max_attempts`, they do not get it each.
-- A failure for a user the authenticator does not have is not recorded, so made-up usernames do not fill the table.
-- A password check that was not made (the `PasswordCheckLimit` refused it, the store failed) is neither a failure nor a success.
+- A right password sent while the account is locked is refused. So is one whose check ends after the account was locked.
+- Requests sent in parallel share `max_attempts`, they do not get it each (see [Requests Sent in Parallel](#requests-sent-in-parallel)). The password of a request that finds the account locked is compared with a hash that belongs to nobody, not with the one of the account.
+- A failure for a user the authenticator does not have takes no place among the records of the accounts. The manager follows such names apart, at most `max_records` of them, so that they are refused after as many failures as an account and the time of an answer does not tell which names exist. `is_locked()`, `get_account_stats()` and `record_count()` do not show them.
+- A password check that was not made (the `PasswordCheckLimit` refused it, the store failed, the client went away) is neither a failure nor a success.
 - The client address kept with the record is the one `SecurityTransform` resolved with its `trusted_proxies`. A login handler gives it itself, with `authenticate_from` (see [The Address of the Client](#the-address-of-the-client)).
 - A right password clears the failures that came from its own address and leaves the others (see below).
 - With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning.
@@ -65,6 +66,12 @@ What a lock costs:
 `LdapAuthenticator` takes no guard. A directory decides which spellings name one entry (case, spaces, accents in Active Directory), and a count kept by the name the client sent could be escaped with another spelling. Use the lockout policy of the directory.
 
 `AccountLockManager` implements the `LoginAttemptGuard` trait. Implement it yourself to count in a store shared by several instances, or by client address: its documentation says what an implementation has to guarantee.
+
+## Requests Sent in Parallel
+
+A password check takes tens of milliseconds, and a client can send the next password before the answer to the first. An attempt therefore counts from the moment it begins: it takes one of the `max_attempts` of its account before the password is checked, and gives it back when the password is right or the request is dropped. With `max_attempts(5)`, fifty wrong passwords sent at once get five of them compared with the hash of the account.
+
+An attempt that finds them all taken waits for one to end, and goes on if the account is not locked by then. It is not refused: the owner may be the one who sends many requests at once, a page that loads twenty resources with HTTP Basic for example, and anyone could turn the owner away by keeping a few requests in flight. These requests are served `max_attempts` at a time, less the failures already recorded. Raise `max_attempts`, or log in once and keep a session, if that is too slow.
 
 ## The Address of the Client
 
@@ -107,9 +114,7 @@ A Unix domain socket listener (`HttpServer::bind_uds`) gives a request no peer a
 A handler that checks the password itself calls the manager around the check:
 
 ```rust
-use actix_security::http::security::{
-    check_login, client_address, AccountLockManager, LockConfig,
-};
+use actix_security::http::security::{client_address, AccountLockManager, LockConfig};
 use std::time::Duration;
 
 // Create lock manager
@@ -135,29 +140,27 @@ async fn login(
     // "The Address of the Client"
     let address = client_address(&req).map(|address| address.to_string());
 
-    // Check if account is locked
-    if !check_login(&lock_manager, username).await.is_allowed() {
+    // Counts from here on, before the password is checked. Refused when the
+    // account is locked
+    let Ok(attempt) = lock_manager
+        .begin_attempt(username, address.as_deref())
+        .await
+    else {
         return locked();
-    }
+    };
 
     // Attempt authentication
     if authenticate(username, &form.password) {
-        // Wrong passwords sent alongside this one may have locked the
-        // account while it was being checked: the login then does not stand
-        if !lock_manager
-            .record_success_unless_locked(username, address.as_deref())
-            .await
-        {
+        // The account may have been locked while the password was being
+        // checked: the login then does not stand
+        if !attempt.succeed() {
             return locked();
         }
         HttpResponse::Ok().body("Logged in")
     } else {
-        let status = lock_manager
-            .record_failure_with_ip(username, address.as_deref())
-            .await;
         // The answer of the refused login above: another one would tell
         // which of the passwords sent together was right
-        if status.is_locked() {
+        if attempt.fail().is_locked() {
             return locked();
         }
         HttpResponse::Unauthorized().body("Invalid username or password")
@@ -165,21 +168,24 @@ async fn login(
 }
 ```
 
-`check_login` looks at the account before the password is checked, and a check takes time. Requests sent together all pass it before the first failure is recorded, and `record_success` lifts a temporary lock: with it, the one right password among them logs in and unlocks the account, however many wrong ones went with it. `record_success_unless_locked` tests and resets in one step, so that parallel requests share `max_attempts`.
+`begin_attempt` returns a `PendingAttempt`. Call `succeed()` or `fail()` on it once the password is checked. Dropping it, by returning early with `?` or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it.
+
+`check_login`, `is_locked`, `record_failure_with_ip` and `record_success_unless_locked` are for a failure or a success that is known at once. Around a password check they are not enough: requests sent together all find the account open before the first failure is recorded.
 
 Give a locked account one answer, whichever branch finds the lock: before the check, after a wrong password and after a right one. Passwords sent together are checked in parallel. If the right one is refused with another answer than the wrong ones that found the account locked, the client knows which password to send again once the lock has ended.
 
-Pass the same address for a failure and for a success: a success clears the failures of its own address only (see [The Address of the Client](#the-address-of-the-client)).
+Give the address to `begin_attempt`: a success clears the failures of its own address only (see [The Address of the Client](#the-address-of-the-client)).
 
-`authenticate` stands for the password check of the application. Check a password for a name that has no account too, against a hash kept for that purpose, and log in only a name that has an account: a name that is answered at once is a name that does not exist. Run the check with `PasswordCheckLimit::shared().run(...)` (see [Every request costs a password check](../authentication/http-basic.md#every-request-costs-a-password-check)). It takes the check off the worker thread and refuses it when too many are running or waiting, where `web::block` alone lets hundreds run at once. A refused check (`PasswordCheckError::Overloaded`) is answered `503` and recorded neither as a failure nor as a success. The built-in authenticators do all of this.
+`authenticate` stands for the password check of the application. Check a password for a name that has no account too, against a hash kept for that purpose, and log in only a name that has an account: a name that is answered at once is a name that does not exist. Run the check with `PasswordCheckLimit::shared().run(...)` (see [Every request costs a password check](../authentication/http-basic.md#every-request-costs-a-password-check)). It takes the check off the worker thread and refuses it when too many are running or waiting, where `web::block` alone lets hundreds run at once. A refused check (`PasswordCheckError::Overloaded`) is answered `503`: drop the attempt, it is neither a failure nor a success. The built-in authenticators do all of this.
 
-This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below). Do not show the lock state or `get_remaining_attempts` from a manager that is also the guard of an authenticator: the guard keeps no record for a user that does not exist, so these answers tell which names do.
+This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below). Do not show the lock state or `get_remaining_attempts` from a manager that is also the guard of an authenticator: the guard keeps no record there for a user that does not exist, so these answers tell which names do.
 
 ## Configuration Options
 
 ```rust
 LockConfig::new()
-    // Maximum failed attempts before lock
+    // Maximum failed attempts before lock, and how many can be in progress
+    // at once on one account
     .max_attempts(5)
 
     // How long to lock the account
@@ -276,7 +282,7 @@ A ban set with `lock_permanently()` holds until `unlock()`, whatever clients sen
 
 ## Check Result
 
-The `check_login` function returns detailed information. An expired temporary lock is reported as `Allowed`.
+The `check_login` function returns the state of an account, to show it or to log it. It does not begin an attempt: around a password check, use `begin_attempt`. An expired temporary lock is reported as `Allowed`.
 
 ```rust
 let result = check_login(&lock_manager, &username).await;
@@ -307,4 +313,5 @@ if let Some(text) = result.client_message() {
 |-----------------|----------------|
 | `LockedException` | `LockStatus::TemporarilyLocked` |
 | `AccountStatusUserDetailsChecker` | `check_login()` |
+| `AuthenticationFailureBadCredentialsEvent` listener that counts | `begin_attempt()` |
 | `JdbcUserDetailsManager.lockUser()` | `lock_permanently()` |

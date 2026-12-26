@@ -715,15 +715,12 @@ where
         self.password_checks.refuse_if_full().map_err(not_checked)?;
 
         let user = self.service.load_user_by_username(username).await?;
-        let hash = match &user {
-            Some(user) => user.get_password().to_string(),
-            None => self.dummy_hash.as_ref().clone(),
-        };
         let attempt = match &user {
             Some(user) => LoginAttempt::new(user.get_username(), remote_address),
             None => LoginAttempt::new(username, remote_address).unknown_user(),
         };
         let admission = self.login_attempts.admit(attempt).await;
+        let hash = admission.hash_to_check(user.as_ref().map(User::get_password), &self.dummy_hash);
 
         // A hash check costs tens of milliseconds of CPU (Argon2, bcrypt).
         // Run inline, it would stall every connection on the worker, and any
@@ -1831,6 +1828,8 @@ mod async_authenticator_tests {
         #[derive(Clone, Default)]
         struct Counting {
             checks: Arc<AtomicUsize>,
+            /// Those made against the hash of the only user.
+            of_the_account: Arc<AtomicUsize>,
         }
 
         impl PasswordEncoder for Counting {
@@ -1840,6 +1839,9 @@ mod async_authenticator_tests {
 
             fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
                 self.checks.fetch_add(1, Ordering::SeqCst);
+                if encoded_password == "secret" {
+                    self.of_the_account.fetch_add(1, Ordering::SeqCst);
+                }
                 raw_password == encoded_password
             }
         }
@@ -1980,7 +1982,7 @@ mod async_authenticator_tests {
             ));
             assert_eq!(
                 guard.names(),
-                ["permits"],
+                ["permits", "abandoned"],
                 "neither a failure nor a success"
             );
         }
@@ -1996,7 +1998,7 @@ mod async_authenticator_tests {
                 auth.authenticate("alice", "secret").await,
                 Err(UserDetailsError::Other(_))
             ));
-            assert_eq!(guard.names(), ["permits"]);
+            assert_eq!(guard.names(), ["permits", "abandoned"]);
         }
 
         #[tokio::test]
@@ -2102,6 +2104,30 @@ mod async_authenticator_tests {
 
                 locks.unlock("alice").await;
                 assert!(auth.authenticate("alice", "secret").await.is_ok());
+            }
+
+            /// The passwords beyond the attempts cost a check, against a hash
+            /// that belongs to nobody.
+            #[tokio::test]
+            async fn parallel_wrong_passwords_share_the_attempts() {
+                let encoder = Counting::default();
+                let locks = locks(5);
+                let auth = UserDetailsAuthenticator::new(SingleUserService, encoder.clone())
+                    .password_check_limit(PasswordCheckLimit::new(16, 100))
+                    .login_attempt_guard(locks.clone());
+
+                let guesses: Vec<String> = (0..50).map(|i| format!("guess-{i}")).collect();
+                let outcomes = futures_util::future::join_all(
+                    guesses
+                        .iter()
+                        .map(|guess| auth.authenticate("alice", guess)),
+                )
+                .await;
+
+                assert!(outcomes.iter().all(invalid));
+                assert_eq!(encoder.of_the_account.load(Ordering::SeqCst), 5);
+                assert_eq!(encoder.checks.load(Ordering::SeqCst), 50);
+                assert!(locks.is_locked("alice").await);
             }
 
             #[tokio::test]

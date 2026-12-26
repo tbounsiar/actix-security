@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ParseError::InvalidArguments`.
 - `JwkSetConfig::allow_any_issuer()` and `allow_any_audience()` give up the
   check of the `iss` or `aud` claim.
+- With the `audit` feature, every component reports what it refuses:
+  passwords, JWT, bearer and refresh tokens, API keys, remember-me tokens,
+  sessions, LDAP, SAML, OAuth2, CSRF, rate limiting, request paths, WebSocket
+  handshakes and the security macros. `SESSION_CREATED`, `SESSION_EXPIRED` and
+  `LOGOUT` are reported too. The guide lists the events.
+- `AuditLogger::min_severity(..)`, `SecurityEventSeverity::Debug` and the
+  event types that go with the new events.
 - `AccountLockManager::begin_attempt` and `PendingAttempt`: a login attempt
   that counts from before its password check. `LoginAttemptGuard::abandoned`
   is called when a permitted attempt ends without an answer.
@@ -74,6 +81,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only with the feature of its encoder.
 - **Breaking:** `AccountLockManager` follows identifiers without surrounding
   spaces and in lower case. `LockConfig` has a new public field.
+- **Breaking:** the logger given to `init_global_logger` receives the events of
+  the crate. Handlers run during the request and must not block.
+- **Breaking:** `SecurityEventType` and `SecurityEventSeverity` are
+  `#[non_exhaustive]`, and `SecurityEvent` has a private field.
+- `AUTHENTICATION_SUCCESS` is also reported for logins made by calling an
+  authenticator or a login service. `ACCOUNT_LOCKED` is also reported for
+  locks recorded by a handler. `AUTHENTICATION_REQUIRED` has `challenges`
+  instead of `auth_method`.
 - Login attempts on one account beyond `max_attempts` in progress wait for one
   to end.
 - **Breaking:** OAuth2: the username is `<registration id>|<subject>`, and
@@ -136,6 +151,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   took a malformed `nbf` for a missing one (GHSA-h395-gr6q-cpjc in
   jsonwebtoken).
 - The name of an API key can no longer pass for a username in an access rule.
+- Refused credentials are logged as `AUTHENTICATION_FAILURE`, a warning with
+  the fields `credential` and `reason`. They were logged like a request without
+  credentials, at the debug level.
+- `AUTHENTICATION_BACKEND_ERROR` writes the username only when the store found
+  it: what was typed there may be a password.
 - Wrong passwords sent in parallel share `max_attempts`. Each of them was
   checked.
 - **Breaking:** bcrypt no longer ignores what follows the 72nd byte of a

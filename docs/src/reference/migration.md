@@ -57,6 +57,15 @@ The built-in authenticators do it already. Your own `LoginAttemptGuard` has to g
 
 `Alice` and `alice` share one lock. To follow the exact name, call `LockConfig::new().identifier_normalizer(str::to_string)`. A `LockConfig { .. }` literal needs `..LockConfig::default()`.
 
+### Audit logs
+
+- Refused credentials are `AUTHENTICATION_FAILURE` warnings. Alert on that event instead of `AUTHENTICATION_ANONYMOUS`, and filter with `actix_security::audit=warn` to drop normal traffic.
+- The logger given to `init_global_logger` now receives what the crate reports. Remove your own `audit_log(..)` calls for logins, refusals, locks and logouts, or they are logged twice.
+- A `SecurityEventHandler` on the global logger runs during the request: hand the event to a bounded channel rather than writing to a remote service there.
+- Add a `_ =>` arm to a `match` on `SecurityEventType` or `SecurityEventSeverity`, and build events with `SecurityEvent::new(..)`.
+
+The events are listed in [Audit Logging](../features/audit-logging.md).
+
 ### Security headers
 
 `SecurityHeaders::strict()` has a stricter policy. Set your own with `content_security_policy(..)`, which replaces the whole policy, if your pages:

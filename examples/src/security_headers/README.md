@@ -40,9 +40,7 @@ The server will start at `http://localhost:8080`.
 | Endpoint | Description |
 |----------|-------------|
 | `/` | Home page with all headers |
-| `/api/data` | API endpoint with CORS headers |
-| `/strict` | Endpoint with strict CSP |
-| `/relaxed` | Endpoint with relaxed CSP |
+| `/api/data` | API endpoint, same headers |
 
 ## Testing
 
@@ -50,15 +48,17 @@ The server will start at `http://localhost:8080`.
 
 ```bash
 # View all response headers
-curl -I http://localhost:8080/
+curl -s -o /dev/null -D - http://localhost:8080/
 
 # Expected headers:
 # X-Frame-Options: DENY
 # X-Content-Type-Options: nosniff
-# X-XSS-Protection: 1; mode=block
+# X-XSS-Protection: 0
 # Content-Security-Policy: default-src 'self'; ...
-# Referrer-Policy: strict-origin-when-cross-origin
 # Strict-Transport-Security: max-age=31536000; includeSubDomains
+# Referrer-Policy: no-referrer
+# Permissions-Policy: geolocation=(), camera=(), microphone=()
+# Cache-Control: no-cache, no-store, must-revalidate
 ```
 
 ### Browser DevTools
@@ -72,31 +72,23 @@ curl -I http://localhost:8080/
 ## Code Overview
 
 ```rust
-// Strict security headers (recommended for most apps)
+use actix_security::http::security::headers::{FrameOptions, ReferrerPolicy, SecurityHeaders};
+
+// Strict security headers
 let headers = SecurityHeaders::strict();
 
-// Or customize headers
+// Or choose each header
 let headers = SecurityHeaders::new()
-    .x_frame_options(XFrameOptions::Deny)
-    .x_content_type_options(true)
-    .x_xss_protection(XssProtection::EnableBlock)
-    .content_security_policy(ContentSecurityPolicy::new()
-        .default_src(&["'self'"])
-        .script_src(&["'self'", "https://trusted.cdn.com"])
-        .style_src(&["'self'", "'unsafe-inline'"])
-        .img_src(&["'self'", "data:", "https:"])
-        .frame_ancestors(&["'none'"])
+    .frame_options(FrameOptions::Deny)
+    .content_security_policy(
+        "default-src 'self'; script-src 'self' https://trusted.cdn.com; \
+         style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; object-src 'none'; \
+         base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     )
-    .strict_transport_security(Hsts::new()
-        .max_age(Duration::from_secs(31536000))
-        .include_subdomains(true)
-    )
+    .hsts(true, 31_536_000)
+    .hsts_include_subdomains(true)
     .referrer_policy(ReferrerPolicy::StrictOriginWhenCrossOrigin)
-    .permissions_policy(PermissionsPolicy::new()
-        .camera(&["'none'"])
-        .microphone(&["'none'"])
-        .geolocation(&["'self'"])
-    );
+    .permissions_policy("camera=(), microphone=(), geolocation=(self)");
 
 // Apply to app
 App::new()
@@ -187,10 +179,10 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
 
 | Preset | Description |
 |--------|-------------|
-| `SecurityHeaders::strict()` | Most restrictive, recommended for production |
-| `SecurityHeaders::standard()` | Balanced security for most applications |
-| `SecurityHeaders::api()` | Optimized for API servers |
-| `SecurityHeaders::new()` | Start from scratch, customize everything |
+| `SecurityHeaders::new()`, `SecurityHeaders::default()` | `X-Content-Type-Options`, `X-Frame-Options: DENY`, `X-XSS-Protection: 0`, `Referrer-Policy: strict-origin-when-cross-origin` |
+| `SecurityHeaders::strict()` | The same with `Referrer-Policy: no-referrer`, plus HSTS, `Content-Security-Policy`, `Permissions-Policy` and `Cache-Control` |
+
+See the [Security Headers](../../../docs/src/features/security-headers.md) page of the guide for the exact values and for the pages the strict policy breaks.
 
 ## Related Examples
 

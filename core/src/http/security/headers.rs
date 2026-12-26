@@ -4,15 +4,22 @@
 //! `HttpSecurity.headers()` configuration
 //!
 //! # Overview
-//! Adds security-related HTTP headers to responses:
+//! Adds security-related HTTP headers to responses. [`SecurityHeaders::default`]
+//! sends:
 //!
 //! - `X-Content-Type-Options: nosniff` - Prevents MIME-sniffing
 //! - `X-Frame-Options: DENY` - Prevents clickjacking
 //! - `X-XSS-Protection: 0` - Disables XSS Auditor (deprecated but safe)
+//! - `Referrer-Policy: strict-origin-when-cross-origin` - Controls referrer
+//!   information
+//!
+//! It sends none of these, which depend on the application. Set them one by
+//! one, or start from [`SecurityHeaders::strict`], which sends them all:
+//!
 //! - `Strict-Transport-Security` - Forces HTTPS (HSTS)
 //! - `Content-Security-Policy` - Controls resource loading
-//! - `Referrer-Policy` - Controls referrer information
 //! - `Permissions-Policy` - Controls browser features
+//! - `Cache-Control` - Controls caching
 //!
 //! The headers are also added to the response made from an error that an inner
 //! middleware returned, such as the `429` of a rate limiter. Put the middleware
@@ -40,6 +47,12 @@ use actix_web::dev::{ServiceRequest, ServiceResponse};
 use actix_web::http::header::{HeaderMap, HeaderName, HeaderValue};
 use actix_web::Error;
 use derive_more::{Display, Error as DeriveError};
+
+/// Content-Security-Policy of [`SecurityHeaders::strict`]. `base-uri`,
+/// `form-action` and `frame-ancestors` do not fall back to `default-src`: left
+/// out, they allow everything.
+const STRICT_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; object-src 'none'; \
+     base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 /// Frame options for X-Frame-Options header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +140,10 @@ impl InvalidSecurityHeader {
 ///     .content_security_policy("default-src 'self'")
 ///     .hsts(true, 31536000); // 1 year
 /// ```
+///
+/// # Panics
+/// The application panics when it starts if a value cannot be sent as a
+/// header, see [`validate`](SecurityHeaders::validate).
 #[derive(Debug, Clone)]
 pub struct SecurityHeaders {
     /// X-Content-Type-Options header (default: nosniff)
@@ -161,6 +178,13 @@ impl Default for SecurityHeaders {
     /// - `X-Frame-Options: DENY`
     /// - `X-XSS-Protection: 0` (disabled as recommended)
     /// - `Referrer-Policy: strict-origin-when-cross-origin`
+    ///
+    /// Nothing else is sent: neither `Strict-Transport-Security`, which
+    /// commits the host to HTTPS, nor `Content-Security-Policy`, which
+    /// depends on what the pages load, nor `Permissions-Policy` or
+    /// `Cache-Control`. See [`hsts`](SecurityHeaders::hsts),
+    /// [`content_security_policy`](SecurityHeaders::content_security_policy)
+    /// and [`strict`](SecurityHeaders::strict).
     fn default() -> Self {
         SecurityHeaders {
             content_type_options: true,
@@ -186,13 +210,33 @@ impl SecurityHeaders {
 
     /// Creates a strict security headers configuration.
     ///
-    /// Enables all security headers with strict values.
+    /// # Values
+    /// - `X-Content-Type-Options: nosniff`
+    /// - `X-Frame-Options: DENY`
+    /// - `X-XSS-Protection: 0`
+    /// - `Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`
+    /// - `Strict-Transport-Security: max-age=31536000; includeSubDomains`
+    /// - `Referrer-Policy: no-referrer`
+    /// - `Permissions-Policy: geolocation=(), microphone=(), camera=()`
+    /// - `Cache-Control: no-cache, no-store, must-revalidate`
+    ///
+    /// # Pages the policy breaks
+    /// The policy refuses inline scripts and styles, anything loaded from
+    /// another origin, the `<base>` element, and a form sent to another
+    /// origin, directly or, in some browsers, through a redirect. A page that
+    /// needs one of them gets its own policy with
+    /// [`content_security_policy`](Self::content_security_policy), which
+    /// replaces this one whole.
+    ///
+    /// [`frame_options`](Self::frame_options) alone does not let the pages be
+    /// framed: browsers ignore `X-Frame-Options` when the policy has
+    /// `frame-ancestors`.
     pub fn strict() -> Self {
         SecurityHeaders {
             content_type_options: true,
             frame_options: FrameOptions::Deny,
             xss_protection: false,
-            content_security_policy: Some("default-src 'self'".to_string()),
+            content_security_policy: Some(STRICT_CONTENT_SECURITY_POLICY.to_string()),
             hsts_enabled: true,
             hsts_max_age: 31536000,
             hsts_include_subdomains: true,
@@ -292,9 +336,9 @@ impl SecurityHeaders {
     /// Checks that every configured value can be sent as a header.
     ///
     /// A header value cannot hold a control character other than a tab: a
-    /// line break in a policy makes it invalid. The middleware leaves such a
-    /// header out, and each worker prints a warning on standard error when it
-    /// starts. Call this at startup to stop there instead.
+    /// line break in a policy makes it invalid. The middleware panics on such
+    /// a value when the application starts. Call this to handle the error
+    /// instead, for a value that comes from a configuration file for example.
     ///
     /// Only the form of the value is checked, not the policy it states.
     ///
@@ -312,14 +356,11 @@ impl SecurityHeaders {
     /// );
     /// ```
     pub fn validate(&self) -> Result<(), InvalidSecurityHeader> {
-        match self.build().1.into_iter().next() {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        self.build().map(|_| ())
     }
 
-    /// The headers to send, and the values that cannot be sent.
-    fn build(&self) -> (Vec<(HeaderName, HeaderValue)>, Vec<InvalidSecurityHeader>) {
+    /// The headers to send, or the first value that cannot be sent.
+    fn build(&self) -> Result<Vec<(HeaderName, HeaderValue)>, InvalidSecurityHeader> {
         let hsts = self.hsts_enabled.then(|| self.build_hsts_value());
         let values = [
             (
@@ -347,18 +388,15 @@ impl SecurityHeaders {
         ];
 
         let mut headers = Vec::new();
-        let mut invalid = Vec::new();
         for (name, value) in values {
             let Some(value) = value else { continue };
-            match HeaderValue::from_str(value) {
-                Ok(value) => headers.push((HeaderName::from_static(name), value)),
-                Err(_) => invalid.push(InvalidSecurityHeader {
-                    header: name,
-                    value: value.to_string(),
-                }),
-            }
+            let value = HeaderValue::from_str(value).map_err(|_| InvalidSecurityHeader {
+                header: name,
+                value: value.to_string(),
+            })?;
+            headers.push((HeaderName::from_static(name), value));
         }
-        (headers, invalid)
+        Ok(headers)
     }
 
     fn build_hsts_value(&self) -> String {
@@ -385,10 +423,10 @@ where
     type Future = Ready<Result<Self::Transform, Self::InitError>>;
 
     fn new_transform(&self, service: S) -> Self::Future {
-        let (headers, invalid) = self.build();
-        for error in invalid {
-            eprintln!("Warning: security header not sent, {error}");
-        }
+        // Started without the header, the application would look protected.
+        let headers = self
+            .build()
+            .unwrap_or_else(|error| panic!("SecurityHeaders cannot be sent: {error}"));
         ready(Ok(SecurityHeadersMiddleware {
             service: Rc::new(service),
             headers: headers.into(),
@@ -564,7 +602,10 @@ mod tests {
         assert!(headers.content_security_policy.is_some());
         assert_eq!(
             headers.content_security_policy.as_deref(),
-            Some("default-src 'self'")
+            Some(
+                "default-src 'self'; object-src 'none'; base-uri 'none'; \
+                 frame-ancestors 'none'; form-action 'self'"
+            )
         );
         assert!(headers.hsts_enabled);
         assert!(headers.hsts_include_subdomains);
@@ -744,6 +785,16 @@ mod tests {
         }
     }
 
+    #[actix_web::test]
+    #[should_panic(expected = "content-security-policy")]
+    async fn value_that_cannot_be_sent_stops_the_application() {
+        use actix_web::{test::init_service, App};
+
+        let headers =
+            SecurityHeaders::new().content_security_policy("default-src 'self';\nimg-src *");
+        init_service(App::new().wrap(headers)).await;
+    }
+
     // =============================================================================
     // Error Response Tests
     // =============================================================================
@@ -793,7 +844,7 @@ mod tests {
             assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
             assert_eq!(
                 headers.get("content-security-policy").unwrap(),
-                "default-src 'self'"
+                STRICT_CONTENT_SECURITY_POLICY
             );
             assert!(headers.contains_key("strict-transport-security"));
             assert!(headers.contains_key(header::CONTENT_TYPE));

@@ -259,9 +259,9 @@ logger.log(SecurityEvent::new(SecurityEventType::AccountLocked)
 use actix_security::http::security::SecurityHeaders;
 
 App::new()
-    .wrap(SecurityHeaders::default())  // Safe defaults
+    .wrap(SecurityHeaders::default())  // No HSTS, no Content-Security-Policy
     // or
-    .wrap(SecurityHeaders::strict())   // Maximum security
+    .wrap(SecurityHeaders::strict())   // Both, for pages served from one origin
 ```
 
 ## Documentation

@@ -231,8 +231,8 @@ SecurityHeaders::new()
     .hsts(true, 31536000)
     .referrer_policy(ReferrerPolicy::NoReferrer)
 
-SecurityHeaders::default()  // Safe defaults
-SecurityHeaders::strict()   // Maximum security
+SecurityHeaders::default()  // no HSTS, no Content-Security-Policy
+SecurityHeaders::strict()   // every header, strict policy
 ```
 
 ### Password Encoding

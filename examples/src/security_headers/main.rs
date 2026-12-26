@@ -4,7 +4,7 @@
 //!
 //! # Run
 //! ```bash
-//! cargo run --example security_headers
+//! cargo run -p actix-security-examples --bin security_headers
 //! ```
 //!
 //! # Test
@@ -15,13 +15,17 @@
 //! # Response will include:
 //! # X-Frame-Options: DENY
 //! # X-Content-Type-Options: nosniff
-//! # X-XSS-Protection: 1; mode=block
-//! # Content-Security-Policy: default-src 'self'
+//! # X-XSS-Protection: 0
+//! # Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; ...
 //! # Strict-Transport-Security: max-age=31536000; includeSubDomains
 //! ```
 
 use actix_security::http::security::SecurityHeaders;
 use actix_web::{get, App, HttpResponse, HttpServer, Responder};
+
+/// The policy of `SecurityHeaders::strict()`, with inline styles allowed.
+const POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; \
+     base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 /// Home page
 #[get("/")]
@@ -51,11 +55,12 @@ async fn main() -> std::io::Result<()> {
     println!("Security headers applied:");
     println!("  X-Frame-Options: DENY");
     println!("  X-Content-Type-Options: nosniff");
-    println!("  X-XSS-Protection: 1; mode=block");
-    println!("  Content-Security-Policy: default-src 'self'; script-src 'self'");
+    println!("  X-XSS-Protection: 0");
+    println!("  Content-Security-Policy: {POLICY}");
     println!("  Strict-Transport-Security: max-age=31536000; includeSubDomains");
-    println!("  Referrer-Policy: strict-origin-when-cross-origin");
+    println!("  Referrer-Policy: no-referrer");
     println!("  Permissions-Policy: geolocation=(), camera=(), microphone=()");
+    println!("  Cache-Control: no-cache, no-store, must-revalidate");
     println!();
     println!("Try:");
     println!("  curl -v http://localhost:8080/ 2>&1 | grep -E '^< '");
@@ -66,10 +71,8 @@ async fn main() -> std::io::Result<()> {
             // Apply strict security headers
             .wrap(
                 SecurityHeaders::strict()
-                    // Customize CSP for your application
-                    .content_security_policy(
-                        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'",
-                    )
+                    // Replaces the whole policy of the preset
+                    .content_security_policy(POLICY)
                     // Add permissions policy
                     .permissions_policy("geolocation=(), camera=(), microphone=()"),
             )

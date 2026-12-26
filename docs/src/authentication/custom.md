@@ -248,7 +248,7 @@ The library ships five async authenticators:
 
 Implement `UserDetailsService` for your store and give a `UserDetailsAuthenticator` to `SecurityTransform`. It reads the `Authorization: Basic` header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads, and through a `PasswordCheckLimit`, so it does not start hundreds of checks either: past the limit the request is answered `503` (see [Every request costs a password check](./http-basic.md#every-request-costs-a-password-check)), and while the limit is full the store is not asked for the user. The limit covers the checks, not the lookups: give the store a connection pool with a timeout. Called from a login handler, `authenticate` returns `UserDetailsError::Overloaded` when the check was refused: answer 503, the credentials may be right.
 
-Nothing counts the wrong passwords sent for an account unless the authenticator is given a guard with `login_attempt_guard`, such as an `AccountLockManager` (see [Account Locking](../features/account-locking.md#with-the-built-in-authenticators)). The guard counts by the username of the `User` the store returned: build it from the stored name, not from the argument of `load_user_by_username`, or two spellings that the store takes for one account are counted apart. A login handler calls `authenticate_from` with the [address of the client](../features/account-locking.md#the-address-of-the-client): `authenticate` gives the guard none.
+Nothing counts the wrong passwords sent for an account unless the authenticator is given a guard with `login_attempt_guard`, such as an `AccountLockManager` (see [Account Locking](../features/account-locking.md#with-the-built-in-authenticators)). The guard counts by the username of the `User` the store returned: build it from the stored name, not from the argument of `load_user_by_username`. That name is the principal: the failed logins, the sessions of the registry and the cached users are kept by it, and a user built from the typed name gets one of each per spelling. A login handler calls `authenticate_from` with the [address of the client](../features/account-locking.md#the-address-of-the-client): `authenticate` gives the guard none.
 
 ```rust
 use actix_security::http::security::{
@@ -264,7 +264,8 @@ struct PgUserDetailsService {
 #[async_trait]
 impl UserDetailsService for PgUserDetailsService {
     async fn load_user_by_username(&self, username: &str) -> Result<Option<User>, UserDetailsError> {
-        // Query the user row and build a `User` with its encoded password and roles.
+        // Query the user row and build a `User` with its stored username, its
+        // encoded password and its roles.
         // Map driver errors to UserDetailsError::StorageError.
     }
 }
@@ -279,6 +280,8 @@ SecurityTransform::new()
 ```
 
 `config_authenticator` takes a plain `fn`, called once per worker when the middleware is built, so `pool()` has to return a shared pool (for example from a `std::sync::OnceLock`). `UserDetailsAuthenticator::new` hashes one random password to build the dummy hash used for unknown users; that cost is paid once per worker, not per request.
+
+`CachingUserDetailsService::new(service)` keeps the loaded users for five minutes, or the time given with `ttl`. It caches a user under the username the store returned. `change_password`, `update_user` and `delete_user` called on it drop that entry, whichever spelling they are given. After a write made elsewhere, call `invalidate(username)`; it asks the store which user the name stands for, and drops the whole cache when the store does not know the name any more.
 
 ### Combining Authenticators
 

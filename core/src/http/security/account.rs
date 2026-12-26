@@ -70,6 +70,13 @@
 //! With HTTP Basic, where every request is an attempt, the parallel requests
 //! of one user are served `max_attempts` at a time.
 //!
+//! # Which identifiers are one account
+//!
+//! `Alice`, `alice` and ` ALICE ` share one count and one lock: identifiers
+//! are followed without surrounding spaces and in lower case. A user store
+//! that takes more spellings than these for one account needs a function of
+//! its own, see [`LockConfig::identifier_normalizer`].
+//!
 //! # Lockout semantics
 //!
 //! Failures recorded while a temporary lock is active are ignored: an
@@ -99,7 +106,6 @@
 //! The names the authenticators report as unknown to their user store are
 //! followed in a table of their own, with the same bound.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -201,6 +207,23 @@ impl LockStatus {
     }
 }
 
+/// The name an identifier is followed under by default: without the spaces
+/// around it, in lower case.
+///
+/// What the standard library calls lower case, whatever the language: no
+/// accent is removed, and full-width letters stay full-width.
+///
+/// ```
+/// use actix_security_core::http::security::normalize_identifier;
+///
+/// assert_eq!(normalize_identifier(" Alice "), "alice");
+/// assert_eq!(normalize_identifier("\u{c9}LODIE"), "\u{e9}lodie");
+/// assert_ne!(normalize_identifier("\u{e9}lodie"), "elodie");
+/// ```
+pub fn normalize_identifier(identifier: &str) -> String {
+    identifier.trim().to_lowercase()
+}
+
 /// Account lock configuration.
 #[derive(Debug, Clone)]
 pub struct LockConfig {
@@ -267,6 +290,11 @@ pub struct LockConfig {
     /// The records of [`AccountLockManager::lock_permanently`] do not count
     /// toward this bound and are never removed to make room.
     pub max_records: usize,
+    /// Turns an identifier into the one it is followed under.
+    /// [`normalize_identifier`] by default.
+    ///
+    /// See [`LockConfig::identifier_normalizer`].
+    pub identifier_normalizer: fn(&str) -> String,
 }
 
 impl Default for LockConfig {
@@ -280,6 +308,7 @@ impl Default for LockConfig {
             max_lockout_duration: Duration::from_secs(24 * 60 * 60), // 24 hours
             permanent_lock_threshold: None,
             max_records: 100_000,
+            identifier_normalizer: normalize_identifier,
         }
     }
 }
@@ -325,6 +354,40 @@ impl LockConfig {
     /// Set maximum lockout duration for progressive lockout.
     pub fn max_lockout_duration(mut self, duration: Duration) -> Self {
         self.max_lockout_duration = duration;
+        self
+    }
+
+    /// Set the function that tells which identifiers are one account.
+    ///
+    /// Every method of [`AccountLockManager`] goes by it: `Alice`, `alice` and
+    /// ` ALICE ` have one count and one lock with the default,
+    /// [`normalize_identifier`]. Counted by what was typed, each spelling
+    /// would get attempts of its own.
+    ///
+    /// It has to merge every spelling the user store takes for one account.
+    /// The default does not for a store that ignores more than case and
+    /// surrounding spaces, such as accents, the width of the letters or
+    /// invisible characters (the default collations of MySQL and SQL Server
+    /// ignore some of them): give a function that does the same, or better,
+    /// follow the username the store returned, as `UserDetailsAuthenticator`
+    /// does. Merging too much is the safe side: accounts that share a
+    /// count are locked together, and none gets more attempts.
+    ///
+    /// The function gets what the client sent and runs on the thread that
+    /// serves the request: it must not block.
+    ///
+    /// ```
+    /// use actix_security_core::http::security::{normalize_identifier, LockConfig};
+    ///
+    /// // A store that ignores the domain of the address
+    /// let config = LockConfig::new().identifier_normalizer(|identifier| {
+    ///     let name = normalize_identifier(identifier);
+    ///     name.split('@').next().unwrap_or_default().to_string()
+    /// });
+    /// # assert_eq!((config.identifier_normalizer)("Alice@example.com"), "alice");
+    /// ```
+    pub fn identifier_normalizer(mut self, normalizer: fn(&str) -> String) -> Self {
+        self.identifier_normalizer = normalizer;
         self
     }
 
@@ -731,7 +794,7 @@ impl AccountLockManager {
         identifier: &str,
         ip_address: Option<&str>,
     ) -> Result<PendingAttempt, LockStatus> {
-        let key = self.record_key(identifier).into_owned();
+        let key = self.record_key(identifier);
         self.reserve(&key, false).await?;
         Ok(PendingAttempt {
             locks: self.clone(),
@@ -741,7 +804,8 @@ impl AccountLockManager {
         })
     }
 
-    /// The key of an identifier's record.
+    /// The key of an identifier's record: one for all the spellings that the
+    /// configuration takes for one account.
     ///
     /// Identifiers come from requests, and a header can carry tens of
     /// kilobytes: `max_records` of those would bound nothing. A longer one
@@ -749,15 +813,16 @@ impl AccountLockManager {
     /// two of them do not share a record. The hash is keyed, so a client
     /// cannot compute two identifiers that collide, and such a key is
     /// longer than any identifier that is its own key.
-    fn record_key<'a>(&self, identifier: &'a str) -> Cow<'a, str> {
+    fn record_key(&self, identifier: &str) -> String {
+        let identifier = (self.config.identifier_normalizer)(identifier);
         if identifier.len() <= MAX_IDENTIFIER_LEN {
-            return Cow::Borrowed(identifier);
+            return identifier;
         }
-        Cow::Owned(format!(
+        format!(
             "{}#{:016x}",
-            bounded(identifier, MAX_IDENTIFIER_LEN),
-            self.key_hasher.hash_one(identifier)
-        ))
+            bounded(&identifier, MAX_IDENTIFIER_LEN),
+            self.key_hasher.hash_one(&identifier)
+        )
     }
 
     /// Failures of `record` inside the attempt window.
@@ -786,7 +851,7 @@ impl AccountLockManager {
     pub async fn is_locked(&self, identifier: &str) -> bool {
         let key = self.record_key(identifier);
         let table = self.accounts();
-        if let Some(record) = table.records.get(key.as_ref()) {
+        if let Some(record) = table.records.get(&key) {
             record.lock_status.is_locked()
         } else {
             false
@@ -799,7 +864,7 @@ impl AccountLockManager {
     pub async fn get_lock_status(&self, identifier: &str) -> LockStatus {
         let key = self.record_key(identifier);
         let table = self.accounts();
-        if let Some(record) = table.records.get(key.as_ref()) {
+        if let Some(record) = table.records.get(&key) {
             record.lock_status.clone().normalized(Instant::now())
         } else {
             LockStatus::Unlocked
@@ -810,7 +875,7 @@ impl AccountLockManager {
     pub async fn get_failed_attempts(&self, identifier: &str) -> u32 {
         let key = self.record_key(identifier);
         let table = self.accounts();
-        if let Some(record) = table.records.get(key.as_ref()) {
+        if let Some(record) = table.records.get(&key) {
             self.recent_failures(record, Instant::now())
         } else {
             0
@@ -999,7 +1064,7 @@ impl AccountLockManager {
 
         let key = self.record_key(identifier);
         let mut table = self.accounts();
-        if let Some(record) = table.records.get_mut(key.as_ref()) {
+        if let Some(record) = table.records.get_mut(&key) {
             // A permanent lock survives a correct password; lock_count is
             // kept so the lockout history stays visible in the stats.
             if !matches!(record.lock_status, LockStatus::PermanentlyLocked { .. }) {
@@ -1073,7 +1138,7 @@ impl AccountLockManager {
         let key = self.record_key(identifier);
         let mut table = self.accounts();
         let table = &mut *table;
-        if let Some(record) = table.records.get_mut(key.as_ref()) {
+        if let Some(record) = table.records.get_mut(&key) {
             record.attempts.clear();
             record.lock_status = LockStatus::Unlocked;
             record.last_seen = Instant::now();
@@ -1097,7 +1162,7 @@ impl AccountLockManager {
         let table = &mut *table;
         let record = table
             .records
-            .entry(key.into_owned())
+            .entry(key)
             .or_insert_with(|| AttemptRecord::new(now));
         record.last_seen = now;
         record.lock_status = LockStatus::PermanentlyLocked {
@@ -1113,7 +1178,7 @@ impl AccountLockManager {
     pub async fn get_account_stats(&self, identifier: &str) -> AccountStats {
         let key = self.record_key(identifier);
         let table = self.accounts();
-        if let Some(record) = table.records.get(key.as_ref()) {
+        if let Some(record) = table.records.get(&key) {
             AccountStats {
                 total_lockouts: record.lock_count,
                 recent_failed_attempts: self.recent_failures(record, Instant::now()),
@@ -2012,6 +2077,69 @@ mod tests {
         assert!(manager.is_locked(&other).await);
 
         assert_eq!(manager.record_count().await, 2);
+    }
+
+    #[tokio::test]
+    async fn spellings_of_an_identifier_share_one_record() {
+        let manager = AccountLockManager::new(
+            LockConfig::new()
+                .max_attempts(3)
+                .lockout_duration(Duration::from_secs(3600)),
+        );
+        for spelling in ["Alice", "alice", " ALICE\t"] {
+            manager.record_failure(spelling).await;
+        }
+
+        assert_eq!(manager.record_count().await, 1);
+        for spelling in ["alice", "aLiCe", "alice "] {
+            assert!(manager.is_locked(spelling).await, "{spelling:?}");
+            assert!(manager.begin_attempt(spelling, None).await.is_err());
+        }
+        assert_eq!(manager.get_account_stats("ALICE").await.total_lockouts, 1);
+
+        manager.unlock("AlicE").await;
+        assert!(!manager.is_locked("alice").await);
+        manager.lock_permanently("ALICE", "suspended").await;
+        assert!(manager.is_locked("alice").await);
+    }
+
+    #[tokio::test]
+    async fn spellings_share_the_attempts_in_progress() {
+        use futures_util::FutureExt;
+
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(1));
+        let _first = manager.begin_attempt("alice", None).await.unwrap();
+        assert!(manager
+            .begin_attempt("ALICE", None)
+            .now_or_never()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn long_identifiers_are_normalized_before_they_are_cut() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
+        let long = "a".repeat(MAX_IDENTIFIER_LEN * 2);
+        manager.record_failure(&long).await;
+        manager.record_failure(&long.to_uppercase()).await;
+        manager
+            .record_failure(&format!("{}{long}", " ".repeat(MAX_IDENTIFIER_LEN)))
+            .await;
+        assert_eq!(manager.get_failed_attempts(&long).await, 3);
+    }
+
+    #[tokio::test]
+    async fn function_of_the_configuration_replaces_the_default_one() {
+        let accents = AccountLockManager::new(
+            LockConfig::new().identifier_normalizer(|name| name.replace('\u{e9}', "e")),
+        );
+        accents.record_failure("\u{e9}lodie").await;
+        assert_eq!(accents.get_failed_attempts("elodie").await, 1);
+        assert_eq!(accents.get_failed_attempts("Elodie").await, 0);
+
+        let exact =
+            AccountLockManager::new(LockConfig::new().identifier_normalizer(str::to_string));
+        exact.record_failure("Alice").await;
+        assert_eq!(exact.get_failed_attempts("alice").await, 0);
     }
 
     #[tokio::test]

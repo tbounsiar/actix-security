@@ -2096,6 +2096,86 @@ mod tests {
                 sessions[0].session_id().to_string()
             }
 
+            /// The store decides which spellings are one account, and the
+            /// sessions follow the name it returned: a login typed another
+            /// way must not be a second principal, with sessions of its own
+            /// that neither the limit nor an administrator reaches.
+            #[cfg(feature = "user-details")]
+            #[actix_web::test]
+            async fn spellings_of_one_account_share_its_sessions() {
+                use crate::http::security::user::User;
+                use crate::http::security::{
+                    NoOpPasswordEncoder, UserDetailsAuthenticator, UserDetailsError,
+                    UserDetailsService,
+                };
+
+                #[derive(Clone)]
+                struct CaseInsensitive;
+
+                #[async_trait::async_trait]
+                impl UserDetailsService for CaseInsensitive {
+                    async fn load_user_by_username(
+                        &self,
+                        username: &str,
+                    ) -> Result<Option<User>, UserDetailsError> {
+                        Ok(username
+                            .eq_ignore_ascii_case("alice")
+                            .then(|| User::with_encoded_password("alice", "secret".into())))
+                    }
+                }
+
+                async fn login_as(
+                    name: web::Path<String>,
+                    session: Session,
+                    config: web::Data<SessionConfig>,
+                ) -> HttpResponse {
+                    let users = UserDetailsAuthenticator::new(CaseInsensitive, NoOpPasswordEncoder);
+                    let user = users.authenticate(&name, "secret").await.unwrap();
+                    SessionAuthenticator::login(&session, &user, &config).unwrap();
+                    HttpResponse::Ok().finish()
+                }
+
+                let registry = Arc::new(InMemorySessionRegistry::new());
+                let app = init_service(
+                    App::new()
+                        .wrap(
+                            SessionMiddleware::builder(
+                                CookieSessionStore::default(),
+                                Key::generate(),
+                            )
+                            .cookie_secure(false)
+                            .build(),
+                        )
+                        .app_data(web::Data::new(config(&registry, false)))
+                        .route("/login/{name}", web::post().to(login_as))
+                        .route("/user", web::get().to(user_only))
+                        .route("/logout", web::post().to(logout)),
+                )
+                .await;
+
+                let mut cookies = Vec::new();
+                for uri in ["/login/alice", "/login/ALICE"] {
+                    let login = TestRequest::post().uri(uri).to_request();
+                    cookies.push(session_cookie(&call_service(&app, login).await).unwrap());
+                }
+
+                assert_eq!(registry.get_all_principals(), ["alice"]);
+                assert_eq!(
+                    status!(app, "/user", cookies[0]),
+                    StatusCode::UNAUTHORIZED,
+                    "ended by the second login, the limit being one"
+                );
+                assert_eq!(status!(app, "/user", cookies[1]), StatusCode::OK);
+
+                let logout = TestRequest::post()
+                    .uri("/logout")
+                    .cookie(cookies[1].clone())
+                    .to_request();
+                call_service(&app, logout).await;
+                assert!(registry.get_all_principals().is_empty());
+                assert_eq!(status!(app, "/user", cookies[1]), StatusCode::UNAUTHORIZED);
+            }
+
             /// Registry that counts the requests recorded for its sessions.
             #[derive(Default)]
             struct Counting {

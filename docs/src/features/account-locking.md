@@ -53,7 +53,7 @@ What the authenticators do with it:
 What to set up:
 
 - Keep the manager in a `static`. `SecurityTransform` calls `authenticator` once per worker thread: a manager created there would be one per worker, and a client would get `max_attempts` from each of them.
-- `UserDetailsAuthenticator` counts by the username of the `User` its store returned. A store that takes `Alice` and `alice` for one account has to build the `User` from the stored name, not from the name it was asked for, or each spelling gets its own count.
+- `UserDetailsAuthenticator` counts by the username of the `User` its store returned. A store that takes several spellings for one account has to build the `User` from the stored name, not from the name it was asked for (see [Which Names Are One Account](#which-names-are-one-account)).
 - Call `cleanup()` from a periodic task. It drops the records that have been quiet for two attempt windows, and with them the lockout history that progressive lockout builds on.
 
 What a lock costs:
@@ -72,6 +72,23 @@ What a lock costs:
 A password check takes tens of milliseconds, and a client can send the next password before the answer to the first. An attempt therefore counts from the moment it begins: it takes one of the `max_attempts` of its account before the password is checked, and gives it back when the password is right or the request is dropped. With `max_attempts(5)`, fifty wrong passwords sent at once get five of them compared with the hash of the account.
 
 An attempt that finds them all taken waits for one to end, and goes on if the account is not locked by then. It is not refused: the owner may be the one who sends many requests at once, a page that loads twenty resources with HTTP Basic for example, and anyone could turn the owner away by keeping a few requests in flight. These requests are served `max_attempts` at a time, less the failures already recorded. Raise `max_attempts`, or log in once and keep a session, if that is too slow.
+
+## Which Names Are One Account
+
+The manager follows a name without the spaces around it and in lower case: `Alice`, `alice` and ` ALICE ` share one count and one lock, in every method, `unlock` included. Counted by what was typed, each spelling would get `max_attempts`.
+
+A user store may take more than that for one account. The default collation of MySQL 8 ignores accents, the one of SQL Server ignores the width of letters. The best answer is to follow the name the store returned: `UserDetailsAuthenticator` does, and a login handler can load the user first. When only the typed name is known, give the manager a function that merges what the store merges:
+
+```rust
+use actix_security::http::security::{normalize_identifier, LockConfig};
+
+let config = LockConfig::new().identifier_normalizer(|identifier| {
+    // normalize_identifier is the default: trimmed, in lower case
+    fold_accents_and_width(&normalize_identifier(identifier))
+});
+```
+
+`fold_accents_and_width` is yours to write, with a Unicode normalization crate for example. Merging too much is the safe side: two accounts that share a count are locked together, and neither gets more attempts. This happens with `MemoryAuthenticator`, which tells `Alice` from `alice`: do not give two of its users names that differ by case only. `identifier_normalizer(str::to_string)` follows the exact name, as before 0.7.
 
 ## The Address of the Client
 
@@ -203,6 +220,9 @@ LockConfig::new()
 
     // Maximum number of account records kept in memory (default: 100_000)
     .max_records(100_000)
+
+    // Which names are one account (default: trimmed, in lower case)
+    .identifier_normalizer(normalize_identifier)
 ```
 
 Failed attempts recorded while an account is locked are ignored: they do not extend the lock, count towards the next one or add IP addresses to the record. A new lockout can only start once the previous one has expired, and each lockout clears the attempt counter.

@@ -55,10 +55,13 @@
 //!
 //! # Which name is counted
 //!
-//! `MemoryAuthenticator` knows a user by one exact name.
+//! `MemoryAuthenticator` knows a user by one exact name. `AccountLockManager`
+//! follows a name without surrounding spaces and in lower case: two users
+//! whose names differ by case only share one count.
 //! `UserDetailsAuthenticator` gives the guard the name its store returned the
 //! user under: a store that takes `Alice` and `alice` for one account has to
-//! return one name for both, or each spelling gets its own count.
+//! return one name for both. Built from what the client typed, a name reaches
+//! the guard in as many spellings as the store accepts.
 //!
 //! `LdapAuthenticator` takes no guard. A directory decides which spellings
 //! name one entry (case, spaces, accents in Active Directory) and says

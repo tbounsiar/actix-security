@@ -11,7 +11,6 @@ Add these dependencies to your `Cargo.toml`:
 actix-web = "4"
 actix-session = { version = "0.12", features = ["cookie-session"] }
 actix-security = { version = "0.6", features = ["oauth2", "session", "csrf"] }
-openidconnect = { version = "4", default-features = false } # Nonce, PkceCodeVerifier
 serde = { version = "1", features = ["derive"] }
 env_logger = "0.11"
 log = "0.4"

@@ -26,7 +26,7 @@
 //! Open http://localhost:8080 in your browser and click "Sign in with Google"
 
 use actix_security::http::security::middleware::SecurityTransform;
-use actix_security::http::security::oauth2::validate_state;
+use actix_security::http::security::oauth2::{validate_state, Nonce, PkceCodeVerifier};
 use actix_security::http::security::{
     CsrfConfig, CsrfProtection, CsrfToken, OAuth2Client, OAuth2Config, OAuth2Provider,
     OptionalUser, SessionAuthenticator, SessionConfig, SessionFixationStrategy,
@@ -34,7 +34,6 @@ use actix_security::http::security::{
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::http::header::LOCATION;
 use actix_web::{cookie::Key, get, post, web, App, HttpResponse, HttpServer};
-use openidconnect::{Nonce, PkceCodeVerifier};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::sync::LazyLock;

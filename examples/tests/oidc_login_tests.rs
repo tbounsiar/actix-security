@@ -213,7 +213,7 @@ impl SignIn {
 }
 
 fn query(url: &str) -> HashMap<String, String> {
-    openidconnect::url::Url::parse(url)
+    reqwest::Url::parse(url)
         .unwrap()
         .query_pairs()
         .into_owned()

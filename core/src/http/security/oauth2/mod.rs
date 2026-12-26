@@ -33,6 +33,11 @@
 //! let (auth_url, state, pkce_verifier, nonce) = client.authorization_url();
 //! ```
 //!
+//! Keep the secrets of the last three in the session. The callback removes
+//! them, checks the state with [`validate_state`] and gives the others to
+//! [`OAuth2Client::exchange_code`], with [`PkceCodeVerifier::new`] and
+//! [`Nonce::new`].
+//!
 //! # Principal name
 //!
 //! The principal is `<registration id>|<subject>`, for example
@@ -81,6 +86,15 @@ pub use client_credentials::{
     ClientCredentialsToken,
 };
 
+/// PKCE verifier of a login, returned by [`OAuth2Client::authorization_url`]
+/// and required by [`OAuth2Client::exchange_code`].
+#[doc(inline)]
+pub use oauth2::PkceCodeVerifier;
+/// Nonce of an OIDC login, returned by [`OAuth2Client::authorization_url`]
+/// and required by [`OAuth2Client::exchange_code`].
+#[doc(inline)]
+pub use openidconnect::Nonce;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -91,15 +105,14 @@ use base64::Engine;
 use oauth2::basic::BasicClient;
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet,
-    EndpointNotSet, EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
-    TokenResponse, TokenUrl,
+    EndpointNotSet, EndpointSet, PkceCodeChallenge, RedirectUrl, Scope, TokenResponse, TokenUrl,
 };
 use openidconnect::core::{
     CoreAuthenticationFlow, CoreClient, CoreJsonWebKeySet, CoreProviderMetadata,
 };
 use openidconnect::{
     AuthenticationContextClass, ClientId as OidcClientId, ClientSecret as OidcClientSecret,
-    IssuerUrl, Nonce, RedirectUrl as OidcRedirectUrl, TokenResponse as OidcTokenResponse,
+    IssuerUrl, RedirectUrl as OidcRedirectUrl, TokenResponse as OidcTokenResponse,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;

@@ -29,7 +29,7 @@
 //! sign in as `alice` / `password` (roles `user`, `admin`) or `bob` / `password`.
 
 use actix_security::http::security::middleware::SecurityTransform;
-use actix_security::http::security::oauth2::validate_state;
+use actix_security::http::security::oauth2::{validate_state, Nonce, PkceCodeVerifier};
 use actix_security::http::security::{
     AuthenticatedUser, CsrfConfig, CsrfProtection, CsrfToken, JwkSetConfig, JwkSetDecoder,
     OAuth2Client, OAuth2Config, OAuth2Provider, OAuth2User, OptionalUser, SessionAuthenticator,
@@ -39,7 +39,7 @@ use actix_security::secured;
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::http::header::LOCATION;
 use actix_web::{cookie::Key, get, post, web, App, HttpResponse, HttpServer};
-use openidconnect::{url::Url, Nonce, PkceCodeVerifier};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;

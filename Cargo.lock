@@ -169,7 +169,6 @@ dependencies = [
  "futures-util",
  "jsonwebtoken",
  "log",
- "openidconnect",
  "reqwest",
  "rsa 0.9.10",
  "serde",

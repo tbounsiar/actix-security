@@ -46,6 +46,36 @@ assert!(!encoder.matches("wrong_password", &encoded));
 
 > Requires the `argon2` feature flag (enabled by default).
 
+### BCryptPasswordEncoder
+
+bcrypt, for stores shared with other frameworks. Prefer Argon2 for a new
+application.
+
+```rust
+use actix_security::http::security::{BCryptPasswordEncoder, PasswordEncoder};
+
+let encoder = BCryptPasswordEncoder::new();
+let encoded = encoder.encode("my_secure_password");
+// Output: $2b$12$...
+assert!(encoder.matches("my_secure_password", &encoded));
+```
+
+bcrypt reads the first 72 bytes of a password and ignores the rest. The
+encoder ignores nothing: a password over 72 bytes (counted in UTF-8) is first
+reduced with HMAC-SHA256 and stored as
+`$bcrypt-sha256$v=2,t=2b,r=12$<salt>$<hash>`, the format of Python's passlib.
+Such a hash takes 83 characters instead of 60, so check the width of the
+column, and other bcrypt implementations do not read it.
+
+A `$2b$` hash never matches a password over 72 bytes. Hashes that 0.6 or
+another framework made from a longer password hold its first 72 bytes only:
+these users cannot log in with their password and have to reset it. Nothing in
+the hash tells which users they are. In a login handler, a password over 72
+bytes that fails against a hash that starts with `{bcrypt}$2` or `$2` is a good
+reason to point to the password reset.
+
+> Requires the `bcrypt` feature flag.
+
 ### Pbkdf2PasswordEncoder
 
 PBKDF2-HMAC-SHA256 with Spring's `SPRING_SECURITY_v5_8` defaults: 310,000

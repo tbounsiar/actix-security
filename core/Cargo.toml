@@ -34,7 +34,7 @@ default = ["argon2", "http-basic"]
 
 # Password Encoders
 argon2 = ["dep:argon2"]           # Argon2 password hashing (recommended)
-bcrypt = ["dep:bcrypt"]           # BCrypt password hashing (compatible)
+bcrypt = ["dep:bcrypt", "dep:base64", "dep:hmac", "dep:sha2"]  # BCrypt password hashing (compatible)
 pbkdf2 = ["dep:pbkdf2"]           # PBKDF2-HMAC-SHA256 password hashing (FIPS-friendly)
 scrypt = ["dep:scrypt"]           # scrypt password hashing (memory-hard)
 

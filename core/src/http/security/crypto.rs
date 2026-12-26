@@ -33,6 +33,11 @@ use argon2::Argon2;
 pub trait PasswordEncoder: Send + Sync {
     /// Encode the raw password.
     ///
+    /// The password comes from a user: any text is encoded, whatever its
+    /// length. An encoder whose algorithm reads a limited number of bytes
+    /// must not drop the end of a longer password, nor panic on it (see
+    /// `BCryptPasswordEncoder` for one way to take it whole).
+    ///
     /// # Spring Equivalent
     /// `PasswordEncoder.encode(CharSequence rawPassword)`
     fn encode(&self, raw_password: &str) -> String;
@@ -129,6 +134,18 @@ impl PasswordEncoder for Argon2PasswordEncoder {
 /// many other frameworks (PHP, Node.js, etc.). Use this when migrating from
 /// other systems or for interoperability.
 ///
+/// # Passwords over 72 bytes
+/// bcrypt itself reads 72 bytes and ignores the rest. Nothing is ignored
+/// here: a longer password is first reduced with HMAC-SHA256, keyed by the
+/// salt, and stored in the `$bcrypt-sha256$v=2,t=2b,r=12$<salt>$<hash>`
+/// format of Python's passlib. Other bcrypt implementations do not read that
+/// format, and it takes 83 characters where a `$2b$` hash takes 60: check
+/// the width of the column. Passwords up to 72 bytes are stored as plain
+/// `$2b$` hashes.
+///
+/// A `$2b$` hash never matches a password over 72 bytes: it was made from
+/// the first 72 bytes alone, and any other ending would match as well.
+///
 /// # Feature Flag
 /// Requires the `bcrypt` feature.
 ///
@@ -150,6 +167,9 @@ pub struct BCryptPasswordEncoder {
 
 #[cfg(feature = "bcrypt")]
 impl BCryptPasswordEncoder {
+    /// Longest password, in bytes, that bcrypt reads whole.
+    const MAX_PLAIN_LEN: usize = 72;
+
     /// Creates a new BCrypt password encoder with default cost (12).
     pub fn new() -> Self {
         Self { cost: 12 }
@@ -186,28 +206,116 @@ impl Default for BCryptPasswordEncoder {
     }
 }
 
+/// A stored bcrypt hash, taken apart.
+#[cfg(feature = "bcrypt")]
+struct StoredBcrypt {
+    cost: u32,
+    /// The hash as bcrypt writes it (`$2b$12$...`).
+    bcrypt: String,
+    /// The salt that keys the HMAC of the password, for a `$bcrypt-sha256$`
+    /// hash.
+    hmac_key: Option<String>,
+}
+
+#[cfg(feature = "bcrypt")]
+impl StoredBcrypt {
+    const SHA256_PREFIX: &'static str = "$bcrypt-sha256$v=2,t=2b,r=";
+    const SALT_LEN: usize = 22;
+
+    fn parse(encoded_password: &str) -> Option<Self> {
+        let Some(rest) = encoded_password.strip_prefix(Self::SHA256_PREFIX) else {
+            return Some(Self {
+                cost: encoded_password
+                    .parse::<bcrypt::HashParts>()
+                    .ok()?
+                    .get_cost(),
+                bcrypt: encoded_password.to_string(),
+                hmac_key: None,
+            });
+        };
+        let mut parts = rest.split('$');
+        let (cost, salt, digest) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() || salt.len() != Self::SALT_LEN {
+            return None;
+        }
+        let cost = cost.parse().ok()?;
+        let bcrypt = format!("$2b${cost:02}${salt}{digest}");
+        bcrypt.parse::<bcrypt::HashParts>().ok()?;
+        Some(Self {
+            cost,
+            bcrypt,
+            hmac_key: Some(salt.to_string()),
+        })
+    }
+}
+
+/// What stands for a password in a `$bcrypt-sha256$` hash: 44 characters,
+/// without NUL, that depend on all of its bytes.
+///
+/// The key is the salt. An unkeyed digest would let whoever holds a plain
+/// SHA-256 of the password, from the leak of another site, use it here.
+#[cfg(feature = "bcrypt")]
+fn bcrypt_sha256_input(raw_password: &str, salt: &str) -> String {
+    use base64::prelude::{Engine, BASE64_STANDARD};
+    use hmac::{Hmac, Mac};
+
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(salt.as_bytes())
+        .expect("HMAC takes a key of any length");
+    mac.update(raw_password.as_bytes());
+    BASE64_STANDARD.encode(mac.finalize().into_bytes())
+}
+
 #[cfg(feature = "bcrypt")]
 impl PasswordEncoder for BCryptPasswordEncoder {
     fn encode(&self, raw_password: &str) -> String {
-        bcrypt::hash(raw_password, self.cost).expect("Failed to hash password with bcrypt")
+        use base64::Engine;
+        use rand::RngCore;
+
+        if raw_password.len() <= Self::MAX_PLAIN_LEN {
+            return bcrypt::hash(raw_password, self.cost)
+                .expect("Failed to hash password with bcrypt");
+        }
+
+        let mut salt = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let key = bcrypt::BASE_64.encode(salt);
+        let hash = bcrypt::hash_with_salt(bcrypt_sha256_input(raw_password, &key), self.cost, salt)
+            .expect("Failed to hash password with bcrypt")
+            .format_for_version(bcrypt::Version::TwoB);
+        let digest = hash
+            .rsplit_once(&key)
+            .map(|(_, digest)| digest)
+            .expect("a bcrypt hash carries its salt");
+        format!(
+            "{}{}${key}${digest}",
+            StoredBcrypt::SHA256_PREFIX,
+            self.cost
+        )
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        bcrypt::verify(raw_password, encoded_password).unwrap_or(false)
+        let Some(stored) = StoredBcrypt::parse(encoded_password) else {
+            return false;
+        };
+        match &stored.hmac_key {
+            Some(key) => bcrypt::verify(bcrypt_sha256_input(raw_password, key), &stored.bcrypt)
+                .unwrap_or(false),
+            None if raw_password.len() > Self::MAX_PLAIN_LEN => {
+                // Never a match, but answered at once it would tell an
+                // account with a plain hash from one with a `$bcrypt-sha256$`
+                // hash, or from the check of an unknown user.
+                let _ = std::hint::black_box(bcrypt::verify("", &stored.bcrypt));
+                false
+            }
+            None => bcrypt::verify(raw_password, &stored.bcrypt).unwrap_or(false),
+        }
     }
 
     fn upgrade_encoding(&self, encoded_password: &str) -> bool {
-        // Check if the cost in the hash is lower than current setting
-        // BCrypt hashes start with $2a$, $2b$, or $2y$ followed by cost
-        if encoded_password.starts_with("$2") && encoded_password.len() > 7 {
-            // Extract cost from hash (format: $2a$XX$ where XX is cost)
-            if let Some(cost_str) = encoded_password.get(4..6) {
-                if let Ok(hash_cost) = cost_str.parse::<u32>() {
-                    return hash_cost < self.cost;
-                }
-            }
+        match StoredBcrypt::parse(encoded_password) {
+            Some(stored) => stored.cost < self.cost,
+            None => true, // Invalid hash or unable to parse, recommend re-encoding
         }
-        true // Invalid hash or unable to parse, recommend re-encoding
     }
 }
 
@@ -609,8 +717,8 @@ impl DefaultEncoder {
 /// - `{null}` - A password that never matches (external accounts such as
 ///   SAML, OAuth2 or LDAP users)
 ///
-/// Un-prefixed `$argon2...`, `$2...`, `$pbkdf2-...` and `$scrypt$...` hashes
-/// are accepted for migration from stores written before the prefix
+/// Un-prefixed `$argon2...`, `$2...`, `$bcrypt-sha256$...`, `$pbkdf2-...` and
+/// `$scrypt$...` hashes are accepted for migration from stores written before the prefix
 /// convention. Any other stored value never
 /// matches: there is no plain-text fallback, as in Spring's
 /// `DelegatingPasswordEncoder` which throws for an unknown id.
@@ -793,7 +901,8 @@ fn split_id(encoded_password: &str) -> Option<(&str, &str)> {
 fn bare_hash_id(encoded_password: &str) -> Option<&'static str> {
     if encoded_password.starts_with("$argon2") {
         Some("argon2")
-    } else if encoded_password.starts_with("$2") {
+    } else if encoded_password.starts_with("$2") || encoded_password.starts_with("$bcrypt-sha256$")
+    {
         Some("bcrypt")
     } else if encoded_password.starts_with("$pbkdf2-") {
         Some("pbkdf2")
@@ -870,6 +979,134 @@ mod tests {
         // Test upgrade recommendation
         assert!(encoder.upgrade_encoding("{noop}plain"));
         assert!(!encoder.upgrade_encoding(&hash));
+    }
+}
+
+#[cfg(all(test, feature = "bcrypt"))]
+mod bcrypt_tests {
+    use super::*;
+
+    /// Published by passlib for its `bcrypt_sha256` hash, password
+    /// "password".
+    const KNOWN_SHA256_HASH: &str =
+        "$bcrypt-sha256$v=2,t=2b,r=12$n79VH.0Q2TMWmt3Oqt9uku$Kq4Noyk3094Y2QlB8NdRT8SvGiI4ft2";
+    /// jBCrypt vector, password "abc".
+    const KNOWN_HASH: &str = "$2a$06$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i";
+
+    fn fast() -> BCryptPasswordEncoder {
+        BCryptPasswordEncoder { cost: 4 }
+    }
+
+    #[test]
+    fn known_answer_vectors() {
+        let encoder = fast();
+        assert!(encoder.matches("abc", KNOWN_HASH));
+        assert!(!encoder.matches("abd", KNOWN_HASH));
+        assert!(encoder.matches("password", KNOWN_SHA256_HASH));
+        assert!(!encoder.matches("Password", KNOWN_SHA256_HASH));
+    }
+
+    #[test]
+    fn password_bcrypt_reads_whole_gets_a_plain_hash() {
+        let encoder = fast();
+        for password in ["", "secret", &"x".repeat(71), &"x".repeat(72)] {
+            let hash = encoder.encode(password);
+            assert!(hash.starts_with("$2b$04$"), "{hash}");
+            assert_eq!(hash.len(), 60);
+            assert!(encoder.matches(password, &hash));
+            assert!(!encoder.matches("wrong", &hash));
+        }
+    }
+
+    #[test]
+    fn long_password_does_not_match_the_hash_of_its_first_72_bytes() {
+        let encoder = fast();
+        let start = "x".repeat(72);
+        let hash = encoder.encode(&start);
+        for ending in ["y", "x", "\0", &"z".repeat(500)] {
+            assert!(!encoder.matches(&format!("{start}{ending}"), &hash));
+        }
+
+        // What 0.6 stored for a longer password: the ending is lost.
+        let truncated = bcrypt::hash(format!("{start}ending"), 4).unwrap();
+        assert!(!encoder.matches(&format!("{start}ending"), &truncated));
+        assert!(!encoder.matches(&format!("{start}other"), &truncated));
+    }
+
+    #[test]
+    fn every_byte_of_a_long_password_counts() {
+        let encoder = fast();
+        let password = format!("{}ending", "x".repeat(72));
+        let hash = encoder.encode(&password);
+
+        assert!(hash.starts_with("$bcrypt-sha256$v=2,t=2b,r=4$"), "{hash}");
+        // One character less than with a two-digit cost.
+        assert_eq!(hash.len(), 82);
+        assert!(encoder.matches(&password, &hash));
+        assert!(!encoder.matches(&"x".repeat(72), &hash));
+        assert!(!encoder.matches(&format!("{}endinG", "x".repeat(72)), &hash));
+        assert!(!encoder.matches(&format!("{password}!"), &hash));
+        assert_ne!(encoder.encode(&password), hash, "salted");
+    }
+
+    /// Counted in bytes, not in characters, and never cut inside one.
+    #[test]
+    fn long_password_may_be_any_text() {
+        let encoder = fast();
+        let accents = "\u{e9}".repeat(37);
+        assert_eq!(accents.chars().count(), 37);
+        for password in [accents, "\u{1f600}".repeat(5000), "\0".repeat(100)] {
+            let hash = encoder.encode(&password);
+            assert!(hash.starts_with("$bcrypt-sha256$"), "{hash}");
+            assert!(encoder.matches(&password, &hash));
+        }
+    }
+
+    /// What bcrypt is given for a long password is not itself a password.
+    #[test]
+    fn reduced_password_is_not_a_password() {
+        let encoder = fast();
+        let password = "p".repeat(100);
+        let hash = encoder.encode(&password);
+        let salt = hash.split('$').nth(3).unwrap();
+        assert!(!encoder.matches(&bcrypt_sha256_input(&password, salt), &hash));
+    }
+
+    #[test]
+    fn malformed_hashes_are_rejected() {
+        let encoder = fast();
+        let salt = "n79VH.0Q2TMWmt3Oqt9uku";
+        let digest = "Kq4Noyk3094Y2QlB8NdRT8SvGiI4ft2";
+        for hash in [
+            String::new(),
+            "secret".to_string(),
+            "$2b$".to_string(),
+            "$2b$12$short".to_string(),
+            "$2b$xx$n79VH.0Q2TMWmt3Oqt9ukuKq4Noyk3094Y2QlB8NdRT8SvGiI4ft2".to_string(),
+            "$2b$99$n79VH.0Q2TMWmt3Oqt9ukuKq4Noyk3094Y2QlB8NdRT8SvGiI4ft2".to_string(),
+            "$bcrypt-sha256$".to_string(),
+            format!("$bcrypt-sha256$v=1,t=2b,r=12${salt}${digest}"),
+            format!("$bcrypt-sha256$2b,12${salt}${digest}"),
+            format!("$bcrypt-sha256$v=2,t=2b,r=x${salt}${digest}"),
+            format!("$bcrypt-sha256$v=2,t=2b,r=12${salt}"),
+            format!("$bcrypt-sha256$v=2,t=2b,r=12${salt}${digest}$"),
+            format!("$bcrypt-sha256$v=2,t=2b,r=12${salt}K${}", &digest[1..]),
+            format!("$bcrypt-sha256$v=2,t=2b,r=12${salt}$\u{e9}{}", &digest[2..]),
+        ] {
+            assert!(!encoder.matches("password", &hash), "{hash}");
+        }
+    }
+
+    #[cfg(feature = "argon2")]
+    #[test]
+    fn delegating_encoder_reads_both_formats() {
+        let encoder = DelegatingPasswordEncoder::new();
+        for password in ["secret".to_string(), "x".repeat(80)] {
+            let hash = fast().encode(&password);
+            assert!(encoder.matches(&password, &hash), "{hash}");
+            assert!(encoder.matches(&password, &format!("{{bcrypt}}{hash}")));
+            assert!(!encoder.matches(&password[..5], &hash));
+        }
     }
 }
 

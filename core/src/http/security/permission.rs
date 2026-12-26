@@ -153,6 +153,7 @@ use derive_more::{Display, Error};
 /// implementations need no direct `futures-util` dependency.
 pub use futures_util::future::BoxFuture;
 
+use crate::http::security::report::{Event, Report};
 use crate::http::security::User;
 
 /// Error returned by a [`PermissionEvaluator`] that could not decide, for
@@ -245,18 +246,12 @@ impl PermissionEvaluator for DenyAllPermissionEvaluator {}
 /// feature only (`tracing` is optional). The message is the evaluator's own
 /// text, which must not contain secrets.
 pub(crate) fn log_failure(user: &User, result: &Result<bool, PermissionError>) {
-    #[cfg(feature = "audit")]
     if let Err(err) = result {
-        tracing::warn!(
-            target: "actix_security::audit",
-            event_type = "PERMISSION_EVALUATION_ERROR",
-            user = ?user.get_username(),
-            error = %err,
-            "Permission check failed; access denied"
-        );
+        Report::new(Event::PermissionEvaluationError)
+            .user(user.get_username())
+            .error(err)
+            .emit();
     }
-    #[cfg(not(feature = "audit"))]
-    let _ = (user, result);
 }
 
 #[cfg(test)]

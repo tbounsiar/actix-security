@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use super::error::ResourceServerError;
 use super::introspection::OpaqueTokenIntrospector;
-use super::jwks::{JwkSetDecoder, TokenClaims};
+use super::jwks::{JwkSetDecoder, Refused, TokenClaims};
 use crate::http::security::config::AsyncAuthenticator;
+use crate::http::security::report::{credential, reason, Event, Refusals, Report};
 use crate::http::security::User;
 
 /// How claims become the principal, roles and authorities of a [`User`].
@@ -95,7 +96,32 @@ fn bearer_token(req: &ServiceRequest) -> Option<String> {
         && token.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
         });
+    if !valid {
+        Report::failure(credential::BEARER_TOKEN, reason::MALFORMED).defer(req);
+    }
     valid.then(|| token.to_owned())
+}
+
+/// What the audit log says of a token that was not accepted.
+fn refusal(refused: &Refused) -> Report {
+    let error = match refused {
+        Refused::Expired => {
+            return Report::failure(credential::BEARER_TOKEN, reason::EXPIRED_TOKEN);
+        }
+        Refused::Because(error) => error,
+    };
+    match error {
+        ResourceServerError::JwksUnavailable
+        | ResourceServerError::IntrospectionUnavailable
+        | ResourceServerError::Configuration(_) => Report::new(Event::AuthenticationBackendError)
+            .credential(credential::BEARER_TOKEN)
+            .error(error)
+            .regardless(),
+        ResourceServerError::UnknownKey => Report::failure(credential::BEARER_TOKEN, "unknown_key"),
+        ResourceServerError::InvalidToken => {
+            Report::failure(credential::BEARER_TOKEN, reason::INVALID_TOKEN)
+        }
+    }
 }
 
 /// How bearer tokens are checked.
@@ -106,10 +132,10 @@ enum Verifier {
 }
 
 impl Verifier {
-    async fn verify(&self, token: &str) -> Result<TokenClaims, ResourceServerError> {
+    async fn verify(&self, token: &str) -> Result<TokenClaims, Refused> {
         match self {
-            Self::Jwt(decoder) => decoder.decode(token).await,
-            Self::Opaque(introspector) => introspector.introspect(token).await,
+            Self::Jwt(decoder) => decoder.check(token).await,
+            Self::Opaque(introspector) => Ok(introspector.introspect(token).await?),
         }
     }
 }
@@ -248,25 +274,19 @@ impl AsyncAuthenticator for BearerTokenAuthenticator {
         };
         let verifier = self.verifier.clone();
         let mapping = Arc::clone(&self.mapping);
+        let refusals = Refusals::of(req);
         Box::pin(async move {
             match verifier.verify(&token).await {
-                Ok(claims) => mapping.to_user(&claims),
-                Err(err) => {
-                    #[cfg(feature = "audit")]
-                    if matches!(
-                        err,
-                        ResourceServerError::JwksUnavailable
-                            | ResourceServerError::IntrospectionUnavailable
-                    ) {
-                        tracing::warn!(
-                            target: "actix_security::audit",
-                            event_type = "AUTHENTICATION_BACKEND_ERROR",
-                            error = ?err,
-                            "Bearer token not checked: token verifier unavailable"
-                        );
+                Ok(claims) => {
+                    let user = mapping.to_user(&claims);
+                    if user.is_none() {
+                        // A valid token without the claim that names the user.
+                        refusals.add(Report::failure(credential::BEARER_TOKEN, "no_principal"));
                     }
-                    #[cfg(not(feature = "audit"))]
-                    let _ = err;
+                    user
+                }
+                Err(err) => {
+                    refusals.add(refusal(&err));
                     None
                 }
             }

@@ -55,6 +55,7 @@
 use actix_web::HttpRequest;
 
 use super::error::WebSocketSecurityError;
+use crate::http::security::report::{Event, Report};
 
 /// A parsed `Origin` value: lowercased scheme and host, explicit non-default port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,6 +361,12 @@ impl OriginValidator {
                 if self.is_allowed(&origin) {
                     Ok(())
                 } else {
+                    Report::new(Event::WebSocketOriginRejected)
+                        .reason("origin_not_allowed")
+                        .untrusted("origin", &origin)
+                        .user_of(req)
+                        .request(req)
+                        .emit();
                     Err(WebSocketSecurityError::InvalidOrigin { origin })
                 }
             }
@@ -367,6 +374,11 @@ impl OriginValidator {
                 if self.allow_missing {
                     Ok(())
                 } else {
+                    Report::new(Event::WebSocketOriginRejected)
+                        .reason("origin_missing")
+                        .user_of(req)
+                        .request(req)
+                        .emit();
                     Err(WebSocketSecurityError::MissingOrigin)
                 }
             }

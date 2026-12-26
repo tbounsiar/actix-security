@@ -98,6 +98,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::constant_time::constant_time_eq_str;
+use super::report::{credential, Event, Report};
 use super::user::User;
 use http::HttpClient;
 
@@ -117,10 +118,14 @@ const REDACTED: &str = "<redacted>";
 /// }
 /// ```
 pub fn validate_state(expected: Option<&str>, received: Option<&str>) -> bool {
-    match (expected, received) {
+    let valid = match (expected, received) {
         (Some(expected), Some(received)) => constant_time_eq_str(expected, received),
         _ => false,
+    };
+    if !valid {
+        Report::failure(credential::OAUTH2_CALLBACK, "invalid_state").emit();
     }
+    valid
 }
 
 /// Generates a random `state` value for a hand-written authorization request.
@@ -201,6 +206,25 @@ impl fmt::Display for OAuth2Error {
 }
 
 impl std::error::Error for OAuth2Error {}
+
+impl OAuth2Error {
+    /// What the audit log says of a callback that ended in this error.
+    fn report(&self) -> Report {
+        let reason = match self {
+            OAuth2Error::Configuration(_) | OAuth2Error::Discovery(_) => {
+                return Report::new(Event::AuthenticationBackendError)
+                    .credential(credential::OAUTH2_CALLBACK)
+                    .error(self)
+            }
+            OAuth2Error::TokenExchange(_) => "code_exchange_failed",
+            OAuth2Error::TokenValidation(_) => "invalid_id_token",
+            OAuth2Error::UserInfo(_) => "userinfo_failed",
+            OAuth2Error::InvalidState(_) => "invalid_state",
+            OAuth2Error::InvalidNonce(_) => "invalid_nonce",
+        };
+        Report::failure(credential::OAUTH2_CALLBACK, reason)
+    }
+}
 
 /// Common OAuth2/OIDC providers with pre-configured endpoints
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1330,6 +1354,23 @@ impl OAuth2Client {
     /// the ID token cannot be bound to this login and
     /// [`OAuth2Error::InvalidNonce`] is returned.
     pub async fn exchange_code(
+        &self,
+        code: &str,
+        pkce_verifier: Option<PkceCodeVerifier>,
+        nonce: Option<&Nonce>,
+    ) -> Result<(OAuth2User, Option<OidcUser>), OAuth2Error> {
+        let result = self.exchange(code, pkce_verifier, nonce).await;
+        match &result {
+            Ok((user, _)) => Report::new(Event::AuthenticationSuccess)
+                .credential(credential::OAUTH2_CALLBACK)
+                .user(&user.username())
+                .emit(),
+            Err(error) => error.report().emit(),
+        }
+        result
+    }
+
+    async fn exchange(
         &self,
         code: &str,
         pkce_verifier: Option<PkceCodeVerifier>,
@@ -2825,6 +2866,36 @@ mod tests {
             let (_, _, verifier, _) = client.authorization_url();
             let result = client.exchange_code("auth-code", verifier, None).await;
             assert!(matches!(result, Err(OAuth2Error::InvalidNonce(_))));
+        }
+
+        #[cfg(feature = "audit")]
+        #[actix_web::test]
+        async fn callbacks_are_reported_without_code_nor_token() {
+            use crate::http::security::audit::testing::Captured;
+
+            let captured = Captured::start();
+            let provider = Provider::start();
+            let client = OAuth2Client::new(provider.config()).await.unwrap();
+            let secrets = ["auth-code", "other-nonce", "wrong-state", "\"secret"];
+
+            assert!(!validate_state(Some("right-state"), Some("wrong-state")));
+            let (event, _) = captured.only("AUTHENTICATION_FAILURE", "invalid_state", &secrets);
+            assert_eq!(event.field("credential"), "oauth2_callback");
+            captured.clear();
+
+            let result = provider.login(&client, value!({"nonce": "other-nonce"}));
+            assert!(result.await.is_err());
+            captured.only("AUTHENTICATION_FAILURE", "invalid_id_token", &secrets);
+            captured.clear();
+
+            assert!(client.exchange_code("auth-code", None, None).await.is_err());
+            assert_eq!(captured.types(), ["AUTHENTICATION_FAILURE"]);
+            captured.assert_without(&secrets);
+            captured.clear();
+
+            provider.login(&client, value!({})).await.unwrap();
+            let (event, _) = captured.only("AUTHENTICATION_SUCCESS", "", &secrets);
+            assert_eq!(event.field("user"), "\"corporate|12345\"");
         }
 
         #[actix_web::test]

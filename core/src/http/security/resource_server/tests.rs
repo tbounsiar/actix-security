@@ -796,6 +796,34 @@ mod key_set {
         assert_eq!(fetcher.calls(), 1);
     }
 
+    /// The token may be a good one: that is not a refused login.
+    #[cfg(feature = "audit")]
+    #[actix_web::test]
+    async fn outage_is_not_a_failed_login_in_the_audit_log() {
+        use crate::http::security::audit::testing::Captured;
+        use crate::http::security::{report, AsyncAuthenticator};
+        use actix_web::test::TestRequest;
+
+        let captured = Captured::start();
+        let authenticator =
+            BearerTokenAuthenticator::new(decoder(config(), &FakeFetcher::default()));
+        let token = sign(key_a(), "a", &claims());
+        let req = TestRequest::default()
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_srv_request();
+
+        assert!(authenticator.authenticate_request(&req).await.is_none());
+        report::authentication(&req, None, false, true);
+
+        assert_eq!(
+            captured.types(),
+            ["JWKS_REFRESH_FAILED", "AUTHENTICATION_BACKEND_ERROR"]
+        );
+        let events = captured.all();
+        assert_eq!(events[1].field("error"), "\"JWK Set unavailable\"");
+        captured.assert_without(&[&token]);
+    }
+
     #[actix_web::test]
     async fn outage_stays_reported_during_the_cooldown() {
         let fetcher = FakeFetcher::default();
@@ -948,6 +976,44 @@ mod through_middleware {
     async fn missing_role_is_forbidden() {
         let token = sign(key_a(), "a", &claims());
         assert_eq!(status(Some(token), "/admin").await, StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(feature = "audit")]
+    #[actix_web::test]
+    async fn refused_token_is_reported_once() {
+        use crate::http::security::audit::testing::Captured;
+
+        let captured = Captured::start();
+        let mut expired = claims();
+        expired["exp"] = json!(now() - 3600);
+        for (token, reason) in [
+            (sign(key_b(), "a", &claims()), "invalid_token"),
+            (sign(key_a(), "a", &expired), "expired_token"),
+            (sign(key_a(), "unheard-of", &claims()), "unknown_key"),
+            ("two words".to_owned(), "malformed_credentials"),
+        ] {
+            assert_eq!(
+                status(Some(token.clone()), "/orders").await,
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                captured.types(),
+                ["AUTHENTICATION_FAILURE", "AUTHENTICATION_REQUIRED"]
+            );
+            let event = &captured.all()[0];
+            assert_eq!(event.field("reason"), reason);
+            assert_eq!(event.field("credential"), "bearer_token");
+            captured.assert_without(&[&token]);
+            captured.clear();
+        }
+
+        let token = sign(key_a(), "a", &claims());
+        status(Some(token.clone()), "/orders").await;
+        assert_eq!(
+            captured.types(),
+            ["AUTHENTICATION_SUCCESS", "ACCESS_GRANTED"]
+        );
+        captured.assert_without(&[&token]);
     }
 
     #[actix_web::test]

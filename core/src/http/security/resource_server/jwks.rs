@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::future::BoxFuture;
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{
     decode, decode_header, Algorithm, AlgorithmFamily, DecodingKey, DecodingKeyKind, Header,
@@ -15,6 +16,30 @@ use serde_json::{Map, Value};
 use super::config::JwkSetConfig;
 use super::error::ResourceServerError;
 use crate::http::security::jwt::{ensure_crypto_provider, modulus_bits, MIN_RSA_KEY_BITS};
+use crate::http::security::report::{Event, Report};
+
+/// Why a token was not accepted. `ResourceServerError` does not tell an
+/// expired token from a forged one, since callers may show it to the client.
+pub(super) enum Refused {
+    /// The signature is right and the token is too old.
+    Expired,
+    Because(ResourceServerError),
+}
+
+impl Refused {
+    fn into_error(self) -> ResourceServerError {
+        match self {
+            Self::Expired => ResourceServerError::InvalidToken,
+            Self::Because(error) => error,
+        }
+    }
+}
+
+impl From<ResourceServerError> for Refused {
+    fn from(error: ResourceServerError) -> Self {
+        Self::Because(error)
+    }
+}
 
 /// Claims of a validated token.
 pub type TokenClaims = Map<String, Value>;
@@ -229,29 +254,37 @@ impl JwkSetDecoder {
     /// A token with a `crit` header parameter or a `cnf` claim is refused:
     /// both ask for a check that this decoder does not make.
     pub async fn decode(&self, token: &str) -> Result<TokenClaims, ResourceServerError> {
+        self.check(token).await.map_err(Refused::into_error)
+    }
+
+    /// [`decode`](Self::decode), with what only the audit log may tell.
+    pub(super) async fn check(&self, token: &str) -> Result<TokenClaims, Refused> {
         let header = decode_header(token).map_err(|_| ResourceServerError::InvalidToken)?;
         // The header is attacker-controlled: only an algorithm the
         // configuration allows may select the verification path.
         if !self.inner.config.algorithms.contains(&header.alg) {
-            return Err(ResourceServerError::InvalidToken);
+            return Err(ResourceServerError::InvalidToken.into());
         }
         if !self.accepts_typ(header.typ.as_deref()) {
-            return Err(ResourceServerError::InvalidToken);
+            return Err(ResourceServerError::InvalidToken.into());
         }
         if has_critical_extensions(token) {
-            return Err(ResourceServerError::InvalidToken);
+            return Err(ResourceServerError::InvalidToken.into());
         }
         let key = self.key_for(&header).await?;
         let validation = self.validation(header.alg);
         ensure_crypto_provider();
         let claims = decode::<TokenClaims>(token, &key.key, &validation)
             .map(|data| data.claims)
-            .map_err(|_| ResourceServerError::InvalidToken)?;
+            .map_err(|error| match error.kind() {
+                ErrorKind::ExpiredSignature => Refused::Expired,
+                _ => ResourceServerError::InvalidToken.into(),
+            })?;
         // `cnf` binds the token to a client certificate (RFC 8705) or a DPoP
         // key (RFC 9449). The binding cannot be checked here, and a bound
         // token that was stolen must not work as a plain bearer token.
         if claims.contains_key("cnf") {
-            return Err(ResourceServerError::InvalidToken);
+            return Err(ResourceServerError::InvalidToken.into());
         }
         Ok(claims)
     }
@@ -389,13 +422,14 @@ impl JwkSetDecoder {
             }
             Err(err) => {
                 cache.last_fetch_failed = true;
-                #[cfg(feature = "audit")]
-                tracing::warn!(
-                    target: "actix_security::audit",
-                    event_type = "JWKS_REFRESH_FAILED",
-                    jwk_set_uri = ?self.inner.config.jwk_set_uri,
-                    "JWK Set could not be fetched; cached keys stay in use until max_stale"
-                );
+                // The handlers of the application run in `emit`.
+                drop(cache);
+                Report::new(Event::JwksRefreshFailed)
+                    .detail(
+                        "jwk_set_uri",
+                        &format_args!("{:?}", self.inner.config.jwk_set_uri),
+                    )
+                    .emit();
                 Err(err)
             }
         }

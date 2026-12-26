@@ -101,6 +101,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::http::security::constant_time::constant_time_eq_str;
+use crate::http::security::report::{credential, Event, Report};
 use crate::http::security::User;
 use signature::IdpVerifyingKey;
 
@@ -891,6 +892,28 @@ impl std::fmt::Display for SamlError {
 
 impl std::error::Error for SamlError {}
 
+impl SamlError {
+    /// The reason written in the audit log. The messages are left out: some
+    /// quote the response.
+    fn audit_reason(&self) -> &'static str {
+        match self {
+            SamlError::Configuration(_) => "misconfigured",
+            SamlError::InvalidResponse(_)
+            | SamlError::InvalidTimestamp(_)
+            | SamlError::XmlParsingError(_)
+            | SamlError::NetworkError(_)
+            | SamlError::RelayStateTooLong => "invalid_response",
+            SamlError::SignatureVerificationFailed(_) => "invalid_signature",
+            SamlError::AssertionValidationFailed(_) => "invalid_assertion",
+            SamlError::TimeConditionNotMet(_) => "time_condition_not_met",
+            SamlError::AudienceRestrictionNotMet(_) => "wrong_audience",
+            SamlError::MissingAttribute(_) => "missing_attribute",
+            SamlError::IdpError(_, _) => "refused_by_idp",
+            SamlError::DecryptionFailed(_) => "decryption_failed",
+        }
+    }
+}
+
 /// SAML AuthnRequest
 #[derive(Debug, Clone)]
 pub struct AuthnRequest {
@@ -1656,6 +1679,24 @@ impl SamlAuthenticator {
     }
 
     fn process_encoded(
+        &self,
+        encoded_response: &str,
+        expected: ExpectedRequest<'_>,
+    ) -> Result<SamlAuthResult, SamlError> {
+        let result = self.check_encoded(encoded_response, expected);
+        match &result {
+            Ok(login) => Report::new(Event::AuthenticationSuccess)
+                .credential(credential::SAML_RESPONSE)
+                .user(login.user.get_username())
+                .emit(),
+            Err(error) => {
+                Report::failure(credential::SAML_RESPONSE, error.audit_reason()).emit();
+            }
+        }
+        result
+    }
+
+    fn check_encoded(
         &self,
         encoded_response: &str,
         expected: ExpectedRequest<'_>,
@@ -2896,6 +2937,30 @@ mod tests {
             assert_eq!(result.session_index.as_deref(), Some("_sess1"));
             assert_eq!(result.relay_state.as_deref(), Some("/dashboard"));
         }
+    }
+
+    #[cfg(feature = "audit")]
+    #[test]
+    fn responses_are_reported_without_their_content() {
+        use crate::http::security::audit::testing::Captured;
+
+        let captured = Captured::start();
+        let secrets = ["user@example.com", "Assertion", "_sess1"];
+
+        assert!(process(signed_config(), |id| ResponseBuilder::new(Some(id))).is_err());
+        let (event, _) = captured.only("AUTHENTICATION_FAILURE", "invalid_signature", &secrets);
+        assert_eq!(event.field("credential"), "saml_response");
+        captured.clear();
+
+        let (authenticator, request_id) = authenticator_with_request(signed_config());
+        let garbage = authenticator.process_response_for("<Assertion>", Some(&request_id));
+        assert!(garbage.is_err());
+        captured.only("AUTHENTICATION_FAILURE", "invalid_response", &secrets);
+        captured.clear();
+
+        assert!(process(signed_config(), ResponseBuilder::signed).is_ok());
+        let (event, _) = captured.only("AUTHENTICATION_SUCCESS", "", &["_sess1"]);
+        assert_eq!(event.field("user"), "\"user@example.com\"");
     }
 
     #[test]

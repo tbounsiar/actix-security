@@ -60,6 +60,7 @@ pub use concurrency::{
 };
 
 use crate::http::security::config::Authenticator;
+use crate::http::security::report::{credential, Event, Report};
 use crate::http::security::User;
 use actix_session::SessionExt;
 use actix_web::dev::ServiceRequest;
@@ -621,6 +622,11 @@ impl SessionAuthenticator {
                     control.limit(),
                 ) {
                     Self::remove_security_keys(session, config);
+                    if matches!(e, SessionError::MaxSessionsExceeded) {
+                        Report::failure(credential::SESSION, "session_limit")
+                            .user(user.get_username())
+                            .emit();
+                    }
                     return Err(e);
                 }
                 Some((control, id))
@@ -636,6 +642,9 @@ impl SessionAuthenticator {
             return Err(e);
         }
 
+        Report::new(Event::SessionCreated)
+            .user(user.get_username())
+            .emit();
         Ok(())
     }
 
@@ -687,10 +696,14 @@ impl SessionAuthenticator {
     }
 
     /// Whether the session is within its idle timeout and its maximum
-    /// lifetime. Records the request when it is.
-    fn check_lifetime(session: &actix_session::Session, config: &SessionConfig) -> bool {
+    /// lifetime. Records the request when it is. The error is the reason for
+    /// the audit log.
+    fn check_lifetime(
+        session: &actix_session::Session,
+        config: &SessionConfig,
+    ) -> Result<(), &'static str> {
         if config.idle_timeout.is_none() && config.max_lifetime.is_none() {
-            return true;
+            return Ok(());
         }
         // A session without times is refused rather than given the current
         // time: when the store keeps the state in the cookie, the same cookie
@@ -700,28 +713,28 @@ impl SessionAuthenticator {
             .ok()
             .flatten()
         else {
-            return false;
+            return Err("no_timestamps");
         };
         // Taken for 0, a clock that cannot be read would end nothing.
         let Some(now) = now_millis() else {
-            return false;
+            return Err("unusable_clock");
         };
         // A time that far ahead of the clock was not written by a server that
         // agrees with this one: counting from it would lengthen the session.
         let latest = now.saturating_add(as_millis(MAX_CLOCK_SKEW));
         if times.created > latest || times.last_request > latest {
-            return false;
+            return Err("timestamps_in_the_future");
         }
         if let Some(lifetime) = config.max_lifetime {
             if now.saturating_sub(times.created) >= as_millis(lifetime).max(1) {
-                return false;
+                return Err("max_lifetime");
             }
         }
         if let Some(timeout) = config.idle_timeout {
             let timeout = as_millis(timeout).max(1);
             let unused = now.saturating_sub(times.last_request);
             if unused >= timeout {
-                return false;
+                return Err("idle_timeout");
             }
             // Not on every request: each write makes actix-session save the
             // state and send the cookie again, which with the cookie store
@@ -735,7 +748,7 @@ impl SessionAuthenticator {
                 let _ = session.insert(&config.timestamps_key, recorded);
             }
         }
-        true
+        Ok(())
     }
 
     /// Empty a session that failed a check and drop its registration.
@@ -777,8 +790,20 @@ impl SessionAuthenticator {
         username: &str,
         config: &SessionConfig,
     ) -> bool {
+        Self::check_registration(session, username, config)
+            .map_err(|reason| Self::ended(username, reason).emit())
+            .is_ok()
+    }
+
+    /// [`check_concurrent_session`](Self::check_concurrent_session) without
+    /// the audit event. The error is its reason.
+    fn check_registration(
+        session: &actix_session::Session,
+        username: &str,
+        config: &SessionConfig,
+    ) -> Result<(), &'static str> {
         let Some(control) = &config.concurrency else {
-            return true;
+            return Ok(());
         };
         let registry = control.registry();
         let id = session.get::<String>(&config.session_id_key).ok().flatten();
@@ -789,11 +814,13 @@ impl SessionAuthenticator {
         match (id, info) {
             (Some(id), Some(info)) if !info.is_expired() && info.principal() == username => {
                 registry.refresh_last_request(&id);
-                true
+                Ok(())
             }
             _ => {
                 Self::end_session(session, username, config);
-                false
+                // Logged out, expired, or replaced by a newer login: the
+                // registry does not keep what became of a session.
+                Err("not_in_registry")
             }
         }
     }
@@ -847,6 +874,9 @@ impl SessionAuthenticator {
     /// }
     /// ```
     pub fn logout(session: &actix_session::Session, config: &SessionConfig) {
+        if let Some(user) = Self::stored_user(session, config) {
+            Report::new(Event::Logout).user(user.get_username()).emit();
+        }
         if let Some(control) = &config.concurrency {
             if let Some(id) = session.get::<String>(&config.session_id_key).ok().flatten() {
                 control.registry().remove_session_information(&id);
@@ -895,15 +925,36 @@ impl SessionAuthenticator {
         session: &actix_session::Session,
         config: &SessionConfig,
     ) -> Option<User> {
+        Self::checked_user(session, config)?
+            .map_err(|ended| ended.emit())
+            .ok()
+    }
+
+    /// The user of the session, `None` without one. The error is what the
+    /// audit log is to say of a session that was refused.
+    fn checked_user(
+        session: &actix_session::Session,
+        config: &SessionConfig,
+    ) -> Option<Result<User, Report>> {
         let user = Self::stored_user(session, config)?;
-        if !Self::check_lifetime(session, config) {
+        if let Err(reason) = Self::check_lifetime(session, config) {
             Self::end_session(session, user.get_username(), config);
-            return None;
+            return Some(Err(Self::ended(user.get_username(), reason)));
         }
         // Without this an application that reads the user here, and not
         // through the middleware, would keep serving a session the registry
         // has ended.
-        Self::check_concurrent_session(session, user.get_username(), config).then_some(user)
+        let registered = Self::check_registration(session, user.get_username(), config)
+            .map_err(|reason| Self::ended(user.get_username(), reason));
+        Some(registered.map(|()| user))
+    }
+
+    fn ended(username: &str, reason: &'static str) -> Report {
+        Report::new(Event::SessionExpired)
+            .credential(credential::SESSION)
+            .reason(reason)
+            .user(username)
+            .regardless()
     }
 
     fn authenticated_flag(session: &actix_session::Session, config: &SessionConfig) -> bool {
@@ -976,7 +1027,9 @@ impl Authenticator for SessionAuthenticator {
         }
 
         // Get user from session, checked against the session registry
-        Self::get_session_user(&session, &self.config)
+        Self::checked_user(&session, &self.config)?
+            .map_err(|ended| ended.defer(req))
+            .ok()
     }
 }
 

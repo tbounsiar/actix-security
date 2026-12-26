@@ -57,6 +57,7 @@ pub mod refresh;
 pub use refresh::{InMemoryRefreshTokenStore, RefreshTokenStore, Rotation};
 
 use crate::http::security::config::Authenticator;
+use crate::http::security::report::{credential, reason, Event, Report};
 use crate::http::security::User;
 use actix_web::dev::ServiceRequest;
 use jsonwebtoken::crypto::{rust_crypto, CryptoProvider};
@@ -657,7 +658,12 @@ impl Authenticator for JwtAuthenticator {
         let token = self.extract_token(req)?;
 
         // Validate token
-        let token_data = self.validate_token(&token).ok()?;
+        let token_data = self
+            .validate_token(&token)
+            .map_err(|error| {
+                Report::failure(credential::BEARER_TOKEN, error.audit_reason()).defer(req);
+            })
+            .ok()?;
         let claims = token_data.claims;
 
         // Build User from claims
@@ -726,6 +732,44 @@ impl std::fmt::Display for JwtError {
 }
 
 impl std::error::Error for JwtError {}
+
+impl JwtError {
+    /// The reason written in the audit log.
+    fn audit_reason(&self) -> &'static str {
+        match self {
+            JwtError::Expired => reason::EXPIRED_TOKEN,
+            JwtError::Decoding(e) if matches!(e.kind(), ErrorKind::ExpiredSignature) => {
+                reason::EXPIRED_TOKEN
+            }
+            JwtError::WrongTokenType => "wrong_token_type",
+            JwtError::Revoked => "revoked_token",
+            JwtError::Reused => "reused_token",
+            JwtError::SubjectMismatch => "subject_mismatch",
+            JwtError::Decoding(_)
+            | JwtError::InvalidFormat
+            | JwtError::Encoding(_)
+            | JwtError::Store(_) => reason::INVALID_TOKEN,
+        }
+    }
+
+    /// Reports a refresh token that was not accepted. `username` is the
+    /// subject of an authentic token.
+    fn report_refresh(&self, username: Option<&str>) {
+        let report = match self {
+            JwtError::Store(_) | JwtError::Encoding(_) => {
+                Report::new(Event::AuthenticationBackendError)
+                    .credential(credential::REFRESH_TOKEN)
+                    .error(self)
+            }
+            _ => Report::failure(credential::REFRESH_TOKEN, self.audit_reason()),
+        };
+        match username {
+            Some(username) => report.user(username),
+            None => report,
+        }
+        .emit();
+    }
+}
 
 // =============================================================================
 // JWT Token Service (for generating tokens)
@@ -973,6 +1017,11 @@ impl JwtTokenService {
     /// kept an old one, or by someone who took it. A failure of the store is
     /// then returned as [`JwtError::Store`].
     pub fn validate_refresh_token(&self, token: &str) -> Result<Claims, JwtError> {
+        self.check_refresh_token(token)
+            .inspect_err(|error| error.report_refresh(None))
+    }
+
+    fn check_refresh_token(&self, token: &str) -> Result<Claims, JwtError> {
         let (claims, expired) = self.authenticate_refresh_token(token)?;
         if expired {
             // Same signal as a token presented twice before its expiry: the
@@ -1112,10 +1161,12 @@ impl JwtTokenService {
         user: &User,
     ) -> Result<TokenPair, JwtError> {
         let claims = self.validate_refresh_token(refresh_token)?;
-        if claims.sub != user.get_username() {
-            return Err(JwtError::SubjectMismatch);
-        }
-        self.exchange(&claims, user)
+        let exchanged = if claims.sub == user.get_username() {
+            self.exchange(&claims, user)
+        } else {
+            Err(JwtError::SubjectMismatch)
+        };
+        exchanged.inspect_err(|error| error.report_refresh(Some(&claims.sub)))
     }
 
     /// Exchange a refresh token for a new pair, for the user described by
@@ -1135,6 +1186,7 @@ impl JwtTokenService {
             .authorities(&claims.authorities);
 
         self.exchange(&claims, &user)
+            .inspect_err(|error| error.report_refresh(Some(&claims.sub)))
     }
 
     /// `claims` are those of a refresh token that

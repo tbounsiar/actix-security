@@ -4,6 +4,7 @@ use super::config::{ApiKeyConfig, ApiKeyLocation};
 use super::error::ApiKeyError;
 use super::key::ApiKey;
 use super::repository::{ApiKeyRepository, AsyncApiKeyRepository};
+use crate::http::security::report::{credential, Refusals, Report};
 use crate::http::security::{AsyncAuthenticator, Authenticator, User};
 use actix_web::dev::ServiceRequest;
 use futures_util::future::LocalBoxFuture;
@@ -67,7 +68,9 @@ impl<R: ApiKeyRepository> ApiKeyAuthenticator<R> {
 impl<R: ApiKeyRepository + 'static> Authenticator for ApiKeyAuthenticator<R> {
     fn get_user(&self, req: &ServiceRequest) -> Option<User> {
         let key_value = extract_key(&self.config, req)?;
-        self.validate_key(&key_value).ok()
+        self.validate_key(&key_value)
+            .map_err(|error| refusal(&error).defer(req))
+            .ok()
     }
 }
 
@@ -129,7 +132,14 @@ impl<R: AsyncApiKeyRepository + 'static> AsyncAuthenticator for AsyncApiKeyAuthe
     fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>> {
         let key_value = extract_key(&self.config, req);
         let authenticator = self.clone();
-        Box::pin(async move { authenticator.validate_key(&key_value?).await.ok() })
+        let refusals = Refusals::of(req);
+        Box::pin(async move {
+            authenticator
+                .validate_key(&key_value?)
+                .await
+                .map_err(|error| refusals.add(refusal(&error)))
+                .ok()
+        })
     }
 }
 
@@ -140,6 +150,16 @@ impl<R: AsyncApiKeyRepository> Clone for AsyncApiKeyAuthenticator<R> {
             config: Arc::clone(&self.config),
         }
     }
+}
+
+/// What the audit log says of a key that was not accepted.
+fn refusal(error: &ApiKeyError) -> Report {
+    let reason = match error {
+        ApiKeyError::Expired => "expired_api_key",
+        ApiKeyError::Disabled => "disabled_api_key",
+        _ => "invalid_api_key",
+    };
+    Report::failure(credential::API_KEY, reason)
 }
 
 /// Extracts the API key from the request based on configured locations.

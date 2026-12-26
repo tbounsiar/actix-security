@@ -50,6 +50,7 @@
 
 #[cfg(any(test, feature = "test-util"))]
 use crate::http::security::constant_time::constant_time_eq_str;
+use crate::http::security::report::{credential, reason, Event, Report};
 use crate::http::security::user::User;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -928,12 +929,45 @@ impl LdapAuthenticator {
     /// [`LdapError::Timeout`].
     #[cfg(feature = "ldap")]
     pub async fn authenticate(&self, username: &str, password: &str) -> Result<User, LdapError> {
+        // No middleware sees this login: it is reported here.
+        match self.check(username, password).await {
+            Ok(user) => {
+                Report::new(Event::AuthenticationSuccess)
+                    .credential(credential::PASSWORD)
+                    .user(user.get_username())
+                    .emit();
+                Ok(user)
+            }
+            Err((error, report)) => {
+                report.emit();
+                Err(error)
+            }
+        }
+    }
+
+    /// The check, with what the audit log is to say when there is no user.
+    ///
+    /// The name is never in a report: a directory that refuses a bind does
+    /// not tell a wrong password from a name it does not have.
+    async fn check(&self, username: &str, password: &str) -> Result<User, (LdapError, Report)> {
+        let refused = || {
+            (
+                LdapError::AuthenticationFailed(INVALID_CREDENTIALS.to_string()),
+                Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS).regardless(),
+            )
+        };
+        let failed = |error: LdapError| {
+            let report = Report::new(Event::AuthenticationBackendError)
+                .credential(credential::PASSWORD)
+                .error(&error)
+                .regardless();
+            (error, report)
+        };
+
         // An empty password would turn the user bind into an anonymous bind
         // (RFC 4513, section 5.1.2), which most servers accept.
         if username.is_empty() || password.is_empty() {
-            return Err(LdapError::AuthenticationFailed(
-                INVALID_CREDENTIALS.to_string(),
-            ));
+            return Err(refused());
         }
 
         let login = self.client.authenticate(username, password);
@@ -942,21 +976,17 @@ impl LdapAuthenticator {
             .unwrap_or(Err(LdapError::Timeout))
         {
             Ok(result) => result,
-            Err(LdapError::UserNotFound(_)) => {
-                return Err(LdapError::AuthenticationFailed(
-                    INVALID_CREDENTIALS.to_string(),
-                ))
-            }
-            Err(e) => return Err(e),
+            Err(LdapError::UserNotFound(_)) => return Err(refused()),
+            // The text of the client goes to the caller, not to the log.
+            Err(e @ LdapError::AuthenticationFailed(_)) => return Err((e, refused().1)),
+            Err(e) => return Err(failed(e)),
         };
 
         if !result.success {
-            return Err(LdapError::AuthenticationFailed(
-                INVALID_CREDENTIALS.to_string(),
-            ));
+            return Err(refused());
         }
 
-        let username = result.username(&self.config)?;
+        let username = result.username(&self.config).map_err(failed)?;
         Ok(self.build_user_from_result(username, &result))
     }
 
@@ -996,25 +1026,14 @@ impl crate::http::security::AsyncAuthenticator for LdapAuthenticator {
         req: &actix_web::dev::ServiceRequest,
     ) -> futures_util::future::LocalBoxFuture<'static, Option<User>> {
         let credentials = crate::http::security::http_basic::basic_credentials(req);
+        let refusals = crate::http::security::report::Refusals::of(req);
         let authenticator = self.clone();
         Box::pin(async move {
             let (username, password) = credentials?;
-            match authenticator.authenticate(&username, &password).await {
+            match authenticator.check(&username, &password).await {
                 Ok(user) => Some(user),
-                Err(LdapError::AuthenticationFailed(_)) => None,
-                Err(err) => {
-                    // Without this, an unreachable directory only shows up as
-                    // anonymous requests at debug level.
-                    #[cfg(feature = "audit")]
-                    tracing::warn!(
-                        target: "actix_security::audit",
-                        event_type = "AUTHENTICATION_BACKEND_ERROR",
-                        user = ?username,
-                        error = ?err,
-                        "LDAP authentication failed on a backend error"
-                    );
-                    #[cfg(not(feature = "audit"))]
-                    let _ = err;
+                Err((_, report)) => {
+                    refusals.add(report);
                     None
                 }
             }

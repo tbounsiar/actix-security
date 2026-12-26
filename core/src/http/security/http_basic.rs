@@ -14,6 +14,8 @@ use actix_web::http;
 use base64::prelude::*;
 
 #[cfg(feature = "http-basic")]
+use crate::http::security::report::{credential, reason, Report};
+#[cfg(feature = "http-basic")]
 use crate::http::security::user::User;
 
 /// Extracts credentials from HTTP Basic Authentication header.
@@ -45,6 +47,15 @@ pub fn basic_credentials(req: &ServiceRequest) -> Option<(String, String)> {
     // Check for "Basic " prefix
     let credentials = auth_str.strip_prefix("Basic ")?;
 
+    let decoded = decode_credentials(credentials);
+    if decoded.is_none() {
+        Report::failure(credential::PASSWORD, reason::MALFORMED).defer(req);
+    }
+    decoded
+}
+
+#[cfg(feature = "http-basic")]
+fn decode_credentials(credentials: &str) -> Option<(String, String)> {
     // Decode base64
     let decoded = BASE64_STANDARD.decode(credentials).ok()?;
     let decoded_str = String::from_utf8(decoded).ok()?;

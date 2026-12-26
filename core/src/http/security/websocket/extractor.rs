@@ -5,6 +5,7 @@
 
 use actix_web::HttpRequest;
 
+use crate::http::security::report::{Event, Report};
 use crate::http::security::User;
 
 use super::error::WebSocketSecurityError;
@@ -60,7 +61,7 @@ impl WebSocketUser {
         // Origin first, so a cross-site handshake is refused the same way
         // whether or not the victim is logged in.
         origins.validate(req)?;
-        Self::from_extensions(req).ok_or(WebSocketSecurityError::Unauthorized)
+        Self::required(req)
     }
 
     /// Extracts the authenticated user from the request.
@@ -83,7 +84,26 @@ impl WebSocketUser {
         note = "does not check the Origin header; use extract_with_origin, with OriginValidator::allow_any() where every origin is meant to be accepted"
     )]
     pub fn extract(req: &HttpRequest) -> Result<Self, WebSocketSecurityError> {
-        Self::from_extensions(req).ok_or(WebSocketSecurityError::Unauthorized)
+        Self::required(req)
+    }
+
+    fn required(req: &HttpRequest) -> Result<Self, WebSocketSecurityError> {
+        Self::from_extensions(req).ok_or_else(|| {
+            Report::new(Event::AuthenticationRequired)
+                .reason("websocket")
+                .request(req)
+                .emit();
+            WebSocketSecurityError::Unauthorized
+        })
+    }
+
+    /// Reports a requirement the user does not meet.
+    fn denied(&self, requirement: &'static str, names: &[&str]) {
+        Report::new(Event::AccessDenied)
+            .reason("websocket")
+            .user(self.get_username())
+            .detail(requirement, &format_args!("{names:?}"))
+            .emit();
     }
 
     /// Extracts the user if present, otherwise returns None.
@@ -146,6 +166,7 @@ impl WebSocketUser {
         if self.has_role(role) {
             Ok(self)
         } else {
+            self.denied("required_roles", &[role]);
             Err(WebSocketSecurityError::MissingRole {
                 role: role.to_string(),
             })
@@ -160,6 +181,7 @@ impl WebSocketUser {
         if self.has_any_role(roles) {
             Ok(self)
         } else {
+            self.denied("required_roles", roles);
             Err(WebSocketSecurityError::MissingRole {
                 role: roles.join(", "),
             })
@@ -174,6 +196,7 @@ impl WebSocketUser {
         if self.has_authority(authority) {
             Ok(self)
         } else {
+            self.denied("required_authorities", &[authority]);
             Err(WebSocketSecurityError::MissingAuthority {
                 authority: authority.to_string(),
             })
@@ -191,6 +214,7 @@ impl WebSocketUser {
         if self.has_any_authority(authorities) {
             Ok(self)
         } else {
+            self.denied("required_authorities", authorities);
             Err(WebSocketSecurityError::MissingAuthority {
                 authority: authorities.join(", "),
             })

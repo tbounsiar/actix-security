@@ -25,6 +25,7 @@ use crate::http::security::crypto::PasswordEncoder;
 use crate::http::security::ip_address::client_address;
 use crate::http::security::login_attempt::{AttemptGuard, LoginAttempt, LoginAttemptGuard};
 use crate::http::security::password_check::{PasswordCheckError, PasswordCheckLimit};
+use crate::http::security::report::{credential, Event, Refusals, Report};
 use crate::http::security::user::User;
 
 #[cfg(feature = "http-basic")]
@@ -272,18 +273,37 @@ impl MemoryAuthenticator {
         password: &str,
         remote_address: Option<IpAddr>,
     ) -> Result<Option<User>, PasswordCheckError> {
-        self.check(username, password.to_string(), remote_address)
-            .await
+        let checked = self
+            .check(username, password.to_string(), remote_address)
+            .await;
+        // No middleware sees this login: it is reported here.
+        match checked {
+            Ok(user) => {
+                Report::new(Event::AuthenticationSuccess)
+                    .credential(credential::PASSWORD)
+                    .user(user.get_username())
+                    .client(remote_address)
+                    .emit();
+                Ok(Some(user))
+            }
+            Err((error, report)) => {
+                report.client(remote_address).emit();
+                error.map_or(Ok(None), Err)
+            }
+        }
     }
 
     /// The check as a future that borrows nothing, so that it can outlive
     /// the request it was built from.
+    ///
+    /// Without a user, the error when the password was not checked, and what
+    /// the audit log is to say.
     fn check(
         &self,
         username: &str,
         password: String,
         remote_address: Option<IpAddr>,
-    ) -> impl Future<Output = Result<Option<User>, PasswordCheckError>> + 'static {
+    ) -> impl Future<Output = Result<User, (Option<PasswordCheckError>, Report)>> + 'static {
         let user = self.users.get(username).cloned();
         let dummy_hash = Arc::clone(&self.dummy_hash);
         let attempt = LoginAttempt::new(username, remote_address);
@@ -299,8 +319,22 @@ impl MemoryAuthenticator {
             // and for an attempt the guard refused: without the check, the
             // response time would tell them from a wrong password.
             let hash = admission.hash_to_check(user.as_ref().map(User::get_password), &dummy_hash);
-            let matched = limit.run(move || encoder.matches(&password, &hash)).await?;
-            Ok(admission.settle(user.filter(|_| matched)).await)
+            let account = user.as_ref().map(User::get_username);
+            let matched = match limit.run(move || encoder.matches(&password, &hash)).await {
+                Ok(matched) => matched,
+                Err(error) => {
+                    let report = error.report().account(account);
+                    return Err((Some(error), report));
+                }
+            };
+            admission
+                .settle(user.as_ref().filter(|_| matched))
+                .await
+                .cloned()
+                .map_err(|reason| {
+                    let report = Report::failure(credential::PASSWORD, reason);
+                    (None, report.account(account).regardless())
+                })
         }
     }
 
@@ -349,43 +383,29 @@ impl AsyncAuthenticator for MemoryAuthenticator {
         let checks: Vec<_> = basic
             .into_iter()
             .chain(self.header_credentials(req))
-            .map(|(username, password)| {
-                let check = self.check(&username, password, remote_address);
-                (username, check)
-            })
+            .map(|(username, password)| self.check(&username, password, remote_address))
             .collect();
 
         if checks.is_empty() {
             return Box::pin(std::future::ready(None));
         }
         let unavailable = AuthenticationUnavailable::of(req);
+        let refusals = Refusals::of(req);
 
         Box::pin(async move {
-            for (username, check) in checks {
+            for check in checks {
                 match check.await {
-                    Ok(Some(user)) => return Some(user),
-                    Ok(None) => {}
+                    Ok(user) => return Some(user),
                     // Not checked, so not refused: these credentials may
                     // be right. The refusal comes from the load of the
                     // server alone, so saying so tells nothing about the
                     // account.
-                    Err(PasswordCheckError::Overloaded) => unavailable.report(),
+                    Err((Some(PasswordCheckError::Overloaded), _)) => unavailable.report(),
                     // A check that did not finish accepts nothing and is
                     // answered like a wrong password: it may have failed on
                     // the stored hash of this account, and another answer
                     // would tell the account from the others.
-                    Err(err) => {
-                        #[cfg(feature = "audit")]
-                        tracing::warn!(
-                            target: "actix_security::audit",
-                            event_type = "AUTHENTICATION_BACKEND_ERROR",
-                            user = ?username,
-                            error = ?err,
-                            "Password check did not finish"
-                        );
-                        #[cfg(not(feature = "audit"))]
-                        let _ = (&username, err);
-                    }
+                    Err((_, report)) => refusals.add(report),
                 }
             }
             None

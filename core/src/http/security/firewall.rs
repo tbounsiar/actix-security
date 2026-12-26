@@ -44,6 +44,17 @@ pub enum FirewallError {
     ControlCharacter,
 }
 
+impl FirewallError {
+    /// The reason written in the audit log.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            FirewallError::ForbiddenEncodedSequence => "forbidden_encoded_sequence",
+            FirewallError::NotNormalized => "path_not_normalized",
+            FirewallError::ControlCharacter => "control_character",
+        }
+    }
+}
+
 impl ResponseError for FirewallError {
     fn status_code(&self) -> StatusCode {
         StatusCode::BAD_REQUEST

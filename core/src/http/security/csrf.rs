@@ -41,6 +41,7 @@
 
 use crate::http::security::constant_time::constant_time_eq_str;
 use crate::http::security::firewall::check_path;
+use crate::http::security::report::{Event, Report};
 use actix_session::SessionExt;
 use actix_web::dev::{forward_ready, Payload, Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::http::header::CONTENT_LENGTH;
@@ -543,12 +544,22 @@ where
                     Ok(res.map_into_left_body())
                 }
                 Some(_) => {
+                    Report::new(Event::CsrfValidationFailed)
+                        .reason("token_mismatch")
+                        .user_of(req.request())
+                        .request(req.request())
+                        .emit();
                     let response = HttpResponse::Forbidden()
                         .body("CSRF token mismatch")
                         .map_into_right_body();
                     Ok(req.into_response(response))
                 }
                 None => {
+                    Report::new(Event::CsrfTokenMissing)
+                        .reason("token_missing")
+                        .user_of(req.request())
+                        .request(req.request())
+                        .emit();
                     let response = HttpResponse::Forbidden()
                         .body("CSRF token missing")
                         .map_into_right_body();

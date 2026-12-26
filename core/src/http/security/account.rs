@@ -108,6 +108,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -115,6 +116,7 @@ use futures_util::future::BoxFuture;
 use tokio::sync::Notify;
 
 use crate::http::security::login_attempt::{LoginAttempt, LoginAttemptGuard};
+use crate::http::security::report::{bounded, credential, reason, Event, Report};
 
 /// Maximum number of distinct IP addresses kept per account record.
 const MAX_IPS_PER_RECORD: usize = 10;
@@ -125,18 +127,6 @@ const MAX_IDENTIFIER_LEN: usize = 256;
 /// Longest IP address text kept in a record, in bytes. An IPv6 address
 /// takes at most 45.
 const MAX_IP_LEN: usize = 64;
-
-/// `text` cut to at most `max` bytes, on a character boundary.
-fn bounded(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
 
 /// `now + duration`, or the farthest instant the clock can give when the
 /// sum is beyond it. A lock meant to last forever must not panic on that
@@ -795,7 +785,10 @@ impl AccountLockManager {
         ip_address: Option<&str>,
     ) -> Result<PendingAttempt, LockStatus> {
         let key = self.record_key(identifier);
-        self.reserve(&key, false).await?;
+        if let Err(status) = self.reserve(&key, false).await {
+            report_refused(&key, ip_address);
+            return Err(status);
+        }
         Ok(PendingAttempt {
             locks: self.clone(),
             key,
@@ -913,9 +906,12 @@ impl AccountLockManager {
         ip_address: Option<&str>,
     ) -> LockStatus {
         let key = self.record_key(identifier);
-        let ((status, _), dropped_in_use) =
+        let ((status, locked_now), dropped_in_use) =
             self.register_failure(&mut self.accounts(), &key, ip_address);
         self.report_dropped(dropped_in_use);
+        if locked_now {
+            report_lock(&status, ip_address).user(&key).emit();
+        }
         status
     }
 
@@ -1035,18 +1031,12 @@ impl AccountLockManager {
     /// Tells the audit log that records in use were dropped: counts and
     /// locks were forgotten, which `max_records` is sized to avoid.
     fn report_dropped(&self, dropped_in_use: usize) {
-        #[cfg(feature = "audit")]
         if dropped_in_use > 0 {
-            tracing::warn!(
-                target: "actix_security::audit",
-                event_type = "ACCOUNT_LOCK_RECORDS_DROPPED",
-                dropped = dropped_in_use,
-                max_records = self.config.max_records,
-                "Lock records in use were dropped to make room in a full table"
-            );
+            Report::new(Event::AccountLockRecordsDropped)
+                .detail("dropped", &dropped_in_use)
+                .detail("max_records", &self.config.max_records)
+                .emit();
         }
-        #[cfg(not(feature = "audit"))]
-        let _ = dropped_in_use;
     }
 
     /// Record a successful login.
@@ -1271,9 +1261,17 @@ impl PendingAttempt {
     /// locked, answer like for an account that was locked from the start.
     pub fn fail(mut self) -> LockStatus {
         self.settled = true;
-        self.locks
-            .settle_failure(&self.key, self.ip_address.as_deref(), false)
-            .0
+        let ip_address = self.ip_address.as_deref();
+        let (status, locked_now) = self.locks.settle_failure(&self.key, ip_address, false);
+        // Without the name: the manager cannot tell an account from a
+        // password typed in the wrong field.
+        Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS)
+            .client(parse_address(ip_address))
+            .emit();
+        if locked_now {
+            report_lock(&status, ip_address).user(&self.key).emit();
+        }
+        status
     }
 
     /// The password was right. Returns whether the login stands: `false` when
@@ -1284,9 +1282,43 @@ impl PendingAttempt {
     #[must_use = "a login that does not stand has to be refused"]
     pub fn succeed(mut self) -> bool {
         self.settled = true;
-        self.locks
-            .settle_success(&self.key, self.ip_address.as_deref(), false)
+        let ip_address = self.ip_address.as_deref();
+        let stands = self.locks.settle_success(&self.key, ip_address, false);
+        if stands {
+            Report::new(Event::AuthenticationSuccess)
+                .credential(credential::PASSWORD)
+                .user(&self.key)
+                .client(parse_address(ip_address))
+                .emit();
+        } else {
+            report_refused(&self.key, ip_address);
+        }
+        stands
     }
+}
+
+/// The address a caller gave as text. One that is not an address is left out
+/// of the audit log: it may come from a header.
+fn parse_address(ip_address: Option<&str>) -> Option<IpAddr> {
+    ip_address.and_then(|text| text.parse().ok())
+}
+
+/// A login refused because `key` is locked.
+fn report_refused(key: &str, ip_address: Option<&str>) {
+    Report::failure(credential::PASSWORD, reason::ACCOUNT_LOCKED)
+        .user(key)
+        .client(parse_address(ip_address))
+        .emit();
+}
+
+/// A failure that locked an account.
+fn report_lock(status: &LockStatus, ip_address: Option<&str>) -> Report {
+    Report::new(Event::AccountLocked)
+        .client(parse_address(ip_address))
+        .detail(
+            "permanent",
+            &matches!(status, LockStatus::PermanentlyLocked { .. }),
+        )
 }
 
 impl Drop for PendingAttempt {
@@ -1326,7 +1358,9 @@ impl std::fmt::Debug for PendingAttempt {
 ///   [`LockConfig::max_records`] of them are followed too.
 ///
 /// With the `audit` feature, a failure that locks an account is logged as an
-/// `ACCOUNT_LOCKED` warning.
+/// `ACCOUNT_LOCKED` warning. The lock of a name the store does not have is
+/// logged as well, with `unknown_user` and without the name: a password typed
+/// in the wrong field must not be written.
 impl LoginAttemptGuard for AccountLockManager {
     fn permits<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
         Box::pin(async move {
@@ -1343,21 +1377,14 @@ impl LoginAttemptGuard for AccountLockManager {
                 address.as_deref(),
                 attempt.is_unknown_user(),
             );
-            #[cfg(feature = "audit")]
-            if locked_now && !attempt.is_unknown_user() {
-                // `?` (Debug) escapes line breaks and quotes: the name comes
-                // from the request and must not forge log lines.
-                tracing::warn!(
-                    target: "actix_security::audit",
-                    event_type = "ACCOUNT_LOCKED",
-                    user = ?bounded(attempt.username(), MAX_IDENTIFIER_LEN),
-                    client_ip = %address.as_deref().unwrap_or("-"),
-                    permanent = matches!(status, LockStatus::PermanentlyLocked { .. }),
-                    "Account locked after repeated failed logins"
-                );
+            if locked_now {
+                // For a name without account too: reported for accounts only,
+                // the time a handler takes would tell which names exist.
+                let account = (!attempt.is_unknown_user()).then_some(attempt.username());
+                report_lock(&status, address.as_deref())
+                    .account(account)
+                    .emit();
             }
-            #[cfg(not(feature = "audit"))]
-            let _ = (status, locked_now);
         })
     }
 
@@ -3228,117 +3255,7 @@ mod tests {
     #[cfg(feature = "audit")]
     mod audit_events {
         use super::*;
-        use std::cell::RefCell;
-        use std::sync::Once;
-        use tracing::field::{Field, Visit};
-        use tracing::span::{Attributes, Id, Record};
-        use tracing::{Event, Metadata, Subscriber};
-
-        type Fields = Vec<(String, String)>;
-
-        thread_local! {
-            /// The audit events logged on this thread since its test called
-            /// [`Captured::start`].
-            static EVENTS: RefCell<Option<Vec<Fields>>> = const { RefCell::new(None) };
-        }
-
-        /// The audit events of the test that runs on this thread.
-        struct Captured;
-
-        impl Captured {
-            /// Starts keeping the audit events logged on this thread.
-            ///
-            /// The subscriber is one for the test binary, not one per test.
-            /// tracing decides once per callsite, for the whole process,
-            /// whether anyone listens, and while a single subscriber exists
-            /// it asks the default one of the thread that gets there first.
-            /// A subscriber set for one test thread (`set_default`) then
-            /// misses every event of a callsite that a test without
-            /// subscriber reached before it.
-            fn start() -> Self {
-                static INSTALL: Once = Once::new();
-                INSTALL.call_once(|| {
-                    tracing::subscriber::set_global_default(Recorder)
-                        .expect("one audit capture per test binary: share this one");
-                });
-                // Asked again by each capture: a callsite that another
-                // thread was registering while the subscriber was being
-                // installed may have kept the answer of before.
-                tracing::callsite::rebuild_interest_cache();
-                EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
-                Captured
-            }
-
-            /// The events logged so far, in order.
-            fn all(&self) -> Vec<Fields> {
-                EVENTS.with(|events| events.borrow().clone().unwrap_or_default())
-            }
-
-            /// The events of one type, in the order they were logged.
-            fn of_type(&self, event_type: &str) -> Vec<Fields> {
-                self.all()
-                    .into_iter()
-                    .filter(|fields| field(fields, "event_type") == event_type)
-                    .collect()
-            }
-        }
-
-        impl Drop for Captured {
-            fn drop(&mut self) {
-                EVENTS.with(|events| *events.borrow_mut() = None);
-            }
-        }
-
-        fn field<'a>(fields: &'a Fields, name: &str) -> &'a str {
-            fields
-                .iter()
-                .find(|(field, _)| field == name)
-                .map_or("", |(_, value)| value.as_str())
-        }
-
-        struct Collect(Fields);
-
-        impl Visit for Collect {
-            fn record_str(&mut self, field: &Field, value: &str) {
-                self.0.push((field.name().to_string(), value.to_string()));
-            }
-
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.0
-                    .push((field.name().to_string(), format!("{value:?}")));
-            }
-        }
-
-        /// Files each audit event under the thread that logged it.
-        struct Recorder;
-
-        impl Subscriber for Recorder {
-            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-                metadata.target() == "actix_security::audit"
-            }
-
-            fn new_span(&self, _span: &Attributes<'_>) -> Id {
-                Id::from_u64(1)
-            }
-
-            fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-            fn event(&self, event: &Event<'_>) {
-                EVENTS.with(|events| {
-                    if let Some(events) = events.borrow_mut().as_mut() {
-                        let mut fields = Collect(Vec::new());
-                        event.record(&mut fields);
-                        events.push(fields.0);
-                    }
-                });
-            }
-
-            fn enter(&self, _span: &Id) {}
-
-            fn exit(&self, _span: &Id) {}
-        }
+        use crate::http::security::audit::testing::Captured;
 
         fn locks_after(max_attempts: u32) -> AccountLockManager {
             AccountLockManager::new(
@@ -3363,9 +3280,9 @@ mod tests {
 
             let events = captured.of_type("ACCOUNT_LOCKED");
             assert_eq!(events.len(), 1);
-            assert_eq!(field(&events[0], "user"), "\"alice\"");
-            assert_eq!(field(&events[0], "client_ip"), "192.0.2.7");
-            assert_eq!(field(&events[0], "permanent"), "false");
+            assert_eq!(events[0].field("user"), "\"alice\"");
+            assert_eq!(events[0].field("client_ip"), "192.0.2.7");
+            assert_eq!(events[0].field("permanent"), "false");
         }
 
         /// The name comes from the request: a line break in it must not
@@ -3385,10 +3302,10 @@ mod tests {
 
             let events = captured.of_type("ACCOUNT_LOCKED");
             assert_eq!(events.len(), 2);
-            assert_eq!(field(&events[0], "user"), "\"eve\\nevent_type=LOGIN\"");
-            assert_eq!(field(&events[0], "client_ip"), "-");
+            assert_eq!(events[0].field("user"), "\"eve\\nevent_type=LOGIN\"");
+            assert_eq!(events[0].field("client_ip"), "-");
             // The name within its bound, and the quotes of `Debug`.
-            assert_eq!(field(&events[1], "user").len(), MAX_IDENTIFIER_LEN + 2);
+            assert_eq!(events[1].field("user").len(), MAX_IDENTIFIER_LEN + 2);
         }
 
         #[tokio::test]
@@ -3404,29 +3321,80 @@ mod tests {
 
             let events = captured.of_type("ACCOUNT_LOCKED");
             assert_eq!(events.len(), 1);
-            assert_eq!(field(&events[0], "permanent"), "true");
+            assert_eq!(events[0].field("permanent"), "true");
         }
 
-        /// Only the guard logs a lock: a handler that records failures
-        /// itself has the status in hand and logs what it wants.
+        /// A handler that records failures itself gets the same event.
         #[tokio::test]
-        async fn lock_recorded_by_a_handler_is_not_logged() {
+        async fn lock_recorded_by_a_handler_is_logged_once() {
             let captured = Captured::start();
             let manager = locks_after(1);
 
-            assert!(manager.record_failure("alice").await.is_locked());
+            for _ in 0..2 {
+                let status = manager
+                    .record_failure_with_ip("alice", Some("192.0.2.7"))
+                    .await;
+                assert!(status.is_locked());
+            }
 
-            assert!(captured.of_type("ACCOUNT_LOCKED").is_empty());
+            let (event, _) = captured.only("ACCOUNT_LOCKED", "", &[]);
+            assert_eq!(event.field("user"), "\"alice\"");
+            assert_eq!(event.field("client_ip"), "192.0.2.7");
         }
 
+        /// The name may be a password typed in the wrong field. The event is
+        /// there all the same: a handler that takes time must take it for
+        /// every name.
         #[tokio::test]
-        async fn failure_for_an_unknown_user_logs_nothing() {
+        async fn lock_of_an_unknown_name_is_logged_without_the_name() {
             let captured = Captured::start();
             let manager = locks_after(1);
 
             manager.failed(&attempt("ghost").unknown_user()).await;
 
-            assert!(captured.all().is_empty());
+            let (event, _) = captured.only("ACCOUNT_LOCKED", "", &["ghost"]);
+            assert_eq!(event.field("user"), "");
+            assert_eq!(event.field("unknown_user"), "true");
+        }
+
+        #[tokio::test]
+        async fn attempts_begun_by_a_handler_are_logged_once_each() {
+            let captured = Captured::start();
+            let manager = locks_after(2);
+            let begin = || manager.begin_attempt("alice", Some("192.0.2.7"));
+
+            assert!(begin().await.unwrap().succeed());
+            let (event, _) = captured.only("AUTHENTICATION_SUCCESS", "", &[]);
+            assert_eq!(event.field("user"), "\"alice\"");
+            captured.clear();
+
+            assert!(!begin().await.unwrap().fail().is_locked());
+            // The manager does not know whether the name is an account.
+            captured.only("AUTHENTICATION_FAILURE", "bad_credentials", &["alice"]);
+            captured.clear();
+
+            assert!(begin().await.unwrap().fail().is_locked());
+            assert_eq!(
+                captured.types(),
+                ["AUTHENTICATION_FAILURE", "ACCOUNT_LOCKED"]
+            );
+            captured.clear();
+
+            assert!(begin().await.is_err());
+            captured.only("AUTHENTICATION_FAILURE", "account_locked", &[]);
+        }
+
+        /// The address a handler gives may be a header it copied.
+        #[tokio::test]
+        async fn text_that_is_not_an_address_is_not_logged_as_one() {
+            let captured = Captured::start();
+
+            locks_after(1)
+                .record_failure_with_ip("alice", Some("192.0.2.7\nforged"))
+                .await;
+
+            let (event, _) = captured.only("ACCOUNT_LOCKED", "", &["forged"]);
+            assert_eq!(event.field("client_ip"), "-");
         }
 
         #[tokio::test]
@@ -3443,8 +3411,8 @@ mod tests {
 
             let events = captured.of_type("ACCOUNT_LOCK_RECORDS_DROPPED");
             assert_eq!(events.len(), 1);
-            assert_eq!(field(&events[0], "dropped"), "1");
-            assert_eq!(field(&events[0], "max_records"), "2");
+            assert_eq!(events[0].field("dropped"), "1");
+            assert_eq!(events[0].field("max_records"), "2");
         }
 
         #[tokio::test]

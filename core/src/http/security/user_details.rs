@@ -33,6 +33,7 @@ use crate::http::security::crypto::Argon2PasswordEncoder;
 use crate::http::security::crypto::PasswordEncoder;
 use crate::http::security::login_attempt::{AttemptGuard, LoginAttempt, LoginAttemptGuard};
 use crate::http::security::password_check::{PasswordCheckError, PasswordCheckLimit};
+use crate::http::security::report::{credential, reason, Event, Report};
 use crate::http::security::User;
 use async_trait::async_trait;
 use rand::distributions::Alphanumeric;
@@ -802,14 +803,52 @@ where
     where
         E: 'static,
     {
+        let checked = self.check(username, password, remote_address).await;
+        // No middleware sees this login: it is reported here.
+        match checked {
+            Ok(user) => {
+                Report::new(Event::AuthenticationSuccess)
+                    .credential(credential::PASSWORD)
+                    .user(user.get_username())
+                    .client(remote_address)
+                    .emit();
+                Ok(user)
+            }
+            Err((error, report)) => {
+                report.client(remote_address).emit();
+                Err(error)
+            }
+        }
+    }
+
+    /// The check, with what the audit log is to say when there is no user.
+    async fn check(
+        &self,
+        username: &str,
+        password: &str,
+        remote_address: Option<IpAddr>,
+    ) -> Result<User, (UserDetailsError, Report)>
+    where
+        E: 'static,
+    {
         // Refused before the store is asked, so that a flood of made-up
         // credentials does not become a flood of queries once the limit is
         // full. No place is held while the store answers: one that stops
         // answering would keep them all, and every other password check of
         // the process would be refused.
-        self.password_checks.refuse_if_full().map_err(not_checked)?;
+        self.password_checks
+            .refuse_if_full()
+            .map_err(|error| (not_checked(error), error.report()))?;
 
-        let user = self.service.load_user_by_username(username).await?;
+        let user = self
+            .service
+            .load_user_by_username(username)
+            .await
+            .map_err(|error| {
+                let report = store_report(&error, username);
+                (error, report)
+            })?;
+        let account = user.as_ref().map(User::get_username);
         let attempt = match &user {
             Some(user) => LoginAttempt::new(user.get_username(), remote_address),
             None => LoginAttempt::new(username, remote_address).unknown_user(),
@@ -826,15 +865,21 @@ where
             .password_checks
             .run(move || encoder.matches(&password, &hash))
             .await
-            .map_err(not_checked)?;
+            .map_err(|error| (not_checked(error), error.report().account(account)))?;
 
         // The unknown-user path verified the dummy hash above, and so did an
         // attempt the guard refused: each costs the same as a wrong
         // password, and reveals neither the account nor its lock.
         admission
-            .settle(user.filter(|_| matches))
+            .settle(user.as_ref().filter(|_| matches))
             .await
-            .ok_or(UserDetailsError::InvalidCredentials)
+            .cloned()
+            .map_err(|reason| {
+                let report = Report::failure(credential::PASSWORD, reason)
+                    .account(account)
+                    .regardless();
+                (UserDetailsError::InvalidCredentials, report)
+            })
     }
 
     /// Get the user details service.
@@ -848,16 +893,28 @@ where
     }
 }
 
-/// Whether a failed authentication is worth a warning: the store or the
-/// check failed, not the credentials. A refused check is left out. The
-/// limit logs its refusals itself, at most once a minute, where a line for
-/// each refused request would let a flood of requests fill the log.
-#[cfg(any(test, all(feature = "http-basic", feature = "audit")))]
-fn is_backend_failure(error: &UserDetailsError) -> bool {
-    !matches!(
-        error,
-        UserDetailsError::InvalidCredentials | UserDetailsError::Overloaded
-    )
+/// What the audit log says of a store that gave an error instead of a user:
+/// an account it refuses, or a failure of its own.
+///
+/// `username` is only written when the answer of the store tells that such an
+/// account exists.
+fn store_report(error: &UserDetailsError, username: &str) -> Report {
+    let refused = |reason| Report::failure(credential::PASSWORD, reason);
+    match error {
+        UserDetailsError::NotFound => refused(reason::BAD_CREDENTIALS).account(None),
+        UserDetailsError::InvalidCredentials => refused(reason::BAD_CREDENTIALS),
+        UserDetailsError::AccountLocked => refused(reason::ACCOUNT_LOCKED).user(username),
+        UserDetailsError::AccountDisabled => refused("account_disabled").user(username),
+        UserDetailsError::AccountExpired => refused("account_expired").user(username),
+        UserDetailsError::CredentialsExpired => refused("credentials_expired").user(username),
+        UserDetailsError::Overloaded => PasswordCheckError::Overloaded.report(),
+        UserDetailsError::AlreadyExists
+        | UserDetailsError::StorageError(_)
+        | UserDetailsError::Other(_) => Report::new(Event::AuthenticationBackendError)
+            .credential(credential::PASSWORD)
+            .error(error),
+    }
+    .regardless()
 }
 
 /// Authenticates `Authorization: Basic` credentials through the
@@ -889,15 +946,16 @@ where
             return Box::pin(std::future::ready(None));
         };
         let unavailable = crate::http::security::AuthenticationUnavailable::of(req);
+        let refusals = crate::http::security::report::Refusals::of(req);
         let remote_address = crate::http::security::ip_address::client_address(req.request());
         let authenticator = self.clone();
         Box::pin(async move {
             match authenticator
-                .authenticate_from(&username, &password, remote_address)
+                .check(&username, &password, remote_address)
                 .await
             {
                 Ok(user) => Some(user),
-                Err(err) => {
+                Err((err, report)) => {
                     // Not checked, so not refused: the credentials may be
                     // right. Only the refusal of the limit is reported: it
                     // comes from the load of the server alone. A storage
@@ -905,21 +963,9 @@ where
                     // account, and is answered like wrong credentials.
                     if matches!(err, UserDetailsError::Overloaded) {
                         unavailable.report();
+                    } else {
+                        refusals.add(report);
                     }
-                    // Without this, a storage outage only shows up as
-                    // anonymous requests at debug level.
-                    #[cfg(feature = "audit")]
-                    if is_backend_failure(&err) {
-                        tracing::warn!(
-                            target: "actix_security::audit",
-                            event_type = "AUTHENTICATION_BACKEND_ERROR",
-                            user = ?username,
-                            error = ?err,
-                            "User details authentication failed on a backend error"
-                        );
-                    }
-                    #[cfg(not(feature = "audit"))]
-                    let _ = err;
                     None
                 }
             }
@@ -1771,22 +1817,9 @@ mod tests {
                 matches!(&result, Err(UserDetailsError::Other(_))),
                 "{username}: {result:?}"
             );
-            assert!(is_backend_failure(&result.unwrap_err()));
         }
         assert_eq!(limit.pending(), 0);
         assert_eq!(limit.refused(), 0);
-    }
-
-    #[test]
-    fn refused_check_is_not_logged_as_a_backend_failure() {
-        assert!(!is_backend_failure(&UserDetailsError::Overloaded));
-        assert!(!is_backend_failure(&UserDetailsError::InvalidCredentials));
-        assert!(is_backend_failure(&UserDetailsError::StorageError(
-            "connection refused".into()
-        )));
-        assert!(is_backend_failure(&UserDetailsError::Other(
-            "password check failed".into()
-        )));
     }
 
     #[tokio::test]

@@ -90,6 +90,8 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 
+use crate::http::security::report::reason;
+
 /// One attempt to log in with a username and a password.
 ///
 /// It carries no password: a guard decides on who tries, and from where.
@@ -357,12 +359,15 @@ impl Admission {
     /// A refused attempt yields nobody and is not reported: its credentials
     /// were only checked so that it costs what any other attempt costs.
     /// Right credentials yield their user only if the guard still agrees.
-    pub(crate) async fn settle<U>(mut self, user: Option<U>) -> Option<U> {
+    ///
+    /// The error is the reason for the audit log. It must not reach the
+    /// client, nor change what an authenticator does.
+    pub(crate) async fn settle<U>(mut self, user: Option<U>) -> Result<U, &'static str> {
         let Some(guard) = &self.guard else {
-            return user;
+            return user.ok_or(reason::BAD_CREDENTIALS);
         };
         if !self.permitted {
-            return None;
+            return Err(reason::ACCOUNT_LOCKED);
         }
         let stands = match &user {
             Some(_) => guard.succeeded(&self.attempt).await,
@@ -374,7 +379,11 @@ impl Admission {
         // Not before the guard has answered: a request dropped until then is
         // one it was not told about.
         self.settled = true;
-        user.filter(|_| stands)
+        match user {
+            Some(user) if stands => Ok(user),
+            Some(_) => Err(reason::ACCOUNT_LOCKED),
+            None => Err(reason::BAD_CREDENTIALS),
+        }
     }
 }
 
@@ -490,10 +499,13 @@ mod tests {
         let guard = AttemptGuard::default();
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(Some("user")).await, Some("user"));
+        assert_eq!(admission.settle(Some("user")).await, Ok("user"));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(None::<&str>).await, None);
+        assert_eq!(
+            admission.settle(None::<&str>).await,
+            Err(reason::BAD_CREDENTIALS)
+        );
     }
 
     #[tokio::test]
@@ -502,7 +514,10 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(None::<&str>).await, None);
+        assert_eq!(
+            admission.settle(None::<&str>).await,
+            Err(reason::BAD_CREDENTIALS)
+        );
 
         assert_eq!(
             recording.calls(),
@@ -516,7 +531,7 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(Some("user")).await, Some("user"));
+        assert_eq!(admission.settle(Some("user")).await, Ok("user"));
 
         assert_eq!(
             recording.calls(),
@@ -530,7 +545,10 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(Some("user")).await, None);
+        assert_eq!(
+            admission.settle(Some("user")).await,
+            Err(reason::ACCOUNT_LOCKED)
+        );
 
         assert_eq!(recording.names(), ["permits", "succeeded"]);
     }
@@ -541,10 +559,16 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(Some("user")).await, None);
+        assert_eq!(
+            admission.settle(Some("user")).await,
+            Err(reason::ACCOUNT_LOCKED)
+        );
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(None::<&str>).await, None);
+        assert_eq!(
+            admission.settle(None::<&str>).await,
+            Err(reason::ACCOUNT_LOCKED)
+        );
 
         assert_eq!(recording.names(), ["permits", "permits"]);
     }
@@ -641,7 +665,10 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt().unknown_user()).await;
-        assert_eq!(admission.settle(None::<&str>).await, None);
+        assert_eq!(
+            admission.settle(None::<&str>).await,
+            Err(reason::BAD_CREDENTIALS)
+        );
 
         assert_eq!(
             recording.calls(),

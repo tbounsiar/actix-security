@@ -20,21 +20,9 @@ use crate::http::security::ip_address::{
     remember_client_address, remembered_client_address, resolve_client_address, IpAddressMatcher,
 };
 use crate::http::security::permission::PermissionEvaluator;
+use crate::http::security::report::{self, Event, Refusals, Report};
 use crate::http::security::role_hierarchy::RoleHierarchy;
 use crate::http::security::user::User;
-
-/// IP address recorded in audit events: the socket peer, or `-` if unknown.
-///
-/// `X-Forwarded-For` and `Forwarded` are ignored because any client can set
-/// them; behind a reverse proxy this is the proxy's address. Events also carry
-/// `client_ip`, the address `hasIpAddress` uses (see
-/// `SecurityTransform::trusted_proxies`).
-#[cfg(feature = "audit")]
-fn get_client_ip(req: &ServiceRequest) -> String {
-    req.peer_addr()
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|| "-".to_string())
-}
 
 /// Seconds a client is told to wait when its credentials could not be
 /// checked. A password check takes tens of milliseconds and the checks that
@@ -304,13 +292,6 @@ where
     fn call(&self, req: ServiceRequest) -> Self::Future {
         let service = Rc::clone(&self.service);
 
-        // Step 0: Reject paths whose encoding could differ between the
-        // router and the authorization rules
-        if let Err(err) = check_path(req.path()) {
-            let response = err.error_response().map_into_right_body();
-            return Box::pin(async move { Ok(req.into_response(response)) });
-        }
-
         // Without proxies of its own, a nested transform would take the
         // proxy the outer one saw through for the client.
         let inherited = if self.trusted_proxies.is_empty() {
@@ -323,10 +304,22 @@ where
         // For the authenticator, which may hand it to a login attempt guard.
         remember_client_address(&req, remote_address);
 
+        // Step 0: Reject paths whose encoding could differ between the
+        // router and the authorization rules. After the client address is
+        // known, for the audit event.
+        if let Err(err) = check_path(req.path()) {
+            Report::new(Event::FirewallRejected)
+                .reason(err.reason())
+                .request(req.request())
+                .emit();
+            let response = err.error_response().map_into_right_body();
+            return Box::pin(async move { Ok(req.into_response(response)) });
+        }
+
         // Step 1: Authenticate - extract user from request
-        #[cfg(feature = "audit")]
         let has_authenticator = self.authenticator.is_some();
         AuthenticationUnavailable::reset(&req);
+        Refusals::reset(&req);
         let authentication = self
             .authenticator
             .as_ref()
@@ -359,49 +352,7 @@ where
             // kept from an earlier request is never used.
             let user = user.map(|u| u.with_remote_address(remote_address));
 
-            // Audit log authentication result. The username and path come
-            // from the request: `?` (Debug) escapes line breaks and quotes so
-            // they cannot forge log lines.
-            #[cfg(feature = "audit")]
-            {
-                let path = req.path().to_string();
-                let method = req.method().to_string();
-                let ip = get_client_ip(&req);
-                let client_ip = remote_address.map_or_else(|| "-".to_string(), |a| a.to_string());
-
-                if let Some(ref u) = user {
-                    tracing::info!(
-                        target: "actix_security::audit",
-                        event_type = "AUTHENTICATION_SUCCESS",
-                        user = ?u.get_username(),
-                        ip = %ip,
-                        client_ip = %client_ip,
-                        path = ?path,
-                        method = %method,
-                        "User authenticated successfully"
-                    );
-                } else if unavailable {
-                    tracing::debug!(
-                        target: "actix_security::audit",
-                        event_type = "AUTHENTICATION_UNAVAILABLE",
-                        ip = %ip,
-                        client_ip = %client_ip,
-                        path = ?path,
-                        method = %method,
-                        "Credentials not checked, request answered 503"
-                    );
-                } else if has_authenticator {
-                    tracing::debug!(
-                        target: "actix_security::audit",
-                        event_type = "AUTHENTICATION_ANONYMOUS",
-                        ip = %ip,
-                        client_ip = %client_ip,
-                        path = ?path,
-                        method = %method,
-                        "Anonymous request (no valid credentials)"
-                    );
-                }
-            }
+            report::authentication(&req, user.as_ref(), unavailable, has_authenticator);
 
             if unavailable {
                 let response = HttpResponse::ServiceUnavailable()
@@ -444,34 +395,9 @@ where
     // Without a user, a scope the application opened further out stays
     // readable.
     let user = user.or_else(SecurityContext::get_user);
-    SecurityContext::run_with(user, async move { service.call(req).await }).await
-}
-
-#[cfg(all(test, feature = "audit"))]
-mod tests {
-    use super::*;
-    use actix_web::test::TestRequest;
-
-    #[test]
-    fn audit_ip_is_socket_peer_not_forwarded_header() {
-        let req = TestRequest::default()
-            .peer_addr("192.0.2.10:4321".parse().unwrap())
-            .insert_header(("X-Forwarded-For", "203.0.113.66"))
-            .insert_header(("Forwarded", "for=198.51.100.7"))
-            .insert_header(("X-Real-IP", "198.51.100.8"))
-            .to_srv_request();
-
-        assert_eq!(get_client_ip(&req), "192.0.2.10");
-    }
-
-    #[test]
-    fn audit_ip_without_peer_is_dash_even_with_forwarded_header() {
-        let req = TestRequest::default()
-            .insert_header(("X-Forwarded-For", "203.0.113.66"))
-            .to_srv_request();
-
-        assert_eq!(get_client_ip(&req), "-");
-    }
+    let res = SecurityContext::run_with(user, async move { service.call(req).await }).await?;
+    report::handler_refusal(&res);
+    Ok(res)
 }
 
 #[cfg(test)]

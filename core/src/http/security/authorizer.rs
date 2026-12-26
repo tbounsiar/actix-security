@@ -10,6 +10,7 @@ use futures_util::future::LocalBoxFuture;
 use regex::{Regex, RegexBuilder};
 
 use crate::http::security::config::Authorizer;
+use crate::http::security::report::{Event, Report};
 use crate::http::security::user::User;
 
 #[cfg(feature = "http-basic")]
@@ -412,31 +413,29 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                 {
                     if self.check_access(u, access) {
                         // User has access, forward to inner service
-                        #[cfg(feature = "audit")]
-                        tracing::debug!(
-                            target: "actix_security::audit",
-                            event_type = "ACCESS_GRANTED",
-                            user = ?u.get_username(),
-                            path = ?path,
-                            "Access granted"
-                        );
+                        Report::new(Event::AccessGranted)
+                            .user(u.get_username())
+                            .request(req.request())
+                            .path(&path)
+                            .emit();
                         return Box::pin(async move {
                             let res = next(req).await?;
                             Ok(res.map_into_left_body())
                         });
                     } else {
                         // User lacks required access -> 403 Forbidden
-                        #[cfg(feature = "audit")]
-                        tracing::warn!(
-                            target: "actix_security::audit",
-                            event_type = "ACCESS_DENIED",
-                            user = ?u.get_username(),
-                            path = ?path,
-                            required_roles = ?access.roles,
-                            required_authorities = ?access.authorities,
-                            rule = ?access,
-                            "Access denied: insufficient permissions"
-                        );
+                        Report::new(Event::AccessDenied)
+                            .reason("url_rule")
+                            .user(u.get_username())
+                            .request(req.request())
+                            .path(&path)
+                            .detail("required_roles", &format_args!("{:?}", access.roles))
+                            .detail(
+                                "required_authorities",
+                                &format_args!("{:?}", access.authorities),
+                            )
+                            .detail("rule", &format_args!("{access:?}"))
+                            .emit();
                         return Box::pin(async move {
                             Ok(req.into_response(
                                 HttpResponse::Forbidden().finish().map_into_right_body(),
@@ -462,26 +461,14 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                     })
                 } else {
                     if !challenges.is_empty() {
-                        #[cfg(feature = "audit")]
-                        let auth_method = challenges
-                            .iter()
-                            .map(|c| match c.split(' ').next() {
-                                Some("Basic") => "http_basic",
-                                _ => "bearer",
-                            })
-                            .collect::<Vec<_>>()
-                            .join(",");
                         // HTTP Basic and/or bearer: 401 with one WWW-Authenticate
                         // header per scheme
-                        #[cfg(feature = "audit")]
-                        tracing::debug!(
-                            target: "actix_security::audit",
-                            event_type = "AUTHENTICATION_REQUIRED",
-                            path = ?path,
-                            auth_method = %auth_method,
-                            challenges = ?challenges,
-                            "Authentication required (WWW-Authenticate challenge)"
-                        );
+                        Report::new(Event::AuthenticationRequired)
+                            .reason("url_rule")
+                            .request(req.request())
+                            .path(&path)
+                            .detail("challenges", &format_args!("{challenges:?}"))
+                            .emit();
                         return Box::pin(async move {
                             let mut response = HttpResponse::Unauthorized();
                             for challenge in challenges {
@@ -492,14 +479,12 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                     }
 
                     // Redirect to login page (fallback when no challenge is configured)
-                    #[cfg(feature = "audit")]
-                    tracing::debug!(
-                        target: "actix_security::audit",
-                        event_type = "AUTHENTICATION_REQUIRED",
-                        path = ?path,
-                        redirect_to = %login_url,
-                        "Authentication required (redirecting to login)"
-                    );
+                    Report::new(Event::AuthenticationRequired)
+                        .reason("url_rule")
+                        .request(req.request())
+                        .path(&path)
+                        .detail("redirect_to", &login_url)
+                        .emit();
                     let redirect_url = login_url.to_string();
                     Box::pin(async move {
                         Ok(req.into_response(

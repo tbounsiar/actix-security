@@ -5,6 +5,7 @@
 
 use actix_web::{HttpMessage, HttpRequest};
 
+use crate::http::security::report::{Event, Report};
 use crate::http::security::User;
 
 use super::error::WebSocketSecurityError;
@@ -206,13 +207,27 @@ impl WebSocketSecurityConfig {
 
         // 3. Check authentication requirement
         if self.require_authentication && user.is_none() {
+            Report::new(Event::AuthenticationRequired)
+                .reason("websocket")
+                .request(req)
+                .emit();
             return Err(WebSocketSecurityError::Unauthorized);
         }
+
+        let denied = || {
+            Report::new(Event::AccessDenied)
+                .reason("websocket")
+                .user_of(req)
+                .request(req)
+        };
 
         // 4. Check role requirement
         if !self.required_roles.is_empty() {
             let roles_refs: Vec<&str> = self.required_roles.iter().map(|s| s.as_str()).collect();
             if !user.as_ref().is_some_and(|u| u.has_any_role(&roles_refs)) {
+                denied()
+                    .detail("required_roles", &format_args!("{:?}", self.required_roles))
+                    .emit();
                 return Err(WebSocketSecurityError::MissingRole {
                     role: self.required_roles.join(", "),
                 });
@@ -230,6 +245,12 @@ impl WebSocketSecurityConfig {
                 .as_ref()
                 .is_some_and(|u| u.has_any_authority(&auth_refs))
             {
+                denied()
+                    .detail(
+                        "required_authorities",
+                        &format_args!("{:?}", self.required_authorities),
+                    )
+                    .emit();
                 return Err(WebSocketSecurityError::MissingAuthority {
                     authority: self.required_authorities.join(", "),
                 });

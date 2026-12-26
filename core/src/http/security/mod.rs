@@ -173,6 +173,7 @@ pub use websocket::{
 // Internal modules (private implementation details)
 mod config;
 mod extractor;
+mod report;
 mod user;
 
 // Public modules

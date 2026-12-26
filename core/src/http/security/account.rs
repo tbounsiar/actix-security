@@ -774,9 +774,12 @@ impl AccountLockManager {
         let failures = match self.record(table, key, unknown_user) {
             Some(record) if record.lock_status.is_locked() => {
                 let status = record.lock_status.clone();
-                if let Some(pending) = table.pending.get(key) {
-                    // None of those that wait has anything to wait for.
-                    pending.freed.notify_waiters();
+                if let Some(pending) = table.pending.get(key).filter(|p| p.waiting > 0) {
+                    // None of those that wait has anything to wait for: each
+                    // one that is told comes here and tells the next. Not
+                    // `notify_waiters`, which misses the ones that were
+                    // counted as waiting and are not asleep yet.
+                    pending.freed.notify_one();
                 }
                 return Place::Locked(status);
             }
@@ -3182,6 +3185,75 @@ mod tests {
             let (outcomes, ()) = futures_util::future::join(waiting, fail).await;
             assert!(outcomes.into_iter().all(|outcome| outcome.is_err()));
             assert_eq!(pending(&manager), 0);
+        }
+
+        /// Two attempts have read the table and are about to sleep when the
+        /// last one running locks the account.
+        #[tokio::test]
+        async fn attempts_not_yet_asleep_are_told_of_the_lock() {
+            let manager = locks(1);
+            let first = manager.begin_attempt("alice", None).await.unwrap();
+            let about_to_wait: Vec<_> = (0..3)
+                .map(
+                    |_| match manager.take_place(&mut manager.table(), "alice", false) {
+                        Place::Wait(freed) => freed,
+                        _ => panic!("no place is left"),
+                    },
+                )
+                .collect();
+
+            assert!(first.fail().is_locked());
+
+            for freed in about_to_wait {
+                assert!(freed.notified().now_or_never().is_some(), "asleep for ever");
+                drop(Waiting {
+                    locks: &manager,
+                    key: "alice",
+                });
+                assert!(matches!(
+                    manager.take_place(&mut manager.table(), "alice", false),
+                    Place::Locked(_)
+                ));
+            }
+            assert_eq!(pending(&manager), 0);
+        }
+
+        /// Attempts that arrive while the account is being locked are told
+        /// too: one that has seen no place left, and is not asleep yet,
+        /// must not go to sleep with nothing running.
+        #[test]
+        fn attempts_that_arrive_during_the_lock_are_not_left_waiting() {
+            const THREADS: usize = 4;
+            const ROUNDS: usize = 2_000;
+            let managers: Vec<_> = (0..ROUNDS).map(|_| locks(2)).collect();
+            let start = std::sync::Barrier::new(THREADS);
+            let start = &start;
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        actix_web::rt::System::new().block_on(async {
+                            for manager in &managers {
+                                start.wait();
+                                let all = join_all((0..4).map(|_| async {
+                                    if let Ok(attempt) = manager.begin_attempt("alice", None).await
+                                    {
+                                        attempt.fail();
+                                    }
+                                }));
+                                let ended = tokio::time::timeout(Duration::from_secs(20), all);
+                                if ended.await.is_err() {
+                                    // The other threads wait at the barrier.
+                                    eprintln!("an attempt was left waiting");
+                                    std::process::abort();
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+            for manager in &managers {
+                assert_eq!(pending(manager), 0);
+            }
         }
 
         /// A client that goes away while it waits holds nothing.

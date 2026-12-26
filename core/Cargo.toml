@@ -89,7 +89,7 @@ pbkdf2 = { version = "0.13.0", default-features = false, features = ["phc", "get
 scrypt = { version = "0.12.0", default-features = false, features = ["phc", "getrandom"], optional = true }
 
 # HTTP Basic Auth (optional)
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 
 # JWT Authentication (optional)
 jsonwebtoken = { version = "9", optional = true }
@@ -124,6 +124,6 @@ flate2 = { version = "1", optional = true }
 
 [dev-dependencies]
 actix-session = { version = "0.10", features = ["cookie-session"] }
-base64 = "0.22"
+base64 = "0.23"
 rsa = "0.9"
 tokio = { version = "1", features = ["macros", "rt"] }

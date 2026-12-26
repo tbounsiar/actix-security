@@ -215,7 +215,7 @@ Referrer-Policy: strict-origin-when-cross-origin
 X-Frame-Options: DENY
 X-XSS-Protection: 0
 Content-Security-Policy: default-src 'self'
-Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+Strict-Transport-Security: max-age=31536000; includeSubDomains
 Referrer-Policy: no-referrer
 Permissions-Policy: geolocation=(), microphone=(), camera=()
 Cache-Control: no-cache, no-store, must-revalidate
@@ -304,6 +304,12 @@ SecurityHeaders::new()
 // Private caching
 SecurityHeaders::new()
     .cache_control("private, max-age=3600")</code></pre>
+<h3 id="invalid-values"><a class="header" href="#invalid-values">Invalid Values</a></h3>
+<p>A header value cannot hold a line break or another control character. The middleware does not send such a header and prints a warning on standard error when the application starts. To stop there instead, check the configuration first:</p>
+<pre><code class="language-rust">let headers = SecurityHeaders::new()
+    .content_security_policy(policy_from_configuration);
+headers.validate().expect("security headers");</code></pre>
+<p><code>validate</code> checks the form of the values, not what the policies say.</p>
 <h2 id="complete-example"><a class="header" href="#complete-example">Complete Example</a></h2>
 <pre><code class="language-rust">use actix_web::{get, App, HttpServer, HttpResponse, Responder};
 use actix_security::http::security::SecurityHeaders;
@@ -335,13 +341,15 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     .await
 }</code></pre>
 <h2 id="middleware-order"><a class="header" href="#middleware-order">Middleware Order</a></h2>
-<p>Place <code>SecurityHeaders</code> after authentication middleware but before your routes:</p>
+<p>Actix runs the last registered middleware first. Register <code>SecurityHeaders</code> last, so that the responses of the other middlewares (a 401, a redirect to the login page, a 429) go through it:</p>
 <pre><code class="language-rust">App::new()
-    .wrap(SecurityHeaders::default())  // Adds security headers
     .wrap(SecurityTransform::new()     // Handles auth
         .config_authenticator(/* ... */)
         .config_authorizer(/* ... */))
+    .wrap(RateLimiter::for_api())
+    .wrap(SecurityHeaders::default())  // Outermost: sees every response
     .service(/* ... */)</code></pre>
+<p>Some middlewares, <code>RateLimiter</code> among them, answer with an error rather than a response. <code>SecurityHeaders</code> leaves the error, its status and its body unchanged and adds the headers when the response is made from it. A middleware registered after <code>SecurityHeaders</code> still receives the same error.</p>
 <h2 id="testing"><a class="header" href="#testing">Testing</a></h2>
 <pre><code class="language-rust">use actix_web::{test, App, http::StatusCode};
 

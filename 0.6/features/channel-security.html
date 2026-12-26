@@ -248,11 +248,16 @@ ChannelSecurityConfig::new()
 <pre><code class="language-rust">ChannelSecurityConfig::require_https_everywhere()
     .canonical_host("app.example.com")</code></pre>
 <h2 id="behind-a-reverse-proxy"><a class="header" href="#behind-a-reverse-proxy">Behind a Reverse Proxy</a></h2>
-<p>When TLS ends at a proxy or a load balancer, the application only sees plain HTTP. <code>trust_proxy_headers(true)</code> makes the middleware read the scheme and the host from <code>Forwarded</code>, <code>X-Forwarded-Proto</code> and <code>X-Forwarded-Host</code>:</p>
-<pre><code class="language-rust">ChannelSecurityConfig::require_https_everywhere()
-    .trust_proxy_headers(true)
+<p>A request counts as HTTPS when the server accepted it on a TLS listener. The scheme of the request target (<code>GET https://example.com/login HTTP/1.1</code>) is ignored, since the client writes it.</p>
+<p>When TLS ends at a proxy or a load balancer, the application only sees plain HTTP. Give the middleware the addresses of your proxies, so that it reads the scheme and the host from their <code>X-Forwarded-Proto</code> and <code>X-Forwarded-Host</code>:</p>
+<pre><code class="language-rust">use actix_security::http::security::{ChannelSecurityConfig, IpAddressMatcher};
+
+ChannelSecurityConfig::require_https_everywhere()
+    .trusted_proxies([IpAddressMatcher::new("10.0.0.5").expect("valid address")])
     .canonical_host("app.example.com")</code></pre>
-<p>These headers are ignored by default, because a client can send them itself: <code>X-Forwarded-Proto: https</code> would skip the HTTPS requirement, and <code>X-Forwarded-Host</code> would make the redirect point to another host. Enable the option only when every request goes through a proxy that overwrites them, and keep <code>canonical_host</code> set so that the redirect host never comes from a header.</p>
+<p>These headers are ignored for any other peer, because a client can send them itself: <code>X-Forwarded-Proto: https</code> would skip the HTTPS requirement, and <code>X-Forwarded-Host</code> would make the redirect point to another host.</p>
+<p>The proxy has to set <code>X-Forwarded-Proto</code> on every request. If the header has several values, the request counts as HTTPS only when all of them are <code>https</code>, so a proxy must replace the header rather than append <code>http</code> to it. The redirect goes to the last value of <code>X-Forwarded-Host</code>; keep <code>canonical_host</code> set, since many proxies pass on the <code>X-Forwarded-Host</code> of the client. <code>Forwarded</code> is not read.</p>
+<p><code>trust_proxy_headers(true)</code> is the older option. It reads the first value of <code>Forwarded</code>, <code>X-Forwarded-Proto</code> and <code>X-Forwarded-Host</code> whoever sent them. Use it only when every request goes through a proxy that overwrites these headers, and always with <code>canonical_host</code>. It has no effect when <code>trusted_proxies</code> is set.</p>
 <h2 id="conditional-channel-security"><a class="header" href="#conditional-channel-security">Conditional Channel Security</a></h2>
 <p>Apply channel security based on environment:</p>
 <pre><code class="language-rust">let config = if std::env::var("PRODUCTION").is_ok() {
@@ -293,7 +298,7 @@ App::new()
 <li>Require HTTPS for every path in production and list the exceptions.</li>
 <li>Use <code>allow_http</code> for exceptions such as health checks. <code>require_http</code> downgrades HTTPS requests.</li>
 <li>Send HSTS and mark session cookies <code>Secure</code>: a redirect does not protect the request that triggered it.</li>
-<li>Set <code>canonical_host</code>, and enable <code>trust_proxy_headers</code> only behind a proxy that overwrites the forwarded headers.</li>
+<li>Set <code>canonical_host</code>, and name your reverse proxies with <code>trusted_proxies</code>.</li>
 <li>Give API clients <code>https://</code> URLs. A client that follows the redirect has already sent its credentials in clear.</li>
 </ol>
 

@@ -217,6 +217,7 @@ where
 <li>Extracts user via authenticator</li>
 <li>Stores the user in the request extensions, for the <code>AuthenticatedUser</code> extractor</li>
 <li>Hands the request to the authorizer, which calls your service or refuses</li>
+<li>Runs your service in a <code>SecurityContext</code> scope that holds the user</li>
 </ul>
 <h3 id="authenticator-trait"><a class="header" href="#authenticator-trait">Authenticator Trait</a></h3>
 <p>Defines how to extract user identity from requests.</p>
@@ -271,7 +272,7 @@ where
 4. User stored in the request extensions
    ↓
 5. Authorizer.process(req, user, next)
-   ├─ Granted: calls next
+   ├─ Granted: calls next, inside a SecurityContext scope
    ├─ Denied: 403 Forbidden
    └─ No user: 401 or redirect
    ↓
@@ -346,7 +347,7 @@ if !(user.has_role("ADMIN") || user.has_authority("write")) {
 <pre><code class="language-rust">// All traits require these bounds
 pub trait Authenticator: Clone + Send + Sync + 'static { }
 pub trait Authorizer: Clone + Send + Sync + 'static { }</code></pre>
-<p><strong>SecurityContext</strong> uses Tokio's task-local storage for safe async access:</p>
+<p><strong>SecurityContext</strong> uses Tokio's task-local storage for safe async access. The middleware sets it for the time of the downstream call:</p>
 <pre><code class="language-rust">tokio::task_local! {
     static SECURITY_CONTEXT: RefCell&lt;Option&lt;User&gt;&gt;;
 }</code></pre>

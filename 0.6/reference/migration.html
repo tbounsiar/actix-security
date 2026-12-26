@@ -181,6 +181,14 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="migration-guide"><a class="header" href="#migration-guide">Migration Guide</a></h1>
+<h2 id="upgrading-from-060-to-061"><a class="header" href="#upgrading-from-060-to-061">Upgrading from 0.6.0 to 0.6.1</a></h2>
+<p>0.6.1 is a security release without breaking API changes. It requires actix-web 4.15. These configurations worked with 0.6.0 and are refused now:</p>
+<ul>
+<li>A JWT key that does not fit the algorithm panics at startup: a PEM key with HS256, HS384 or HS512, or an HMAC secret with any other algorithm. Set the algorithm of the key.</li>
+<li>The resource server refuses a JWT with a <code>cnf</code> claim (bound to a client certificate or a DPoP key) or a <code>crit</code> header: it does not check them.</li>
+<li>A SAML IdP that signs only the assertion has to put <code>InResponseTo</code> on the <code>SubjectConfirmationData</code>. Otherwise have it sign the response.</li>
+</ul>
+<p><code>RateLimiter</code> counts IPv6 clients by /64 network. Behind a proxy that appends to <code>X-Forwarded-For</code>, replace <code>trust_proxy_headers(true)</code> with <code>trusted_proxies</code>: see <a href="../features/rate-limiting.html">Rate Limiting</a>.</p>
 <h2 id="upgrading-from-05-to-06"><a class="header" href="#upgrading-from-05-to-06">Upgrading from 0.5 to 0.6</a></h2>
 <p>0.6 fixes the most serious findings of a security audit; work on the others continues. Several fixes change a default, a signature or what a rule means. <code>CHANGELOG.md</code> has the full list; this section covers what can break a 0.5 application or change how it behaves.</p>
 <pre><code class="language-toml">[dependencies]
@@ -280,7 +288,7 @@ actix-security = "0.3"
 <p><code>OAuth2Client::new</code> returns an error when OIDC discovery fails, and <code>exchange_code</code> requires the nonce on the OIDC path.</p>
 <p>SAML responses must be signed with the configured <code>idp_certificate</code>. <code>NotOnOrAfter</code>, <code>Destination</code> and <code>Recipient</code> are required, and <code>InResponseTo</code> must match a stored AuthnRequest. Assertions need a <code>bearer</code> subject confirmation, and <code>want_assertions_encrypted(true)</code> now fails at configuration time. <code>SamlAuthResult</code> has a new <code>relay_state</code> field and <code>SamlError</code> a new <code>InvalidTimestamp</code> variant, so exhaustive matches need updating.</p>
 <h3 id="channel-security-rate-limiting-websocket"><a class="header" href="#channel-security-rate-limiting-websocket">Channel security, rate limiting, WebSocket</a></h3>
-<p><code>X-Forwarded-Proto</code>, <code>X-Forwarded-Host</code> and <code>X-Forwarded-For</code> are ignored unless you opt in with <code>trust_proxy_headers(true)</code> on <code>ChannelSecurityConfig</code> or <code>RateLimitConfig</code>. Enable it only behind a proxy that overwrites these headers.</p>
+<p><code>X-Forwarded-Proto</code>, <code>X-Forwarded-Host</code> and <code>X-Forwarded-For</code> are ignored unless you opt in with <code>trust_proxy_headers(true)</code> on <code>ChannelSecurityConfig</code> or <code>RateLimitConfig</code>. Enable it only behind a proxy that overwrites these headers. Since 0.6.1, prefer <code>trusted_proxies</code> on <code>RateLimiter</code> and <code>ChannelSecurityConfig</code>, which names the proxies to believe.</p>
 <p><code>KeyExtractor::extract</code> takes the <code>trust_proxy_headers</code> flag and returns a <code>String</code>. <code>RateLimitBuilder</code> is removed. <code>KeyExtractor::User</code> and <code>KeyExtractor::Header</code> key unauthenticated requests on the client IP, not on a hash of the header.</p>
 <p><code>WebSocketSecurityConfig::new()</code> and <code>Default</code> deny all origins. List the allowed origins, or call <code>OriginValidator::allow_any()</code> explicitly.</p>
 <h3 id="other-changes"><a class="header" href="#other-changes">Other changes</a></h3>
@@ -458,7 +466,7 @@ if (auth.getAuthorities().stream()
 
     HttpResponse::Ok()
 }</code></pre>
-<p>A handler takes the user as a parameter. <code>SecurityContext</code> is for code that does not receive it: it holds a user only inside a scope that the handler opens with <code>SecurityContext::run_with</code>, and the middleware does not fill it (see <a href="../features/security-context.html">Security Context</a>).</p>
+<p>A handler takes the user as a parameter. <code>SecurityContext</code> is for code that does not receive it: since 0.6.1 <code>SecurityTransform</code> fills it for everything it wraps (see <a href="../features/security-context.html">Security Context</a>).</p>
 <h2 id="common-migration-issues"><a class="header" href="#common-migration-issues">Common Migration Issues</a></h2>
 <h3 id="issue-role_-prefix-not-working"><a class="header" href="#issue-role_-prefix-not-working">Issue: ROLE_ prefix not working</a></h3>
 <p><strong>Problem:</strong> <code>#[secured("ROLE_ADMIN")]</code> doesn't match users with "ADMIN" role.</p>

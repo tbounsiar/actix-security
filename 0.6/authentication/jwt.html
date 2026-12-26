@@ -246,6 +246,19 @@ App::new()
 (<code>MIN_SECRET_LEN</code>). A short secret can be brute-forced offline, so this is
 treated as a startup misconfiguration. Load the secret from the environment
 or a secret store rather than hard-coding it.</p>
+<h3 id="asymmetric-keys"><a class="header" href="#asymmetric-keys">Asymmetric keys</a></h3>
+<p>RSA, EC and EdDSA keys are given as PEM text. A service that only verifies
+tokens uses the public key; one that signs them uses the private key:</p>
+<pre><code class="language-rust">// Verify RS256 tokens
+let verifier = JwtConfig::with_rsa_public_key(&amp;public_key_pem);
+
+// Sign with the private key
+let signer = JwtConfig::new(&amp;private_key_pem).algorithm(Algorithm::RS256);</code></pre>
+<p>The key has to fit the algorithm. <code>JwtAuthenticator::new</code> and
+<code>JwtTokenService::new</code> panic on a PEM key used with HS256, HS384 or HS512, and
+on a secret used with any other algorithm. A public key used as an HMAC secret
+would let anyone who has it sign tokens. HS256 is the default of
+<code>JwtConfig::new</code>, so a PEM key passed to it needs a call to <code>algorithm</code>.</p>
 <h3 id="expiration-validation"><a class="header" href="#expiration-validation">Expiration validation</a></h3>
 <p><code>exp</code> is required and <code>nbf</code> is enforced when present. The
 <code>dangerous_disable_exp_validation()</code> switch turns off <code>exp</code> checking: every

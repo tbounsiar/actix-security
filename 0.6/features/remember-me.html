@@ -230,13 +230,13 @@ RememberMeConfig::new(&amp;remember_me_key)
     .cookie_path("/")
 
     // Secure cookie (HTTPS only)
-    .secure(true)
+    .cookie_secure(true)
 
     // HttpOnly cookie (not accessible via JavaScript)
-    .http_only(true)
+    .cookie_http_only(true)
 
     // SameSite policy
-    .same_site(SameSite::Lax)</code></pre>
+    .cookie_same_site(SameSite::Lax)</code></pre>
 <h2 id="login-with-remember-me"><a class="header" href="#login-with-remember-me">Login with Remember-Me</a></h2>
 <p>When processing login, check if the user wants to be remembered:</p>
 <pre><code class="language-rust">use actix_security::http::security::RememberMeServices;
@@ -326,13 +326,18 @@ call <code>User::with_remember_me(true)</code> itself.</p>
     session.purge();
 
     // Clear remember-me cookie
-    let removal_cookie = remember_me.logout_cookie();
+    let removal_cookie = remember_me.logout();
 
     HttpResponse::Found()
         .cookie(removal_cookie)
         .insert_header(("Location", "/login"))
         .finish()
 }</code></pre>
+<p>With form login, <code>FormLoginHandler::on_logout</code> removes the cookie once it knows its name. Give it the name, path and domain set on <code>RememberMeConfig</code>: a browser keeps the cookie when the domain or the path differ.</p>
+<pre><code class="language-rust">FormLoginConfig::new()
+    .remember_me_cookie_name("remember-me")
+    .remember_me_cookie_path("/")
+    .remember_me_cookie_domain("example.com") // only if cookie_domain is set</code></pre>
 <h2 id="token-format"><a class="header" href="#token-format">Token Format</a></h2>
 <p>The remember-me token contains:</p>
 <pre><code>base64(username:expiration:signature)

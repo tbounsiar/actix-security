@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `argon2` 0.6. Hashes stored by earlier versions still verify, and the limits
+  on stored parameters are the same.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

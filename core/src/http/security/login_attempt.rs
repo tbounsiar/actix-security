@@ -296,7 +296,8 @@ pub trait LoginAttemptGuard: Send + Sync {
     fn permits<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool>;
 
     /// A permitted attempt had wrong credentials: a wrong password, or a
-    /// user that does not exist (see [`LoginAttempt::is_unknown_user`]).
+    /// user that does not exist (see [`LoginAttempt::is_unknown_user`]). Also
+    /// called when the password encoder panicked on the check.
     fn failed<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, ()>;
 
     /// A permitted attempt had the right credentials. Returns whether the

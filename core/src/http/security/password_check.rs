@@ -46,7 +46,7 @@
 //! pool is the only bound.
 
 use std::num::NonZeroUsize;
-use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 #[cfg(feature = "audit")]
@@ -257,6 +257,18 @@ impl PasswordCheckLimit {
         })
         .await
         .map_err(|_| PasswordCheckError::Interrupted)
+    }
+
+    /// [`run`](Self::run) for a check that may panic: `None` tells that it
+    /// did, and [`PasswordCheckError::Interrupted`] that it was never made.
+    pub(crate) async fn run_catching<T, F>(&self, check: F) -> Result<Option<T>, PasswordCheckError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        // Nothing of `check` is used after a panic.
+        self.run(move || std::panic::catch_unwind(AssertUnwindSafe(check)).ok())
+            .await
     }
 
     /// Refuses, without taking a place, when the limit is reached. For what

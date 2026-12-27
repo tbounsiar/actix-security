@@ -856,16 +856,14 @@ where
         let admission = self.login_attempts.admit(attempt).await;
         let hash = admission.hash_to_check(user.as_ref().map(User::get_password), &self.dummy_hash);
 
-        // A hash check costs tens of milliseconds of CPU (Argon2, bcrypt).
-        // Run inline, it would stall every connection on the worker, and any
-        // client can trigger it with made-up Basic credentials.
-        let encoder = Arc::clone(&self.encoder);
-        let password = password.to_string();
-        let matches = self
-            .password_checks
-            .run(move || encoder.matches(&password, &hash))
-            .await
-            .map_err(|error| (not_checked(error), error.report().account(account)))?;
+        let refused =
+            |error: PasswordCheckError| (not_checked(error), error.report().account(account));
+        let Some(matches) = self.matches(password, hash).await.map_err(refused)? else {
+            // The password was given to the encoder: a client whose attempts
+            // end this way would otherwise have as many as it wants.
+            let _ = admission.settle(None::<&User>).await;
+            return Err(refused(PasswordCheckError::Interrupted));
+        };
 
         // The unknown-user path verified the dummy hash above, and so did an
         // attempt the guard refused: each costs the same as a wrong
@@ -880,6 +878,25 @@ where
                     .regardless();
                 (UserDetailsError::InvalidCredentials, report)
             })
+    }
+
+    /// Checks a password against a hash, `None` when the encoder panics.
+    async fn matches(
+        &self,
+        password: &str,
+        hash: String,
+    ) -> Result<Option<bool>, PasswordCheckError>
+    where
+        E: 'static,
+    {
+        // A hash check costs tens of milliseconds of CPU (Argon2, bcrypt).
+        // Run inline, it would stall every connection on the worker, and any
+        // client can trigger it with made-up Basic credentials.
+        let encoder = Arc::clone(&self.encoder);
+        let password = password.to_string();
+        self.password_checks
+            .run_catching(move || encoder.matches(&password, &hash))
+            .await
     }
 
     /// Get the user details service.
@@ -2407,7 +2424,7 @@ mod async_authenticator_tests {
         }
 
         #[tokio::test]
-        async fn check_that_does_not_finish_is_not_reported_to_the_guard() {
+        async fn check_that_panics_is_reported_as_a_failure() {
             let guard = Arc::new(RecordingGuard::default());
             let auth = UserDetailsAuthenticator::new(SingleUserService, Panicking)
                 .password_check_limit(PasswordCheckLimit::new(1, 0))
@@ -2417,7 +2434,7 @@ mod async_authenticator_tests {
                 auth.authenticate("alice", "secret").await,
                 Err(UserDetailsError::Other(_))
             ));
-            assert_eq!(guard.names(), ["permits", "abandoned"]);
+            assert_eq!(guard.names(), ["permits", "failed"]);
         }
 
         #[tokio::test]

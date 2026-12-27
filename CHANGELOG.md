@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two attempt windows after its last lock ends. They counted from the last
   failure, so a lock longer than that was forgotten when it ended and the next
   one was the shortest again.
+- A login attempt whose password check panics is a failure for the login
+  attempt guard of `MemoryAuthenticator` and `UserDetailsAuthenticator`. It was
+  not counted.
 
 ### Added
 - `FormLoginConfig::read_form(..)` reads a login form, taken as

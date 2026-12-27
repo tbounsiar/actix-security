@@ -16,6 +16,7 @@
     - [HTTP Basic](./authentication/http-basic.md)
     - [JWT Authentication](./authentication/jwt.md)
     - [Session Authentication](./authentication/session-auth.md)
+    - [Default Login Page](./authentication/login-page.md)
     - [OAuth2 / OIDC](./authentication/oauth2.md)
     - [Custom Authenticators](./authentication/custom.md)
 

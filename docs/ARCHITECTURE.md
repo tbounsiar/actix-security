@@ -82,7 +82,7 @@ Each optional capability is a Cargo feature, gated with `#[cfg(feature = "...")]
 | `http_basic.rs` | `http-basic` | `httpBasic()` |
 | `jwt.rs` | `jwt` | resource server JWT |
 | `session.rs` | `session` | `sessionManagement()` |
-| `form_login.rs` | `form-login` | `formLogin()` |
+| `form_login.rs`, `login_page.rs` | `form-login` | `formLogin()` |
 | `remember_me.rs` | `remember-me` | `rememberMe()` |
 | `csrf.rs` | `csrf` | `csrf()` |
 | `oauth2.rs` | `oauth2` | `oauth2Login()` |

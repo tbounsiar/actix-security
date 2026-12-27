@@ -16,8 +16,9 @@
 use actix_security::http::security::{
     middleware::SecurityTransform, Argon2PasswordEncoder, AuthenticatedUser, AuthenticationManager,
     AuthorizationManager, CsrfConfig, CsrfProtection, CsrfToken, FormLoginConfig, FormLoginHandler,
-    LoginForm, MemoryAuthenticator, PasswordCheckError, PasswordEncoder, RequestMatcherAuthorizer,
-    SecurityHeaders, SessionAuthenticator, SessionConfig, SessionFixationStrategy, User,
+    LoginForm, LoginPage, MemoryAuthenticator, PasswordCheckError, PasswordEncoder,
+    RequestMatcherAuthorizer, SecurityHeaders, SessionAuthenticator, SessionConfig,
+    SessionFixationStrategy, User,
 };
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{
@@ -82,8 +83,8 @@ fn escape_html(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// The style sheet has its own URL: `SecurityHeaders::strict()` refuses
-/// inline styles.
+/// The style sheet of the home page has its own URL:
+/// `SecurityHeaders::strict()` refuses inline styles.
 #[get("/style.css")]
 async fn style() -> impl Responder {
     HttpResponse::Ok()
@@ -119,38 +120,17 @@ async fn index(req: HttpRequest, user: AuthenticatedUser) -> impl Responder {
         .body(html)
 }
 
-/// Login page (GET). A failed login comes back here with `?error`.
+/// Login page (GET), the default one of the library. A failed login comes back
+/// here with `?error`, a logout with `?logout`.
 #[get("/login")]
-async fn login_page(req: HttpRequest) -> impl Responder {
-    let error = if req.query_string() == "error" {
-        r#"<p class="error">Invalid username or password</p>"#
-    } else {
-        ""
-    };
-    let html = format!(
-        r#"<!DOCTYPE html>
-<html>
-<head>
-    <title>Login</title>
-    <link rel="stylesheet" href="/style.css">
-</head>
-<body>
-    <h1>Login</h1>
-    {error}
-    <form action="/login" method="post">
-        <input type="hidden" name="_csrf" value="{}">
-        <input type="text" name="username" placeholder="Username" required>
-        <input type="password" name="password" placeholder="Password" required>
-        <button type="submit">Sign In</button>
-    </form>
-    <p class="info">Test accounts: admin:admin, user:user</p>
-</body>
-</html>"#,
-        csrf_token(&req)
-    );
-    HttpResponse::Ok()
-        .content_type("text/html; charset=utf-8")
-        .body(html)
+async fn login_page(req: HttpRequest, page: web::Data<LoginPage>) -> impl Responder {
+    page.render(&req)
+}
+
+/// Stylesheet of the login page, at its default URL.
+#[get("/login.css")]
+async fn login_css(page: web::Data<LoginPage>) -> impl Responder {
+    page.stylesheet()
 }
 
 /// Login processing (POST)
@@ -192,16 +172,20 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
     let users = web::Data::new(users());
 
     // Form login configuration (similar to Spring Security's formLogin())
-    let form_login = web::Data::new(FormLoginHandler::new(
-        FormLoginConfig::new()
-            .login_page("/login")
-            .login_processing_url("/login")
-            .default_success_url("/")
-            .failure_url("/login?error")
-            .logout_url("/logout")
-            .logout_success_url("/login"),
-        SESSION_CONFIG.clone(),
-    ));
+    let config = FormLoginConfig::new()
+        .login_page("/login")
+        .login_processing_url("/login")
+        .default_success_url("/")
+        .failure_url("/login?error")
+        .logout_url("/logout")
+        .logout_success_url("/login?logout");
+    // The page posts to the URL and with the field names of the configuration
+    let page = web::Data::new(
+        LoginPage::new(&config)
+            .map_err(std::io::Error::other)?
+            .application_name("Form Login Example"),
+    );
+    let form_login = web::Data::new(FormLoginHandler::new(config, SESSION_CONFIG.clone()));
 
     // Demo only: with a new key at each start, a restart logs everyone out,
     // and two instances cannot read each other's cookies. Load the key from
@@ -212,7 +196,10 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
         App::new()
             .app_data(users.clone())
             .app_data(form_login.clone())
+            .app_data(page.clone())
+            // Public: outside the scope that asks for a login, and before it
             .service(style)
+            .service(login_css)
             .service(
                 // Middlewares run in reverse registration order: the session
                 // is loaded first, then the user is read from it, then the

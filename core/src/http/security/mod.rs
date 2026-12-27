@@ -14,6 +14,7 @@
 //! - `http_basic` - HTTP Basic Authentication support
 //! - `jwt` - JWT (JSON Web Token) Authentication
 //! - `login_attempt` - Guard asked about each login attempt of the password authenticators (LoginAttemptGuard)
+//! - `login_page` - Default login page and its stylesheet, for form login
 //! - `session` - Session-based Authentication, concurrent session control
 //! - `manager` - Factory methods (AuthenticationManager, AuthorizationManager)
 //! - `middleware` - Security middleware (SecurityTransform)
@@ -124,6 +125,8 @@ pub use ldap::{
     LdapAuthResult, LdapAuthenticator, LdapConfig, LdapContextMapper, LdapError, LdapOperations,
 };
 pub use login_attempt::{LoginAttempt, LoginAttemptGuard};
+#[cfg(feature = "form-login")]
+pub use login_page::{LoginPage, LoginPageColors, LoginPageError, LoginPageTexts, TextDirection};
 pub use manager::{AuthenticationManager, AuthorizationManager};
 #[cfg(feature = "oauth2")]
 pub use oauth2::{
@@ -205,6 +208,8 @@ pub mod jwt;
 #[cfg(feature = "ldap")]
 pub mod ldap;
 pub mod login_attempt;
+#[cfg(feature = "form-login")]
+pub mod login_page;
 pub mod manager;
 pub mod middleware;
 #[cfg(feature = "oauth2")]

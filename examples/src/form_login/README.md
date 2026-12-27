@@ -17,7 +17,7 @@ env_logger = "0.11"
 
 ## Features
 
-- HTML form-based authentication
+- The default login page of the library (`LoginPage`), light and dark, with its messages after a refused login and a logout
 - CSRF protection: the token is read from the hidden `_csrf` form field
 - Session fixation protection and CSRF token regeneration on login
 - Session invalidation on logout
@@ -41,8 +41,10 @@ The server will start at `http://localhost:8080`.
 | `/login` | GET | Login form page with the CSRF token |
 | `/login` | POST | Process login (`_csrf` field required) |
 | `/login?error` | GET | Login form with an error message |
+| `/login?logout` | GET | Login form after a logout |
 | `/logout` | POST | Invalidate the session (`_csrf` field required) |
-| `/style.css` | GET | Style sheet, public |
+| `/login.css` | GET | Style sheet of the login page, public |
+| `/style.css` | GET | Style sheet of the home page, public |
 
 ## Test Users
 
@@ -78,31 +80,21 @@ curl -i -X POST http://localhost:8080/login \
 
 ### CSRF Protection
 
-The login form includes a hidden CSRF token read from the request extensions:
-
-```html
-<form method="POST" action="/login">
-    <input type="hidden" name="_csrf" value="generated-token-here">
-    <input type="text" name="username" placeholder="Username">
-    <input type="password" name="password" placeholder="Password">
-    <button type="submit">Login</button>
-</form>
-```
+`LoginPage::render` writes the token that `CsrfProtection` put in the request extensions into a hidden field of the form. Without a token it answers 500.
 
 ## Code Overview
 
 ```rust
 // Form login configuration
-let form_login = FormLoginHandler::new(
-    FormLoginConfig::new()
-        .login_page("/login")
-        .login_processing_url("/login")
-        .default_success_url("/")
-        .failure_url("/login?error")
-        .logout_url("/logout")
-        .logout_success_url("/login"),
-    SESSION_CONFIG.clone(),
-);
+let config = FormLoginConfig::new()
+    .login_page("/login")
+    .login_processing_url("/login")
+    .default_success_url("/")
+    .failure_url("/login?error")
+    .logout_url("/logout")
+    .logout_success_url("/login?logout");
+let login_page = LoginPage::new(&config)?.application_name("Form Login Example");
+let form_login = FormLoginHandler::new(config, SESSION_CONFIG.clone());
 
 // Anonymous requests are sent to /login
 fn authorizer() -> RequestMatcherAuthorizer {
@@ -110,7 +102,9 @@ fn authorizer() -> RequestMatcherAuthorizer {
 }
 
 App::new()
-    .service(style) // public: outside the scope, and before it
+    // Public: outside the scope, and before it
+    .service(style)
+    .service(login_css) // page.stylesheet()
     .service(
         // Reverse registration order: the session is loaded, the user is
         // read from it, then the CSRF token of a POST is checked
@@ -124,6 +118,9 @@ App::new()
             .wrap(session_middleware), // SessionMiddleware, see main.rs
     )
     .wrap(SecurityHeaders::strict())
+
+// In the GET /login handler
+page.render(&req)
 
 // In the POST /login handler: the check runs off the worker thread
 match users.authenticate(&form.username, &form.password).await {
@@ -188,7 +185,7 @@ public class SecurityConfig extends WebSecurityConfigurerAdapter {
             .and()
             .logout()
                 .logoutUrl("/logout")
-                .logoutSuccessUrl("/login")
+                .logoutSuccessUrl("/login?logout")
             .and()
             .csrf();
     }

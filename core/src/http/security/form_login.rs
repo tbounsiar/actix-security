@@ -373,18 +373,12 @@ impl FormLoginConfig {
     /// }
     /// ```
     pub fn read_form(&self, fields: LoginFields) -> Result<LoginForm, LoginFormError> {
-        let remember_me_names = match &self.remember_me_parameter {
-            Some(name) => vec![name.as_str()],
-            None => DEFAULT_REMEMBER_ME_PARAMETERS.to_vec(),
-        };
         // One field read as two would put the password in the username, which
         // is logged.
-        if self.username_parameter == self.password_parameter
-            || remember_me_names.contains(&self.username_parameter.as_str())
-            || remember_me_names.contains(&self.password_parameter.as_str())
-        {
+        if self.has_conflicting_names() {
             return Err(LoginFormError::ConflictingNames);
         }
+        let remember_me_names = self.remember_me_names();
 
         let mut username = None;
         let mut password = None;
@@ -415,6 +409,22 @@ impl FormLoginConfig {
             password: required(password, &self.password_parameter)?,
             remember_me,
         })
+    }
+
+    /// The names under which `read_form` finds the remember-me checkbox.
+    fn remember_me_names(&self) -> Vec<&str> {
+        match &self.remember_me_parameter {
+            Some(name) => vec![name.as_str()],
+            None => DEFAULT_REMEMBER_ME_PARAMETERS.to_vec(),
+        }
+    }
+
+    /// Whether two fields of the form have the same name.
+    pub(crate) fn has_conflicting_names(&self) -> bool {
+        let remember_me_names = self.remember_me_names();
+        self.username_parameter == self.password_parameter
+            || remember_me_names.contains(&self.username_parameter.as_str())
+            || remember_me_names.contains(&self.password_parameter.as_str())
     }
 
     /// Build the cookie that removes the remember-me cookie, if configured.

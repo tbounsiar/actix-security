@@ -300,7 +300,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | [`resource_server`](./examples/src/resource_server/) | API accepting Keycloak access tokens (JWK Set or introspection) | `resource-server` |
 | [`rate_limiting`](./examples/src/rate_limiting/) | Rate limits by client address and by user | `rate-limit`, `http-basic`, `argon2` |
 | [`account_locking`](./examples/src/account_locking/) | Account lock after repeated wrong passwords | `account-lock`, `argon2` |
-| [`remember_me`](./examples/src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `argon2` |
+| [`remember_me`](./examples/src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `csrf`, `argon2` |
 | [`security_complete`](./examples/src/security_complete/) | The main protections combined | `form-login`, `csrf`, `rate-limit`, `account-lock`, `audit` |
 
 ## Feature Flags

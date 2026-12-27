@@ -3,6 +3,7 @@
 use actix_security::http::security::account::{
     check_login, AccountLockManager, LockConfig, LockStatus, LoginCheckResult,
 };
+use actix_security::http::security::{MemoryAuthenticator, PasswordEncoder, User};
 use std::time::Duration;
 
 #[path = "../src/account_locking/main.rs"]
@@ -259,6 +260,10 @@ async fn test_permanent_lock() {
 
 // The account_locking example, seen from a client
 
+fn start_example(config: LockConfig) -> String {
+    support::start(|listener| example::run(listener, example::users(), config))
+}
+
 async fn log_in(url: &str, username: &str, password: &str) -> (u16, String) {
     let response = support::browser()
         .post(format!("{url}/login"))
@@ -271,7 +276,7 @@ async fn log_in(url: &str, username: &str, password: &str) -> (u16, String) {
 
 #[actix_web::test]
 async fn example_refuses_the_right_password_of_a_locked_account() {
-    let url = support::start(|listener| example::run(listener, example::lock_config()));
+    let url = start_example(example::lock_config());
 
     assert_eq!(log_in(&url, "user", "wrong").await.0, 401);
     // Another spelling of the name counts for the same account
@@ -288,7 +293,7 @@ async fn example_refuses_the_right_password_of_a_locked_account() {
 
 #[actix_web::test]
 async fn example_does_not_tell_which_names_exist() {
-    let url = support::start(|listener| example::run(listener, example::lock_config()));
+    let url = start_example(example::lock_config());
 
     for n in 1..=4 {
         let known = log_in(&url, "user", "wrong").await;
@@ -299,7 +304,7 @@ async fn example_does_not_tell_which_names_exist() {
 
 #[actix_web::test]
 async fn example_forgets_the_failures_after_a_login() {
-    let url = support::start(|listener| example::run(listener, example::lock_config()));
+    let url = start_example(example::lock_config());
 
     for _ in 0..2 {
         for _ in 0..2 {
@@ -311,7 +316,7 @@ async fn example_forgets_the_failures_after_a_login() {
 
 #[actix_web::test]
 async fn example_shares_the_attempts_between_parallel_requests() {
-    let url = support::start(|listener| example::run(listener, example::lock_config()));
+    let url = start_example(example::lock_config());
 
     let logins = (0..12).map(|_| log_in(&url, "user", "wrong"));
     let answers = futures_util::future::join_all(logins).await;
@@ -324,7 +329,7 @@ async fn example_shares_the_attempts_between_parallel_requests() {
 #[actix_web::test]
 async fn example_accepts_the_right_password_once_the_lock_ends() {
     let config = example::lock_config().lockout_duration(Duration::from_secs(2));
-    let url = support::start(|listener| example::run(listener, config));
+    let url = start_example(config);
 
     for _ in 0..3 {
         log_in(&url, "user", "wrong").await;
@@ -333,4 +338,44 @@ async fn example_accepts_the_right_password_once_the_lock_ends() {
 
     actix_web::rt::time::sleep(Duration::from_millis(2100)).await;
     assert_eq!(log_in(&url, "user", "user").await.0, 200);
+}
+
+/// An encoder that breaks off on one stored value.
+struct Fragile;
+
+impl PasswordEncoder for Fragile {
+    fn encode(&self, raw_password: &str) -> String {
+        format!("encoded-{raw_password}")
+    }
+
+    fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
+        assert_ne!(encoded_password, "unreadable");
+        self.encode(raw_password) == encoded_password
+    }
+}
+
+#[actix_web::test]
+async fn example_locks_an_account_whose_password_check_breaks_off() {
+    let users = MemoryAuthenticator::with_encoder(Fragile).with_user(User::with_encoded_password(
+        "broken",
+        "unreadable".to_string(),
+    ));
+    let url = support::start(|listener| example::run(listener, users, example::lock_config()));
+
+    for n in 1..=4 {
+        let broken = log_in(&url, "broken", "wrong").await;
+        assert_eq!(broken.0, if n < 3 { 401 } else { 403 }, "attempt {n}");
+        assert_eq!(broken, log_in(&url, "nobody", "wrong").await, "attempt {n}");
+    }
+}
+
+/// `cleanup` drops a record two windows after its last failure: a longer lock
+/// would be forgotten as soon as it ends, and the next one would be short.
+#[test]
+fn example_remembers_the_last_lock_after_it_ends() {
+    let config = example::lock_config();
+    let minutes = |n| config.lockout_duration_for(n).as_secs() / 60;
+
+    assert_eq!([1, 2, 3, 4].map(minutes), [15, 30, 60, 60]);
+    assert!(config.max_lockout_duration < config.attempt_window * 2);
 }

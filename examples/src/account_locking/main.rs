@@ -45,7 +45,7 @@ struct LoginRequest {
 /// No `login_attempt_guard` here, because `login` counts the attempts. With
 /// both, the authenticator would wait for the attempt that the handler
 /// holds, and the request would never end.
-fn users() -> MemoryAuthenticator {
+pub fn users() -> MemoryAuthenticator {
     let encoder = Argon2PasswordEncoder::new();
 
     AuthenticationManager::in_memory_authentication()
@@ -59,16 +59,20 @@ fn users() -> MemoryAuthenticator {
         )
 }
 
-/// 3 attempts, then a lock of 15 minutes
+/// 3 attempts within an hour, then a lock of 15 minutes
 pub fn lock_config() -> LockConfig {
     LockConfig::new()
         .max_attempts(3)
         .lockout_duration(Duration::from_secs(15 * 60))
-        // Each lock of an account lasts twice as long as the one before, up
-        // to this. Anyone who knows a username can lock its account: this is
-        // the outage accepted for one user.
+        // Each lock of an account lasts twice as long as the one before: 15
+        // minutes, 30 minutes, then an hour. Anyone who knows a username can
+        // lock its account: this is the outage accepted for one user.
         .progressive_lockout(true)
-        .max_lockout_duration(Duration::from_secs(24 * 60 * 60))
+        .max_lockout_duration(Duration::from_secs(60 * 60))
+        // `cleanup` forgets an account, and how long its last lock was, two
+        // windows after its last failure. Keep the longest lock well under
+        // that, or the next one would be the shortest again.
+        .attempt_window(Duration::from_secs(60 * 60))
 }
 
 /// The one answer for a locked account. Another one after a right password
@@ -76,13 +80,6 @@ pub fn lock_config() -> LockConfig {
 fn locked() -> HttpResponse {
     HttpResponse::Forbidden().json(serde_json::json!({
         "error": "Too many failed login attempts. Try again later."
-    }))
-}
-
-/// The one answer for a wrong password and for an unknown name
-fn invalid_credentials() -> HttpResponse {
-    HttpResponse::Unauthorized().json(serde_json::json!({
-        "error": "Invalid credentials"
     }))
 }
 
@@ -123,13 +120,6 @@ async fn login(
                 "username": user.get_username()
             }))
         }
-        // A wrong password or an unknown name: counted and answered alike
-        Ok(None) => {
-            if attempt.fail().is_locked() {
-                return locked();
-            }
-            invalid_credentials()
-        }
         // Too many checks at once: this password was not looked at, which is
         // neither a failure nor a success. Dropping the attempt gives it back.
         Err(PasswordCheckError::Overloaded) => {
@@ -138,23 +128,35 @@ async fn login(
                 .insert_header(("Retry-After", "1"))
                 .finish()
         }
-        // Not counted either, but answered like a wrong password: the check
-        // may have failed on the stored hash of this account alone
-        Err(error) => {
-            drop(attempt);
-            log::error!("the password check of a login did not finish: {error}");
-            invalid_credentials()
+        // A wrong password, an unknown name, or a check that broke off:
+        // counted and answered alike. The check may break off for one account
+        // alone, because of its stored hash: without a lock like the others,
+        // it would show that the account exists.
+        outcome => {
+            if let Err(error) = outcome {
+                log::error!("the password check of a login did not finish: {error}");
+            }
+            if attempt.fail().is_locked() {
+                return locked();
+            }
+            HttpResponse::Unauthorized().json(serde_json::json!({
+                "error": "Invalid credentials"
+            }))
         }
     }
 }
 
 /// Builds the server on a listener, so that the tests can pick a free port.
-pub fn run(listener: TcpListener, config: LockConfig) -> std::io::Result<Server> {
+pub fn run(
+    listener: TcpListener,
+    users: MemoryAuthenticator,
+    config: LockConfig,
+) -> std::io::Result<Server> {
     // One manager for the process: made inside the closure below, there would
     // be one for each worker thread, and as many times the 3 attempts.
     let locks = AccountLockManager::new(config);
     let shared_locks = web::Data::new(locks.clone());
-    let users = web::Data::new(users());
+    let users = web::Data::new(users);
 
     // Forgets the accounts that have been quiet for a while
     actix_web::rt::spawn(async move {
@@ -192,5 +194,5 @@ async fn main() -> std::io::Result<()> {
     println!("    -d '{{\"username\":\"user\",\"password\":\"wrong\"}}'");
     println!();
 
-    run(TcpListener::bind("127.0.0.1:8080")?, lock_config())?.await
+    run(TcpListener::bind("127.0.0.1:8080")?, users(), lock_config())?.await
 }

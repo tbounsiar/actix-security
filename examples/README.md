@@ -111,7 +111,7 @@ cargo test -p actix-security-examples -- --nocapture
 | [`oidc_keycloak`](src/oidc_keycloak/) | OIDC with Keycloak | `oauth2`, `resource-server`, `session`, `csrf` | 8081 |
 | [`rate_limiting`](src/rate_limiting/) | Rate limits by client address and by user | `rate-limit`, `http-basic`, `argon2` | 8080 |
 | [`account_locking`](src/account_locking/) | Account lock after repeated wrong passwords | `account-lock`, `argon2` | 8080 |
-| [`remember_me`](src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `argon2` | 8080 |
+| [`remember_me`](src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `csrf`, `argon2` | 8080 |
 | [`security_complete`](src/security_complete/) | The main protections combined | `form-login`, `csrf`, `rate-limit`, `account-lock`, `audit` | 8082 |
 
 ## Example Details

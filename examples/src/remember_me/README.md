@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.7", features = ["remember-me", "argon2"] }
+actix-security = { version = "0.7", features = ["remember-me", "csrf", "argon2"] }
 actix-session = { version = "0.12", features = ["cookie-session"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -22,7 +22,7 @@ env_logger = "0.11"
 - Remember-me cookie valid for 14 days, set only when the user asks for it
 - Altered and expired cookies refused
 - A sensitive page that asks a remembered user for the password
-- Logout that ends the session and removes the cookie
+- Logout that removes both cookies from the browser, protected by a CSRF token
 
 ## Running the Example
 
@@ -36,9 +36,9 @@ The server will start at `http://localhost:8080`.
 
 | Endpoint | Method | Authorization | Description |
 |----------|--------|---------------|-------------|
-| `/login` | POST | None | Check the credentials (JSON body) and create the session. `"remember_me": true` adds the cookie |
-| `/logout` | POST | None | End the session and remove the cookie |
-| `/dashboard` | GET | Session or remember-me cookie | `401` without either |
+| `/login` | POST | None | Check the credentials (JSON body) and create the session. `"remember_me": true` adds the cookie. Returns a CSRF token |
+| `/logout` | POST | CSRF token | Remove the session and the remember-me cookie. `403` without the token |
+| `/dashboard` | GET | Session or remember-me cookie | `401` without either. Returns the CSRF token of the session |
 | `/account` | GET | Login with the password | `401` for an anonymous request, `403` for a remembered user |
 
 ## Test Users
@@ -86,7 +86,13 @@ curl -i -H "Cookie: remember-me=bm90OmE6dG9rZW4=" http://localhost:8080/dashboar
 ### Logout
 
 ```bash
-curl -b cookies.txt -c cookies.txt -X POST http://localhost:8080/logout
+# Without the CSRF token (403): the user stays logged in
+curl -i -b cookies.txt -X POST http://localhost:8080/logout
+
+TOKEN=$(curl -s -b cookies.txt http://localhost:8080/dashboard \
+  | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
+curl -b cookies.txt -c cookies.txt -X POST http://localhost:8080/logout \
+  -H "X-CSRF-TOKEN: $TOKEN"
 
 # 401
 curl -i -b cookies.txt http://localhost:8080/dashboard
@@ -140,6 +146,18 @@ HttpResponse::Ok().cookie(remember_me.logout())
 async fn account(user: AuthenticatedUser) -> impl Responder { ... }
 ```
 
+### CSRF Protection
+
+`CsrfProtection` refuses a `POST` without the token of the session, `/login` aside:
+
+```rust
+.wrap(CsrfProtection::new(CsrfConfig::new().ignore_path("/login")))
+```
+
+`SameSite=Lax` is not enough for `/logout`. A form on another site can still post there without the cookies, and the answer would remove the remember-me cookie of the visitor.
+
+A client has no token before its login. `/login` can do without because it takes JSON only: a page of another site cannot send that, as long as no CORS rule allows it. The login returns the token of the new session, and a remembered user gets one from `/dashboard`.
+
 ### The Cookie
 
 It holds the username, the expiry date and a signature (HMAC-SHA256) of both and of the stored password hash. It is signed, not encrypted: whoever has it can read the username.
@@ -158,9 +176,9 @@ It holds the username, the expiry date and a signature (HMAC-SHA256) of both and
 - Remove both `cookie_secure(false)` lines, for the session and for remember-me, and serve the application over HTTPS. Over plain HTTP, anyone on the network can copy a cookie that logs in for 14 days.
 - Load the two keys from a secret store. The remember-me key is at least 32 random bytes, the same at each start and on each instance. The example generates new ones at each start, which forgets everyone.
 - Load the users from a store. The example hashes the demo passwords again at each start, which also invalidates the cookies.
-- A logout removes the cookie from the browser. A copy of it works until it expires or the password changes. To end the copies too, keep the tokens on the server.
+- A logout removes the two cookies from the browser, and ends no copy of them made before. With `CookieSessionStore` the state is in the session cookie: a copy works until a time limit ends it, 30 minutes without a request or 12 hours after the login here. The [security_complete](../security_complete/README.md) example shows the registry that ends these copies too. A copy of the remember-me cookie works until it expires or the password changes, whatever the session does.
 - Ask for the password again before a sensitive operation, with `isFullyAuthenticated()`.
-- The example has no CSRF token. A cross-site page cannot use the cookies here: both are `SameSite=Lax`, and `/login` takes JSON only. An application with HTML forms adds `CsrfProtection`, as [form_login](../form_login/README.md) does.
+- With an HTML login form, remove `ignore_path("/login")` and put the token in the form, as [form_login](../form_login/README.md) does.
 - Nothing here limits the password guesses: see [rate_limiting](../rate_limiting/README.md) and [account_locking](../account_locking/README.md).
 
 ## Spring Security Equivalent

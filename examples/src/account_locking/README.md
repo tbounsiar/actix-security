@@ -18,7 +18,7 @@ env_logger = "0.11"
 
 ## Features
 
-- 3 failed attempts lock an account for 15 minutes, then twice as long each time, at most 24 hours
+- 3 failed attempts within an hour lock an account for 15 minutes, the next lock lasts 30 minutes, and the following ones an hour. Two hours without a failed attempt, and the account starts again at 15 minutes
 - Attempts counted before the password check, so that requests sent together do not get more of them
 - One answer for a locked account, whichever password is sent
 - The same answers for a name that has no account
@@ -97,16 +97,17 @@ match users
         }
         // ... 200
     }
-    Ok(None) => {
+    // The password was not looked at: neither a failure nor a success
+    Err(PasswordCheckError::Overloaded) => {
+        drop(attempt);
+        // ... 503
+    }
+    // A wrong password, an unknown name, or a check that broke off
+    outcome => {
         if attempt.fail().is_locked() {
             return locked();
         }
-        invalid_credentials()
-    }
-    // The check was not made: neither a failure nor a success
-    Err(error) => {
-        drop(attempt);
-        // ... see main.rs
+        // ... 401
     }
 }
 ```
@@ -116,10 +117,12 @@ match users
 | How the check ended | Call | Effect |
 |---------------------|------|--------|
 | Right password | `succeed()` | Clears the failures sent from this address. `false` if the account was locked meanwhile |
-| Wrong password, unknown name | `fail()` | Records a failure. Returns the lock status that follows |
-| Not made | drop the attempt | Gives the attempt back and records nothing |
+| Wrong password, unknown name, check that broke off | `fail()` | Records a failure. Returns the lock status that follows |
+| Refused, too many at once | drop the attempt | Gives the attempt back and records nothing |
 
 An attempt that is held for longer than the check keeps the other logins of the account waiting.
+
+A check that breaks off counts as a failure because it may do so for one account alone, on its stored hash. An account that never locks while the unknown names do would show that it exists.
 
 `authenticate` runs the check off the worker threads and takes the same time for an unknown name.
 
@@ -136,6 +139,7 @@ Never do both with the same manager: the authenticator waits for the attempt tha
 - Anyone who knows a username can lock its account with three wrong passwords. Choose the thresholds with that in mind, and give an administrator a way to call `AccountLockManager::unlock`.
 - Put a [rate limiter](../rate_limiting/README.md) in front of `/login`. A lock does nothing against one password tried on many accounts, and the names that have no account take a place in the table of the manager.
 - Behind a reverse proxy, `client_address` returns the address of the proxy. Call `resolve_client_address(&req, &proxies)` with your proxies, or the login of a user clears the failures sent by everyone else.
+- `cleanup` forgets an account two `attempt_window`s after its last failure, unless it is locked. Keep `max_lockout_duration` well under that, as here: otherwise a long lock can be forgotten as soon as it ends, and the next one is short again.
 - The locks live in the process. A restart clears them, and several instances do not share them.
 
 [Account Locking](../../../docs/src/features/account-locking.md) in the guide explains each of these points.

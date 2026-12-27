@@ -307,13 +307,31 @@ async fn example_refuses_an_expired_cookie() {
     assert_eq!(status_with(&url, "/dashboard", token).await, 401);
 }
 
+async fn csrf_token(client: &reqwest::Client, url: &str) -> String {
+    let response = support::get(client, format!("{url}/dashboard")).await;
+    assert_eq!(response.status(), 200);
+    let page: serde_json::Value = response.json().await.unwrap();
+    page["csrf_token"].as_str().expect("token").to_string()
+}
+
+async fn log_out(client: &reqwest::Client, url: &str, token: &str) -> reqwest::Response {
+    client
+        .post(format!("{url}/logout"))
+        .header("X-CSRF-TOKEN", token)
+        .send()
+        .await
+        .unwrap()
+}
+
 #[actix_web::test]
 async fn example_removes_the_cookie_at_logout_and_when_not_chosen() {
     let url = start_example(example::remember_me_config(KEY));
     let client = support::browser();
 
     log_in(&client, &url, true).await;
-    let response = client.post(format!("{url}/logout")).send().await.unwrap();
+    let token = csrf_token(&client, &url).await;
+    let response = log_out(&client, &url, &token).await;
+    assert_eq!(response.status(), 200);
     let removal = remember_me_cookie(&response);
     assert_eq!(cookie_value(&removal), "");
     assert!(removal.contains("Max-Age=0"));
@@ -323,4 +341,71 @@ async fn example_removes_the_cookie_at_logout_and_when_not_chosen() {
     log_in(&client, &url, true).await;
     let cookie = log_in(&client, &url, false).await;
     assert_eq!(cookie_value(&cookie), "");
+}
+
+#[actix_web::test]
+async fn example_refuses_a_logout_without_the_csrf_token() {
+    let url = start_example(example::remember_me_config(KEY));
+    let client = support::browser();
+    let cookie = log_in(&client, &url, true).await;
+    let remember_me = format!("remember-me={}", cookie_value(&cookie));
+
+    // From the page of the user, from another site, which sends no cookie, and
+    // from a client that only has the remember-me cookie
+    let stranger = support::browser();
+    for request in [
+        client.post(format!("{url}/logout")),
+        client
+            .post(format!("{url}/logout"))
+            .header("X-CSRF-TOKEN", "wrong"),
+        stranger.post(format!("{url}/logout")),
+        support::browser()
+            .post(format!("{url}/logout"))
+            .header("Cookie", remember_me),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 403);
+        let removed = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .any(|cookie| cookie.to_str().unwrap().starts_with("remember-me="));
+        assert!(!removed, "the remember-me cookie stays");
+    }
+
+    let response = support::get(&client, format!("{url}/account")).await;
+    assert_eq!(response.status(), 200, "still logged in");
+}
+
+#[actix_web::test]
+async fn example_replaces_the_session_at_login() {
+    let url = start_example(example::remember_me_config(KEY));
+    let client = support::browser();
+    log_in(&client, &url, false).await;
+    let before = csrf_token(&client, &url).await;
+
+    let response = client
+        .post(format!("{url}/login"))
+        .json(&serde_json::json!({ "username": "admin", "password": "admin" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let session = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .find_map(|cookie| cookie.to_str().unwrap().strip_prefix("session-id="))
+        .expect("a new session cookie");
+    assert!(session.contains("HttpOnly") && session.contains("SameSite=Lax"));
+
+    let response = support::get(&client, format!("{url}/dashboard")).await;
+    let page = response.text().await.unwrap();
+    assert!(page.contains("admin"), "{page}");
+
+    // Nothing of the session before is left in the new one
+    let after = csrf_token(&client, &url).await;
+    assert_ne!(before, after);
+    assert_eq!(log_out(&client, &url, &before).await.status(), 403);
+    assert_eq!(log_out(&client, &url, &after).await.status(), 200);
 }

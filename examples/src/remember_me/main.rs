@@ -26,16 +26,17 @@
 //! ```
 
 use actix_security::http::security::{
-    middleware::SecurityTransform, Argon2PasswordEncoder, AuthenticatedUser, AuthenticationManager,
-    Authenticator, MemoryAuthenticator, PasswordCheckError, PasswordEncoder, RememberMeConfig,
-    RememberMeServices, SessionAuthenticator, SessionConfig, User,
+    middleware::SecurityTransform, regenerate_token, Argon2PasswordEncoder, AuthenticatedUser,
+    AuthenticationManager, Authenticator, CsrfConfig, CsrfProtection, CsrfToken,
+    MemoryAuthenticator, PasswordCheckError, PasswordEncoder, RememberMeConfig, RememberMeServices,
+    SessionAuthenticator, SessionConfig, SessionFixationStrategy, User,
 };
 use actix_security::pre_authorize;
 use actix_session::{storage::CookieSessionStore, Session, SessionExt, SessionMiddleware};
 use actix_web::{
     cookie::{Key, SameSite},
     dev::{Server, ServiceRequest},
-    get, post, web, App, HttpResponse, HttpServer, Responder,
+    get, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder,
 };
 use serde::Deserialize;
 use std::net::TcpListener;
@@ -55,6 +56,9 @@ struct LoginRequest {
 /// and out.
 static SESSION_CONFIG: LazyLock<SessionConfig> = LazyLock::new(|| {
     SessionConfig::new()
+        // A login starts from an empty session: a CSRF token planted before it
+        // is worthless, also when the login comes from the cookie
+        .fixation_strategy(SessionFixationStrategy::NewSession)
         .idle_timeout(Duration::from_secs(30 * 60))
         .max_lifetime(Duration::from_secs(12 * 60 * 60))
 });
@@ -131,9 +135,11 @@ fn authenticator() -> RememberMeAuthenticator {
     RememberMeAuthenticator
 }
 
-/// Login endpoint
+/// Login endpoint. The client sends the `csrf_token` of the answer back in
+/// the `X-CSRF-TOKEN` header of its later `POST` requests.
 #[post("/login")]
 async fn login(
+    req: HttpRequest,
     session: Session,
     users: web::Data<MemoryAuthenticator>,
     remember_me: web::Data<RememberMeServices>,
@@ -164,6 +170,14 @@ async fn login(
         log::error!("no session for {}: {error}", user.get_username());
         return HttpResponse::InternalServerError().finish();
     }
+    let csrf_token = match regenerate_token(&req) {
+        Ok(Some(token)) => token,
+        _ => {
+            log::error!("no CSRF token for {}", user.get_username());
+            SessionAuthenticator::logout(&session, &SESSION_CONFIG);
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
 
     // Without the choice, a cookie left by an earlier login is removed. It
     // would bring its own user back at the end of this session.
@@ -175,12 +189,16 @@ async fn login(
     HttpResponse::Ok().cookie(cookie).json(serde_json::json!({
         "message": "Login successful",
         "username": user.get_username(),
-        "remembered": credentials.remember_me
+        "remembered": credentials.remember_me,
+        "csrf_token": csrf_token.value()
     }))
 }
 
 /// Logout endpoint. Ends the session and removes the remember-me cookie:
 /// with one of them left, the user would still be logged in.
+///
+/// `CsrfProtection` has checked the token. Without it, a form on another site
+/// could post here, and the answer would remove the cookie of the visitor.
 #[post("/logout")]
 async fn logout(session: Session, remember_me: web::Data<RememberMeServices>) -> impl Responder {
     SessionAuthenticator::logout(&session, &SESSION_CONFIG);
@@ -191,12 +209,17 @@ async fn logout(session: Session, remember_me: web::Data<RememberMeServices>) ->
         }))
 }
 
-/// Protected dashboard: open to a remembered user
+/// Protected dashboard: open to a remembered user, who gets the CSRF token
+/// of the new session here
 #[get("/dashboard")]
-async fn dashboard(user: AuthenticatedUser) -> impl Responder {
+async fn dashboard(
+    user: AuthenticatedUser,
+    csrf_token: Option<web::ReqData<CsrfToken>>,
+) -> impl Responder {
     HttpResponse::Ok().json(serde_json::json!({
         "message": format!("Welcome to dashboard, {}!", user.get_username()),
-        "remembered": user.is_remember_me()
+        "remembered": user.is_remember_me(),
+        "csrf_token": csrf_token.as_ref().map(|token| token.value())
     }))
 }
 
@@ -231,6 +254,14 @@ pub fn run(listener: TcpListener, remember_me: RememberMeConfig) -> std::io::Res
         App::new()
             .app_data(users.clone())
             .app_data(remember_me.clone())
+            // Middlewares run in reverse registration order: the session is
+            // loaded, then the user is read from it, or from the remember-me
+            // cookie, then the CSRF token of a POST is checked.
+            .wrap(CsrfProtection::new(
+                // A client has no token before its login. `/login` takes JSON
+                // only, which a page of another site cannot send.
+                CsrfConfig::new().ignore_path("/login"),
+            ))
             .wrap(
                 SecurityTransform::new()
                     .config_authenticator(authenticator)
@@ -238,8 +269,6 @@ pub fn run(listener: TcpListener, remember_me: RememberMeConfig) -> std::io::Res
                     // `AuthenticatedUser` parameter is public.
                     .method_security_only(),
             )
-            // Registered last, so it runs first: the session has to be
-            // loaded before the authenticator reads it.
             .wrap(
                 // The cookie has no expiry date (the default): a browser
                 // drops it when it closes. The remember-me cookie stays.

@@ -11,7 +11,7 @@
 <p>The signing key must be at least 32 bytes from a CSPRNG and must not be
 committed to source control. Tokens are invalidated by a password change
 (the signature covers the stored password hash) but not by logout on
-another device: for server-side revocation use a persistent token store.</p>
+another device: the library keeps no record of the tokens it issues.</p>
 <h2 id="example"><a class="doc-anchor" href="#example">§</a>Example</h2>
 <div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security_core::http::security::remember_me::{RememberMeServices, RememberMeConfig};
 
@@ -31,7 +31,7 @@ another device: for server-side revocation use a persistent token store.</p>
     </span><span class="kw">let </span>user = validate_user(<span class="kw-2">&amp;</span>form.username, <span class="kw-2">&amp;</span>form.password)<span class="question-mark">?</span>;
 
     <span class="comment">// Create remember-me cookie if checkbox is checked
-    </span><span class="kw">if </span>form.remember_me {
+    </span><span class="kw">if </span>form.is_remember_me() {
         <span class="kw">let </span>cookie = remember_me.login_success(<span class="kw-2">&amp;</span>user);
         <span class="kw">return </span>HttpResponse::Ok()
             .cookie(cookie)

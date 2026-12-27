@@ -26,30 +26,67 @@
 //!         .lockout_duration(Duration::from_secs(900)) // 15 minutes
 //! );
 //!
-//! // On login attempt
-//! if lock_manager.is_locked(username).await {
+//! // Before the password is checked. The attempt counts from here on: a client
+//! // that sends many passwords at once does not get more of them checked.
+//! let Ok(attempt) = lock_manager.begin_attempt(username, address).await else {
 //!     return Err(AuthError::AccountLocked);
-//! }
+//! };
 //!
-//! // On failed login. A failure that finds or sets a lock gets the answer
-//! // of the refused login below: another answer would tell which of the
-//! // passwords sent together was the right one.
-//! if lock_manager.record_failure_with_ip(username, address).await.is_locked() {
+//! if password_is_right {
+//!     // The account may have been locked in the meantime: the login then
+//!     // does not stand.
+//!     if !attempt.succeed() {
+//!         return Err(AuthError::AccountLocked);
+//!     }
+//! } else if attempt.fail().is_locked() {
+//!     // The answer of the refused login above: another one would tell which
+//!     // of the passwords sent together was the right one.
 //!     return Err(AuthError::AccountLocked);
+//! } else {
+//!     return Err(AuthError::BadCredentials);
 //! }
-//!
-//! // On successful login. Failures recorded while this password was being
-//! // checked may have locked the account: the login then does not stand.
-//! if !lock_manager.record_success_unless_locked(username, address).await {
-//!     return Err(AuthError::AccountLocked);
-//! }
+//! // Only a login that stands gets here.
 //! ```
 //!
+//! An attempt that is dropped, because the client went away or the password
+//! could not be checked, is neither a failure nor a success.
+//!
 //! `address` is the text of the client address, the same for a failure and
-//! for a success: a success clears the failures of its own address only
-//! (see [`LockConfig::reset_on_success`]). Read it with
+//! for a success: a success clears the failures of its own address only, and
+//! of the name exactly as it was given (see
+//! [`LockConfig::reset_on_success`]). Read it with
 //! [`client_address`](super::client_address), not from a header the client
 //! writes.
+//!
+//! # Attempts in progress
+//!
+//! A password check takes time, and nothing keeps a client from sending the
+//! next password before the answer to the first. An attempt therefore takes
+//! one of the [`LockConfig::max_attempts`] of its account when it begins, and
+//! gives it back when it succeeds or is dropped: at most `max_attempts`
+//! passwords are being checked for one account, less the failures already
+//! recorded.
+//!
+//! An attempt that finds them all taken waits for one to end. It is not
+//! refused: its password may be right, and refusing it would let anyone turn
+//! the owner of an account away by keeping a few requests in flight. If the
+//! account is locked in the meantime, it is refused like any other attempt.
+//! With HTTP Basic, where every request is an attempt, the parallel requests
+//! of one user are served `max_attempts` at a time.
+//!
+//! # Which identifiers are one account
+//!
+//! `Alice`, `alice` and ` ALICE ` share one count and one lock: identifiers
+//! are followed without surrounding spaces and in lower case. A user store
+//! that takes more spellings than these for one account needs a function of
+//! its own, see [`LockConfig::identifier_normalizer`].
+//!
+//! That holds for the spellings the store does not know too. With a store
+//! that has `alice` and takes no other spelling, failures sent as `ALICE`
+//! count for `alice` and can lock it. Counted apart, two spellings would share
+//! their attempts when nobody has the name and not when somebody does, and a
+//! client could tell which. It makes no account easier to lock: whoever sends
+//! `ALICE` can send `alice`, and as many failures are needed.
 //!
 //! # Lockout semantics
 //!
@@ -76,17 +113,24 @@
 //! Keep `max_records` above the number of identifiers that can fail, which
 //! is the number of accounts when failures are recorded for existing
 //! accounts only.
+//!
+//! The names the authenticators report as unknown to their user store do not
+//! count toward the bound of the accounts and never push one out: they have a
+//! bound of their own, of the same size. A record that only such names made is
+//! shown by no method, until an attempt on the account itself, or a method
+//! that changes its state, makes it the record of an account.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
-use tokio::sync::RwLock;
+use tokio::sync::Notify;
 
 use crate::http::security::login_attempt::{LoginAttempt, LoginAttemptGuard};
+use crate::http::security::report::{bounded, credential, reason, Event, Report};
 
 /// Maximum number of distinct IP addresses kept per account record.
 const MAX_IPS_PER_RECORD: usize = 10;
@@ -97,18 +141,6 @@ const MAX_IDENTIFIER_LEN: usize = 256;
 /// Longest IP address text kept in a record, in bytes. An IPv6 address
 /// takes at most 45.
 const MAX_IP_LEN: usize = 64;
-
-/// `text` cut to at most `max` bytes, on a character boundary.
-fn bounded(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
 
 /// `now + duration`, or the farthest instant the clock can give when the
 /// sum is beyond it. A lock meant to last forever must not panic on that
@@ -179,10 +211,28 @@ impl LockStatus {
     }
 }
 
+/// The name an identifier is followed under by default: without the spaces
+/// around it, in lower case.
+///
+/// What the standard library calls lower case, whatever the language: no
+/// accent is removed, and full-width letters stay full-width.
+///
+/// ```
+/// use actix_security_core::http::security::normalize_identifier;
+///
+/// assert_eq!(normalize_identifier(" Alice "), "alice");
+/// assert_eq!(normalize_identifier("\u{c9}LODIE"), "\u{e9}lodie");
+/// assert_ne!(normalize_identifier("\u{e9}lodie"), "elodie");
+/// ```
+pub fn normalize_identifier(identifier: &str) -> String {
+    identifier.trim().to_lowercase()
+}
+
 /// Account lock configuration.
 #[derive(Debug, Clone)]
 pub struct LockConfig {
-    /// Maximum failed attempts before locking
+    /// Maximum failed attempts before locking. Also how many attempts on one
+    /// account can be in progress at once: the others wait.
     pub max_attempts: u32,
     /// Duration to lock the account
     pub lockout_duration: Duration,
@@ -194,7 +244,10 @@ pub struct LockConfig {
     /// authenticators call, clears the failures that came from the address
     /// of the login and leaves the others: a login says nothing about the
     /// attempts of other clients. Wrong passwords sent from elsewhere
-    /// between the logins of the owner therefore add up to a lock. If they
+    /// between the logins of the owner therefore add up to a lock. So do
+    /// those recorded under another spelling of the name that shares its
+    /// count: with a store that tells `Alice` from `alice`, the login of one
+    /// clears nothing of the other. If they
     /// were cleared too, an account that logs in often, with HTTP Basic at
     /// every request, would never be locked. Clients that share an address
     /// clear each other's failures: behind one NAT, behind a reverse proxy
@@ -244,6 +297,11 @@ pub struct LockConfig {
     /// The records of [`AccountLockManager::lock_permanently`] do not count
     /// toward this bound and are never removed to make room.
     pub max_records: usize,
+    /// Turns an identifier into the one it is followed under.
+    /// [`normalize_identifier`] by default.
+    ///
+    /// See [`LockConfig::identifier_normalizer`].
+    pub identifier_normalizer: fn(&str) -> String,
 }
 
 impl Default for LockConfig {
@@ -257,6 +315,7 @@ impl Default for LockConfig {
             max_lockout_duration: Duration::from_secs(24 * 60 * 60), // 24 hours
             permanent_lock_threshold: None,
             max_records: 100_000,
+            identifier_normalizer: normalize_identifier,
         }
     }
 }
@@ -302,6 +361,48 @@ impl LockConfig {
     /// Set maximum lockout duration for progressive lockout.
     pub fn max_lockout_duration(mut self, duration: Duration) -> Self {
         self.max_lockout_duration = duration;
+        self
+    }
+
+    /// Set the function that tells which identifiers are one account.
+    ///
+    /// Every method of [`AccountLockManager`] goes by it: `Alice`, `alice` and
+    /// ` ALICE ` have one count and one lock with the default,
+    /// [`normalize_identifier`]. Counted by what was typed, each spelling
+    /// would get attempts of its own.
+    ///
+    /// It has to merge every spelling the user store takes for one account.
+    /// The default does not for a store that ignores more than case and
+    /// surrounding spaces, such as accents, the width of the letters or
+    /// invisible characters (the default collations of MySQL and SQL Server
+    /// ignore some of them): give a function that does the same.
+    ///
+    /// Following the username the store returned, as
+    /// `UserDetailsAuthenticator` does, keeps the count of an account in one
+    /// place whatever the function is. It does not replace the function: a
+    /// name the store does not have can only be followed as it was typed, so
+    /// two spellings that share their attempts would tell that the account
+    /// exists.
+    ///
+    /// Merging too much is the safe side: accounts that share a
+    /// count are locked together, and none gets more attempts. A login under
+    /// one name does not clear the failures recorded under the other.
+    ///
+    /// The function gets what the client sent and runs on the thread that
+    /// serves the request: it must not block.
+    ///
+    /// ```
+    /// use actix_security_core::http::security::{normalize_identifier, LockConfig};
+    ///
+    /// // A store that ignores the domain of the address
+    /// let config = LockConfig::new().identifier_normalizer(|identifier| {
+    ///     let name = normalize_identifier(identifier);
+    ///     name.split('@').next().unwrap_or_default().to_string()
+    /// });
+    /// # assert_eq!((config.identifier_normalizer)("Alice@example.com"), "alice");
+    /// ```
+    pub fn identifier_normalizer(mut self, normalizer: fn(&str) -> String) -> Self {
+        self.identifier_normalizer = normalizer;
         self
     }
 
@@ -361,13 +462,23 @@ impl LockConfig {
     }
 }
 
+/// Whose attempt it is, as [`AccountLockManager::origin`] gives it.
+///
+/// Several names can share a record, and not be one account for the user
+/// store: a login only answers for the failures made under its own name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Origin {
+    /// The name as it was given, before `identifier_normalizer`.
+    name: u64,
+    /// `None` when no address was given.
+    address: Option<u64>,
+}
+
 /// One failed attempt.
 #[derive(Debug, Clone, Copy)]
 struct FailedAttempt {
     at: Instant,
-    /// Where it came from, as [`AccountLockManager::address_tag`] gives it:
-    /// `None` when no address was given.
-    from: Option<u64>,
+    origin: Origin,
 }
 
 /// Failed attempt record.
@@ -379,6 +490,9 @@ struct AttemptRecord {
     lock_count: u32,
     /// Current lock status
     lock_status: LockStatus,
+    /// The name of the failures that made the last lock, when they all had
+    /// the same one: [`Origin::name`].
+    locked_by: Option<u64>,
     /// Most recent IP addresses associated with failures
     ip_addresses: Vec<String>,
     /// Last time this record was updated
@@ -387,17 +501,24 @@ struct AttemptRecord {
     /// not count toward `max_records` and is never dropped to make room;
     /// [`AccountLockManager::unlock`] clears the flag with the lock.
     pinned: bool,
+    /// Made by attempts on names that the user store does not have, and by
+    /// nothing else so far. It limits the attempts like any other record, but
+    /// no method shows it and it has a bound apart. The flag goes, for good,
+    /// when the account itself is named (see [`AccountLockManager::record`]).
+    unknown: bool,
 }
 
 impl AttemptRecord {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, unknown: bool) -> Self {
         Self {
             attempts: Vec::new(),
             lock_count: 0,
             lock_status: LockStatus::Unlocked,
+            locked_by: None,
             ip_addresses: Vec::new(),
             last_seen: now,
             pinned: false,
+            unknown,
         }
     }
 
@@ -413,19 +534,111 @@ impl AttemptRecord {
     }
 }
 
-/// The records, and how many of them are pinned.
+/// The attempts in progress on one account, and those that wait for a place.
+#[derive(Default)]
+struct Pending {
+    running: u32,
+    waiting: usize,
+    /// Wakes one waiting attempt for each place that is given back. A woken
+    /// attempt that takes its place wakes the next one if there is another.
+    freed: Arc<Notify>,
+}
+
+/// What a request for a place gets.
+enum Place {
+    /// The attempt counts, until it is released.
+    Taken,
+    /// Every attempt the account has left is in progress: ask again once
+    /// woken. The caller is counted among those that wait.
+    Wait(Arc<Notify>),
+    Locked(LockStatus),
+}
+
+/// An attempt that waits for a place, whether it gets one or is dropped.
+struct Waiting<'a> {
+    locks: &'a AccountLockManager,
+    key: &'a str,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut table = self.locks.table();
+        if let Some(pending) = table.pending.get_mut(self.key) {
+            pending.waiting = pending.waiting.saturating_sub(1);
+            table.forget_if_idle(self.key);
+        }
+    }
+}
+
+/// What a failure did.
+struct Failure {
+    /// The status that follows.
+    status: LockStatus,
+    /// Whether this failure is the one that locked the account.
+    locked_now: bool,
+    /// Whether the record is the one of an account.
+    of_account: bool,
+}
+
+/// The records, and how many of each kind there are.
 #[derive(Default)]
 struct Table {
+    /// The accounts that have attempts in progress or waiting. Apart from the records:
+    /// most logins are of accounts without one, and the attempts must stay
+    /// counted when a record is dropped. As many entries as there are
+    /// attempts, at most.
+    pending: HashMap<String, Pending>,
     records: HashMap<String, AttemptRecord>,
     /// Number of records with `pinned` set, kept so that the bound check
     /// does not scan the table.
     pinned: usize,
+    /// Number of records with `unknown` set, kept for the same reason. None
+    /// of them is pinned.
+    unknown: usize,
+    /// Records of accounts in use that were dropped, until the audit log is
+    /// told.
+    dropped_in_use: usize,
 }
 
 impl Table {
-    /// Number of records that count toward `max_records`.
-    fn counted(&self) -> usize {
-        self.records.len().saturating_sub(self.pinned)
+    /// Ends an attempt in progress, and wakes one that waits for its place.
+    fn release(&mut self, key: &str) {
+        if let Some(pending) = self.pending.get_mut(key) {
+            pending.running = pending.running.saturating_sub(1);
+            pending.freed.notify_one();
+            self.forget_if_idle(key);
+        }
+    }
+
+    fn forget_if_idle(&mut self, key: &str) {
+        if let Some(Pending {
+            running: 0,
+            waiting: 0,
+            ..
+        }) = self.pending.get(key)
+        {
+            self.pending.remove(key);
+        }
+    }
+
+    /// The record of an account, for the methods that show it. One that only
+    /// unknown names made is not: the caller could not tell it from the one
+    /// of an account.
+    fn shown(&self, key: &str) -> Option<&AttemptRecord> {
+        self.records.get(key).filter(|record| !record.unknown)
+    }
+
+    /// Number of records that count toward `max_records`, among those of the
+    /// accounts or those of the unknown names.
+    fn counted(&self, unknown: bool) -> usize {
+        if unknown {
+            self.unknown
+        } else {
+            self.records
+                .len()
+                .saturating_sub(self.pinned)
+                .saturating_sub(self.unknown)
+        }
     }
 
     /// How many records one pass removes from a full table: a tenth of the
@@ -437,21 +650,28 @@ impl Table {
     /// a pass finds a batch to remove, as the one over the records in use
     /// always does. The pass over the idle records removes the idle ones
     /// only: with fewer of them than a batch, the next scan comes sooner.
-    fn batch(&self, max_records: usize) -> usize {
-        let counted = self.counted();
+    fn batch(&self, max_records: usize, unknown: bool) -> usize {
+        let counted = self.counted(unknown);
         let excess = (counted + 1).saturating_sub(max_records);
         (counted / 10).max(excess)
     }
 
-    /// Removes up to `count` records, least recently updated first, among
-    /// those `candidate` accepts. A pinned record is never one. Returns how
-    /// many were removed.
-    fn drop_oldest(&mut self, count: usize, candidate: impl Fn(&AttemptRecord) -> bool) -> usize {
+    /// Removes up to `count` records of one kind, least recently updated
+    /// first, among those `candidate` accepts. A pinned record is never one.
+    /// Returns how many were removed.
+    fn drop_oldest(
+        &mut self,
+        count: usize,
+        unknown: bool,
+        candidate: impl Fn(&AttemptRecord) -> bool,
+    ) -> usize {
         let doomed: Vec<String> = {
             let mut by_age: Vec<(Instant, &String)> = self
                 .records
                 .iter()
-                .filter(|(_, record)| !record.pinned && candidate(record))
+                .filter(|(_, record)| {
+                    !record.pinned && record.unknown == unknown && candidate(record)
+                })
                 .map(|(key, record)| (record.last_seen, key))
                 .collect();
             by_age.sort_unstable_by_key(|(seen, _)| *seen);
@@ -464,6 +684,9 @@ impl Table {
         for key in &doomed {
             self.records.remove(key);
         }
+        if unknown {
+            self.unknown = self.unknown.saturating_sub(doomed.len());
+        }
         doomed.len()
     }
 }
@@ -471,7 +694,18 @@ impl Table {
 /// Account lock manager for tracking failed attempts and locking accounts.
 #[derive(Clone)]
 pub struct AccountLockManager {
-    table: Arc<RwLock<Table>>,
+    /// Never held across an `.await`: what it protects is updated in one
+    /// step, whatever becomes of the request, and an attempt can be released
+    /// from a destructor.
+    ///
+    /// One table for the accounts and for the names that the user store does
+    /// not have, as the authenticators report them. When an attempt waits and
+    /// when it is refused depend on its key and on what was sent before, never
+    /// on whether the name is known: a request that is answered sooner than
+    /// the one of an account would tell the two apart. Two tables do not do:
+    /// two spellings of one key fall in the same one or not depending on
+    /// whether the account exists.
+    table: Arc<Mutex<Table>>,
     /// Keys the hash of the identifiers that are too long to be record keys
     /// as they are. Clones share it, as they share the table.
     key_hasher: RandomState,
@@ -489,7 +723,7 @@ impl AccountLockManager {
             "LockConfig::max_records must be greater than zero"
         );
         Self {
-            table: Arc::new(RwLock::new(Table::default())),
+            table: Arc::default(),
             key_hasher: RandomState::new(),
             config,
         }
@@ -507,10 +741,182 @@ impl AccountLockManager {
 
     /// Number of account records currently tracked, bans included.
     pub async fn record_count(&self) -> usize {
-        self.table.read().await.records.len()
+        let table = self.table();
+        table.records.len().saturating_sub(table.unknown)
     }
 
-    /// The key of an identifier's record.
+    fn table(&self) -> MutexGuard<'_, Table> {
+        // Every step under the lock leaves a table that can be read: after a
+        // panic elsewhere, a count that is one off beats a login page that
+        // is down.
+        self.table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Changes the table in one step. The audit log is told of the records
+    /// that were dropped once the lock is released: its handlers run on this
+    /// thread.
+    fn step<R>(&self, change: impl FnOnce(&mut Table) -> R) -> R {
+        let (outcome, dropped_in_use) = {
+            let mut table = self.table();
+            let outcome = change(&mut table);
+            (outcome, std::mem::take(&mut table.dropped_in_use))
+        };
+        self.report_dropped(dropped_in_use);
+        outcome
+    }
+
+    /// The record that limits the attempts on `key`, if there is one, for a
+    /// step made in the name of an account or of an unknown user.
+    ///
+    /// The first step in the name of the account makes the record its own,
+    /// failures and lock included: from then on it is shown, and counts
+    /// toward the bound of the accounts. So no failure of a guess made on the
+    /// account is ever in a record that made-up names can push out. An unknown
+    /// name never takes a record back.
+    fn record<'t>(
+        &self,
+        table: &'t mut Table,
+        key: &str,
+        unknown_user: bool,
+    ) -> Option<&'t mut AttemptRecord> {
+        if table.records.get(key)?.unknown && !unknown_user {
+            if table.counted(false) >= self.config.max_records {
+                self.make_room(table, Instant::now(), false);
+            }
+            table.unknown = table.unknown.saturating_sub(1);
+            table.records.get_mut(key)?.unknown = false;
+        }
+        table.records.get_mut(key)
+    }
+
+    /// Takes one of the attempts an account has left, if there is one.
+    fn take_place(&self, table: &mut Table, key: &str, unknown_user: bool) -> Place {
+        let failures = match self.record(table, key, unknown_user) {
+            Some(record) if record.lock_status.is_locked() => {
+                let status = record.lock_status.clone();
+                if let Some(pending) = table.pending.get(key).filter(|p| p.waiting > 0) {
+                    // None of those that wait has anything to wait for: each
+                    // one that is told comes here and tells the next. Not
+                    // `notify_waiters`, which misses the ones that were
+                    // counted as waiting and are not asleep yet.
+                    pending.freed.notify_one();
+                }
+                return Place::Locked(status);
+            }
+            Some(record) => self.recent_failures(record, Instant::now()),
+            None => 0,
+        };
+        let pending = table.pending.entry(key.to_string()).or_default();
+        // An attempt goes through when none is in progress, whatever the
+        // count says: nothing would wake it.
+        let is_free = |running: u32| {
+            running == 0 || failures.saturating_add(running) < self.config.max_attempts
+        };
+        if !is_free(pending.running) {
+            pending.waiting += 1;
+            return Place::Wait(Arc::clone(&pending.freed));
+        }
+        pending.running += 1;
+        if pending.waiting > 0 && is_free(pending.running) {
+            pending.freed.notify_one();
+        }
+        Place::Taken
+    }
+
+    /// Takes a place for an attempt, waiting for one if need be. On an error
+    /// the account is locked and nothing was taken.
+    ///
+    /// Nothing is awaited once the place is taken: a caller that goes away
+    /// leaves none behind.
+    async fn reserve(&self, key: &str, unknown_user: bool) -> Result<(), LockStatus> {
+        loop {
+            let place = self.step(|table| self.take_place(table, key, unknown_user));
+            let freed = match place {
+                Place::Taken => return Ok(()),
+                Place::Locked(status) => return Err(status),
+                Place::Wait(freed) => freed,
+            };
+            let _waiting = Waiting { locks: self, key };
+            // A place that was given back since the table was read is not
+            // missed: `notify_one` keeps a wake-up that nobody received.
+            freed.notified().await;
+        }
+    }
+
+    /// Begins a login attempt, before its password is checked.
+    ///
+    /// Tell the [`PendingAttempt`] how the check ended. Until then the
+    /// attempt counts toward [`LockConfig::max_attempts`], so that passwords
+    /// sent in parallel share them; dropping it gives the attempt back. When
+    /// all the attempts the account has left are in progress, this waits for
+    /// one of them to end.
+    ///
+    /// Give the client one answer for a locked account: here, after
+    /// [`PendingAttempt::succeed`] returns `false`, and after
+    /// [`PendingAttempt::fail`] returns a locked status. Check a password in
+    /// all three cases, or the time taken tells what the answer hides.
+    ///
+    /// `ip_address` is the text of the client address, used as by
+    /// [`record_failure_with_ip`](Self::record_failure_with_ip) and
+    /// [`record_success_unless_locked`](Self::record_success_unless_locked).
+    ///
+    /// Hold the attempt for the time of the password check, not while the
+    /// client still has something to send. Do not begin a second attempt on
+    /// an account in a task that holds one: it may wait for itself, for ever.
+    /// An authenticator that has this manager as its login attempt guard
+    /// begins one: call it without this method.
+    ///
+    /// # Errors
+    /// The status of the lock when the account is locked.
+    ///
+    /// # Example
+    /// ```
+    /// use actix_security_core::http::security::{AccountLockManager, LockConfig, LockStatus};
+    ///
+    /// async fn login(locks: &AccountLockManager, name: &str, password: &str) -> bool {
+    ///     let Ok(attempt) = locks.begin_attempt(name, None).await else {
+    ///         return false;
+    ///     };
+    ///     if password_is_right(name, password).await {
+    ///         attempt.succeed()
+    ///     } else {
+    ///         attempt.fail();
+    ///         false
+    ///     }
+    /// }
+    /// # async fn password_is_right(_: &str, password: &str) -> bool { password == "right" }
+    /// # #[actix_web::main]
+    /// # async fn main() {
+    /// # let locks = AccountLockManager::new(LockConfig::new().max_attempts(2));
+    /// # assert!(login(&locks, "alice", "right").await);
+    /// # assert!(!login(&locks, "alice", "wrong").await);
+    /// # assert!(!login(&locks, "alice", "wrong").await);
+    /// # assert!(!login(&locks, "alice", "right").await);
+    /// # }
+    /// ```
+    pub async fn begin_attempt(
+        &self,
+        identifier: &str,
+        ip_address: Option<&str>,
+    ) -> Result<PendingAttempt, LockStatus> {
+        let key = self.record_key(identifier);
+        if let Err(status) = self.reserve(&key, false).await {
+            report_refused(&key, ip_address);
+            return Err(status);
+        }
+        Ok(PendingAttempt {
+            locks: self.clone(),
+            key,
+            origin: self.origin(identifier, ip_address),
+            ip_address: ip_address.map(|ip| bounded(ip, MAX_IP_LEN).to_string()),
+            settled: false,
+        })
+    }
+
+    /// The key of an identifier's record: one for all the spellings that the
+    /// configuration takes for one account.
     ///
     /// Identifiers come from requests, and a header can carry tens of
     /// kilobytes: `max_records` of those would bound nothing. A longer one
@@ -518,15 +924,16 @@ impl AccountLockManager {
     /// two of them do not share a record. The hash is keyed, so a client
     /// cannot compute two identifiers that collide, and such a key is
     /// longer than any identifier that is its own key.
-    fn record_key<'a>(&self, identifier: &'a str) -> Cow<'a, str> {
+    fn record_key(&self, identifier: &str) -> String {
+        let identifier = (self.config.identifier_normalizer)(identifier);
         if identifier.len() <= MAX_IDENTIFIER_LEN {
-            return Cow::Borrowed(identifier);
+            return identifier;
         }
-        Cow::Owned(format!(
+        format!(
             "{}#{:016x}",
-            bounded(identifier, MAX_IDENTIFIER_LEN),
-            self.key_hasher.hash_one(identifier)
-        ))
+            bounded(&identifier, MAX_IDENTIFIER_LEN),
+            self.key_hasher.hash_one(&identifier)
+        )
     }
 
     /// Failures of `record` inside the attempt window.
@@ -543,19 +950,23 @@ impl AccountLockManager {
             .count() as u32
     }
 
-    /// What a failed attempt keeps of the address it came from, to tell
-    /// later whether a successful login came from the same one. A hash
-    /// keeps the record small whatever text is given, and it is keyed so
-    /// that a client cannot find another address with the tag of its own.
-    fn address_tag(&self, ip_address: Option<&str>) -> Option<u64> {
-        ip_address.map(|ip| self.key_hasher.hash_one(bounded(ip, MAX_IP_LEN)))
+    /// What a failed attempt keeps of its name and of the address it came
+    /// from, to tell later whether a successful login has the same ones.
+    /// Hashes keep the record small whatever text is given, and they are
+    /// keyed so that a client cannot find another text with the hash of its
+    /// own.
+    fn origin(&self, identifier: &str, ip_address: Option<&str>) -> Origin {
+        Origin {
+            name: self.key_hasher.hash_one(identifier),
+            address: ip_address.map(|ip| self.key_hasher.hash_one(bounded(ip, MAX_IP_LEN))),
+        }
     }
 
     /// Check if an account is locked.
     pub async fn is_locked(&self, identifier: &str) -> bool {
         let key = self.record_key(identifier);
-        let table = self.table.read().await;
-        if let Some(record) = table.records.get(key.as_ref()) {
+        let table = self.table();
+        if let Some(record) = table.shown(&key) {
             record.lock_status.is_locked()
         } else {
             false
@@ -567,8 +978,8 @@ impl AccountLockManager {
     /// An expired temporary lock is reported as [`LockStatus::Unlocked`].
     pub async fn get_lock_status(&self, identifier: &str) -> LockStatus {
         let key = self.record_key(identifier);
-        let table = self.table.read().await;
-        if let Some(record) = table.records.get(key.as_ref()) {
+        let table = self.table();
+        if let Some(record) = table.shown(&key) {
             record.lock_status.clone().normalized(Instant::now())
         } else {
             LockStatus::Unlocked
@@ -578,8 +989,8 @@ impl AccountLockManager {
     /// Get the number of recent failed attempts.
     pub async fn get_failed_attempts(&self, identifier: &str) -> u32 {
         let key = self.record_key(identifier);
-        let table = self.table.read().await;
-        if let Some(record) = table.records.get(key.as_ref()) {
+        let table = self.table();
+        if let Some(record) = table.shown(&key) {
             self.recent_failures(record, Instant::now())
         } else {
             0
@@ -595,6 +1006,10 @@ impl AccountLockManager {
     /// Record a failed login attempt.
     ///
     /// Returns the new lock status after recording the failure.
+    ///
+    /// For a failure that is known at once. Around a password check, use
+    /// [`begin_attempt`](Self::begin_attempt): what is recorded once the check
+    /// has ended does not bound how many are made in the meantime.
     pub async fn record_failure(&self, identifier: &str) -> LockStatus {
         self.record_failure_with_ip(identifier, None).await
     }
@@ -612,61 +1027,94 @@ impl AccountLockManager {
         identifier: &str,
         ip_address: Option<&str>,
     ) -> LockStatus {
-        self.register_failure(identifier, ip_address).await.0
-    }
-
-    /// Records a failure. Returns the status that follows, and whether
-    /// this failure is the one that locked the account.
-    async fn register_failure(
-        &self,
-        identifier: &str,
-        ip_address: Option<&str>,
-    ) -> (LockStatus, bool) {
         let key = self.record_key(identifier);
-        let now = Instant::now();
-
-        let (outcome, dropped_in_use) = {
-            let mut table = self.table.write().await;
-            let dropped_in_use = if !table.records.contains_key(key.as_ref())
-                && table.counted() >= self.config.max_records
-            {
-                self.make_room(&mut table, now)
-            } else {
-                0
-            };
-            let record = table
-                .records
-                .entry(key.into_owned())
-                .or_insert_with(|| AttemptRecord::new(now));
-            (self.count_failure(record, ip_address, now), dropped_in_use)
-        };
-
-        self.report_dropped(dropped_in_use);
-        outcome
+        let origin = self.origin(identifier, ip_address);
+        let failure =
+            self.step(|table| self.register_failure(table, &key, origin, ip_address, false));
+        if failure.locked_now {
+            report_lock(&failure.status, ip_address).user(&key).emit();
+        }
+        failure.status
     }
 
-    /// Counts a failure on `record`. Returns the status that follows, and
-    /// whether this failure is the one that locked the account.
+    /// Records a failure, making room for its record in a full table.
+    fn register_failure(
+        &self,
+        table: &mut Table,
+        key: &str,
+        origin: Origin,
+        ip_address: Option<&str>,
+        unknown_user: bool,
+    ) -> Failure {
+        let now = Instant::now();
+        if let Some(record) = self.record(table, key, unknown_user) {
+            return self.count_failure(record, origin, ip_address, now);
+        }
+        if table.counted(unknown_user) >= self.config.max_records {
+            self.make_room(table, now, unknown_user);
+        }
+        if unknown_user {
+            table.unknown += 1;
+        }
+        let record = table
+            .records
+            .entry(key.to_string())
+            .or_insert_with(|| AttemptRecord::new(now, unknown_user));
+        self.count_failure(record, origin, ip_address, now)
+    }
+
+    /// Ends an attempt in progress as a failure. The failure is counted and
+    /// the place given back in one step: between the two, a waiting attempt
+    /// would find a place that is not there.
+    fn settle_failure(
+        &self,
+        key: &str,
+        origin: Origin,
+        ip_address: Option<&str>,
+        unknown_user: bool,
+    ) -> Failure {
+        self.step(|table| {
+            let failure = self.register_failure(table, key, origin, ip_address, unknown_user);
+            table.release(key);
+            failure
+        })
+    }
+
+    /// Ends an attempt in progress as a success. Returns whether the login
+    /// stands.
+    fn settle_success(&self, key: &str, origin: Origin, unknown_user: bool) -> bool {
+        self.step(|table| {
+            let stands = self.confirm_success(table, key, origin, unknown_user);
+            table.release(key);
+            stands
+        })
+    }
+
+    /// Counts a failure on `record`.
     fn count_failure(
         &self,
         record: &mut AttemptRecord,
+        origin: Origin,
         ip_address: Option<&str>,
         now: Instant,
-    ) -> (LockStatus, bool) {
+    ) -> Failure {
+        let of_account = !record.unknown;
+        let failure = |status: &LockStatus, locked_now| Failure {
+            status: status.clone(),
+            locked_now,
+            of_account,
+        };
         record.last_seen = now;
 
         record.lock_status = record.lock_status.clone().normalized(now);
         if record.lock_status.is_locked() {
-            return (record.lock_status.clone(), false);
+            return failure(&record.lock_status, false);
         }
 
         record
             .attempts
             .retain(|attempt| now.duration_since(attempt.at) < self.config.attempt_window);
-        record.attempts.push(FailedAttempt {
-            at: now,
-            from: self.address_tag(ip_address),
-        });
+        record.attempts.push(FailedAttempt { at: now, origin });
 
         if let Some(ip) = ip_address {
             record.remember_ip(ip);
@@ -674,6 +1122,11 @@ impl AccountLockManager {
 
         if record.attempts.len() as u32 >= self.config.max_attempts {
             record.lock_count += 1;
+            record.locked_by = record
+                .attempts
+                .iter()
+                .all(|attempt| attempt.origin.name == origin.name)
+                .then_some(origin.name);
 
             if let Some(threshold) = self.config.permanent_lock_threshold {
                 if record.lock_count >= threshold {
@@ -684,7 +1137,7 @@ impl AccountLockManager {
                         ),
                     };
                     record.attempts.clear();
-                    return (record.lock_status.clone(), true);
+                    return failure(&record.lock_status, true);
                 }
             }
 
@@ -700,57 +1153,62 @@ impl AccountLockManager {
         }
 
         // An account that was locked already returned above.
-        let status = record.lock_status.clone();
-        let locked_now = status.is_locked();
-        (status, locked_now)
+        failure(&record.lock_status, record.lock_status.is_locked())
     }
 
     /// Tells the audit log that records in use were dropped: counts and
     /// locks were forgotten, which `max_records` is sized to avoid.
     fn report_dropped(&self, dropped_in_use: usize) {
-        #[cfg(feature = "audit")]
         if dropped_in_use > 0 {
-            tracing::warn!(
-                target: "actix_security::audit",
-                event_type = "ACCOUNT_LOCK_RECORDS_DROPPED",
-                dropped = dropped_in_use,
-                max_records = self.config.max_records,
-                "Lock records in use were dropped to make room in a full table"
-            );
+            Report::new(Event::AccountLockRecordsDropped)
+                .detail("dropped", &dropped_in_use)
+                .detail("max_records", &self.config.max_records)
+                .emit();
         }
-        #[cfg(not(feature = "audit"))]
-        let _ = dropped_in_use;
     }
 
     /// Record a successful login.
     ///
     /// This resets the failed attempt counter if `reset_on_success` is
-    /// enabled: every failure, whichever address it came from.
+    /// enabled: every failure recorded under this very name, whichever
+    /// address it came from. Those of another spelling that shares the count
+    /// stay: it may be the name of another account.
     ///
-    /// It also lifts a temporary lock, whoever set it: after a password
-    /// check, use
-    /// [`record_success_unless_locked`](Self::record_success_unless_locked),
-    /// or the failures of attempts made alongside this one are forgotten.
+    /// It also lifts a temporary lock made by failures under this name only,
+    /// whoever sent them: around a password check, use
+    /// [`begin_attempt`](Self::begin_attempt), or the failures of attempts
+    /// made alongside this one are forgotten.
     pub async fn record_success(&self, identifier: &str) {
         if !self.config.reset_on_success {
             return;
         }
 
         let key = self.record_key(identifier);
-        let mut table = self.table.write().await;
-        if let Some(record) = table.records.get_mut(key.as_ref()) {
+        let name = self.origin(identifier, None).name;
+        self.step(|table| {
+            let Some(record) = self.record(table, &key, false) else {
+                return;
+            };
             // A permanent lock survives a correct password; lock_count is
             // kept so the lockout history stays visible in the stats.
             if !matches!(record.lock_status, LockStatus::PermanentlyLocked { .. }) {
-                record.attempts.clear();
-                record.lock_status = LockStatus::Unlocked;
+                record
+                    .attempts
+                    .retain(|attempt| attempt.origin.name != name);
+                if record.locked_by == Some(name) {
+                    record.lock_status = LockStatus::Unlocked;
+                }
                 record.last_seen = Instant::now();
             }
-        }
+        });
     }
 
     /// Records a successful login unless the account is locked, and tells
     /// whether the login stands.
+    ///
+    /// For an attempt that did not go through
+    /// [`begin_attempt`](Self::begin_attempt), which also bounds how many
+    /// passwords are checked at once.
     ///
     /// A password check takes time, and several can run at once for one
     /// account: when this one ends, the failures of the others may have
@@ -760,10 +1218,12 @@ impl AccountLockManager {
     /// `false` nothing changed, and the login has to be refused however
     /// right its password was.
     ///
-    /// With `reset_on_success`, the failures recorded from `ip_address` are
-    /// cleared, and those of other addresses stay: the owner of an account
-    /// who logs in does not answer for whoever else is trying its password
-    /// (see [`LockConfig::reset_on_success`]). Pass the text that
+    /// With `reset_on_success`, the failures recorded under this very name
+    /// from `ip_address` are cleared, and those of other addresses stay: the
+    /// owner of an account who logs in does not answer for whoever else is
+    /// trying its password (see [`LockConfig::reset_on_success`]). Give the
+    /// name as the user store writes it, for the failures too: those of
+    /// another spelling stay. Pass the text that
     /// [`record_failure_with_ip`](Self::record_failure_with_ip) gets for the
     /// same client; `None` clears the failures recorded without an address.
     /// Two texts are one address when their first 64 bytes are the same,
@@ -782,22 +1242,25 @@ impl AccountLockManager {
         ip_address: Option<&str>,
     ) -> bool {
         let key = self.record_key(identifier);
-        // Most logins are of accounts that never failed: those need no
-        // write lock.
-        if !self.table.read().await.records.contains_key(key.as_ref()) {
-            return true;
-        }
+        let origin = self.origin(identifier, ip_address);
+        self.step(|table| self.confirm_success(table, &key, origin, false))
+    }
 
-        let mut table = self.table.write().await;
-        let Some(record) = table.records.get_mut(key.as_ref()) else {
+    fn confirm_success(
+        &self,
+        table: &mut Table,
+        key: &str,
+        origin: Origin,
+        unknown_user: bool,
+    ) -> bool {
+        let Some(record) = self.record(table, key, unknown_user) else {
             return true;
         };
         if record.lock_status.is_locked() {
             return false;
         }
         if self.config.reset_on_success {
-            let from = self.address_tag(ip_address);
-            record.attempts.retain(|attempt| attempt.from != from);
+            record.attempts.retain(|attempt| attempt.origin != origin);
         }
         true
     }
@@ -807,19 +1270,23 @@ impl AccountLockManager {
     /// Lifts a temporary or a permanent lock, whoever set it. The record
     /// stays, with its lockout history, and counts toward
     /// [`LockConfig::max_records`] like any other from then on.
+    ///
+    /// A lock made by attempts on a name that had no account is lifted too,
+    /// though [`is_locked`](Self::is_locked) does not show it: call this for
+    /// a new account whose name may have been tried before.
     pub async fn unlock(&self, identifier: &str) {
         let key = self.record_key(identifier);
-        let mut table = self.table.write().await;
-        let table = &mut *table;
-        if let Some(record) = table.records.get_mut(key.as_ref()) {
+        self.step(|table| {
+            let Some(record) = self.record(table, &key, false) else {
+                return;
+            };
             record.attempts.clear();
             record.lock_status = LockStatus::Unlocked;
             record.last_seen = Instant::now();
-            if record.pinned {
-                record.pinned = false;
+            if std::mem::take(&mut record.pinned) {
                 table.pinned = table.pinned.saturating_sub(1);
             }
-        }
+        });
     }
 
     /// Manually lock an account permanently.
@@ -831,12 +1298,17 @@ impl AccountLockManager {
     pub async fn lock_permanently(&self, identifier: &str, reason: &str) {
         let key = self.record_key(identifier);
         let now = Instant::now();
-        let mut table = self.table.write().await;
+        let mut table = self.table();
         let table = &mut *table;
         let record = table
             .records
-            .entry(key.into_owned())
-            .or_insert_with(|| AttemptRecord::new(now));
+            .entry(key)
+            .or_insert_with(|| AttemptRecord::new(now, false));
+        // Not through `record`: a ban takes no place among the accounts, so
+        // none has to go.
+        if std::mem::take(&mut record.unknown) {
+            table.unknown = table.unknown.saturating_sub(1);
+        }
         record.last_seen = now;
         record.lock_status = LockStatus::PermanentlyLocked {
             reason: reason.to_string(),
@@ -850,8 +1322,8 @@ impl AccountLockManager {
     /// Get statistics for an account.
     pub async fn get_account_stats(&self, identifier: &str) -> AccountStats {
         let key = self.record_key(identifier);
-        let table = self.table.read().await;
-        if let Some(record) = table.records.get(key.as_ref()) {
+        let table = self.table();
+        if let Some(record) = table.shown(&key) {
             AccountStats {
                 total_lockouts: record.lock_count,
                 recent_failed_attempts: self.recent_failures(record, Instant::now()),
@@ -866,14 +1338,16 @@ impl AccountLockManager {
 
     /// Clean up expired records.
     pub async fn cleanup(&self) {
-        let mut table = self.table.write().await;
-        let now = Instant::now();
         let cleanup_threshold = self.config.attempt_window.saturating_mul(2);
 
+        let mut table = self.table();
+        let now = Instant::now();
+        // A pinned record is locked, so none goes.
         table.records.retain(|_, record| {
             record.lock_status.is_locked()
                 || now.duration_since(record.last_seen) < cleanup_threshold
         });
+        table.unknown = table.records.values().filter(|r| r.unknown).count();
     }
 
     /// Whether a record can be dropped without weakening a lockout: not
@@ -895,8 +1369,8 @@ impl AccountLockManager {
         record.lock_count == 0 || now.duration_since(record.last_seen) >= window.saturating_mul(2)
     }
 
-    /// Makes room in a full table for an identifier that just failed.
-    /// Returns how many records in use were dropped.
+    /// Makes room for one more record among those of the accounts or those of
+    /// the unknown names. Neither takes a place of the other.
     ///
     /// Idle records go first. When they do not make room, the records that
     /// still count failures or hold a lock go the same way. Leaving the new
@@ -904,14 +1378,18 @@ impl AccountLockManager {
     /// that has no record yet: whoever keeps the table full could then try
     /// passwords on any of them without limit. Pinned records stay: they
     /// are not counted, and nothing a client sends creates one.
-    fn make_room(&self, table: &mut Table, now: Instant) -> usize {
-        let batch = table.batch(self.config.max_records);
-        table.drop_oldest(batch, |record| self.is_evictable(record, now));
-        if table.counted() < self.config.max_records {
-            return 0;
+    fn make_room(&self, table: &mut Table, now: Instant, unknown: bool) {
+        let max_records = self.config.max_records;
+        let batch = table.batch(max_records, unknown);
+        table.drop_oldest(batch, unknown, |record| self.is_evictable(record, now));
+        if table.counted(unknown) < max_records {
+            return;
         }
-        let batch = table.batch(self.config.max_records);
-        table.drop_oldest(batch, |_| true)
+        let batch = table.batch(max_records, unknown);
+        let dropped = table.drop_oldest(batch, unknown, |_| true);
+        if !unknown {
+            table.dropped_in_use += dropped;
+        }
     }
 }
 
@@ -921,61 +1399,183 @@ impl Default for AccountLockManager {
     }
 }
 
+/// A login attempt that counts, until it is told how its password check ended.
+///
+/// Made by [`AccountLockManager::begin_attempt`]. Dropped without an answer,
+/// it gives its place back and records nothing: that is right for a client that
+/// went away or a check that could not be made, and wrong for any other.
+///
+/// The methods are not `async`: an answer is recorded whole, even if the client
+/// disconnects at that very moment.
+#[must_use = "an attempt that is dropped is not counted"]
+pub struct PendingAttempt {
+    locks: AccountLockManager,
+    key: String,
+    origin: Origin,
+    ip_address: Option<String>,
+    settled: bool,
+}
+
+impl PendingAttempt {
+    /// The password was wrong. Returns the status that follows: when it is
+    /// locked, answer like for an account that was locked from the start.
+    pub fn fail(mut self) -> LockStatus {
+        self.settled = true;
+        let ip_address = self.ip_address.as_deref();
+        let failure = self
+            .locks
+            .settle_failure(&self.key, self.origin, ip_address, false);
+        // Without the name: the manager cannot tell an account from a
+        // password typed in the wrong field.
+        Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS)
+            .client(parse_address(ip_address))
+            .emit();
+        if failure.locked_now {
+            report_lock(&failure.status, ip_address)
+                .user(&self.key)
+                .emit();
+        }
+        failure.status
+    }
+
+    /// The password was right. Returns whether the login stands: `false` when
+    /// the account was locked in the meantime, and the login has to be refused.
+    ///
+    /// With `reset_on_success`, a login that stands clears the failures that
+    /// came from its own address under its own name (see
+    /// [`LockConfig::reset_on_success`]).
+    #[must_use = "a login that does not stand has to be refused"]
+    pub fn succeed(mut self) -> bool {
+        self.settled = true;
+        let ip_address = self.ip_address.as_deref();
+        let stands = self.locks.settle_success(&self.key, self.origin, false);
+        if stands {
+            Report::new(Event::AuthenticationSuccess)
+                .credential(credential::PASSWORD)
+                .user(&self.key)
+                .client(parse_address(ip_address))
+                .emit();
+        } else {
+            report_refused(&self.key, ip_address);
+        }
+        stands
+    }
+}
+
+/// The address a caller gave as text. One that is not an address is left out
+/// of the audit log: it may come from a header.
+fn parse_address(ip_address: Option<&str>) -> Option<IpAddr> {
+    ip_address.and_then(|text| text.parse().ok())
+}
+
+/// A login refused because `key` is locked.
+fn report_refused(key: &str, ip_address: Option<&str>) {
+    Report::failure(credential::PASSWORD, reason::ACCOUNT_LOCKED)
+        .user(key)
+        .client(parse_address(ip_address))
+        .emit();
+}
+
+/// A failure that locked an account.
+fn report_lock(status: &LockStatus, ip_address: Option<&str>) -> Report {
+    Report::new(Event::AccountLocked)
+        .client(parse_address(ip_address))
+        .detail(
+            "permanent",
+            &matches!(status, LockStatus::PermanentlyLocked { .. }),
+        )
+}
+
+impl Drop for PendingAttempt {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.locks.table().release(&self.key);
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingAttempt")
+            .field("identifier", &self.key)
+            .field("ip_address", &self.ip_address)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Locks accounts for the authenticators that take a login attempt guard.
 ///
+/// - An attempt takes one of the attempts its account has left before its
+///   password is checked, and waits when they are all in progress: requests
+///   sent in parallel do not get more passwords checked.
 /// - An attempt on a locked account is refused. So is a right password
-///   whose check ends after the failures of other attempts locked the
-///   account.
+///   whose check ends after the account was locked.
 /// - A wrong password counts against the name of the attempt, and its
 ///   client address is kept with the record (see
 ///   [`AccountStats::associated_ips`]).
 /// - A right password clears the failures that came from its own address
-///   (see [`LockConfig::reset_on_success`]): wrong passwords sent from
+///   under its own name (see [`LockConfig::reset_on_success`]): wrong passwords sent from
 ///   elsewhere between the logins of the owner still add up to a lock.
-/// - A wrong password for a user the store does not have leaves no
-///   record: there is no account to protect, and made-up usernames would
-///   fill the table.
+/// - A name the store does not have waits and is refused like an account, so
+///   that the time of an answer does not tell which names exist. Made-up
+///   usernames take no place among the records of the accounts, and none of
+///   the methods of the manager shows them. At most
+///   [`LockConfig::max_records`] of them are followed too.
+/// - Such a name that is another spelling of an account shares its attempts
+///   and its lock (see the [module](self) documentation): two spellings sent
+///   together tell nothing either.
 ///
 /// With the `audit` feature, a failure that locks an account is logged as an
-/// `ACCOUNT_LOCKED` warning.
+/// `ACCOUNT_LOCKED` warning. The lock of a name the store does not have is
+/// logged as well, with `unknown_user` and without the name: a password typed
+/// in the wrong field must not be written. When such a name locks an account
+/// that the manager follows, the name written is the one the account is
+/// followed under.
 impl LoginAttemptGuard for AccountLockManager {
     fn permits<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
-        Box::pin(async move { !self.is_locked(attempt.username()).await })
+        Box::pin(async move {
+            let key = self.record_key(attempt.username());
+            self.reserve(&key, attempt.is_unknown_user()).await.is_ok()
+        })
     }
 
     fn failed<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            if attempt.is_unknown_user() {
-                return;
-            }
             let address = attempt.remote_address().map(|address| address.to_string());
-            let (status, locked_now) = self
-                .register_failure(attempt.username(), address.as_deref())
-                .await;
-            #[cfg(feature = "audit")]
-            if locked_now {
-                // `?` (Debug) escapes line breaks and quotes: the name comes
-                // from the request and must not forge log lines.
-                tracing::warn!(
-                    target: "actix_security::audit",
-                    event_type = "ACCOUNT_LOCKED",
-                    user = ?bounded(attempt.username(), MAX_IDENTIFIER_LEN),
-                    client_ip = %address.as_deref().unwrap_or("-"),
-                    permanent = matches!(status, LockStatus::PermanentlyLocked { .. }),
-                    "Account locked after repeated failed logins"
-                );
+            let key = self.record_key(attempt.username());
+            let origin = self.origin(attempt.username(), address.as_deref());
+            let failure =
+                self.settle_failure(&key, origin, address.as_deref(), attempt.is_unknown_user());
+            if failure.locked_now {
+                let account = if !attempt.is_unknown_user() {
+                    Some(attempt.username())
+                } else {
+                    // Not what was typed: the key of a record that an attempt
+                    // on the account made its own.
+                    failure.of_account.then_some(key.as_str())
+                };
+                // For a name without account too: reported for accounts only,
+                // the time a handler takes would tell which names exist.
+                report_lock(&failure.status, address.as_deref())
+                    .account(account)
+                    .emit();
             }
-            #[cfg(not(feature = "audit"))]
-            let _ = (status, locked_now);
         })
     }
 
     fn succeeded<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let address = attempt.remote_address().map(|address| address.to_string());
-            self.record_success_unless_locked(attempt.username(), address.as_deref())
-                .await
+            self.settle_success(
+                &self.record_key(attempt.username()),
+                self.origin(attempt.username(), address.as_deref()),
+                attempt.is_unknown_user(),
+            )
         })
+    }
+
+    fn abandoned(&self, attempt: &LoginAttempt) {
+        self.table().release(&self.record_key(attempt.username()));
     }
 }
 
@@ -1035,6 +1635,10 @@ impl LoginCheckResult {
 }
 
 /// Helper function to check login and return detailed result.
+///
+/// It tells the state of an account and does not begin an attempt: requests
+/// sent together all find the account open. Around a password check, use
+/// [`AccountLockManager::begin_attempt`].
 pub async fn check_login(manager: &AccountLockManager, identifier: &str) -> LoginCheckResult {
     let status = manager.get_lock_status(identifier).await;
 
@@ -1241,7 +1845,7 @@ mod tests {
 
     /// The counter of pinned records has to agree with the records.
     async fn assert_pinned(manager: &AccountLockManager, expected: usize) {
-        let table = manager.table.read().await;
+        let table = manager.table();
         let pinned = table
             .records
             .values()
@@ -1249,6 +1853,15 @@ mod tests {
             .count();
         assert_eq!(pinned, expected);
         assert_eq!(table.pinned, expected);
+    }
+
+    /// The same for the counter of the records that unknown names made.
+    fn assert_unknown(manager: &AccountLockManager, expected: usize) {
+        let table = manager.table();
+        let unknown = table.records.values().filter(|r| r.unknown).count();
+        assert_eq!(unknown, expected);
+        assert_eq!(table.unknown, expected);
+        assert!(!table.records.values().any(|r| r.unknown && r.pinned));
     }
 
     #[tokio::test]
@@ -1593,16 +2206,18 @@ mod tests {
         }
         manager.record_success("user-5").await;
         {
-            let mut table = manager.table.write().await;
+            let mut table = manager.table();
             // The idle record makes room: none in use goes.
-            assert_eq!(manager.make_room(&mut table, Instant::now()), 0);
+            manager.make_room(&mut table, Instant::now(), false);
+            assert_eq!(table.dropped_in_use, 0);
             assert_eq!(table.records.len(), 19);
         }
 
         manager.record_failure("user-20").await;
         {
-            let mut table = manager.table.write().await;
-            assert_eq!(manager.make_room(&mut table, Instant::now()), 2);
+            let mut table = manager.table();
+            manager.make_room(&mut table, Instant::now(), false);
+            assert_eq!(table.dropped_in_use, 2);
             assert_eq!(table.records.len(), 18);
         }
     }
@@ -1677,6 +2292,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spellings_of_an_identifier_share_one_record() {
+        let manager = AccountLockManager::new(
+            LockConfig::new()
+                .max_attempts(3)
+                .lockout_duration(Duration::from_secs(3600)),
+        );
+        for spelling in ["Alice", "alice", " ALICE\t"] {
+            manager.record_failure(spelling).await;
+        }
+
+        assert_eq!(manager.record_count().await, 1);
+        for spelling in ["alice", "aLiCe", "alice "] {
+            assert!(manager.is_locked(spelling).await, "{spelling:?}");
+            assert!(manager.begin_attempt(spelling, None).await.is_err());
+        }
+        assert_eq!(manager.get_account_stats("ALICE").await.total_lockouts, 1);
+
+        manager.unlock("AlicE").await;
+        assert!(!manager.is_locked("alice").await);
+        manager.lock_permanently("ALICE", "suspended").await;
+        assert!(manager.is_locked("alice").await);
+    }
+
+    #[tokio::test]
+    async fn spellings_share_the_attempts_in_progress() {
+        use futures_util::FutureExt;
+
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(1));
+        let _first = manager.begin_attempt("alice", None).await.unwrap();
+        assert!(manager
+            .begin_attempt("ALICE", None)
+            .now_or_never()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn long_identifiers_are_normalized_before_they_are_cut() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
+        let long = "a".repeat(MAX_IDENTIFIER_LEN * 2);
+        manager.record_failure(&long).await;
+        manager.record_failure(&long.to_uppercase()).await;
+        manager
+            .record_failure(&format!("{}{long}", " ".repeat(MAX_IDENTIFIER_LEN)))
+            .await;
+        assert_eq!(manager.get_failed_attempts(&long).await, 3);
+    }
+
+    #[tokio::test]
+    async fn function_of_the_configuration_replaces_the_default_one() {
+        let accents = AccountLockManager::new(
+            LockConfig::new().identifier_normalizer(|name| name.replace('\u{e9}', "e")),
+        );
+        accents.record_failure("\u{e9}lodie").await;
+        assert_eq!(accents.get_failed_attempts("elodie").await, 1);
+        assert_eq!(accents.get_failed_attempts("Elodie").await, 0);
+
+        let exact =
+            AccountLockManager::new(LockConfig::new().identifier_normalizer(str::to_string));
+        exact.record_failure("Alice").await;
+        assert_eq!(exact.get_failed_attempts("alice").await, 0);
+    }
+
+    #[tokio::test]
     async fn key_of_a_long_identifier_is_bounded() {
         let manager = AccountLockManager::with_defaults();
         // `€` takes three bytes, and 256 is not a multiple of three.
@@ -1684,7 +2362,7 @@ mod tests {
 
         manager.record_failure(&huge).await;
 
-        let table = manager.table.read().await;
+        let table = manager.table();
         let key = table.records.keys().next().unwrap();
         // The first bytes, `#` and the sixteen hex digits of the hash.
         assert_eq!(key.len(), 255 + 17);
@@ -1721,7 +2399,7 @@ mod tests {
         assert_eq!(manager.get_failed_attempts(&shorter).await, 0);
         assert_eq!(manager.get_failed_attempts(&format!("{longest}y")).await, 0);
         // The longest identifier that is its own key.
-        let table = manager.table.read().await;
+        let table = manager.table();
         assert!(table.records.contains_key(&longest));
     }
 
@@ -2144,6 +2822,66 @@ mod tests {
         assert_eq!(manager.get_failed_attempts("user").await, 1);
     }
 
+    /// A store may tell `Alice` from `alice`: whoever owns the first must not
+    /// get more guesses on the second by logging in between them.
+    #[tokio::test]
+    async fn success_under_another_spelling_clears_nothing() {
+        let address = Some("203.0.113.66");
+        let manager = AccountLockManager::new(
+            LockConfig::new()
+                .max_attempts(3)
+                .lockout_duration(Duration::from_secs(3600)),
+        );
+
+        for _ in 0..2 {
+            manager.record_failure_with_ip("alice", address).await;
+        }
+        assert!(manager.record_success_unless_locked("Alice", address).await);
+        assert!(manager
+            .begin_attempt("Alice", address)
+            .await
+            .unwrap()
+            .succeed());
+        manager.record_success("Alice").await;
+        assert_eq!(manager.get_failed_attempts("alice").await, 2);
+
+        manager.record_failure_with_ip("alice", address).await;
+        assert!(manager.is_locked("alice").await);
+        manager.record_success("Alice").await;
+        assert!(manager.is_locked("alice").await);
+        manager.record_success("alice").await;
+        assert!(!manager.is_locked("alice").await);
+    }
+
+    #[tokio::test]
+    async fn lock_made_under_two_spellings_is_lifted_by_neither() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(2));
+        manager.record_failure("alice").await;
+        manager.record_failure("Alice").await;
+
+        for name in ["alice", "Alice"] {
+            manager.record_success(name).await;
+            assert!(manager.is_locked("alice").await, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_keeps_the_failures_of_another_spelling() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(3));
+        let guess = attempt_from("alice", "203.0.113.66");
+        let own = attempt_from("Alice", "203.0.113.66");
+
+        for _ in 0..2 {
+            assert!(manager.permits(&guess).await);
+            manager.failed(&guess).await;
+            assert!(manager.permits(&own).await);
+            assert!(manager.succeeded(&own).await);
+        }
+        assert!(manager.permits(&guess).await);
+        manager.failed(&guess).await;
+        assert!(!manager.permits(&guess).await);
+    }
+
     #[tokio::test]
     async fn success_without_an_address_clears_the_failures_that_have_none() {
         let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
@@ -2349,23 +3087,639 @@ mod tests {
         assert!(manager.is_locked("alice").await);
     }
 
+    /// Refused after as many failures as an account, and followed apart from
+    /// the accounts: nothing the manager shows tells about it.
     #[tokio::test]
-    async fn guard_keeps_no_record_of_a_user_the_store_does_not_have() {
+    async fn guard_follows_a_user_the_store_does_not_have_apart() {
         let manager = AccountLockManager::new(
             LockConfig::new()
-                .max_attempts(1)
-                .lockout_duration(Duration::from_secs(3600)),
+                .max_attempts(2)
+                .lockout_duration(Duration::from_secs(3600))
+                .max_records(2),
         );
         let guard: &dyn LoginAttemptGuard = &manager;
         let ghost = attempt("ghost").unknown_user();
+        manager.record_failure("alice").await;
+        manager.record_failure("bob").await;
 
-        for _ in 0..3 {
-            assert!(guard.permits(&ghost).await);
-            guard.failed(&ghost).await;
+        for expected in [true, true, false, false] {
+            let permitted = guard.permits(&ghost).await;
+            assert_eq!(permitted, expected);
+            if permitted {
+                guard.failed(&ghost).await;
+            }
+        }
+        // More made-up names than the table has places.
+        for i in 0..10 {
+            guard
+                .failed(&attempt(&format!("ghost-{i}")).unknown_user())
+                .await;
         }
 
-        assert_eq!(manager.record_count().await, 0);
+        assert_eq!(manager.record_count().await, 2);
+        assert_eq!(manager.get_failed_attempts("alice").await, 1);
+        assert_eq!(manager.get_failed_attempts("bob").await, 1);
         assert!(!manager.is_locked("ghost").await);
+        assert_unknown(&manager, 2);
+    }
+
+    #[tokio::test]
+    async fn cleanup_forgets_the_names_of_no_account_too() {
+        let manager = AccountLockManager::new(
+            LockConfig::new()
+                .max_attempts(5)
+                .attempt_window(Duration::from_millis(5)),
+        );
+        let guard: &dyn LoginAttemptGuard = &manager;
+        guard.failed(&attempt("ghost").unknown_user()).await;
+        assert_unknown(&manager, 1);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        manager.cleanup().await;
+        assert_unknown(&manager, 0);
+    }
+
+    mod in_progress {
+        use super::*;
+        use futures_util::future::{join_all, FutureExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn locks(max_attempts: u32) -> AccountLockManager {
+            AccountLockManager::new(
+                LockConfig::new()
+                    .max_attempts(max_attempts)
+                    .lockout_duration(Duration::from_secs(3600)),
+            )
+        }
+
+        fn pending(manager: &AccountLockManager) -> usize {
+            manager.table().pending.len()
+        }
+
+        /// The password checks that were made, and the most that were made
+        /// at once.
+        #[derive(Default)]
+        struct Checks {
+            made: AtomicUsize,
+            running: AtomicUsize,
+            peak: AtomicUsize,
+        }
+
+        impl Checks {
+            async fn check(&self) {
+                self.made.fetch_add(1, Ordering::SeqCst);
+                let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(running, Ordering::SeqCst);
+                tick().await;
+                self.running.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        #[tokio::test]
+        async fn parallel_wrong_passwords_share_the_attempts() {
+            let manager = locks(5);
+            let checks = Checks::default();
+
+            let outcomes = join_all((0..50).map(|_| async {
+                let Ok(attempt) = manager.begin_attempt("alice", None).await else {
+                    return None;
+                };
+                checks.check().await;
+                Some(attempt.fail().is_locked())
+            }))
+            .await;
+
+            assert_eq!(checks.made.load(Ordering::SeqCst), 5);
+            assert_eq!(
+                outcomes.iter().filter(|o| **o == Some(true)).count(),
+                1,
+                "the last of the five locks the account"
+            );
+            assert!(manager.is_locked("alice").await);
+            assert_eq!(pending(&manager), 0);
+        }
+
+        /// Someone whose requests come in parallel is not taken for someone
+        /// who guesses.
+        #[tokio::test]
+        async fn parallel_right_passwords_wait_and_all_stand() {
+            let manager = locks(3);
+            manager
+                .record_failure_with_ip("alice", Some("203.0.113.9"))
+                .await;
+            let checks = Checks::default();
+
+            let outcomes = join_all((0..40).map(|_| async {
+                let attempt = manager.begin_attempt("alice", Some("192.0.2.7")).await;
+                checks.check().await;
+                attempt.expect("not refused").succeed()
+            }))
+            .await;
+
+            assert!(outcomes.into_iter().all(|stands| stands));
+            assert_eq!(
+                checks.peak.load(Ordering::SeqCst),
+                2,
+                "three attempts, less the one that failed"
+            );
+            assert_eq!(pending(&manager), 0);
+            assert_eq!(manager.get_failed_attempts("alice").await, 1);
+        }
+
+        #[tokio::test]
+        async fn attempt_on_another_account_does_not_wait() {
+            let manager = locks(1);
+            let _alice = manager.begin_attempt("alice", None).await.unwrap();
+            assert!(manager
+                .begin_attempt("bob", None)
+                .now_or_never()
+                .expect("no wait")
+                .is_ok());
+        }
+
+        #[tokio::test]
+        async fn attempt_that_is_dropped_gives_its_place_to_the_next() {
+            let manager = locks(1);
+            let first = manager.begin_attempt("alice", None).await.unwrap();
+
+            let waiting = manager.begin_attempt("alice", None);
+            tokio::pin!(waiting);
+            assert!(waiting.as_mut().now_or_never().is_none(), "it waits");
+            drop(first);
+            let second = waiting.now_or_never().expect("woken").expect("permitted");
+
+            assert_eq!(manager.get_failed_attempts("alice").await, 0);
+            assert!(second.succeed());
+            assert_eq!(pending(&manager), 0);
+        }
+
+        /// Each attempt that ends wakes one that waits, and none is left
+        /// asleep. On several runtimes, as in the workers of Actix.
+        #[test]
+        fn every_waiting_attempt_is_woken() {
+            async fn log_in(manager: &AccountLockManager, i: usize) {
+                let attempt = manager.begin_attempt("alice", None);
+                if i.is_multiple_of(3) {
+                    // A client that goes away, most of them while they wait.
+                    let _ = tokio::time::timeout(Duration::from_micros(50), attempt).await;
+                    return;
+                }
+                let attempt = attempt.await.expect("not refused");
+                tokio::task::yield_now().await;
+                if i.is_multiple_of(2) {
+                    assert!(attempt.succeed());
+                }
+            }
+
+            for max_attempts in [1, 3] {
+                let manager = locks(max_attempts);
+                std::thread::scope(|scope| {
+                    for _ in 0..4 {
+                        scope.spawn(|| {
+                            actix_web::rt::System::new().block_on(async {
+                                let all = join_all((0..100).map(|i| log_in(&manager, i)));
+                                tokio::time::timeout(Duration::from_secs(20), all)
+                                    .await
+                                    .expect("nobody is left waiting");
+                            });
+                        });
+                    }
+                });
+                assert_eq!(pending(&manager), 0);
+            }
+        }
+
+        /// All of them are told, not one for each attempt that ends.
+        #[tokio::test]
+        async fn lock_ends_the_wait_of_every_attempt() {
+            let manager = locks(1);
+            let first = manager.begin_attempt("alice", None).await.unwrap();
+            let waiting = join_all((0..20).map(|_| manager.begin_attempt("alice", None)));
+            let fail = async {
+                tokio::task::yield_now().await;
+                assert!(first.fail().is_locked());
+            };
+            let (outcomes, ()) = futures_util::future::join(waiting, fail).await;
+            assert!(outcomes.into_iter().all(|outcome| outcome.is_err()));
+            assert_eq!(pending(&manager), 0);
+        }
+
+        /// Two attempts have read the table and are about to sleep when the
+        /// last one running locks the account.
+        #[tokio::test]
+        async fn attempts_not_yet_asleep_are_told_of_the_lock() {
+            let manager = locks(1);
+            let first = manager.begin_attempt("alice", None).await.unwrap();
+            let about_to_wait: Vec<_> = (0..3)
+                .map(
+                    |_| match manager.take_place(&mut manager.table(), "alice", false) {
+                        Place::Wait(freed) => freed,
+                        _ => panic!("no place is left"),
+                    },
+                )
+                .collect();
+
+            assert!(first.fail().is_locked());
+
+            for freed in about_to_wait {
+                assert!(freed.notified().now_or_never().is_some(), "asleep for ever");
+                drop(Waiting {
+                    locks: &manager,
+                    key: "alice",
+                });
+                assert!(matches!(
+                    manager.take_place(&mut manager.table(), "alice", false),
+                    Place::Locked(_)
+                ));
+            }
+            assert_eq!(pending(&manager), 0);
+        }
+
+        /// Attempts that arrive while the account is being locked are told
+        /// too: one that has seen no place left, and is not asleep yet,
+        /// must not go to sleep with nothing running.
+        #[test]
+        fn attempts_that_arrive_during_the_lock_are_not_left_waiting() {
+            const THREADS: usize = 4;
+            const ROUNDS: usize = 2_000;
+            let managers: Vec<_> = (0..ROUNDS).map(|_| locks(2)).collect();
+            let start = std::sync::Barrier::new(THREADS);
+            let start = &start;
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        actix_web::rt::System::new().block_on(async {
+                            for manager in &managers {
+                                start.wait();
+                                let all = join_all((0..4).map(|_| async {
+                                    if let Ok(attempt) = manager.begin_attempt("alice", None).await
+                                    {
+                                        attempt.fail();
+                                    }
+                                }));
+                                let ended = tokio::time::timeout(Duration::from_secs(20), all);
+                                if ended.await.is_err() {
+                                    // The other threads wait at the barrier.
+                                    eprintln!("an attempt was left waiting");
+                                    std::process::abort();
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+            for manager in &managers {
+                assert_eq!(pending(manager), 0);
+            }
+        }
+
+        /// A client that goes away while it waits holds nothing.
+        #[tokio::test]
+        async fn wait_that_is_dropped_takes_no_place() {
+            let manager = locks(1);
+            let first = manager.begin_attempt("alice", None).await.unwrap();
+            assert!(manager
+                .begin_attempt("alice", None)
+                .now_or_never()
+                .is_none());
+            assert!(first.succeed());
+            assert_eq!(pending(&manager), 0);
+            assert!(manager
+                .begin_attempt("alice", None)
+                .now_or_never()
+                .expect("no wait")
+                .is_ok());
+        }
+
+        #[tokio::test]
+        async fn attempt_that_waits_is_refused_once_the_account_is_locked() {
+            let manager = locks(1);
+            let first = manager.begin_attempt("alice", None).await.unwrap();
+            let waiting = manager.begin_attempt("alice", None);
+            tokio::pin!(waiting);
+            assert!(waiting.as_mut().now_or_never().is_none());
+
+            assert!(first.fail().is_locked());
+
+            let refused = waiting.now_or_never().expect("woken");
+            assert!(refused.unwrap_err().is_locked());
+            assert_eq!(pending(&manager), 0);
+        }
+
+        #[tokio::test]
+        async fn login_does_not_stand_on_an_account_locked_meanwhile() {
+            let manager = locks(3);
+            let attempt = manager.begin_attempt("alice", None).await.unwrap();
+            manager.lock_permanently("alice", "suspended").await;
+            assert!(!attempt.succeed());
+            assert_eq!(pending(&manager), 0);
+        }
+
+        #[tokio::test]
+        async fn success_clears_the_failures_of_its_address_only() {
+            let manager = locks(5);
+            for address in ["192.0.2.7", "203.0.113.9"] {
+                let attempt = manager.begin_attempt("alice", Some(address)).await;
+                assert_eq!(attempt.unwrap().fail(), LockStatus::Unlocked);
+            }
+            let attempt = manager.begin_attempt("alice", Some("192.0.2.7")).await;
+            assert!(attempt.unwrap().succeed());
+            assert_eq!(manager.get_failed_attempts("alice").await, 1);
+        }
+
+        /// `max_attempts` of zero locks at the first failure; it must not
+        /// leave the first attempt waiting for ever.
+        #[tokio::test]
+        async fn first_attempt_never_waits() {
+            let attempt = locks(0).begin_attempt("alice", None).now_or_never();
+            assert!(attempt.expect("no wait").unwrap().fail().is_locked());
+        }
+
+        #[tokio::test]
+        async fn attempts_in_progress_outlive_their_record() {
+            let manager = AccountLockManager::new(LockConfig::new().max_attempts(2).max_records(1));
+            manager.record_failure("alice").await;
+            let _one = manager.begin_attempt("alice", None).await.unwrap();
+            manager.record_failure("bob").await;
+            assert_eq!(manager.get_failed_attempts("alice").await, 0, "dropped");
+            let _two = manager.begin_attempt("alice", None).await.unwrap();
+            assert!(manager
+                .begin_attempt("alice", None)
+                .now_or_never()
+                .is_none());
+        }
+
+        /// An attempt on a made-up name waits, and is refused, exactly where
+        /// the one on an account does.
+        #[tokio::test]
+        async fn guard_makes_accounts_and_unknown_names_wait_alike() {
+            for unknown in [false, true] {
+                let manager = locks(2);
+                let guard: &dyn LoginAttemptGuard = &manager;
+                let mut who = attempt("alice");
+                if unknown {
+                    who = who.unknown_user();
+                }
+
+                assert!(guard.permits(&who).await);
+                assert!(guard.permits(&who).await);
+                let third = guard.permits(&who);
+                tokio::pin!(third);
+                assert!(third.as_mut().now_or_never().is_none(), "{unknown}");
+
+                guard.failed(&who).await;
+                assert!(third.as_mut().now_or_never().is_none(), "{unknown}");
+                guard.abandoned(&who);
+                assert_eq!(third.now_or_never(), Some(true), "{unknown}");
+                guard.failed(&who).await;
+                assert!(!guard.permits(&who).await, "{unknown}");
+                assert_eq!(pending(&manager), 0);
+            }
+        }
+    }
+
+    /// Two spellings of one name, of which a store that compares names
+    /// exactly has one at most.
+    mod spellings {
+        use super::*;
+        use futures_util::future::FutureExt;
+
+        const SPELLINGS: [&str; 2] = ["alice", "ALICE"];
+
+        fn locks(max_attempts: u32) -> AccountLockManager {
+            AccountLockManager::new(
+                LockConfig::new()
+                    .max_attempts(max_attempts)
+                    .lockout_duration(Duration::from_secs(3600)),
+            )
+        }
+
+        /// The attempts on both spellings, for a store that has `alice` or
+        /// that has neither.
+        fn attempts(alice_exists: bool) -> [LoginAttempt; 2] {
+            SPELLINGS.map(|name| {
+                if alice_exists && name == "alice" {
+                    attempt(name)
+                } else {
+                    attempt(name).unknown_user()
+                }
+            })
+        }
+
+        /// What a client can see of the attempts it sent, after each step.
+        fn seen_by_a_client(alice_exists: bool, steps: &[usize]) -> Vec<Vec<Option<bool>>> {
+            let manager = locks(3);
+            let guard: &dyn LoginAttemptGuard = &manager;
+            let who = attempts(alice_exists);
+            let mut sent: Vec<(&LoginAttempt, BoxFuture<'_, bool>, Option<bool>)> = Vec::new();
+            let mut checking = std::collections::VecDeque::new();
+            let mut seen = Vec::new();
+            for step in steps {
+                match step {
+                    0 | 1 => sent.push((&who[*step], guard.permits(&who[*step]), None)),
+                    _ => {
+                        if let Some(oldest) = checking.pop_front() {
+                            let failed = *step == 2;
+                            if failed {
+                                guard.failed(oldest).now_or_never().expect("no wait");
+                            } else {
+                                guard.abandoned(oldest);
+                            }
+                        }
+                    }
+                }
+                // Until nobody moves: an attempt that wakes can wake others.
+                loop {
+                    let mut moved = false;
+                    for (who, permits, permitted) in &mut sent {
+                        if permitted.is_none() {
+                            *permitted = permits.as_mut().now_or_never();
+                            moved |= permitted.is_some();
+                            if *permitted == Some(true) {
+                                checking.push_back(*who);
+                            }
+                        }
+                    }
+                    if !moved {
+                        break;
+                    }
+                }
+                seen.push(sent.iter().map(|(_, _, permitted)| *permitted).collect());
+            }
+            let shown = manager.table().shown("alice").is_some();
+            assert!(alice_exists || !shown, "{steps:?}");
+            let records = manager.table().records.len();
+            assert_unknown(&manager, records - usize::from(shown));
+            seen
+        }
+
+        /// Every order of up to seven requests and answers.
+        #[test]
+        fn attempts_wait_and_are_refused_alike_whether_the_account_exists() {
+            for order in 0..4usize.pow(7) {
+                let steps: Vec<usize> = (0..7).map(|i| order / 4usize.pow(i) % 4).collect();
+                assert_eq!(
+                    seen_by_a_client(true, &steps),
+                    seen_by_a_client(false, &steps),
+                    "{steps:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn last_attempt_left_is_shared_by_the_spellings() {
+            for alice_exists in [true, false] {
+                let manager = locks(5);
+                let guard: &dyn LoginAttemptGuard = &manager;
+                let [alice, upper] = attempts(alice_exists);
+                for _ in 0..4 {
+                    assert!(guard.permits(&upper).await);
+                    guard.failed(&upper).await;
+                }
+
+                assert!(guard.permits(&upper).await);
+                let second = guard.permits(&alice);
+                tokio::pin!(second);
+                assert!(second.as_mut().now_or_never().is_none(), "{alice_exists}");
+                guard.failed(&upper).await;
+                assert_eq!(second.now_or_never(), Some(false), "{alice_exists}");
+            }
+        }
+
+        /// Failures sent under another spelling lock the account, after as
+        /// many of them as under its own name. They are shown from the first
+        /// attempt on the account.
+        #[tokio::test]
+        async fn failures_of_another_spelling_count_for_the_account() {
+            for unknown_first in [true, false] {
+                let manager = locks(3);
+                let guard: &dyn LoginAttemptGuard = &manager;
+                let [alice, upper] = attempts(true);
+
+                if unknown_first {
+                    guard.failed(&upper).await;
+                    assert_eq!(manager.get_failed_attempts("alice").await, 0, "not shown");
+                    assert_eq!(manager.record_count().await, 0);
+                    assert_unknown(&manager, 1);
+                    assert!(guard.permits(&alice).await);
+                    guard.abandoned(&alice);
+                    assert_eq!(manager.get_failed_attempts("alice").await, 1);
+                } else {
+                    guard.failed(&alice).await;
+                }
+                assert_eq!(manager.record_count().await, 1);
+                assert_unknown(&manager, 0);
+
+                guard.failed(&upper).await;
+                assert_eq!(manager.get_failed_attempts("alice").await, 2);
+                assert!(!manager.is_locked("alice").await);
+                guard.failed(&upper).await;
+                assert!(manager.is_locked("alice").await);
+                assert!(!guard.permits(&alice).await);
+                assert_unknown(&manager, 0);
+            }
+        }
+
+        /// The other way round: the lock of the account refuses the other
+        /// spellings.
+        #[tokio::test]
+        async fn lock_of_the_account_holds_for_every_spelling() {
+            let manager = locks(3);
+            let guard: &dyn LoginAttemptGuard = &manager;
+            let [_, upper] = attempts(true);
+
+            manager.lock_permanently("alice", "suspended").await;
+            assert!(!guard.permits(&upper).await);
+            manager.unlock("alice").await;
+            assert!(guard.permits(&upper).await);
+            assert_unknown(&manager, 0);
+        }
+
+        /// A name can be tried before somebody takes it.
+        #[tokio::test]
+        async fn unlock_clears_what_was_sent_before_the_account_existed() {
+            let manager = locks(1);
+            let guard: &dyn LoginAttemptGuard = &manager;
+            let [alice, _] = attempts(true);
+            let nobody = attempt("alice").unknown_user();
+
+            guard.failed(&nobody).await;
+            assert!(!manager.is_locked("alice").await, "not shown");
+            assert!(check_login(&manager, "alice").await.is_allowed());
+            assert_eq!(manager.get_account_stats("alice").await.total_lockouts, 0);
+
+            manager.unlock("alice").await;
+            assert!(guard.permits(&alice).await);
+            assert_unknown(&manager, 0);
+        }
+
+        #[tokio::test]
+        async fn ban_makes_the_record_of_an_unknown_name_its_own() {
+            let manager = locks(3);
+            let guard: &dyn LoginAttemptGuard = &manager;
+            guard.failed(&attempt("alice").unknown_user()).await;
+
+            manager.lock_permanently("alice", "suspended").await;
+
+            assert!(manager.is_locked("alice").await);
+            assert_pinned(&manager, 1).await;
+            assert_unknown(&manager, 0);
+        }
+
+        /// Made-up names push out neither the record of an account nor one
+        /// that an attempt on the account made its own.
+        #[tokio::test]
+        async fn unknown_names_only_push_out_each_other() {
+            let manager = AccountLockManager::new(
+                LockConfig::new()
+                    .max_attempts(2)
+                    .lockout_duration(Duration::from_secs(3600))
+                    .max_records(3),
+            );
+            let guard: &dyn LoginAttemptGuard = &manager;
+            let [alice, upper] = attempts(true);
+            manager.record_failure("bob").await;
+            guard.failed(&upper).await;
+            guard.failed(&upper).await;
+            assert!(!guard.permits(&alice).await);
+
+            for i in 0..20 {
+                let made_up = attempt(&format!("ghost-{i}")).unknown_user();
+                guard.failed(&made_up).await;
+                assert!(manager.table().unknown <= 3);
+            }
+
+            assert_eq!(manager.record_count().await, 2);
+            assert_eq!(manager.get_failed_attempts("bob").await, 1);
+            assert!(manager.is_locked("alice").await);
+        }
+
+        /// The accounts keep their bound when one of them takes a record
+        /// over, and that record is not the one that goes.
+        #[tokio::test]
+        async fn record_taken_over_finds_room_among_the_accounts() {
+            let manager = AccountLockManager::new(
+                LockConfig::new()
+                    .max_attempts(2)
+                    .lockout_duration(Duration::from_secs(3600))
+                    .max_records(2),
+            );
+            let guard: &dyn LoginAttemptGuard = &manager;
+            let [alice, upper] = attempts(true);
+            guard.failed(&upper).await;
+            guard.failed(&upper).await;
+            for name in ["bob", "carol"] {
+                tick().await;
+                manager.record_failure(name).await;
+            }
+
+            assert!(!guard.permits(&alice).await);
+
+            assert_eq!(manager.record_count().await, 2);
+            assert!(manager.is_locked("alice").await);
+            assert_eq!(manager.get_failed_attempts("bob").await, 0);
+            assert_eq!(manager.get_failed_attempts("carol").await, 1);
+        }
     }
 
     #[tokio::test]
@@ -2396,15 +3750,21 @@ mod tests {
                 .lockout_duration(Duration::from_secs(3600)),
         );
 
-        let (status, locked_now) = manager.register_failure("user", None).await;
+        let Failure {
+            status, locked_now, ..
+        } = manager.settle_failure("user", manager.origin("user", None), None, false);
         assert_eq!((status, locked_now), (LockStatus::Unlocked, false));
 
-        let (status, locked_now) = manager.register_failure("user", None).await;
+        let Failure {
+            status, locked_now, ..
+        } = manager.settle_failure("user", manager.origin("user", None), None, false);
         assert!(status.is_locked());
         assert!(locked_now);
 
         // Already locked: the failure changes nothing and locks nothing.
-        let (status, locked_now) = manager.register_failure("user", None).await;
+        let Failure {
+            status, locked_now, ..
+        } = manager.settle_failure("user", manager.origin("user", None), None, false);
         assert!(status.is_locked());
         assert!(!locked_now);
     }
@@ -2417,7 +3777,9 @@ mod tests {
                 .permanent_lock_threshold(Some(1)),
         );
 
-        let (status, locked_now) = manager.register_failure("user", None).await;
+        let Failure {
+            status, locked_now, ..
+        } = manager.settle_failure("user", manager.origin("user", None), None, false);
 
         assert!(matches!(status, LockStatus::PermanentlyLocked { .. }));
         assert!(locked_now);
@@ -2455,117 +3817,7 @@ mod tests {
     #[cfg(feature = "audit")]
     mod audit_events {
         use super::*;
-        use std::cell::RefCell;
-        use std::sync::Once;
-        use tracing::field::{Field, Visit};
-        use tracing::span::{Attributes, Id, Record};
-        use tracing::{Event, Metadata, Subscriber};
-
-        type Fields = Vec<(String, String)>;
-
-        thread_local! {
-            /// The audit events logged on this thread since its test called
-            /// [`Captured::start`].
-            static EVENTS: RefCell<Option<Vec<Fields>>> = const { RefCell::new(None) };
-        }
-
-        /// The audit events of the test that runs on this thread.
-        struct Captured;
-
-        impl Captured {
-            /// Starts keeping the audit events logged on this thread.
-            ///
-            /// The subscriber is one for the test binary, not one per test.
-            /// tracing decides once per callsite, for the whole process,
-            /// whether anyone listens, and while a single subscriber exists
-            /// it asks the default one of the thread that gets there first.
-            /// A subscriber set for one test thread (`set_default`) then
-            /// misses every event of a callsite that a test without
-            /// subscriber reached before it.
-            fn start() -> Self {
-                static INSTALL: Once = Once::new();
-                INSTALL.call_once(|| {
-                    tracing::subscriber::set_global_default(Recorder)
-                        .expect("one audit capture per test binary: share this one");
-                });
-                // Asked again by each capture: a callsite that another
-                // thread was registering while the subscriber was being
-                // installed may have kept the answer of before.
-                tracing::callsite::rebuild_interest_cache();
-                EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
-                Captured
-            }
-
-            /// The events logged so far, in order.
-            fn all(&self) -> Vec<Fields> {
-                EVENTS.with(|events| events.borrow().clone().unwrap_or_default())
-            }
-
-            /// The events of one type, in the order they were logged.
-            fn of_type(&self, event_type: &str) -> Vec<Fields> {
-                self.all()
-                    .into_iter()
-                    .filter(|fields| field(fields, "event_type") == event_type)
-                    .collect()
-            }
-        }
-
-        impl Drop for Captured {
-            fn drop(&mut self) {
-                EVENTS.with(|events| *events.borrow_mut() = None);
-            }
-        }
-
-        fn field<'a>(fields: &'a Fields, name: &str) -> &'a str {
-            fields
-                .iter()
-                .find(|(field, _)| field == name)
-                .map_or("", |(_, value)| value.as_str())
-        }
-
-        struct Collect(Fields);
-
-        impl Visit for Collect {
-            fn record_str(&mut self, field: &Field, value: &str) {
-                self.0.push((field.name().to_string(), value.to_string()));
-            }
-
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.0
-                    .push((field.name().to_string(), format!("{value:?}")));
-            }
-        }
-
-        /// Files each audit event under the thread that logged it.
-        struct Recorder;
-
-        impl Subscriber for Recorder {
-            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-                metadata.target() == "actix_security::audit"
-            }
-
-            fn new_span(&self, _span: &Attributes<'_>) -> Id {
-                Id::from_u64(1)
-            }
-
-            fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-            fn event(&self, event: &Event<'_>) {
-                EVENTS.with(|events| {
-                    if let Some(events) = events.borrow_mut().as_mut() {
-                        let mut fields = Collect(Vec::new());
-                        event.record(&mut fields);
-                        events.push(fields.0);
-                    }
-                });
-            }
-
-            fn enter(&self, _span: &Id) {}
-
-            fn exit(&self, _span: &Id) {}
-        }
+        use crate::http::security::audit::testing::Captured;
 
         fn locks_after(max_attempts: u32) -> AccountLockManager {
             AccountLockManager::new(
@@ -2590,9 +3842,9 @@ mod tests {
 
             let events = captured.of_type("ACCOUNT_LOCKED");
             assert_eq!(events.len(), 1);
-            assert_eq!(field(&events[0], "user"), "\"alice\"");
-            assert_eq!(field(&events[0], "client_ip"), "192.0.2.7");
-            assert_eq!(field(&events[0], "permanent"), "false");
+            assert_eq!(events[0].field("user"), "\"alice\"");
+            assert_eq!(events[0].field("client_ip"), "192.0.2.7");
+            assert_eq!(events[0].field("permanent"), "false");
         }
 
         /// The name comes from the request: a line break in it must not
@@ -2612,10 +3864,10 @@ mod tests {
 
             let events = captured.of_type("ACCOUNT_LOCKED");
             assert_eq!(events.len(), 2);
-            assert_eq!(field(&events[0], "user"), "\"eve\\nevent_type=LOGIN\"");
-            assert_eq!(field(&events[0], "client_ip"), "-");
+            assert_eq!(events[0].field("user"), "\"eve\\nevent_type=LOGIN\"");
+            assert_eq!(events[0].field("client_ip"), "-");
             // The name within its bound, and the quotes of `Debug`.
-            assert_eq!(field(&events[1], "user").len(), MAX_IDENTIFIER_LEN + 2);
+            assert_eq!(events[1].field("user").len(), MAX_IDENTIFIER_LEN + 2);
         }
 
         #[tokio::test]
@@ -2631,29 +3883,95 @@ mod tests {
 
             let events = captured.of_type("ACCOUNT_LOCKED");
             assert_eq!(events.len(), 1);
-            assert_eq!(field(&events[0], "permanent"), "true");
+            assert_eq!(events[0].field("permanent"), "true");
         }
 
-        /// Only the guard logs a lock: a handler that records failures
-        /// itself has the status in hand and logs what it wants.
+        /// A handler that records failures itself gets the same event.
         #[tokio::test]
-        async fn lock_recorded_by_a_handler_is_not_logged() {
+        async fn lock_recorded_by_a_handler_is_logged_once() {
             let captured = Captured::start();
             let manager = locks_after(1);
 
-            assert!(manager.record_failure("alice").await.is_locked());
+            for _ in 0..2 {
+                let status = manager
+                    .record_failure_with_ip("alice", Some("192.0.2.7"))
+                    .await;
+                assert!(status.is_locked());
+            }
 
-            assert!(captured.of_type("ACCOUNT_LOCKED").is_empty());
+            let (event, _) = captured.only("ACCOUNT_LOCKED", "", &[]);
+            assert_eq!(event.field("user"), "\"alice\"");
+            assert_eq!(event.field("client_ip"), "192.0.2.7");
         }
 
+        /// The name may be a password typed in the wrong field. The event is
+        /// there all the same: a handler that takes time must take it for
+        /// every name.
         #[tokio::test]
-        async fn failure_for_an_unknown_user_logs_nothing() {
+        async fn lock_of_an_unknown_name_is_logged_without_the_name() {
             let captured = Captured::start();
             let manager = locks_after(1);
 
             manager.failed(&attempt("ghost").unknown_user()).await;
 
-            assert!(captured.all().is_empty());
+            let (event, _) = captured.only("ACCOUNT_LOCKED", "", &["ghost"]);
+            assert_eq!(event.field("user"), "");
+            assert_eq!(event.field("unknown_user"), "true");
+        }
+
+        /// The lock of an account names it, whatever the spelling that
+        /// caused it, and there is one event either way.
+        #[tokio::test]
+        async fn lock_made_by_another_spelling_names_the_account_it_locked() {
+            let captured = Captured::start();
+            let manager = locks_after(2);
+
+            manager.failed(&attempt("alice")).await;
+            manager.failed(&attempt("ALICE").unknown_user()).await;
+
+            let (event, _) = captured.only("ACCOUNT_LOCKED", "", &["ALICE"]);
+            assert_eq!(event.field("user"), "\"alice\"");
+            assert_eq!(event.field("unknown_user"), "");
+        }
+
+        #[tokio::test]
+        async fn attempts_begun_by_a_handler_are_logged_once_each() {
+            let captured = Captured::start();
+            let manager = locks_after(2);
+            let begin = || manager.begin_attempt("alice", Some("192.0.2.7"));
+
+            assert!(begin().await.unwrap().succeed());
+            let (event, _) = captured.only("AUTHENTICATION_SUCCESS", "", &[]);
+            assert_eq!(event.field("user"), "\"alice\"");
+            captured.clear();
+
+            assert!(!begin().await.unwrap().fail().is_locked());
+            // The manager does not know whether the name is an account.
+            captured.only("AUTHENTICATION_FAILURE", "bad_credentials", &["alice"]);
+            captured.clear();
+
+            assert!(begin().await.unwrap().fail().is_locked());
+            assert_eq!(
+                captured.types(),
+                ["AUTHENTICATION_FAILURE", "ACCOUNT_LOCKED"]
+            );
+            captured.clear();
+
+            assert!(begin().await.is_err());
+            captured.only("AUTHENTICATION_FAILURE", "account_locked", &[]);
+        }
+
+        /// The address a handler gives may be a header it copied.
+        #[tokio::test]
+        async fn text_that_is_not_an_address_is_not_logged_as_one() {
+            let captured = Captured::start();
+
+            locks_after(1)
+                .record_failure_with_ip("alice", Some("192.0.2.7\nforged"))
+                .await;
+
+            let (event, _) = captured.only("ACCOUNT_LOCKED", "", &["forged"]);
+            assert_eq!(event.field("client_ip"), "-");
         }
 
         #[tokio::test]
@@ -2670,8 +3988,8 @@ mod tests {
 
             let events = captured.of_type("ACCOUNT_LOCK_RECORDS_DROPPED");
             assert_eq!(events.len(), 1);
-            assert_eq!(field(&events[0], "dropped"), "1");
-            assert_eq!(field(&events[0], "max_records"), "2");
+            assert_eq!(events[0].field("dropped"), "1");
+            assert_eq!(events[0].field("max_records"), "2");
         }
 
         #[tokio::test]

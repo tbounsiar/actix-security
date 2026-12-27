@@ -50,7 +50,7 @@ async fn info(user: Option<AuthenticatedUser>) -> impl Responder {
 }
 ```
 
-The handler sees both cases only behind a `SecurityTransform` whose authorizer lets anonymous requests through, as a [custom authorizer](../authorization/custom.md) can. Behind `RequestMatcherAuthorizer` an anonymous request does not reach it, and outside the middleware the user is always `None` (see [Making the Route Public](#making-the-route-public)).
+The handler sees both cases only behind a `SecurityTransform` that lets anonymous requests through: one built with [`method_security_only()`](../authorization/method-security.md#without-url-rules), or with a [custom authorizer](../authorization/custom.md) that does. Behind `RequestMatcherAuthorizer` an anonymous request does not reach it, and outside the middleware the user is always `None` (see [Making the Route Public](#making-the-route-public)).
 
 ## Common Use Cases
 

@@ -263,3 +263,41 @@ async fn test_malformed_auth_header_returns_401() {
 
     server::assert_unauthorized(&resp);
 }
+
+// =============================================================================
+// The example itself
+// =============================================================================
+
+#[path = "../src/basic_auth/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
+#[actix_web::test]
+async fn example_answers_as_documented() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    for (path, credentials, expected) in [
+        ("/", None, 401),
+        ("/", Some(("user", "wrong")), 401),
+        ("/", Some(("nobody", "user")), 401),
+        ("/", Some(("user", "user")), 200),
+        ("/api/users", Some(("user", "user")), 200),
+        ("/admin", None, 401),
+        ("/admin", Some(("user", "user")), 403),
+        ("/admin", Some(("admin", "admin")), 200),
+    ] {
+        let mut request = client.get(format!("{url}{path}"));
+        if let Some((username, password)) = credentials {
+            request = request.basic_auth(username, Some(password));
+        }
+        let response = request.send().await.unwrap();
+
+        assert_eq!(response.status(), expected, "{path} {credentials:?}");
+        if expected == 401 {
+            let challenge = response.headers()["www-authenticate"].to_str().unwrap();
+            assert!(challenge.starts_with("Basic "), "{challenge}");
+        }
+    }
+}

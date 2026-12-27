@@ -53,6 +53,7 @@
 //! ```
 
 use crate::http::security::constant_time::constant_time_eq;
+use crate::http::security::report::{credential, reason, Event, Report};
 use crate::http::security::User;
 use actix_web::cookie::{Cookie, SameSite};
 use base64::prelude::*;
@@ -382,15 +383,33 @@ impl RememberMeServices {
     where
         F: FnOnce(&str) -> Option<User>,
     {
-        let token = RememberMeToken::decode(cookie_value)?;
-        let user = lookup(&token.username)?;
-        if user.get_username() != token.username {
+        let refused = |reason| Report::failure(credential::REMEMBER_ME, reason);
+
+        let Some(token) = RememberMeToken::decode(cookie_value) else {
+            refused(reason::MALFORMED).emit();
             return None;
-        }
+        };
+        // The name in the cookie is not verified yet: it is only written
+        // once the lookup knows it.
+        let user = lookup(&token.username).filter(|user| user.get_username() == token.username);
+        let Some(user) = user else {
+            refused(reason::INVALID_TOKEN).account(None).emit();
+            return None;
+        };
 
         if token.validate(&self.config.key, user.get_password()) {
+            Report::new(Event::AuthenticationSuccess)
+                .credential(credential::REMEMBER_ME)
+                .user(user.get_username())
+                .emit();
             Some(user.with_remember_me(true))
         } else {
+            let reason = if token.is_expired() {
+                reason::EXPIRED_TOKEN
+            } else {
+                reason::INVALID_TOKEN
+            };
+            refused(reason).user(user.get_username()).emit();
             None
         }
     }

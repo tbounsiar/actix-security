@@ -160,6 +160,46 @@ let authorizer = AuthorizationManager::request_matcher()
 async fn create_post(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```
 
+## Without URL Rules
+
+`SecurityTransform` panics at startup when it has no authorizer. An application that protects each of its handlers instead of its URLs calls `method_security_only()`:
+
+```rust
+use actix_security::http::security::middleware::SecurityTransform;
+
+App::new()
+    .wrap(
+        SecurityTransform::new()
+            .config_authenticator(authenticator)
+            .method_security_only()
+    )
+    .service(list_users)
+```
+
+The middleware authenticates the request and refuses none for its path. What each handler then does with an anonymous request depends on its signature:
+
+| Handler | Anonymous request |
+|---------|-------------------|
+| Security macro such as `#[secured]` or `#[pre_authorize]` | `401` |
+| `AuthenticatedUser` parameter | `401` |
+| Neither | **Served** |
+
+A handler added later without a macro or an `AuthenticatedUser` parameter is public, and nothing reports it. The `401` carries no `WWW-Authenticate` header, so a browser does not ask for a password. To refuse anonymous requests on every path but the login URL and leave the rest to the macros, keep an authorizer without rules: `AuthorizationManager::request_matcher().http_basic()`.
+
+Each `SecurityTransform` needs its own answer, nested ones included. One that only authenticates again on an inner scope uses `method_security_only()`: the rules of the outer middleware have already been applied.
+
+Where the type has to be written out, the authorizer is `MethodSecurityOnly`:
+
+```rust
+use actix_security::http::security::middleware::{MethodSecurityOnly, SecurityTransform};
+
+fn security() -> SecurityTransform<MemoryAuthenticator, MethodSecurityOnly> {
+    SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .method_security_only()
+}
+```
+
 ## Error Handling
 
 When access is denied, the macro returns `403 Forbidden`:

@@ -31,6 +31,7 @@
 //! // Add API keys
 //! repository.add_key(ApiKey::new("sk_live_abc123")
 //!     .name("Production Key")
+//!     .owner("orders-service")
 //!     .roles(vec!["API_USER".into()])
 //!     .authorities(vec!["api:read".into(), "api:write".into()]));
 //!
@@ -75,8 +76,9 @@
 //! 5. **Audit** - Log API key usage for security monitoring
 //! 6. **Hash stored keys** - Persist a SHA-256 digest, not the key (see
 //!    [`ApiKeyRepository`])
-//! 7. **Name your keys** - The principal reported to handlers is the key's
-//!    name, owner or opaque id, never the key value
+//! 7. **Give keys an owner** - The principal reported to handlers and audit
+//!    events is the key's owner, or its opaque id without one, never the key
+//!    value nor its label (`name`)
 //!
 //! # Example with Middleware
 //!

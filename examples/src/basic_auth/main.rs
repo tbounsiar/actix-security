@@ -4,7 +4,7 @@
 //!
 //! # Run
 //! ```bash
-//! cargo run --example basic_auth
+//! cargo run -p actix-security-examples --bin basic_auth
 //! ```
 //!
 //! # Test
@@ -17,6 +17,9 @@
 //! curl -u admin:admin http://localhost:8080/admin
 //! curl -u user:user http://localhost:8080/admin  # 403 Forbidden
 //!
+//! # Access a route that requires the users:read authority
+//! curl -u user:user http://localhost:8080/api/users
+//!
 //! # Without authentication
 //! curl http://localhost:8080/  # 401 Unauthorized
 //! ```
@@ -26,9 +29,11 @@ use actix_security::http::security::{
     middleware::SecurityTransform, Argon2PasswordEncoder, AuthenticatedUser, AuthenticationManager,
     AuthorizationManager, PasswordEncoder, User,
 };
-use actix_web::{get, App, HttpResponse, HttpServer, Responder};
+use actix_web::{dev::Server, get, App, HttpResponse, HttpServer, Responder};
+use std::net::TcpListener;
 
-/// Creates the authenticator with users stored in memory.
+/// Creates the authenticator with users stored in memory. Demo accounts: a
+/// real application loads its users from a store.
 fn authenticator() -> MemoryAuthenticator {
     let encoder = Argon2PasswordEncoder::new();
 
@@ -49,8 +54,11 @@ fn authenticator() -> MemoryAuthenticator {
 /// Creates the authorizer with URL-based access control.
 fn authorizer() -> RequestMatcherAuthorizer {
     AuthorizationManager::request_matcher()
-        .http_basic() // Enable HTTP Basic Authentication
-        .add_matcher("/admin.*", Access::new().roles(vec!["ADMIN"]))
+        // `401` with a Basic challenge for a request without valid
+        // credentials. Basic sends the password with every request: serve it
+        // over HTTPS only.
+        .http_basic()
+        .add_matcher("/admin(/.*)?", Access::new().roles(vec!["ADMIN"]))
         .add_matcher("/api/.*", Access::new().authorities(vec!["users:read"]))
 }
 
@@ -76,6 +84,24 @@ async fn api_users(user: AuthenticatedUser) -> impl Responder {
     }))
 }
 
+/// Builds the server on a listener, so that the tests can pick a free port.
+pub fn run(listener: TcpListener) -> std::io::Result<Server> {
+    let server = HttpServer::new(move || {
+        App::new()
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(authenticator)
+                    .config_authorizer(authorizer),
+            )
+            .service(index)
+            .service(admin)
+            .service(api_users)
+    })
+    .listen(listener)?
+    .run();
+    Ok(server)
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
@@ -93,18 +119,5 @@ async fn main() -> std::io::Result<()> {
     println!("  curl -u user:user http://localhost:8080/admin  # 403");
     println!();
 
-    HttpServer::new(move || {
-        App::new()
-            .wrap(
-                SecurityTransform::new()
-                    .config_authenticator(authenticator)
-                    .config_authorizer(authorizer),
-            )
-            .service(index)
-            .service(admin)
-            .service(api_users)
-    })
-    .bind("127.0.0.1:8080")?
-    .run()
-    .await
+    run(TcpListener::bind("127.0.0.1:8080")?)?.await
 }

@@ -59,6 +59,7 @@
 use crate::http::security::ant_matcher::AntMatcher;
 use crate::http::security::firewall::check_path;
 use crate::http::security::ip_address::{canonical, resolve_client_address, IpAddressMatcher};
+use crate::http::security::report::{Event, Report};
 use crate::http::security::user::User;
 use actix_web::dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::http::header::{HeaderName, HeaderValue};
@@ -566,6 +567,22 @@ impl RateLimiterState {
         })
     }
 
+    /// Reports a refused request. The key is left out: a custom one may be
+    /// a secret.
+    fn report(&self, req: &ServiceRequest, exceeded: &RateLimitExceeded) {
+        let report = Report::new(Event::RateLimitExceeded)
+            .user_of(req.request())
+            .request(req.request())
+            .detail("retry_after", &exceeded.retry_after);
+        // The limiter often wraps `SecurityTransform`, which has not resolved
+        // the address yet then.
+        match &self.trusted_proxies {
+            Some(proxies) => report.client(resolve_client_address(req.request(), proxies)),
+            None => report,
+        }
+        .emit();
+    }
+
     /// Returns the configuration this state was built from.
     pub fn config(&self) -> &RateLimitConfig {
         &self.config
@@ -914,6 +931,7 @@ where
                     Ok(resp)
                 }
                 Err(exceeded) => {
+                    state.report(&req, &exceeded);
                     let response = if let Some(handler) = error_handler {
                         handler(exceeded.clone())
                     } else {

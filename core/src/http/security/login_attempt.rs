@@ -4,14 +4,15 @@
 //! `UserDetailsAuthenticator` count nothing by themselves: a client may try
 //! as many passwords as the server can check. Given a [`LoginAttemptGuard`],
 //! an authenticator asks it before it checks a password, tells it about a
-//! wrong one, and asks it again before it accepts a right one.
+//! wrong one, asks it again before it accepts a right one, and tells it when an
+//! attempt ends without an answer.
 //! `AccountLockManager` (feature `account-lock`) is such a guard: it locks an
 //! account after too many wrong passwords.
 //!
 //! # Usage
 //!
 //! ```
-//! # #[cfg(feature = "account-lock")]
+//! # #[cfg(all(feature = "account-lock", feature = "argon2"))]
 //! # {
 //! use std::sync::LazyLock;
 //!
@@ -45,14 +46,23 @@
 //!
 //! An attempt the guard refuses is answered like wrong credentials: the same
 //! status, after the same password check, so that neither the answer nor the
-//! time it takes tells a locked account from a wrong password.
+//! time it takes tells a locked account from a wrong password. The password of
+//! such an attempt is compared with a hash that belongs to nobody, never with
+//! the one of the account.
+//!
+//! A guard may also make an attempt wait. `AccountLockManager` does while as
+//! many attempts as the account has left are being checked.
 //!
 //! # Which name is counted
 //!
-//! `MemoryAuthenticator` knows a user by one exact name.
+//! `MemoryAuthenticator` knows a user by one exact name. `AccountLockManager`
+//! follows a name without surrounding spaces and in lower case: two users
+//! whose names differ by case only share one count, and so does a name that
+//! only differs that way from the one of a user.
 //! `UserDetailsAuthenticator` gives the guard the name its store returned the
 //! user under: a store that takes `Alice` and `alice` for one account has to
-//! return one name for both, or each spelling gets its own count.
+//! return one name for both. Built from what the client typed, a name reaches
+//! the guard in as many spellings as the store accepts.
 //!
 //! `LdapAuthenticator` takes no guard. A directory decides which spellings
 //! name one entry (case, spaces, accents in Active Directory) and says
@@ -81,6 +91,8 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 
+use crate::http::security::report::reason;
+
 /// One attempt to log in with a username and a password.
 ///
 /// It carries no password: a guard decides on who tries, and from where.
@@ -104,8 +116,9 @@ impl LoginAttempt {
 
     /// Marks the attempt as one for a user the store does not have.
     ///
-    /// No account stands behind such an attempt. `AccountLockManager` keeps
-    /// no record of it, so that made-up usernames do not fill its table.
+    /// No account stands behind such an attempt. `AccountLockManager` limits
+    /// it like any other and gives it no place among the accounts, so that
+    /// made-up usernames push none of them out.
     pub fn unknown_user(mut self) -> Self {
         self.unknown_user = true;
         self
@@ -148,13 +161,22 @@ impl LoginAttempt {
 /// 2. After the check of a permitted attempt, [`failed`](Self::failed) for
 ///    wrong credentials or [`succeeded`](Self::succeeded) for right ones.
 ///    `succeeded` has the last word: `false` refuses the login.
+/// 3. [`abandoned`](Self::abandoned) instead of these two when a permitted
+///    attempt ends without an answer: the
+///    [`PasswordCheckLimit`](super::PasswordCheckLimit) refused the check, or
+///    the client went away. Such an attempt is neither a failure nor a
+///    success.
 ///
-/// Nothing is called after a check that could not be made (the
-/// [`PasswordCheckLimit`](super::PasswordCheckLimit) refused it, the user
-/// store failed): such an attempt is neither a failure nor a success.
+/// Nothing is called after an attempt that `permits` refused.
 ///
 /// # Implementing
 ///
+/// - Count the attempts in progress. Password checks take time and run in
+///   parallel: a guard that counts the failures alone lets a client have as
+///   many passwords checked as it sends at once. Take an attempt in `permits`,
+///   settle it in `failed` or `succeeded`, and give it back in `abandoned`.
+///   When all of them are taken, wait in `permits` rather than refuse: the
+///   password that waits may be right.
 /// - Answer `succeeded` from what `failed` wrote, in one step. Password
 ///   checks take time and run in parallel: when a right password is known
 ///   at last, the wrong ones sent alongside it may have used up what the
@@ -163,12 +185,17 @@ impl LoginAttempt {
 ///   once.
 /// - Refuse when the answer cannot be had, from an unreachable store for
 ///   instance.
+/// - Treat an unknown user like an account, when an attempt has to wait as
+///   when it is refused, and count the spellings of one name together whether
+///   the store knows them or not: a difference tells which names exist.
 /// - Keep what is stored bounded: the names come from requests.
 /// - Do not block: the methods run on the threads that serve requests.
 /// - Expect a call that does not finish. The methods run in the future of
 ///   the request, and Actix drops that future when the client goes away:
 ///   what follows an `.await` may never run. Write what has to hold in one
-///   step, and leave nothing half-written across an `.await`.
+///   step, and leave nothing half-written across an `.await`. `abandoned` is
+///   called after a `failed` or a `succeeded` that did not finish, and not
+///   after a `permits` that did not: hold no attempt across an `.await` there.
 /// - Answer after a panic in one of the methods, or refuse from then on.
 ///   The panic ends one request, and the next ones call the same guard. An
 ///   authenticator keeps its `UnwindSafe` and `RefUnwindSafe` markers
@@ -227,6 +254,17 @@ pub trait LoginAttemptGuard: Send + Sync {
     /// A permitted attempt had the right credentials. Returns whether the
     /// login stands.
     fn succeeded<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool>;
+
+    /// A permitted attempt ended without an answer: its password was not
+    /// checked, or the request was dropped, while it waited for its answer or
+    /// inside [`failed`](Self::failed) or [`succeeded`](Self::succeeded).
+    ///
+    /// A guard that takes something in [`permits`](Self::permits) gives it back
+    /// here. The default does nothing, for a guard that takes nothing.
+    ///
+    /// Called from a destructor, on the thread that serves the request: it
+    /// must neither block nor panic.
+    fn abandoned(&self, _attempt: &LoginAttempt) {}
 }
 
 impl<T: LoginAttemptGuard + ?Sized> LoginAttemptGuard for Arc<T> {
@@ -240,6 +278,10 @@ impl<T: LoginAttemptGuard + ?Sized> LoginAttemptGuard for Arc<T> {
 
     fn succeeded<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
         (**self).succeeded(attempt)
+    }
+
+    fn abandoned(&self, attempt: &LoginAttempt) {
+        (**self).abandoned(attempt)
     }
 }
 
@@ -280,6 +322,7 @@ impl AttemptGuard {
                 guard,
                 attempt,
                 permitted,
+                settled: false,
             }
         }
     }
@@ -287,34 +330,72 @@ impl AttemptGuard {
 
 /// An attempt the guard was asked about, until its credentials are checked.
 ///
-/// Dropped without [`settle`](Self::settle), it reports nothing: that is
-/// right for a check that could not be made, and wrong for any other.
+/// Dropped without [`settle`](Self::settle), it reports an attempt without an
+/// answer: that is right for a check that could not be made or a request that
+/// was dropped, and wrong for any other.
 #[must_use = "an attempt that is not settled is not counted"]
 pub(crate) struct Admission {
     guard: Option<Arc<dyn LoginAttemptGuard>>,
     attempt: LoginAttempt,
     permitted: bool,
+    /// The guard was told how the attempt ended.
+    settled: bool,
 }
 
 impl Admission {
+    /// The hash to check the password against: `stored`, the one of the
+    /// account, or `decoy` for an attempt that has no account or that the
+    /// guard refused.
+    ///
+    /// A refused attempt is to be checked like any other, so that it takes
+    /// the same time, but its password is not compared with the one of the
+    /// account.
+    pub(crate) fn hash_to_check(&self, stored: Option<&str>, decoy: &str) -> String {
+        stored
+            .filter(|_| self.permitted)
+            .unwrap_or(decoy)
+            .to_string()
+    }
+
     /// What becomes of the attempt now that its credentials were checked:
     /// `user` is who they belong to, `None` when they were wrong.
     ///
     /// A refused attempt yields nobody and is not reported: its credentials
     /// were only checked so that it costs what any other attempt costs.
     /// Right credentials yield their user only if the guard still agrees.
-    pub(crate) async fn settle<U>(self, user: Option<U>) -> Option<U> {
+    ///
+    /// The error is the reason for the audit log. It must not reach the
+    /// client, nor change what an authenticator does.
+    pub(crate) async fn settle<U>(mut self, user: Option<U>) -> Result<U, &'static str> {
         let Some(guard) = &self.guard else {
-            return user;
+            return user.ok_or(reason::BAD_CREDENTIALS);
         };
         if !self.permitted {
-            return None;
+            return Err(reason::ACCOUNT_LOCKED);
         }
-        match user {
-            Some(user) => guard.succeeded(&self.attempt).await.then_some(user),
+        let stands = match &user {
+            Some(_) => guard.succeeded(&self.attempt).await,
             None => {
                 guard.failed(&self.attempt).await;
-                None
+                false
+            }
+        };
+        // Not before the guard has answered: a request dropped until then is
+        // one it was not told about.
+        self.settled = true;
+        match user {
+            Some(user) if stands => Ok(user),
+            Some(_) => Err(reason::ACCOUNT_LOCKED),
+            None => Err(reason::BAD_CREDENTIALS),
+        }
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if let Some(guard) = &self.guard {
+            if self.permitted && !self.settled {
+                guard.abandoned(&self.attempt);
             }
         }
     }
@@ -382,6 +463,10 @@ pub(crate) mod testing {
                 !self.rejects_success.load(Ordering::SeqCst)
             })
         }
+
+        fn abandoned(&self, attempt: &LoginAttempt) {
+            self.record("abandoned", attempt);
+        }
     }
 }
 
@@ -418,10 +503,13 @@ mod tests {
         let guard = AttemptGuard::default();
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(Some("user")).await, Some("user"));
+        assert_eq!(admission.settle(Some("user")).await, Ok("user"));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(None::<&str>).await, None);
+        assert_eq!(
+            admission.settle(None::<&str>).await,
+            Err(reason::BAD_CREDENTIALS)
+        );
     }
 
     #[tokio::test]
@@ -430,7 +518,10 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(None::<&str>).await, None);
+        assert_eq!(
+            admission.settle(None::<&str>).await,
+            Err(reason::BAD_CREDENTIALS)
+        );
 
         assert_eq!(
             recording.calls(),
@@ -444,7 +535,7 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(Some("user")).await, Some("user"));
+        assert_eq!(admission.settle(Some("user")).await, Ok("user"));
 
         assert_eq!(
             recording.calls(),
@@ -458,7 +549,10 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(Some("user")).await, None);
+        assert_eq!(
+            admission.settle(Some("user")).await,
+            Err(reason::ACCOUNT_LOCKED)
+        );
 
         assert_eq!(recording.names(), ["permits", "succeeded"]);
     }
@@ -469,22 +563,104 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(Some("user")).await, None);
+        assert_eq!(
+            admission.settle(Some("user")).await,
+            Err(reason::ACCOUNT_LOCKED)
+        );
 
         let admission = guard.admit(attempt()).await;
-        assert_eq!(admission.settle(None::<&str>).await, None);
+        assert_eq!(
+            admission.settle(None::<&str>).await,
+            Err(reason::ACCOUNT_LOCKED)
+        );
 
         assert_eq!(recording.names(), ["permits", "permits"]);
     }
 
     #[tokio::test]
-    async fn attempt_that_is_not_settled_is_not_reported() {
+    async fn attempt_that_is_not_settled_is_abandoned() {
         let recording = Arc::new(Recording::default());
+        let guard = AttemptGuard::new(Arc::clone(&recording));
+
+        drop(guard.admit(attempt()).await);
+        assert_eq!(
+            recording.calls(),
+            [("permits", attempt()), ("abandoned", attempt())]
+        );
+
+        // Never polled: the request was dropped before the guard was told.
+        drop(guard.admit(attempt()).await.settle(Some("user")));
+        assert_eq!(
+            recording.names(),
+            ["permits", "abandoned", "permits", "abandoned"]
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_attempt_is_not_abandoned() {
+        let recording = Arc::new(Recording::refusing());
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         drop(guard.admit(attempt()).await);
 
         assert_eq!(recording.names(), ["permits"]);
+    }
+
+    /// Guard that never gets to the end of what it is told.
+    struct Stuck(Arc<Recording>);
+
+    impl LoginAttemptGuard for Stuck {
+        fn permits<'a>(&'a self, attempt: &'a LoginAttempt) -> BoxFuture<'a, bool> {
+            self.0.permits(attempt)
+        }
+
+        fn failed<'a>(&'a self, _: &'a LoginAttempt) -> BoxFuture<'a, ()> {
+            Box::pin(std::future::pending())
+        }
+
+        fn succeeded<'a>(&'a self, _: &'a LoginAttempt) -> BoxFuture<'a, bool> {
+            Box::pin(std::future::pending())
+        }
+
+        fn abandoned(&self, attempt: &LoginAttempt) {
+            self.0.abandoned(attempt)
+        }
+    }
+
+    #[tokio::test]
+    async fn request_dropped_while_the_guard_answers_is_abandoned() {
+        use futures_util::FutureExt;
+
+        for user in [Some("user"), None] {
+            let recording = Arc::new(Recording::default());
+            let guard = AttemptGuard::new(Stuck(Arc::clone(&recording)));
+
+            let admission = guard.admit(attempt()).await;
+            assert!(admission.settle(user).now_or_never().is_none());
+
+            assert_eq!(recording.names(), ["permits", "abandoned"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_attempt_is_checked_against_the_decoy() {
+        for (guard, stored, expected) in [
+            (AttemptGuard::default(), Some("stored"), "stored"),
+            (AttemptGuard::default(), None, "decoy"),
+            (
+                AttemptGuard::new(Recording::default()),
+                Some("stored"),
+                "stored",
+            ),
+            (
+                AttemptGuard::new(Recording::refusing()),
+                Some("stored"),
+                "decoy",
+            ),
+        ] {
+            let admission = guard.admit(attempt()).await;
+            assert_eq!(admission.hash_to_check(stored, "decoy"), expected);
+        }
     }
 
     #[tokio::test]
@@ -493,7 +669,10 @@ mod tests {
         let guard = AttemptGuard::new(Arc::clone(&recording));
 
         let admission = guard.admit(attempt().unknown_user()).await;
-        assert_eq!(admission.settle(None::<&str>).await, None);
+        assert_eq!(
+            admission.settle(None::<&str>).await,
+            Err(reason::BAD_CREDENTIALS)
+        );
 
         assert_eq!(
             recording.calls(),

@@ -4,16 +4,18 @@ Protect your application with HTTP security headers middleware.
 
 ## Overview
 
-`SecurityHeaders` middleware adds important security headers to all responses:
+`SecurityHeaders` middleware adds security headers to all responses. Which ones depends on where the configuration starts:
 
-- **X-Content-Type-Options** - Prevents MIME sniffing
-- **X-Frame-Options** - Protects against clickjacking
-- **X-XSS-Protection** - Legacy XSS protection
-- **Content-Security-Policy** - Controls resource loading
-- **Strict-Transport-Security** - Enforces HTTPS
-- **Referrer-Policy** - Controls referrer information
-- **Permissions-Policy** - Controls browser features
-- **Cache-Control** - Controls caching behavior
+| Header | Role | `default()`, `new()` | `strict()` |
+|--------|------|----------------------|------------|
+| X-Content-Type-Options | Prevents MIME sniffing | `nosniff` | `nosniff` |
+| X-Frame-Options | Protects against clickjacking | `DENY` | `DENY` |
+| X-XSS-Protection | Turns off the XSS filter of old browsers | `0` | `0` |
+| Referrer-Policy | Controls referrer information | `strict-origin-when-cross-origin` | `no-referrer` |
+| Content-Security-Policy | Controls resource loading | not sent | see [below](#strict-configuration) |
+| Strict-Transport-Security | Enforces HTTPS | not sent | one year, subdomains included |
+| Permissions-Policy | Controls browser features | not sent | no geolocation, microphone, camera |
+| Cache-Control | Controls caching behavior | not sent | `no-cache, no-store, must-revalidate` |
 
 ## Quick Start
 
@@ -39,22 +41,42 @@ X-XSS-Protection: 0
 Referrer-Policy: strict-origin-when-cross-origin
 ```
 
+It sends neither `Strict-Transport-Security` nor `Content-Security-Policy`. The first commits the host to HTTPS for the time it states, the second depends on what your pages load. Set both yourself, or start from `strict()`.
+
 ## Strict Configuration
 
 ```rust
 SecurityHeaders::strict()
 ```
 
-Maximum security with all headers:
+Adds these headers:
 ```
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 X-XSS-Protection: 0
-Content-Security-Policy: default-src 'self'
+Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
 Strict-Transport-Security: max-age=31536000; includeSubDomains
 Referrer-Policy: no-referrer
 Permissions-Policy: geolocation=(), microphone=(), camera=()
 Cache-Control: no-cache, no-store, must-revalidate
+```
+
+The policy is meant for an application whose pages load everything from their own origin. It refuses:
+
+- inline scripts and inline styles (`<script>` and `<style>` blocks, `style="..."` attributes);
+- anything loaded from another origin, and plugins (`object-src 'none'`);
+- the `<base>` element (`base-uri 'none'`), which Angular applications use: `base-uri 'self'` allows it;
+- being framed by any page (`frame-ancestors 'none'`). Browsers ignore `X-Frame-Options` when this directive is there, so `strict().frame_options(FrameOptions::SameOrigin)` does not allow framing: change the policy too;
+- a form sent to another origin (`form-action 'self'`). Chromium also applies it to the redirects that follow, so a login form answered by a redirect to an external identity provider is blocked: add the origin of the provider.
+
+`content_security_policy` replaces the whole policy, it does not add to it. Start from the strict one and change the directive your pages need:
+
+```rust
+SecurityHeaders::strict()
+    .content_security_policy(
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; \
+         base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    )
 ```
 
 ## Custom Configuration
@@ -100,6 +122,8 @@ SecurityHeaders::new()
          connect-src 'self' api.example.com"
     )
 ```
+
+`base-uri`, `form-action` and `frame-ancestors` do not fall back to `default-src`. A policy that does not name them restricts nothing there.
 
 ### Strict-Transport-Security (HSTS)
 
@@ -173,12 +197,15 @@ SecurityHeaders::new()
 
 ### Invalid Values
 
-A header value cannot hold a line break or another control character. The middleware does not send such a header and prints a warning on standard error when the application starts. To stop there instead, check the configuration first:
+A header value cannot hold a line break or another control character. With such a value the application panics when it starts, and the message names the header. To report the error yourself, for a policy read from a configuration file for example, check it first:
 
 ```rust
 let headers = SecurityHeaders::new()
     .content_security_policy(policy_from_configuration);
-headers.validate().expect("security headers");
+if let Err(error) = headers.validate() {
+    eprintln!("configuration: {error}");
+    std::process::exit(1);
+}
 ```
 
 `validate` checks the form of the values, not what the policies say.

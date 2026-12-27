@@ -1,6 +1,6 @@
 [package]
 name = "actix-security"
-version = "0.6.1"
+version = "0.7.0"
 authors = ["tahar.bounsiar <tbounsiar@gmail.com>"]
 edition = "2021"
 rust-version = "1.89"
@@ -63,12 +63,15 @@ user-details-cache = ["actix-security-core/user-details-cache"]
 ldap = ["actix-security-core/ldap"]
 saml = ["actix-security-core/saml"]
 
+# Test doubles (MockLdapClient). For dev-dependencies only: not part of `full`
+test-util = ["actix-security-core/test-util"]
+
 # Full feature set (includes all available features)
 full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "websocket", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "macros"]
 
 [dependencies]
 # Core library (always included)
-actix-security-core = { path = "../core", version = "0.6.1" }
+actix-security-core = { path = "../core", version = "0.7.0" }
 
 # Procedural macros (optional, enabled by default via "macros" feature)
-actix-security-codegen = { path = "../codegen", version = "0.6.1", optional = true }
+actix-security-codegen = { path = "../codegen", version = "0.7.0", optional = true }

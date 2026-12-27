@@ -33,6 +33,7 @@ use crate::http::security::crypto::Argon2PasswordEncoder;
 use crate::http::security::crypto::PasswordEncoder;
 use crate::http::security::login_attempt::{AttemptGuard, LoginAttempt, LoginAttemptGuard};
 use crate::http::security::password_check::{PasswordCheckError, PasswordCheckLimit};
+use crate::http::security::report::{credential, reason, Event, Report};
 use crate::http::security::User;
 use async_trait::async_trait;
 use rand::distributions::Alphanumeric;
@@ -140,6 +141,14 @@ pub trait UserDetailsService: Send + Sync {
     ///
     /// Returns `Ok(Some(user))` if found, `Ok(None)` if not found,
     /// or `Err(...)` if an error occurred.
+    ///
+    /// `username` is what the client typed. Give the [`User`] the name as it
+    /// is stored: a store that takes `Alice` and `alice` for one account
+    /// returns one name for both. That name is the principal, and what the
+    /// failed logins, the sessions and the cached users are kept by. Built
+    /// from the argument, each spelling is a user of its own there: it gets
+    /// its own login attempts and its own sessions, and the ones of another
+    /// spelling outlive a password change.
     async fn load_user_by_username(&self, username: &str)
         -> Result<Option<User>, UserDetailsError>;
 
@@ -389,11 +398,20 @@ struct CachedUser {
 /// When the inner service is a [`UserDetailsManager`], the wrapper is one
 /// too: every write (`create_user`, `update_user`, `delete_user`,
 /// `change_password`) goes to the inner service and then drops the cached
-/// entry for that username, so the next lookup sees the change. Writes
+/// entry of that user, so the next lookup sees the change. Writes
 /// made directly on the inner service, or by another process, are not
 /// seen until the entry expires or [`invalidate`](Self::invalidate) /
 /// [`clear_cache`](Self::clear_cache) is called. Expired entries are
 /// evicted on every cache miss.
+///
+/// # Which name is cached
+///
+/// A user is cached under the username of the [`User`] the inner service
+/// returned, never under the one it was asked for. A lookup by another
+/// spelling that the store accepts goes to the store each time. In exchange,
+/// one user has one entry, and a write or an [`invalidate`](Self::invalidate)
+/// that names another spelling still reaches it: the store is asked which
+/// user that is, and the whole cache is dropped when it cannot tell.
 ///
 /// # Example
 /// ```rust,ignore
@@ -406,8 +424,64 @@ where
     S: UserDetailsService,
 {
     inner: S,
-    cache: Arc<RwLock<HashMap<String, CachedUser>>>,
+    cache: Arc<Cache>,
     ttl: Duration,
+}
+
+/// Never held across an `.await`, so that [`Forget`] can use it on drop.
+#[derive(Default)]
+struct Cache(std::sync::RwLock<CacheTable>);
+
+#[derive(Default)]
+struct CacheTable {
+    /// By the username of the user itself.
+    users: HashMap<String, CachedUser>,
+    /// Changes at each invalidation. A user whose load began before one may
+    /// be the old one, and is not cached.
+    generation: u64,
+}
+
+impl Cache {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, CacheTable> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, CacheTable> {
+        self.0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn clear(&self) {
+        let mut table = self.write();
+        table.users.clear();
+        table.generation = table.generation.wrapping_add(1);
+    }
+}
+
+/// Drops a user from the cache when it goes out of scope: at the end of a
+/// write, whether it succeeded or not, and also when the request is dropped
+/// in the middle of it, since the store may have gone through with it.
+struct Forget<'a> {
+    cache: &'a Cache,
+    username: &'a str,
+    /// The name the user is cached under. `None` when the store could not
+    /// tell: any entry may be the one, and all of them go.
+    cached_as: Option<String>,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        let Some(cached_as) = &self.cached_as else {
+            return self.cache.clear();
+        };
+        let mut table = self.cache.write();
+        table.users.remove(cached_as);
+        table.users.remove(self.username);
+        table.generation = table.generation.wrapping_add(1);
+    }
 }
 
 impl<S> CachingUserDetailsService<S>
@@ -418,7 +492,7 @@ where
     pub fn new(inner: S) -> Self {
         Self {
             inner,
-            cache: Arc::new(RwLock::new(HashMap::new())),
+            cache: Arc::default(),
             ttl: Duration::from_secs(300),
         }
     }
@@ -431,14 +505,36 @@ where
 
     /// Clear the cache.
     pub async fn clear_cache(&self) {
-        let mut cache = self.cache.write().await;
-        cache.clear();
+        self.cache.clear();
     }
 
-    /// Invalidate a specific user from cache.
+    /// Drops a user from the cache, whichever of its spellings `username` is.
+    ///
+    /// When no user is cached under that very name, the inner service is
+    /// asked which user it stands for. If it has none, or cannot answer, the
+    /// whole cache is dropped: the user may just have been deleted, and be
+    /// cached under another spelling.
     pub async fn invalidate(&self, username: &str) {
-        let mut cache = self.cache.write().await;
-        cache.remove(username);
+        drop(self.forget(username).await);
+    }
+
+    /// Finds the entry of `username` now, and drops it when the returned
+    /// value is dropped.
+    async fn forget<'a>(&'a self, username: &'a str) -> Forget<'a> {
+        let is_cached = self.cache.read().users.contains_key(username);
+        let cached_as = if is_cached {
+            Some(username.to_string())
+        } else {
+            let user = self.inner.load_user_by_username(username).await;
+            user.ok()
+                .flatten()
+                .map(|user| user.get_username().to_string())
+        };
+        Forget {
+            cache: &self.cache,
+            username,
+            cached_as,
+        }
     }
 
     /// Access the wrapped service.
@@ -448,7 +544,7 @@ where
 
     /// Number of entries currently cached, expired ones included.
     pub async fn cached_count(&self) -> usize {
-        self.cache.read().await.len()
+        self.cache.read().users.len()
     }
 
     /// Check if a cached entry is still valid.
@@ -467,31 +563,33 @@ where
         username: &str,
     ) -> Result<Option<User>, UserDetailsError> {
         // Check cache first
-        {
-            let cache = self.cache.read().await;
-            if let Some(cached) = cache.get(username) {
+        let generation = {
+            let table = self.cache.read();
+            if let Some(cached) = table.users.get(username) {
                 if self.is_valid(cached) {
                     return Ok(Some(cached.user.clone()));
                 }
             }
-        }
+            table.generation
+        };
 
         let result = self.inner.load_user_by_username(username).await?;
 
-        let mut cache = self.cache.write().await;
-        cache.retain(|_, entry| self.is_valid(entry));
-        match result {
-            Some(ref user) => {
-                cache.insert(
-                    username.to_string(),
+        let mut table = self.cache.write();
+        table.users.retain(|_, entry| self.is_valid(entry));
+        match &result {
+            Some(user) if table.generation == generation => {
+                table.users.insert(
+                    user.get_username().to_string(),
                     CachedUser {
                         user: user.clone(),
                         cached_at: Instant::now(),
                     },
                 );
             }
+            Some(_) => {}
             None => {
-                cache.remove(username);
+                table.users.remove(username);
             }
         }
 
@@ -506,20 +604,20 @@ where
 {
     async fn create_user(&self, user: &User) -> Result<(), UserDetailsError> {
         let result = self.inner.create_user(user).await;
+        // Not before: the store has no such user yet, and the whole cache
+        // would go with each new one.
         self.invalidate(user.get_username()).await;
         result
     }
 
     async fn update_user(&self, user: &User) -> Result<(), UserDetailsError> {
-        let result = self.inner.update_user(user).await;
-        self.invalidate(user.get_username()).await;
-        result
+        let _forget = self.forget(user.get_username()).await;
+        self.inner.update_user(user).await
     }
 
     async fn delete_user(&self, username: &str) -> Result<(), UserDetailsError> {
-        let result = self.inner.delete_user(username).await;
-        self.invalidate(username).await;
-        result
+        let _forget = self.forget(username).await;
+        self.inner.delete_user(username).await
     }
 
     async fn change_password(
@@ -528,12 +626,10 @@ where
         old_password: &str,
         new_password: &str,
     ) -> Result<(), UserDetailsError> {
-        let result = self
-            .inner
+        let _forget = self.forget(username).await;
+        self.inner
             .change_password(username, old_password, new_password)
-            .await;
-        self.invalidate(username).await;
-        result
+            .await
     }
 }
 
@@ -707,23 +803,58 @@ where
     where
         E: 'static,
     {
+        let checked = self.check(username, password, remote_address).await;
+        // No middleware sees this login: it is reported here.
+        match checked {
+            Ok(user) => {
+                Report::new(Event::AuthenticationSuccess)
+                    .credential(credential::PASSWORD)
+                    .user(user.get_username())
+                    .client(remote_address)
+                    .emit();
+                Ok(user)
+            }
+            Err((error, report)) => {
+                report.client(remote_address).emit();
+                Err(error)
+            }
+        }
+    }
+
+    /// The check, with what the audit log is to say when there is no user.
+    async fn check(
+        &self,
+        username: &str,
+        password: &str,
+        remote_address: Option<IpAddr>,
+    ) -> Result<User, (UserDetailsError, Report)>
+    where
+        E: 'static,
+    {
         // Refused before the store is asked, so that a flood of made-up
         // credentials does not become a flood of queries once the limit is
         // full. No place is held while the store answers: one that stops
         // answering would keep them all, and every other password check of
         // the process would be refused.
-        self.password_checks.refuse_if_full().map_err(not_checked)?;
+        self.password_checks
+            .refuse_if_full()
+            .map_err(|error| (not_checked(error), error.report()))?;
 
-        let user = self.service.load_user_by_username(username).await?;
-        let hash = match &user {
-            Some(user) => user.get_password().to_string(),
-            None => self.dummy_hash.as_ref().clone(),
-        };
+        let user = self
+            .service
+            .load_user_by_username(username)
+            .await
+            .map_err(|error| {
+                let report = store_report(&error, username);
+                (error, report)
+            })?;
+        let account = user.as_ref().map(User::get_username);
         let attempt = match &user {
             Some(user) => LoginAttempt::new(user.get_username(), remote_address),
             None => LoginAttempt::new(username, remote_address).unknown_user(),
         };
         let admission = self.login_attempts.admit(attempt).await;
+        let hash = admission.hash_to_check(user.as_ref().map(User::get_password), &self.dummy_hash);
 
         // A hash check costs tens of milliseconds of CPU (Argon2, bcrypt).
         // Run inline, it would stall every connection on the worker, and any
@@ -734,15 +865,21 @@ where
             .password_checks
             .run(move || encoder.matches(&password, &hash))
             .await
-            .map_err(not_checked)?;
+            .map_err(|error| (not_checked(error), error.report().account(account)))?;
 
         // The unknown-user path verified the dummy hash above, and so did an
         // attempt the guard refused: each costs the same as a wrong
         // password, and reveals neither the account nor its lock.
         admission
-            .settle(user.filter(|_| matches))
+            .settle(user.as_ref().filter(|_| matches))
             .await
-            .ok_or(UserDetailsError::InvalidCredentials)
+            .cloned()
+            .map_err(|reason| {
+                let report = Report::failure(credential::PASSWORD, reason)
+                    .account(account)
+                    .regardless();
+                (UserDetailsError::InvalidCredentials, report)
+            })
     }
 
     /// Get the user details service.
@@ -756,16 +893,28 @@ where
     }
 }
 
-/// Whether a failed authentication is worth a warning: the store or the
-/// check failed, not the credentials. A refused check is left out. The
-/// limit logs its refusals itself, at most once a minute, where a line for
-/// each refused request would let a flood of requests fill the log.
-#[cfg(any(test, all(feature = "http-basic", feature = "audit")))]
-fn is_backend_failure(error: &UserDetailsError) -> bool {
-    !matches!(
-        error,
-        UserDetailsError::InvalidCredentials | UserDetailsError::Overloaded
-    )
+/// What the audit log says of a store that gave an error instead of a user:
+/// an account it refuses, or a failure of its own.
+///
+/// `username` is only written when the answer of the store tells that such an
+/// account exists.
+fn store_report(error: &UserDetailsError, username: &str) -> Report {
+    let refused = |reason| Report::failure(credential::PASSWORD, reason);
+    match error {
+        UserDetailsError::NotFound => refused(reason::BAD_CREDENTIALS).account(None),
+        UserDetailsError::InvalidCredentials => refused(reason::BAD_CREDENTIALS),
+        UserDetailsError::AccountLocked => refused(reason::ACCOUNT_LOCKED).user(username),
+        UserDetailsError::AccountDisabled => refused("account_disabled").user(username),
+        UserDetailsError::AccountExpired => refused("account_expired").user(username),
+        UserDetailsError::CredentialsExpired => refused("credentials_expired").user(username),
+        UserDetailsError::Overloaded => PasswordCheckError::Overloaded.report(),
+        UserDetailsError::AlreadyExists
+        | UserDetailsError::StorageError(_)
+        | UserDetailsError::Other(_) => Report::new(Event::AuthenticationBackendError)
+            .credential(credential::PASSWORD)
+            .error(error),
+    }
+    .regardless()
 }
 
 /// Authenticates `Authorization: Basic` credentials through the
@@ -797,15 +946,16 @@ where
             return Box::pin(std::future::ready(None));
         };
         let unavailable = crate::http::security::AuthenticationUnavailable::of(req);
+        let refusals = crate::http::security::report::Refusals::of(req);
         let remote_address = crate::http::security::ip_address::client_address(req.request());
         let authenticator = self.clone();
         Box::pin(async move {
             match authenticator
-                .authenticate_from(&username, &password, remote_address)
+                .check(&username, &password, remote_address)
                 .await
             {
                 Ok(user) => Some(user),
-                Err(err) => {
+                Err((err, report)) => {
                     // Not checked, so not refused: the credentials may be
                     // right. Only the refusal of the limit is reported: it
                     // comes from the load of the server alone. A storage
@@ -813,21 +963,9 @@ where
                     // account, and is answered like wrong credentials.
                     if matches!(err, UserDetailsError::Overloaded) {
                         unavailable.report();
+                    } else {
+                        refusals.add(report);
                     }
-                    // Without this, a storage outage only shows up as
-                    // anonymous requests at debug level.
-                    #[cfg(feature = "audit")]
-                    if is_backend_failure(&err) {
-                        tracing::warn!(
-                            target: "actix_security::audit",
-                            event_type = "AUTHENTICATION_BACKEND_ERROR",
-                            user = ?username,
-                            error = ?err,
-                            "User details authentication failed on a backend error"
-                        );
-                    }
-                    #[cfg(not(feature = "audit"))]
-                    let _ = err;
                     None
                 }
             }
@@ -1266,6 +1404,297 @@ mod tests {
             .is_some());
     }
 
+    /// Store that takes the spellings of a name that differ by case for one
+    /// account and knows it by the lower case one, as a database column with
+    /// a case-insensitive collation does.
+    #[derive(Clone)]
+    struct CaseInsensitive {
+        users: InMemoryUserDetailsService,
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+        /// Lookups fail while set.
+        down: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl CaseInsensitive {
+        async fn with(names: &[&str]) -> Self {
+            let users = service();
+            for name in names {
+                users
+                    .add_user(User::with_encoded_password(name, "password".into()))
+                    .await;
+            }
+            Self {
+                users,
+                lookups: Arc::default(),
+                down: Arc::default(),
+            }
+        }
+
+        fn lookups(&self) -> usize {
+            self.lookups.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl UserDetailsService for CaseInsensitive {
+        async fn load_user_by_username(
+            &self,
+            username: &str,
+        ) -> Result<Option<User>, UserDetailsError> {
+            use std::sync::atomic::Ordering;
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            if self.down.load(Ordering::SeqCst) {
+                return Err(UserDetailsError::StorageError("down".into()));
+            }
+            self.users
+                .load_user_by_username(&username.to_lowercase())
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl UserDetailsManager for CaseInsensitive {
+        async fn create_user(&self, user: &User) -> Result<(), UserDetailsError> {
+            self.users.create_user(user).await
+        }
+
+        async fn update_user(&self, user: &User) -> Result<(), UserDetailsError> {
+            let name = user.get_username().to_lowercase();
+            self.users
+                .update_user(&User::with_encoded_password(
+                    &name,
+                    user.get_password().to_string(),
+                ))
+                .await
+        }
+
+        async fn delete_user(&self, username: &str) -> Result<(), UserDetailsError> {
+            self.users.delete_user(&username.to_lowercase()).await
+        }
+
+        async fn change_password(
+            &self,
+            username: &str,
+            old_password: &str,
+            new_password: &str,
+        ) -> Result<(), UserDetailsError> {
+            self.users
+                .change_password(&username.to_lowercase(), old_password, new_password)
+                .await
+        }
+    }
+
+    async fn password_of<S: UserDetailsService>(service: &S, username: &str) -> Option<String> {
+        let user = service.load_user_by_username(username).await.unwrap();
+        user.map(|user| user.get_password().to_string())
+    }
+
+    #[tokio::test]
+    async fn user_is_cached_once_under_the_name_of_the_store() {
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let cached = CachingUserDetailsService::new(inner.clone());
+
+        for spelling in ["Alice", "ALICE", "alice", "alice"] {
+            let user = cached.load_user_by_username(spelling).await.unwrap();
+            assert_eq!(user.unwrap().get_username(), "alice");
+        }
+
+        assert_eq!(cached.cached_count().await, 1);
+        assert_eq!(inner.lookups(), 2, "the name of the store is cached");
+    }
+
+    /// The old password must not go on working under the spelling that was
+    /// cached.
+    #[tokio::test]
+    async fn write_under_another_spelling_reaches_the_cached_user() {
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let cached = CachingUserDetailsService::new(inner);
+        let spellings = ["alice", "Alice", "ALICE"];
+
+        for spelling in spellings {
+            password_of(&cached, spelling).await;
+        }
+        cached
+            .change_password("ALICE", "password", "changed")
+            .await
+            .unwrap();
+        for spelling in spellings {
+            let password = password_of(&cached, spelling).await;
+            assert_eq!(password.as_deref(), Some("changed"), "{spelling}");
+        }
+
+        cached
+            .update_user(&User::with_encoded_password("Alice", "reset".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            password_of(&cached, "alice").await.as_deref(),
+            Some("reset")
+        );
+
+        cached.delete_user("aLICE").await.unwrap();
+        for spelling in spellings {
+            assert_eq!(password_of(&cached, spelling).await, None, "{spelling}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidate_goes_by_the_user_and_not_by_the_spelling() {
+        let inner = CaseInsensitive::with(&["alice", "bob"]).await;
+        let cached = CachingUserDetailsService::new(inner.clone());
+        password_of(&cached, "alice").await;
+        password_of(&cached, "bob").await;
+
+        // Written without the wrapper, as another process would.
+        inner
+            .change_password("alice", "password", "changed")
+            .await
+            .unwrap();
+        cached.invalidate("ALICE").await;
+
+        assert_eq!(cached.cached_count().await, 1, "the others stay");
+        assert_eq!(
+            password_of(&cached, "alice").await.as_deref(),
+            Some("changed")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_drops_everything_when_the_store_cannot_tell_the_user() {
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let cached = CachingUserDetailsService::new(inner.clone());
+
+        password_of(&cached, "alice").await;
+        inner.delete_user("alice").await.unwrap();
+        cached.invalidate("ALICE").await;
+        assert_eq!(password_of(&cached, "alice").await, None, "deleted");
+
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let cached = CachingUserDetailsService::new(inner.clone());
+        password_of(&cached, "alice").await;
+        inner.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        cached.invalidate("ALICE").await;
+        assert_eq!(cached.cached_count().await, 0, "unreachable");
+    }
+
+    #[tokio::test]
+    async fn new_user_leaves_the_cached_ones() {
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let cached = CachingUserDetailsService::new(inner);
+        password_of(&cached, "alice").await;
+
+        cached
+            .create_user(&User::with_encoded_password("bob", "pw".into()))
+            .await
+            .unwrap();
+        assert_eq!(cached.cached_count().await, 1);
+    }
+
+    /// Store whose answer is held back until the test lets it go.
+    struct Slow {
+        users: InMemoryUserDetailsService,
+        asked: tokio::sync::Notify,
+        answer: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl UserDetailsService for Slow {
+        async fn load_user_by_username(
+            &self,
+            username: &str,
+        ) -> Result<Option<User>, UserDetailsError> {
+            let user = self.users.load_user_by_username(username).await;
+            self.asked.notify_one();
+            self.answer.notified().await;
+            user
+        }
+    }
+
+    /// The store answered with the old user, and the cache was invalidated
+    /// before that answer arrived.
+    #[tokio::test]
+    async fn user_loaded_before_an_invalidation_is_not_cached_after_it() {
+        let users = service();
+        users.add_user(test_user()).await;
+        let cached = CachingUserDetailsService::new(Slow {
+            users,
+            asked: Default::default(),
+            answer: Default::default(),
+        });
+
+        let load = cached.load_user_by_username("testuser");
+        let invalidate = async {
+            cached.inner().asked.notified().await;
+            cached.clear_cache().await;
+            cached.inner().answer.notify_one();
+        };
+        let (loaded, ()) = futures_util::future::join(load, invalidate).await;
+
+        assert!(loaded.unwrap().is_some());
+        assert_eq!(cached.cached_count().await, 0);
+    }
+
+    /// Store that goes through with a password change nobody waits for.
+    #[tokio::test]
+    async fn write_that_is_dropped_invalidates_all_the_same() {
+        use futures_util::FutureExt;
+
+        struct NeverAnswers(CaseInsensitive);
+
+        #[async_trait]
+        impl UserDetailsService for NeverAnswers {
+            async fn load_user_by_username(
+                &self,
+                username: &str,
+            ) -> Result<Option<User>, UserDetailsError> {
+                self.0.load_user_by_username(username).await
+            }
+        }
+
+        #[async_trait]
+        impl UserDetailsManager for NeverAnswers {
+            async fn create_user(&self, _: &User) -> Result<(), UserDetailsError> {
+                std::future::pending().await
+            }
+            async fn update_user(&self, _: &User) -> Result<(), UserDetailsError> {
+                std::future::pending().await
+            }
+            async fn delete_user(&self, _: &str) -> Result<(), UserDetailsError> {
+                std::future::pending().await
+            }
+            async fn change_password(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<(), UserDetailsError> {
+                std::future::pending().await
+            }
+        }
+
+        let inner = NeverAnswers(CaseInsensitive::with(&["alice"]).await);
+        let cached = CachingUserDetailsService::new(inner);
+        password_of(&cached, "alice").await;
+
+        let change = cached.change_password("Alice", "password", "changed");
+        assert!(change.now_or_never().is_none());
+
+        assert_eq!(cached.cached_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn principal_is_the_name_of_the_store() {
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let auth = UserDetailsAuthenticator::new(
+            CachingUserDetailsService::new(inner),
+            NoOpPasswordEncoder,
+        );
+        for spelling in ["Alice", "alice", "ALICE"] {
+            let user = auth.authenticate(spelling, "password").await.unwrap();
+            assert_eq!(user.get_username(), "alice");
+        }
+    }
+
     #[tokio::test]
     async fn caching_service_evicts_expired_entries_on_miss() {
         let inner = service();
@@ -1388,22 +1817,9 @@ mod tests {
                 matches!(&result, Err(UserDetailsError::Other(_))),
                 "{username}: {result:?}"
             );
-            assert!(is_backend_failure(&result.unwrap_err()));
         }
         assert_eq!(limit.pending(), 0);
         assert_eq!(limit.refused(), 0);
-    }
-
-    #[test]
-    fn refused_check_is_not_logged_as_a_backend_failure() {
-        assert!(!is_backend_failure(&UserDetailsError::Overloaded));
-        assert!(!is_backend_failure(&UserDetailsError::InvalidCredentials));
-        assert!(is_backend_failure(&UserDetailsError::StorageError(
-            "connection refused".into()
-        )));
-        assert!(is_backend_failure(&UserDetailsError::Other(
-            "password check failed".into()
-        )));
     }
 
     #[tokio::test]
@@ -1831,6 +2247,8 @@ mod async_authenticator_tests {
         #[derive(Clone, Default)]
         struct Counting {
             checks: Arc<AtomicUsize>,
+            /// Those made against the hash of the only user.
+            of_the_account: Arc<AtomicUsize>,
         }
 
         impl PasswordEncoder for Counting {
@@ -1840,6 +2258,9 @@ mod async_authenticator_tests {
 
             fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
                 self.checks.fetch_add(1, Ordering::SeqCst);
+                if encoded_password == "secret" {
+                    self.of_the_account.fetch_add(1, Ordering::SeqCst);
+                }
                 raw_password == encoded_password
             }
         }
@@ -1980,7 +2401,7 @@ mod async_authenticator_tests {
             ));
             assert_eq!(
                 guard.names(),
-                ["permits"],
+                ["permits", "abandoned"],
                 "neither a failure nor a success"
             );
         }
@@ -1996,7 +2417,7 @@ mod async_authenticator_tests {
                 auth.authenticate("alice", "secret").await,
                 Err(UserDetailsError::Other(_))
             ));
-            assert_eq!(guard.names(), ["permits"]);
+            assert_eq!(guard.names(), ["permits", "abandoned"]);
         }
 
         #[tokio::test]
@@ -2104,6 +2525,30 @@ mod async_authenticator_tests {
                 assert!(auth.authenticate("alice", "secret").await.is_ok());
             }
 
+            /// The passwords beyond the attempts cost a check, against a hash
+            /// that belongs to nobody.
+            #[tokio::test]
+            async fn parallel_wrong_passwords_share_the_attempts() {
+                let encoder = Counting::default();
+                let locks = locks(5);
+                let auth = UserDetailsAuthenticator::new(SingleUserService, encoder.clone())
+                    .password_check_limit(PasswordCheckLimit::new(16, 100))
+                    .login_attempt_guard(locks.clone());
+
+                let guesses: Vec<String> = (0..50).map(|i| format!("guess-{i}")).collect();
+                let outcomes = futures_util::future::join_all(
+                    guesses
+                        .iter()
+                        .map(|guess| auth.authenticate("alice", guess)),
+                )
+                .await;
+
+                assert!(outcomes.iter().all(invalid));
+                assert_eq!(encoder.of_the_account.load(Ordering::SeqCst), 5);
+                assert_eq!(encoder.checks.load(Ordering::SeqCst), 50);
+                assert!(locks.is_locked("alice").await);
+            }
+
             #[tokio::test]
             async fn right_password_resets_the_count() {
                 let locks = locks(2);
@@ -2129,6 +2574,59 @@ mod async_authenticator_tests {
                 assert!(locks.is_locked("alice").await);
                 assert!(invalid(&auth.authenticate("aLiCe", "secret").await));
                 assert_eq!(locks.record_count().await, 1);
+            }
+
+            /// Names the store compares exactly, and the guard does not: two
+            /// spellings sent together must not be checked together when the account
+            /// exists if they wait for each other when it does not.
+            #[tokio::test]
+            async fn spellings_sent_together_are_checked_alike_whether_the_account_exists() {
+                /// Encoder that remembers how many checks ran at once.
+                #[derive(Clone, Default)]
+                struct Overlap {
+                    running: Arc<AtomicUsize>,
+                    peak: Arc<AtomicUsize>,
+                    made: Arc<AtomicUsize>,
+                }
+
+                impl PasswordEncoder for Overlap {
+                    fn encode(&self, raw_password: &str) -> String {
+                        raw_password.to_string()
+                    }
+
+                    fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
+                        self.made.fetch_add(1, Ordering::SeqCst);
+                        let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                        self.peak.fetch_max(running, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        self.running.fetch_sub(1, Ordering::SeqCst);
+                        raw_password == encoded_password
+                    }
+                }
+
+                for existing in ["alice", "bob"] {
+                    let encoder = Overlap::default();
+                    let locks = AccountLockManager::new(LockConfig::new().max_attempts(5));
+                    let store = InMemoryUserDetailsService::with_encoder(encoder.clone());
+                    store
+                        .add_user(User::with_encoded_password(existing, "secret".to_string()))
+                        .await;
+                    let auth = UserDetailsAuthenticator::new(store, encoder.clone())
+                        .password_check_limit(PasswordCheckLimit::new(4, 4))
+                        .login_attempt_guard(locks);
+
+                    for _ in 0..4 {
+                        let _ = auth.authenticate("ALICE", "wrong").await;
+                    }
+                    let _ = futures_util::future::join(
+                        auth.authenticate("ALICE", "wrong"),
+                        auth.authenticate("alice", "wrong"),
+                    )
+                    .await;
+
+                    assert_eq!(encoder.made.load(Ordering::SeqCst), 6);
+                    assert_eq!(encoder.peak.load(Ordering::SeqCst), 1, "{existing} exists");
+                }
             }
 
             /// Made-up usernames must not fill the table of the locks.

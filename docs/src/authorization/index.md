@@ -55,6 +55,8 @@ let authorizer = AuthorizationManager::request_matcher()
 
 The rules decide what an authenticated user may reach. An anonymous request never gets that far: whatever the path, `RequestMatcherAuthorizer` answers it `401` with a challenge, or redirects it to the login URL. Only the login URL itself is let through. See [Public routes](./url-based.md#public-routes).
 
+`SecurityTransform` needs an authorizer: without one the application panics when it starts. An application that has no URL rules and protects each handler says so with `method_security_only()`, see [Without URL Rules](./method-security.md#without-url-rules).
+
 ## Method Security
 
 Protect individual handlers with macros:
@@ -74,6 +76,8 @@ async fn create_post(user: AuthenticatedUser) -> impl Responder { /* ... */ }
 ```
 
 ## Authorization Flow
+
+With `RequestMatcherAuthorizer`:
 
 ```
 Request → Authenticator → Authorizer
@@ -117,6 +121,7 @@ Request → Authenticator → Authorizer
 | `AuthorizationManagers.anyOf(...)` | `Access::any_of(vec![...])` |
 | `permitAll()` | No equivalent in the rules: register the route outside the scope that `SecurityTransform` wraps (see [Public routes](./url-based.md#public-routes)) |
 | `denyAll()` | `Access::new().deny_all()` |
+| `anyRequest().permitAll()`, with `@EnableMethodSecurity` | `SecurityTransform::method_security_only()` |
 | `@PreAuthorize` | `#[pre_authorize]` |
 | `@Secured` | `#[secured]` |
 

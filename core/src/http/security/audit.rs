@@ -21,13 +21,29 @@
 //! // Log events
 //! audit_logger.log(SecurityEvent::login_success("admin", "192.168.1.1"));
 //! ```
+//!
+//! # Built-in Events
+//!
+//! The components of the crate report their own events: failed logins,
+//! refused tokens, locked accounts, ended sessions, rejected requests. Each
+//! one is a `tracing` event of the target `actix_security::audit`, and goes to
+//! the logger given to [`init_global_logger`] when there is one. The guide
+//! has the catalogue: name, level, when, fields.
+//!
+//! An application that sets a global logger does not log these facts itself,
+//! or it would have them twice. [`TracingHandler`] skips them for the same
+//! reason: they are in the `tracing` output already.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use derive_more::{Display, Error};
+
+/// Target of the `tracing` events of this crate.
+pub(crate) const TARGET: &str = "actix_security::audit";
 
 /// Errors raised by the audit module.
 #[derive(Debug, Display, Error, Clone, PartialEq, Eq)]
@@ -39,13 +55,29 @@ pub enum AuditError {
 }
 
 /// Security event types for audit logging.
+///
+/// More variants may be added: a `match` needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SecurityEventType {
     // Authentication events
     /// Successful login
     AuthenticationSuccess,
-    /// Failed login attempt
+    /// Credentials were presented and refused
     AuthenticationFailure,
+    /// Request without credentials
+    AuthenticationAnonymous,
+    /// Anonymous request to a resource that needs a user
+    AuthenticationRequired,
+    /// Credentials not checked: the server is too busy
+    AuthenticationUnavailable,
+    /// Credentials not checked: the store, the directory, the token verifier
+    /// or the check itself failed
+    AuthenticationBackendError,
+    /// The limit on concurrent password checks refused some
+    PasswordCheckRefused,
+    /// The JWK Set could not be fetched
+    JwksRefreshFailed,
     /// User logout
     Logout,
     /// Session created
@@ -62,10 +94,20 @@ pub enum SecurityEventType {
     AccessDenied,
     /// Insufficient permissions
     InsufficientPermissions,
+    /// A permission check could not be decided
+    PermissionEvaluationError,
+
+    // Request events
+    /// Request path rejected by the firewall
+    FirewallRejected,
+    /// WebSocket handshake from an origin that is not accepted
+    WebSocketOriginRejected,
 
     // Account events
     /// Account locked due to failed attempts
     AccountLocked,
+    /// A full table of failed attempts dropped records in use
+    AccountLockRecordsDropped,
     /// Account unlocked
     AccountUnlocked,
     /// Password changed
@@ -115,6 +157,14 @@ impl fmt::Display for SecurityEventType {
         match self {
             SecurityEventType::AuthenticationSuccess => write!(f, "AUTHENTICATION_SUCCESS"),
             SecurityEventType::AuthenticationFailure => write!(f, "AUTHENTICATION_FAILURE"),
+            SecurityEventType::AuthenticationAnonymous => write!(f, "AUTHENTICATION_ANONYMOUS"),
+            SecurityEventType::AuthenticationRequired => write!(f, "AUTHENTICATION_REQUIRED"),
+            SecurityEventType::AuthenticationUnavailable => write!(f, "AUTHENTICATION_UNAVAILABLE"),
+            SecurityEventType::AuthenticationBackendError => {
+                write!(f, "AUTHENTICATION_BACKEND_ERROR")
+            }
+            SecurityEventType::PasswordCheckRefused => write!(f, "PASSWORD_CHECK_REFUSED"),
+            SecurityEventType::JwksRefreshFailed => write!(f, "JWKS_REFRESH_FAILED"),
             SecurityEventType::Logout => write!(f, "LOGOUT"),
             SecurityEventType::SessionCreated => write!(f, "SESSION_CREATED"),
             SecurityEventType::SessionDestroyed => write!(f, "SESSION_DESTROYED"),
@@ -122,7 +172,15 @@ impl fmt::Display for SecurityEventType {
             SecurityEventType::AccessGranted => write!(f, "ACCESS_GRANTED"),
             SecurityEventType::AccessDenied => write!(f, "ACCESS_DENIED"),
             SecurityEventType::InsufficientPermissions => write!(f, "INSUFFICIENT_PERMISSIONS"),
+            SecurityEventType::PermissionEvaluationError => {
+                write!(f, "PERMISSION_EVALUATION_ERROR")
+            }
+            SecurityEventType::FirewallRejected => write!(f, "FIREWALL_REJECTED"),
+            SecurityEventType::WebSocketOriginRejected => write!(f, "WEBSOCKET_ORIGIN_REJECTED"),
             SecurityEventType::AccountLocked => write!(f, "ACCOUNT_LOCKED"),
+            SecurityEventType::AccountLockRecordsDropped => {
+                write!(f, "ACCOUNT_LOCK_RECORDS_DROPPED")
+            }
             SecurityEventType::AccountUnlocked => write!(f, "ACCOUNT_UNLOCKED"),
             SecurityEventType::PasswordChanged => write!(f, "PASSWORD_CHANGED"),
             SecurityEventType::PasswordResetRequested => write!(f, "PASSWORD_RESET_REQUESTED"),
@@ -144,8 +202,14 @@ impl fmt::Display for SecurityEventType {
 }
 
 /// Severity level of security events.
+///
+/// More variants may be added: a `match` needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[non_exhaustive]
 pub enum SecurityEventSeverity {
+    /// Normal traffic, one event or more for each request (anonymous request,
+    /// access granted)
+    Debug,
     /// Informational (successful operations)
     #[default]
     Info,
@@ -160,6 +224,7 @@ pub enum SecurityEventSeverity {
 impl fmt::Display for SecurityEventSeverity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            SecurityEventSeverity::Debug => write!(f, "DEBUG"),
             SecurityEventSeverity::Info => write!(f, "INFO"),
             SecurityEventSeverity::Warning => write!(f, "WARNING"),
             SecurityEventSeverity::Error => write!(f, "ERROR"),
@@ -172,6 +237,10 @@ impl SecurityEventType {
     /// Get the default severity for this event type.
     pub fn default_severity(&self) -> SecurityEventSeverity {
         match self {
+            SecurityEventType::AuthenticationAnonymous
+            | SecurityEventType::AuthenticationRequired
+            | SecurityEventType::AuthenticationUnavailable => SecurityEventSeverity::Debug,
+
             SecurityEventType::AuthenticationSuccess
             | SecurityEventType::Logout
             | SecurityEventType::SessionCreated
@@ -182,12 +251,19 @@ impl SecurityEventType {
 
             SecurityEventType::SessionExpired
             | SecurityEventType::TokenExpired
+            | SecurityEventType::PasswordCheckRefused
+            | SecurityEventType::JwksRefreshFailed
+            | SecurityEventType::AccountLockRecordsDropped
             | SecurityEventType::RateLimitWarning => SecurityEventSeverity::Warning,
 
             SecurityEventType::AuthenticationFailure
             | SecurityEventType::SessionDestroyed
+            | SecurityEventType::AuthenticationBackendError
             | SecurityEventType::AccessDenied
             | SecurityEventType::InsufficientPermissions
+            | SecurityEventType::PermissionEvaluationError
+            | SecurityEventType::FirewallRejected
+            | SecurityEventType::WebSocketOriginRejected
             | SecurityEventType::TokenRevoked
             | SecurityEventType::InvalidToken
             | SecurityEventType::RateLimitExceeded
@@ -232,6 +308,9 @@ pub struct SecurityEvent {
     pub details: HashMap<String, String>,
     /// Error message (for failure events)
     pub error: Option<String>,
+    /// Reported by a component of the crate, which also emitted it through
+    /// `tracing`: [`TracingHandler`] would write it a second time.
+    already_traced: bool,
 }
 
 impl SecurityEvent {
@@ -254,7 +333,18 @@ impl SecurityEvent {
             method: None,
             details: HashMap::new(),
             error: None,
+            already_traced: false,
         }
+    }
+
+    /// An event that its component emits through `tracing` itself.
+    pub(crate) fn already_traced(
+        event_type: SecurityEventType,
+        severity: SecurityEventSeverity,
+    ) -> Self {
+        let mut event = Self::new(event_type).severity(severity);
+        event.already_traced = true;
+        event
     }
 
     /// Set the username.
@@ -508,6 +598,23 @@ fn log_quoted(value: &str) -> String {
 }
 
 /// Trait for handling security events.
+///
+/// # Implementing
+///
+/// - Return quickly. `handle` runs where the event happened: for a built-in
+///   event, on the thread that serves the request and before its response is
+///   sent. A handler that writes to a database or calls a service delays
+///   every request of that worker: send a clone of the event through a
+///   channel to a thread or a task that does the work.
+/// - The channel must be bounded, or refuse when it is full: a client decides
+///   how many events there are.
+/// - Do the same work whoever the event is about. A handler that is slower
+///   for a name that exists tells which names do, through the time of the
+///   failed logins.
+/// - A panic of the handler on a built-in event is caught: the request goes
+///   on, the other handlers get the event, and an `AUDIT_HANDLER_PANICKED`
+///   error is emitted through `tracing`. It is not caught in
+///   [`AuditLogger::log`], nor with `panic = "abort"`.
 pub trait SecurityEventHandler: Send + Sync {
     /// Handle a security event.
     fn handle(&self, event: &SecurityEvent);
@@ -558,6 +665,10 @@ impl SecurityEventHandler for StdoutHandler {
 /// // Create audit logger with tracing handler
 /// let logger = AuditLogger::new().add_handler(TracingHandler::new());
 /// ```
+///
+/// For the events of the application. The built-in ones are emitted through
+/// `tracing` by the component that reports them, and this handler skips them
+/// so that each is written once.
 #[derive(Default, Clone, Copy)]
 pub struct TracingHandler;
 
@@ -572,6 +683,10 @@ impl TracingHandler {
 
 impl SecurityEventHandler for TracingHandler {
     fn handle(&self, event: &SecurityEvent) {
+        if event.already_traced {
+            return;
+        }
+
         // Debug formatting quotes and escapes the values, so a username
         // containing a line break cannot forge a log record.
         let username = event.username.as_deref().unwrap_or("-");
@@ -582,6 +697,17 @@ impl SecurityEventHandler for TracingHandler {
         let error_msg = event.error.as_deref().unwrap_or("");
 
         match event.severity {
+            SecurityEventSeverity::Debug => {
+                tracing::debug!(
+                    target: "actix_security::audit",
+                    event_type = %event_type,
+                    user = ?username,
+                    ip = ?ip,
+                    path = ?path,
+                    method = ?method,
+                    "Security event"
+                );
+            }
             SecurityEventSeverity::Info => {
                 tracing::info!(
                     target: "actix_security::audit",
@@ -754,6 +880,7 @@ impl SecurityEventHandler for InMemoryEventStore {
 pub struct AuditLogger {
     handlers: Arc<Vec<Arc<dyn SecurityEventHandler>>>,
     enabled: bool,
+    min_severity: SecurityEventSeverity,
 }
 
 impl Default for AuditLogger {
@@ -768,6 +895,7 @@ impl AuditLogger {
         Self {
             handlers: Arc::new(Vec::new()),
             enabled: true,
+            min_severity: SecurityEventSeverity::Info,
         }
     }
 
@@ -797,14 +925,42 @@ impl AuditLogger {
         self
     }
 
+    /// Drop the events below `severity` (default: `Info`).
+    ///
+    /// `Debug` lets through the events of normal traffic: each anonymous
+    /// request, each access granted.
+    pub fn min_severity(mut self, severity: SecurityEventSeverity) -> Self {
+        self.min_severity = severity;
+        self
+    }
+
+    fn accepts(&self, severity: SecurityEventSeverity) -> bool {
+        self.enabled && !self.handlers.is_empty() && severity >= self.min_severity
+    }
+
     /// Log a security event.
     pub fn log(&self, event: SecurityEvent) {
-        if !self.enabled {
+        if !self.accepts(event.severity) {
             return;
         }
 
         for handler in self.handlers.iter() {
             handler.handle(&event);
+        }
+    }
+
+    /// Hands a built-in event to every handler. A handler that panics must
+    /// not end a request, nor keep the event from the other handlers.
+    fn log_built_in(&self, event: &SecurityEvent) {
+        for handler in self.handlers.iter() {
+            if catch_unwind(AssertUnwindSafe(|| handler.handle(event))).is_err() {
+                tracing::error!(
+                    target: TARGET,
+                    event_type = "AUDIT_HANDLER_PANICKED",
+                    lost_event = %event.event_type,
+                    "An audit event handler panicked"
+                );
+            }
         }
     }
 
@@ -834,6 +990,11 @@ static GLOBAL_LOGGER: std::sync::OnceLock<AuditLogger> = std::sync::OnceLock::ne
 
 /// Initialize the global audit logger.
 ///
+/// It receives the events the application logs with [`audit_log`] and those
+/// the components of the crate report by themselves. Call it at startup,
+/// before the server takes requests: nothing is kept for a logger that comes
+/// later.
+///
 /// Must be called before the first [`global_logger`] or [`audit_log`] call:
 /// those lazily install a logger without handlers, after which this
 /// function returns [`AuditError::AlreadyInitialized`] and the given logger
@@ -842,6 +1003,26 @@ pub fn init_global_logger(logger: AuditLogger) -> Result<(), AuditError> {
     GLOBAL_LOGGER
         .set(logger)
         .map_err(|_| AuditError::AlreadyInitialized)
+}
+
+/// Whether the global logger takes the events of this severity.
+///
+/// Reads the logger without installing one: a component that reports an
+/// event early must not make a later [`init_global_logger`] fail.
+pub(crate) fn listens(severity: SecurityEventSeverity) -> bool {
+    GLOBAL_LOGGER
+        .get()
+        .is_some_and(|logger| logger.accepts(severity))
+}
+
+/// Hands a built-in event to the global logger, if there is one.
+pub(crate) fn deliver(event: impl FnOnce() -> SecurityEvent) {
+    if let Some(logger) = GLOBAL_LOGGER.get() {
+        let event = event();
+        if logger.accepts(event.severity) {
+            logger.log_built_in(&event);
+        }
+    }
 }
 
 /// Get the global audit logger.
@@ -853,6 +1034,11 @@ pub fn global_logger() -> &'static AuditLogger {
 pub fn audit_log(event: SecurityEvent) {
     global_logger().log(event);
 }
+
+// Which helpers are used depends on the components that are enabled.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod testing;
 
 #[cfg(test)]
 mod tests {
@@ -1052,7 +1238,8 @@ mod tests {
 
     #[test]
     fn init_global_logger_reports_already_initialized() {
-        let _ = global_logger();
+        // Installs the logger the tests of this crate share.
+        let _captured = testing::Captured::start();
         assert_eq!(
             init_global_logger(AuditLogger::new()),
             Err(AuditError::AlreadyInitialized)

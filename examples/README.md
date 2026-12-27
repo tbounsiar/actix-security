@@ -27,10 +27,11 @@ examples/
 │   ├── oidc_keycloak/          # OIDC with Keycloak
 │   │   ├── main.rs
 │   │   └── README.md
-│   └── security_complete/      # All features combined
+│   └── security_complete/      # The main protections combined
 │       ├── main.rs
 │       └── README.md
 └── tests/
+    ├── support/                # Starts an example on a free port
     ├── basic_auth_tests.rs
     ├── jwt_auth_tests.rs
     ├── session_auth_tests.rs
@@ -38,7 +39,10 @@ examples/
     ├── security_headers_tests.rs
     ├── rate_limit_tests.rs
     ├── account_lock_tests.rs
-    └── audit_tests.rs
+    ├── audit_tests.rs
+    ├── custom_expressions_tests.rs
+    ├── security_complete_tests.rs
+    └── ...
 ```
 
 ## Running Examples
@@ -75,6 +79,7 @@ cargo test -p actix-security-examples --test security_headers_tests
 cargo test -p actix-security-examples --test rate_limit_tests
 cargo test -p actix-security-examples --test account_lock_tests
 cargo test -p actix-security-examples --test audit_tests
+cargo test -p actix-security-examples --test security_complete_tests
 
 # Run with verbose output
 cargo test -p actix-security-examples -- --nocapture
@@ -85,12 +90,12 @@ cargo test -p actix-security-examples -- --nocapture
 | Example | Description | Features Used | Port |
 |---------|-------------|---------------|------|
 | [`basic_auth`](src/basic_auth/) | HTTP Basic authentication | `http-basic`, `argon2` | 8080 |
-| [`jwt_auth`](src/jwt_auth/) | JWT token authentication with refresh | `jwt` | 8080 |
+| [`jwt_auth`](src/jwt_auth/) | JWT token authentication with refresh | `jwt`, `user-details` | 8080 |
 | [`session_auth`](src/session_auth/) | Session-based authentication | `session` | 8080 |
 | [`form_login`](src/form_login/) | Form-based login with redirect | `form-login`, `csrf` | 8080 |
 | [`security_headers`](src/security_headers/) | Security HTTP headers | (core) | 8080 |
-| [`oidc_keycloak`](src/oidc_keycloak/) | OIDC with Keycloak | `oauth2` | 8081 |
-| [`security_complete`](src/security_complete/) | All features combined | `full` | 8082 |
+| [`oidc_keycloak`](src/oidc_keycloak/) | OIDC with Keycloak | `oauth2`, `resource-server`, `session`, `csrf` | 8081 |
+| [`security_complete`](src/security_complete/) | The main protections combined | `form-login`, `csrf`, `rate-limit`, `account-lock`, `audit` | 8082 |
 
 ## Example Details
 
@@ -147,7 +152,7 @@ See [session_auth/README.md](src/session_auth/README.md) for full details.
 
 ### form_login
 
-Browser-friendly form-based login with CSRF protection and redirect support.
+Form-based login for browsers, with CSRF protection and security headers.
 
 ```bash
 cargo run --bin form_login
@@ -179,7 +184,7 @@ OIDC authentication with Keycloak identity provider.
 # Keycloak with the actix-demo realm imported on startup
 docker compose -f examples/keycloak/compose.yaml up -d --wait
 
-cargo run --bin oidc_keycloak
+KEYCLOAK_CLIENT_SECRET=actix-app-local cargo run --bin oidc_keycloak
 
 # Open in browser, sign in as alice / password
 open http://localhost:8081
@@ -189,9 +194,10 @@ See [oidc_keycloak/README.md](src/oidc_keycloak/README.md) for full details.
 
 ### security_complete
 
-Comprehensive example demonstrating all security features working together:
-- Rate limiting (5 requests/minute)
+The main protections in one application with a login form:
+- Rate limiting (5 logins/minute for each client address)
 - Account locking (3 failed attempts = 15 min lock)
+- CSRF protection of the login and logout forms
 - Audit logging (check console)
 - Security headers
 - Argon2 password hashing
@@ -202,15 +208,11 @@ cargo run --bin security_complete
 # Open in browser
 open http://localhost:8082
 
-# Test rate limiting
-for i in {1..6}; do curl http://localhost:8082/login -X POST -d "username=x&password=x"; done
-
-# Test account locking (3 failures)
-curl http://localhost:8082/login -X POST -d "username=admin&password=wrong"
-curl http://localhost:8082/login -X POST -d "username=admin&password=wrong"
-curl http://localhost:8082/login -X POST -d "username=admin&password=wrong"
-# Now account is locked
+# A login without the CSRF token of the form is refused (403)
+curl -i http://localhost:8082/login -d "username=admin&password=admin"
 ```
+
+The README has a shell function that logs in with the token, to try the lock and the rate limit from the command line.
 
 See [security_complete/README.md](src/security_complete/README.md) for full details.
 
@@ -252,6 +254,6 @@ All examples share a single `Cargo.toml` with all required dependencies. The exa
 [dependencies]
 actix-security = { path = "../actix-security", features = ["full"] }
 actix-web = "4"
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 # ... more dependencies
 ```

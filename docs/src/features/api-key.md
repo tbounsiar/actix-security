@@ -12,7 +12,7 @@ Enable API Key authentication by adding the `api-key` feature:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.6", features = ["api-key"] }
+actix-security = { version = "0.7", features = ["api-key"] }
 ```
 
 ## Key Locations
@@ -45,6 +45,7 @@ fn authenticator() -> ApiKeyAuthenticator<InMemoryApiKeyRepository> {
     let repository = InMemoryApiKeyRepository::new()
         .with_key(ApiKey::new("sk_live_abc123")
             .name("Production Key")
+            .owner("orders-service")
             .roles(vec!["API_USER".into()])
             .authorities(vec!["api:read".into(), "api:write".into()]));
 
@@ -112,8 +113,8 @@ The `ApiKey` struct holds all metadata for a key:
 ```rust
 let key = ApiKey::new("sk_live_abc123")
     .id("key-42")                                   // Opaque id (random by default)
-    .name("Production API Key")                     // Human-readable name
-    .owner("service@example.com")                   // Owner identifier
+    .name("Production API Key")                     // Human-readable label
+    .owner("service@example.com")                   // Username of the requests
     .roles(vec!["API_USER".into(), "ADMIN".into()]) // Roles for authorization
     .authorities(vec!["api:read".into()])           // Fine-grained permissions
     .enabled(true)                                  // Enable/disable the key
@@ -123,11 +124,21 @@ let key = ApiKey::new("sk_live_abc123")
 
 ### Principal name
 
-The username of the authenticated `User` is the key's name, else its owner,
-else its opaque id (`api-key-` followed by 16 random characters, or the value
-set with `.id(..)`). The key value itself is never used as the principal, so
-it does not leak into audit logs or handler output. `Debug` output of
-`ApiKey`, `ApiKeyBuilder` and `InMemoryApiKeyRepository` redacts key values.
+The username of the authenticated `User` is the key's owner. A key without an
+owner uses its opaque id: `api-key-` followed by 16 random characters, or the
+value set with `.id(..)`. The random id changes each time the key is built, at
+every restart and in each worker that builds its own repository, so set an
+owner or an id if you want to recognise the key in the audit log.
+
+The name is a label. It is never the username, because users often name their
+own keys: one who calls a key `admin` must not pass a rule such as
+`#username == authentication.name` as `admin`. For the same reason, set the
+owner from the account that creates the key, not from what they typed.
+`get_name()` returns the label on the `ApiKey` your repository holds.
+
+The key value itself is never used as the principal either, so it does not
+leak into audit logs or handler output. `Debug` output of `ApiKey`,
+`ApiKeyBuilder` and `InMemoryApiKeyRepository` redacts key values.
 
 ### Builder Pattern
 
@@ -136,6 +147,7 @@ For more complex key creation:
 ```rust
 let key = ApiKey::builder("sk_live_abc123")
     .name("My Key")
+    .owner("alice")
     .role("USER")                // Add single role
     .role("ADMIN")               // Add another role
     .authority("api:read")       // Add single authority
@@ -258,7 +270,7 @@ impl AsyncApiKeyRepository for PgApiKeyRepository {
     async fn find_by_key(&self, key: &str) -> Option<ApiKey> {
         let digest = hex::encode(Sha256::digest(key.as_bytes()));
         let row = sqlx::query!(
-            "SELECT id, name, roles, enabled, expires_at FROM api_keys WHERE key_sha256 = $1",
+            "SELECT id, name, owner, roles, enabled, expires_at FROM api_keys WHERE key_sha256 = $1",
             digest
         )
         .fetch_optional(&self.pool)
@@ -270,6 +282,7 @@ impl AsyncApiKeyRepository for PgApiKeyRepository {
         let mut api_key = ApiKey::new(key)
             .id(row.id)
             .name(row.name)
+            .owner(row.owner)
             .roles(row.roles)
             .enabled(row.enabled);
         if let Some(expires_at) = row.expires_at {
@@ -323,6 +336,7 @@ fn authenticator() -> ApiKeyAuthenticator<InMemoryApiKeyRepository> {
     let repository = InMemoryApiKeyRepository::new()
         .with_key(ApiKey::new("sk_live_abc123")
             .name("Production Key")
+            .owner("orders-service")
             .roles(vec!["API_USER".into()])
             .authorities(vec!["api:read".into()]));
 
@@ -390,7 +404,7 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 1. **Use HTTPS** - API keys are transmitted in plaintext
 2. **Prefer Header Location** - Query parameters end up in access logs, history and `Referer` headers
 3. **Hash stored keys** - Persist a SHA-256 digest, never the key itself
-4. **Name your keys** - Set a name or owner so audit logs show who used a key
+4. **Give keys an owner** - Set an owner, or a stable id, so audit logs show who used a key
 5. **Rotate Keys Regularly** - Implement key rotation policies
 6. **Limit Scope** - Use roles/authorities to restrict key capabilities
 7. **Set Expiration** - Don't use keys that never expire

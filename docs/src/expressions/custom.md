@@ -230,6 +230,8 @@ pub trait ExpressionRoot: Send + Sync {
 
 A custom root replaces the default one. `hasRole`, `hasAuthority` and the other functions that `DefaultExpressionRoot` answers become unknown functions unless your root calls it for the names it does not define. `hasIpAddress` and `hasPermission` are not among them: the evaluator handles both itself, whatever the root.
 
+The arguments of your own functions reach the root as written, whatever their number. The names of the built-in functions keep their number of arguments, even in a root that answers them itself: `hasRole('A', 'B')` does not parse. Give a function that takes other arguments another name.
+
 ## Creating a Custom ExpressionRoot
 
 ```rust
@@ -314,7 +316,7 @@ let evaluator = ExpressionEvaluator::with_root(custom_root);
 
 ## Using Custom Functions
 
-Share the evaluator through the application data and call it where the decision is made. `evaluate_str` returns an error for an expression that does not parse and for a function the root does not know: read it as a refusal.
+Share the evaluator through the application data and call it where the decision is made. `evaluate_str` returns an error for an expression that does not parse and for a function the root does not know: read it as a refusal. For expressions that come from a configuration, call `SecurityExpression::parse` on each at startup: a syntax error or a built-in function with a wrong number of arguments is found there, not on a request.
 
 ```rust
 use actix_security::http::security::expression::ExpressionEvaluator;
@@ -486,11 +488,12 @@ Return `false` or `None` when user is required but missing. `None` fails the eva
 
 ### 3. Validate Arguments
 
-Check for required arguments:
+Accept the number of arguments the function takes and no other. An extra argument that is ignored turns into a wrong grant under `not`:
 
 ```rust
 "hasFeature" => {
-    let feature = args.get(0)?;  // Returns None if missing
+    // `None`, an error, for any other number of arguments
+    let [feature] = args else { return None };
     Some(self.check_feature(feature))
 }
 ```

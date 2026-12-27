@@ -1,17 +1,45 @@
 //! JWK Set fetching, caching and token decoding.
 
-use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::future::BoxFuture;
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, KeyOperations, PublicKeyUse};
-use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Header, Validation};
+use jsonwebtoken::{
+    decode, decode_header, Algorithm, AlgorithmFamily, DecodingKey, DecodingKeyKind, Header,
+    Validation,
+};
 use serde_json::{Map, Value};
 
 use super::config::JwkSetConfig;
 use super::error::ResourceServerError;
+use crate::http::security::jwt::{ensure_crypto_provider, modulus_bits, MIN_RSA_KEY_BITS};
+use crate::http::security::report::{Event, Report};
+
+/// Why a token was not accepted. `ResourceServerError` does not tell an
+/// expired token from a forged one, since callers may show it to the client.
+pub(super) enum Refused {
+    /// The signature is right and the token is too old.
+    Expired,
+    Because(ResourceServerError),
+}
+
+impl Refused {
+    fn into_error(self) -> ResourceServerError {
+        match self {
+            Self::Expired => ResourceServerError::InvalidToken,
+            Self::Because(error) => error,
+        }
+    }
+}
+
+impl From<ResourceServerError> for Refused {
+    fn from(error: ResourceServerError) -> Self {
+        Self::Because(error)
+    }
+}
 
 /// Claims of a validated token.
 pub type TokenClaims = Map<String, Value>;
@@ -47,45 +75,10 @@ impl JwkSetFetcher for HttpFetcher {
     }
 }
 
-/// Key type, so that a token is only checked against keys of the family its
-/// algorithm needs.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum KeyFamily {
-    Rsa,
-    Ec,
-    Ed,
-}
-
-impl KeyFamily {
-    fn of_algorithm(alg: Algorithm) -> Option<Self> {
-        match alg {
-            Algorithm::RS256
-            | Algorithm::RS384
-            | Algorithm::RS512
-            | Algorithm::PS256
-            | Algorithm::PS384
-            | Algorithm::PS512 => Some(Self::Rsa),
-            Algorithm::ES256 | Algorithm::ES384 => Some(Self::Ec),
-            Algorithm::EdDSA => Some(Self::Ed),
-            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => None,
-        }
-    }
-
-    fn of_jwk(params: &AlgorithmParameters) -> Option<Self> {
-        match params {
-            AlgorithmParameters::RSA(_) => Some(Self::Rsa),
-            AlgorithmParameters::EllipticCurve(_) => Some(Self::Ec),
-            AlgorithmParameters::OctetKeyPair(_) => Some(Self::Ed),
-            AlgorithmParameters::OctetKey(_) => None,
-        }
-    }
-}
-
 /// A verification key taken from the JWK Set.
 struct CachedKey {
     kid: Option<String>,
     alg: Option<Algorithm>,
-    family: KeyFamily,
     key: DecodingKey,
 }
 
@@ -112,11 +105,10 @@ impl KeyCache {
         if !fresh_enough {
             return None;
         }
-        let family = KeyFamily::of_algorithm(alg)?;
         let mut candidates = self
             .keys
             .iter()
-            .filter(|k| k.family == family && k.alg.is_none_or(|a| a == alg))
+            .filter(|k| k.key.family() == alg.family() && k.alg.is_none_or(|a| a == alg))
             .filter(|k| match kid {
                 Some(kid) => k.kid.as_deref() == Some(kid),
                 None => true,
@@ -203,8 +195,11 @@ impl JwkSetDecoder {
     /// # Errors
     ///
     /// [`ResourceServerError::Configuration`] if the URI is invalid or not
-    /// HTTPS (unless [`JwkSetConfig::dangerous_allow_http`]), or if the
-    /// algorithm list is empty or contains an HMAC algorithm.
+    /// HTTPS (unless [`JwkSetConfig::dangerous_allow_http`]), if the issuer
+    /// or the audience is missing and was not given up with
+    /// [`JwkSetConfig::allow_any_issuer`] or
+    /// [`JwkSetConfig::allow_any_audience`], or if the algorithm list is
+    /// empty or contains an HMAC algorithm.
     pub fn new(config: JwkSetConfig) -> Result<Self, ResourceServerError> {
         let url = super::http::endpoint_url(&config.jwk_set_uri, config.allow_http, "JWK Set URI")?;
         let client = super::http::client(config.http_timeout)?;
@@ -220,6 +215,7 @@ impl JwkSetDecoder {
         config: JwkSetConfig,
         fetcher: Box<dyn JwkSetFetcher>,
     ) -> Result<Self, ResourceServerError> {
+        config.check_token_origin()?;
         if config.algorithms.is_empty() {
             return Err(ResourceServerError::Configuration(
                 "at least one algorithm is required".into(),
@@ -252,42 +248,54 @@ impl JwkSetDecoder {
         self.fetch_keys(generation, Fetch::Now).await.map(|_| ())
     }
 
-    /// Verifies the token signature and its `exp`, `nbf`, `iss` and `aud`
-    /// claims, and returns the claims.
+    /// Verifies the token signature, its `typ` header and its `exp`, `nbf`,
+    /// `iss` and `aud` claims, and returns the claims.
     ///
     /// A token with a `crit` header parameter or a `cnf` claim is refused:
     /// both ask for a check that this decoder does not make.
     pub async fn decode(&self, token: &str) -> Result<TokenClaims, ResourceServerError> {
+        self.check(token).await.map_err(Refused::into_error)
+    }
+
+    /// [`decode`](Self::decode), with what only the audit log may tell.
+    pub(super) async fn check(&self, token: &str) -> Result<TokenClaims, Refused> {
         let header = decode_header(token).map_err(|_| ResourceServerError::InvalidToken)?;
         // The header is attacker-controlled: only an algorithm the
         // configuration allows may select the verification path.
         if !self.inner.config.algorithms.contains(&header.alg) {
-            return Err(ResourceServerError::InvalidToken);
+            return Err(ResourceServerError::InvalidToken.into());
         }
-        if let Some(required) = &self.inner.config.required_typ {
-            if !header
-                .typ
-                .as_deref()
-                .is_some_and(|typ| is_same_typ(typ, required))
-            {
-                return Err(ResourceServerError::InvalidToken);
-            }
+        if !self.accepts_typ(header.typ.as_deref()) {
+            return Err(ResourceServerError::InvalidToken.into());
         }
         if has_critical_extensions(token) {
-            return Err(ResourceServerError::InvalidToken);
+            return Err(ResourceServerError::InvalidToken.into());
         }
         let key = self.key_for(&header).await?;
         let validation = self.validation(header.alg);
+        ensure_crypto_provider();
         let claims = decode::<TokenClaims>(token, &key.key, &validation)
             .map(|data| data.claims)
-            .map_err(|_| ResourceServerError::InvalidToken)?;
+            .map_err(|error| match error.kind() {
+                ErrorKind::ExpiredSignature => Refused::Expired,
+                _ => ResourceServerError::InvalidToken.into(),
+            })?;
         // `cnf` binds the token to a client certificate (RFC 8705) or a DPoP
         // key (RFC 9449). The binding cannot be checked here, and a bound
         // token that was stolen must not work as a plain bearer token.
         if claims.contains_key("cnf") {
-            return Err(ResourceServerError::InvalidToken);
+            return Err(ResourceServerError::InvalidToken.into());
         }
         Ok(claims)
+    }
+
+    /// Whether the `typ` header parameter may be the one of an access token.
+    fn accepts_typ(&self, typ: Option<&str>) -> bool {
+        match (&self.inner.config.required_typ, typ) {
+            (Some(required), typ) => typ.is_some_and(|typ| is_same_typ(typ, required)),
+            (None, Some(typ)) => ACCESS_TOKEN_TYPS.iter().any(|t| is_same_typ(typ, t)),
+            (None, None) => true,
+        }
     }
 
     fn validation(&self, alg: Algorithm) -> Validation {
@@ -414,13 +422,14 @@ impl JwkSetDecoder {
             }
             Err(err) => {
                 cache.last_fetch_failed = true;
-                #[cfg(feature = "audit")]
-                tracing::warn!(
-                    target: "actix_security::audit",
-                    event_type = "JWKS_REFRESH_FAILED",
-                    jwk_set_uri = ?self.inner.config.jwk_set_uri,
-                    "JWK Set could not be fetched; cached keys stay in use until max_stale"
-                );
+                // The handlers of the application run in `emit`.
+                drop(cache);
+                Report::new(Event::JwksRefreshFailed)
+                    .detail(
+                        "jwk_set_uri",
+                        &format_args!("{:?}", self.inner.config.jwk_set_uri),
+                    )
+                    .emit();
                 Err(err)
             }
         }
@@ -456,8 +465,14 @@ enum Fetch {
 }
 
 fn is_hmac(alg: Algorithm) -> bool {
-    matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512)
+    alg.family() == AlgorithmFamily::Hmac
 }
+
+/// `typ` values an access token may have when none is required: `at+jwt`
+/// (RFC 9068), and `JWT`, which says nothing about the kind of token but is
+/// what many providers write. The other registered types name something else
+/// (`logout+jwt`, `dpop+jwt`, `secevent+jwt`...).
+const ACCESS_TOKEN_TYPS: [&str; 2] = ["JWT", "at+jwt"];
 
 /// Compares two `typ` values as media types: without regard to case, and
 /// `application/` may be left out (RFC 7515, section 4.1.9).
@@ -475,8 +490,9 @@ fn is_same_typ(a: &str, b: &str) -> bool {
 /// Whether the header has a `crit` parameter. It lists extensions a recipient
 /// must understand or refuse the token (RFC 7515, section 4.1.11); none is
 /// implemented here, and an empty or malformed list is invalid as well.
-/// `jsonwebtoken` drops the parameter silently, hence the second look at
-/// the header. A header that cannot be read counts as critical.
+/// `jsonwebtoken` accepts `b64` there and takes a null list for a missing
+/// one, hence the second look at the header. A header that cannot be read
+/// counts as critical.
 fn has_critical_extensions(token: &str) -> bool {
     let header = token.split('.').next().unwrap_or_default();
     URL_SAFE_NO_PAD
@@ -532,7 +548,7 @@ fn to_cached_key(jwk: &Jwk, allowed: &[Algorithm]) -> Option<CachedKey> {
     let alg = match jwk.common.key_algorithm {
         // Encryption algorithms (RSA-OAEP...) do not map to an `Algorithm`.
         Some(key_alg) => {
-            let alg = Algorithm::from_str(&key_alg.to_string()).ok()?;
+            let alg = Algorithm::try_from(key_alg).ok()?;
             if !allowed.contains(&alg) {
                 return None;
             }
@@ -540,15 +556,19 @@ fn to_cached_key(jwk: &Jwk, allowed: &[Algorithm]) -> Option<CachedKey> {
         }
         None => None,
     };
-    let family = KeyFamily::of_jwk(&jwk.algorithm)?;
-    if alg.is_some_and(|alg| KeyFamily::of_algorithm(alg) != Some(family)) {
+    let key = DecodingKey::from_jwk(jwk).ok()?;
+    if alg.is_some_and(|alg| alg.family() != key.family()) {
         return None;
     }
-    let key = DecodingKey::from_jwk(jwk).ok()?;
+    // The backend would verify with a 1024-bit key.
+    if let DecodingKeyKind::RsaModulusExponent { n, .. } = key.kind() {
+        if modulus_bits(n) < MIN_RSA_KEY_BITS {
+            return None;
+        }
+    }
     Some(CachedKey {
         kid: jwk.common.key_id.clone(),
         alg,
-        family,
         key,
     })
 }

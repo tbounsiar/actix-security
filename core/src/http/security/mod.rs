@@ -35,7 +35,7 @@
 //! - `channel` - Channel security (HTTPS enforcement)
 //!
 //! # Feature Flags
-//! - `argon2`: Enables `Argon2PasswordEncoder` and `DelegatingPasswordEncoder`
+//! - `argon2`: Enables `Argon2PasswordEncoder`. This one and the three below also enable `DelegatingPasswordEncoder` and `MemoryAuthenticator::new`
 //! - `bcrypt`: Enables `BCryptPasswordEncoder`
 //! - `pbkdf2`: Enables `Pbkdf2PasswordEncoder`
 //! - `scrypt`: Enables `SCryptPasswordEncoder`
@@ -51,11 +51,13 @@
 //! - `saml`: Enables SAML 2.0 Single Sign-On
 //! - `api-key`: Enables API Key Authentication
 //! - `websocket`: Enables WebSocket security (origin validation, auth during handshake)
+//! - `test-util`: Enables `MockLdapClient` (with `ldap`), for tests only; not part of `full`
 
 // Re-exports for convenience
 #[cfg(feature = "account-lock")]
 pub use account::{
-    check_login, AccountLockManager, AccountStats, LockConfig, LockStatus, LoginCheckResult,
+    check_login, normalize_identifier, AccountLockManager, AccountStats, LockConfig, LockStatus,
+    LoginCheckResult, PendingAttempt,
 };
 pub use ant_matcher::{AntMatcher, AntMatcherBuilder, AntMatchers, IntoAntMatcher};
 #[cfg(feature = "api-key")]
@@ -75,16 +77,23 @@ pub use channel::{ChannelRequirement, ChannelSecurity, ChannelSecurityConfig, Po
 pub use config::{AsyncAuthenticator, AuthenticationUnavailable, Authenticator, Authorizer};
 pub use constant_time::{constant_time_eq, constant_time_eq_str};
 pub use context::SecurityContext;
+#[cfg(feature = "argon2")]
+pub use crypto::Argon2PasswordEncoder;
 #[cfg(feature = "bcrypt")]
 pub use crypto::BCryptPasswordEncoder;
-#[cfg(any(feature = "pbkdf2", feature = "scrypt"))]
+#[cfg(any(feature = "argon2", feature = "pbkdf2", feature = "scrypt"))]
 pub use crypto::InvalidEncoderParams;
 #[cfg(feature = "pbkdf2")]
 pub use crypto::Pbkdf2PasswordEncoder;
 #[cfg(feature = "scrypt")]
 pub use crypto::SCryptPasswordEncoder;
-#[cfg(feature = "argon2")]
-pub use crypto::{Argon2PasswordEncoder, DefaultEncoder, DelegatingPasswordEncoder};
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
+pub use crypto::{DefaultEncoder, DelegatingPasswordEncoder};
 pub use crypto::{NoOpPasswordEncoder, PasswordEncoder};
 #[cfg(feature = "csrf")]
 pub use csrf::{
@@ -108,9 +117,11 @@ pub use jwt::{
     Claims as JwtClaims, InMemoryRefreshTokenStore, JwtAuthenticator, JwtConfig, JwtTokenService,
     RefreshTokenStore,
 };
+#[cfg(all(feature = "ldap", any(test, feature = "test-util")))]
+pub use ldap::MockLdapClient;
 #[cfg(feature = "ldap")]
 pub use ldap::{
-    LdapAuthResult, LdapAuthenticator, LdapConfig, LdapContextMapper, LdapError, MockLdapClient,
+    LdapAuthResult, LdapAuthenticator, LdapConfig, LdapContextMapper, LdapError, LdapOperations,
 };
 pub use login_attempt::{LoginAttempt, LoginAttemptGuard};
 pub use manager::{AuthenticationManager, AuthorizationManager};
@@ -162,6 +173,7 @@ pub use websocket::{
 // Internal modules (private implementation details)
 mod config;
 mod extractor;
+mod report;
 mod user;
 
 // Public modules

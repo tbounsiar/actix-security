@@ -373,3 +373,79 @@ async fn test_login_stores_user_with_new_session() {
 async fn test_login_stores_user_with_no_fixation_protection() {
     login_and_read_dashboard(SessionFixationStrategy::None).await;
 }
+
+// =============================================================================
+// The example itself
+// =============================================================================
+
+#[path = "../src/session_auth/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
+async fn example_login(
+    client: &reqwest::Client,
+    url: &str,
+    username: &str,
+    password: &str,
+) -> reqwest::Response {
+    client
+        .post(format!("{url}/login"))
+        .json(&serde_json::json!({ "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[actix_web::test]
+async fn example_refuses_a_request_without_a_session() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    for path in ["/dashboard", "/admin"] {
+        let response = support::get(&client, format!("{url}{path}")).await;
+        assert_eq!(response.status(), 401, "{path}");
+    }
+}
+
+#[actix_web::test]
+async fn example_gives_one_answer_to_a_wrong_password_and_an_unknown_user() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    let mut answers = Vec::new();
+    for (username, password) in [("admin", "wrong"), ("nobody", "admin")] {
+        let response = example_login(&client, &url, username, password).await;
+        assert_eq!(response.status(), 401);
+        answers.push(response.text().await.unwrap());
+    }
+    assert_eq!(answers[0], answers[1]);
+
+    let response = support::get(&client, format!("{url}/dashboard")).await;
+    assert_eq!(response.status(), 401);
+}
+
+#[actix_web::test]
+async fn example_session_opens_what_its_roles_allow_until_the_logout() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    let response = example_login(&client, &url, "user", "user").await;
+    assert_eq!(response.status(), 200);
+    let response = support::get(&client, format!("{url}/dashboard")).await;
+    assert_eq!(response.status(), 200);
+    let response = support::get(&client, format!("{url}/admin")).await;
+    assert_eq!(response.status(), 403);
+
+    let response = client.post(format!("{url}/logout")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let response = support::get(&client, format!("{url}/dashboard")).await;
+    assert_eq!(response.status(), 401);
+}
+
+#[actix_web::test]
+async fn example_sets_the_timeouts_it_announces() {
+    let minutes = |n: u64| Some(std::time::Duration::from_secs(n * 60));
+    assert_eq!(example::SESSION_CONFIG.get_idle_timeout(), minutes(30));
+    assert_eq!(example::SESSION_CONFIG.get_max_lifetime(), minutes(12 * 60));
+}

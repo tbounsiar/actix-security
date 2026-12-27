@@ -213,5 +213,6 @@ mod tests {
         assert!(compile("returnObject.owner = 'x'").is_err());
         assert!(compile("").is_err());
         assert!(compile("returnObject.owner == 'x' extra").is_err());
+        assert!(compile("not hasRole('BANNED', 'SUSPENDED')").is_err());
     }
 }

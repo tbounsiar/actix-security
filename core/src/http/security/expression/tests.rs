@@ -512,6 +512,147 @@ fn test_evaluate_short_circuit_or() {
 }
 
 // =============================================================================
+// Argument Count Tests
+// =============================================================================
+
+mod argument_count {
+    use super::*;
+
+    /// Every built-in function with argument counts it does not take.
+    const WRONG_CALLS: [(&str, &[&str]); 18] = [
+        ("hasRole", &[]),
+        ("hasRole", &["BANNED", "SUSPENDED"]),
+        ("hasAuthority", &[]),
+        ("hasAuthority", &["read", "write"]),
+        ("hasAnyRole", &[]),
+        ("hasAnyAuthority", &[]),
+        ("isAuthenticated", &["x"]),
+        ("isAnonymous", &["x"]),
+        ("isRememberMe", &["x"]),
+        ("isFullyAuthenticated", &["x"]),
+        ("permitAll", &["x"]),
+        ("denyAll", &["x"]),
+        ("hasIpAddress", &[]),
+        ("hasIpAddress", &["10.0.0.0/8", "::1"]),
+        ("hasPermission", &[]),
+        ("hasPermission", &["read"]),
+        ("hasPermission", &["1", "Post", "read", "x"]),
+        ("hasRole", &["", ""]),
+    ];
+
+    #[test]
+    fn wrong_count_does_not_parse() {
+        for (name, args) in WRONG_CALLS {
+            let quoted: Vec<String> = args.iter().map(|arg| format!("'{arg}'")).collect();
+            let call = format!("{name}({})", quoted.join(", "));
+            for expr in [
+                call.clone(),
+                format!("not {call}"),
+                // Not evaluated, refused all the same.
+                format!("permitAll() or {call}"),
+            ] {
+                match SecurityExpression::parse(&expr) {
+                    Err(ParseError::InvalidArguments {
+                        function, found, ..
+                    }) => {
+                        assert_eq!((function.as_str(), found), (name, args.len()), "{expr}");
+                    }
+                    other => panic!("{expr}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            SecurityExpression::parse("not hasRole('BANNED', 'SUSPENDED')")
+                .unwrap_err()
+                .to_string(),
+            "wrong number of arguments for 'hasRole': expected exactly one, found 2"
+        );
+    }
+
+    /// An expression built by hand has not been through the parser.
+    #[test]
+    fn wrong_count_is_never_a_decision() {
+        let suspended =
+            User::new("mallory".to_string(), "".to_string()).roles(&["SUSPENDED".into()]);
+        let custom_root = CustomExpressionRoot::new(vec![]);
+        for evaluator in [
+            ExpressionEvaluator::new(),
+            ExpressionEvaluator::with_root(custom_root),
+        ] {
+            for (name, args) in WRONG_CALLS {
+                let args = args.iter().map(|arg| arg.to_string()).collect();
+                let call = Expression::function(name, args);
+                for expr in [call.clone(), Expression::not(call)] {
+                    for user in [Some(&suspended), None] {
+                        assert!(
+                            matches!(
+                                evaluator.evaluate(&expr, user),
+                                Err(EvaluationError::InvalidArguments(_))
+                            ),
+                            "{expr:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_counts_still_parse() {
+        for expr in [
+            "hasRole('A')",
+            "hasAnyRole('A')",
+            "hasAnyRole('A', 'B', 'C')",
+            "hasAuthority('a')",
+            "hasAnyAuthority('a')",
+            "hasAnyAuthority('a', 'b')",
+            "isAuthenticated() and isAnonymous() and isRememberMe()",
+            "isFullyAuthenticated() or permitAll() or denyAll()",
+            "hasIpAddress('::1')",
+            "hasPermission('1', 'read')",
+            "hasPermission('1', 'Post', 'read')",
+        ] {
+            assert!(SecurityExpression::parse(expr).is_ok(), "{expr}");
+        }
+    }
+
+    /// Records what it is given.
+    struct EchoRoot(std::sync::Mutex<Vec<Vec<String>>>);
+
+    impl ExpressionRoot for EchoRoot {
+        fn evaluate_function(&self, _: &str, args: &[String], _: Option<&User>) -> Option<bool> {
+            self.0.lock().unwrap().push(args.to_vec());
+            Some(true)
+        }
+    }
+
+    #[test]
+    fn functions_of_a_custom_root_get_their_arguments_untouched() {
+        let root = std::sync::Arc::new(EchoRoot(Default::default()));
+        struct Shared(std::sync::Arc<EchoRoot>);
+        impl ExpressionRoot for Shared {
+            fn evaluate_function(
+                &self,
+                name: &str,
+                args: &[String],
+                user: Option<&User>,
+            ) -> Option<bool> {
+                self.0.evaluate_function(name, args, user)
+            }
+        }
+
+        let evaluator = ExpressionEvaluator::with_root(Shared(root.clone()));
+        for expr in ["inGroup()", "inGroup('a')", "inGroup('a', 'b', 'c')"] {
+            assert!(evaluator.evaluate_str(expr, None).unwrap(), "{expr}");
+        }
+        assert_eq!(
+            *root.0.lock().unwrap(),
+            [vec![], vec!["a"], vec!["a", "b", "c"]]
+        );
+    }
+}
+
+// =============================================================================
 // Custom Expression Root Tests
 // =============================================================================
 
@@ -767,17 +908,23 @@ mod has_permission {
     #[actix_web::test]
     async fn wrong_arity_is_an_error() {
         let alice = user("alice");
-        for expr in [
-            "hasPermission()",
-            "hasPermission('read')",
-            "hasPermission('1', 'Post', 'read', 'extra')",
-        ] {
+        for args in [&[][..], &["read"], &["1", "Post", "read", "extra"]] {
+            let args = args.iter().map(|arg| arg.to_string()).collect();
+            let expr = Expression::not(Expression::function("hasPermission", args));
+            let evaluator = ExpressionEvaluator::new();
             assert!(
                 matches!(
-                    eval(expr, Some(&alice)).await,
+                    evaluator.evaluate_async(&expr, Some(&alice)).await,
                     Err(EvaluationError::InvalidArguments(_))
                 ),
-                "{expr}"
+                "{expr:?}"
+            );
+            assert!(
+                matches!(
+                    evaluator.evaluate(&expr, Some(&alice)),
+                    Err(EvaluationError::InvalidArguments(_))
+                ),
+                "{expr:?}"
             );
         }
     }
@@ -880,18 +1027,15 @@ mod request_and_principal {
                 IpAddressError::InvalidPrefix { .. }
             )))
         ));
-        assert!(matches!(
-            eval("hasIpAddress()", Some(&alice)),
-            Err(ExpressionError::Evaluation(
-                EvaluationError::InvalidArguments(_)
-            ))
-        ));
-        assert!(matches!(
-            eval("hasIpAddress('10.0.0.0/8', '::1')", Some(&alice)),
-            Err(ExpressionError::Evaluation(
-                EvaluationError::InvalidArguments(_)
-            ))
-        ));
+        for expr in ["hasIpAddress()", "hasIpAddress('10.0.0.0/8', '::1')"] {
+            assert!(
+                matches!(
+                    eval(expr, Some(&alice)),
+                    Err(ExpressionError::Parse(ParseError::InvalidArguments { .. }))
+                ),
+                "{expr}"
+            );
+        }
     }
 
     #[tokio::test]

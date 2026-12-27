@@ -317,6 +317,8 @@ See [Domain Object Permissions](../authorization/permissions.md) for the evaluat
 | `hasPermission(target, perm)` | `#param` or string, string | bool | Evaluator grants `perm` on the object |
 | `hasPermission(id, type, perm)` | `#param` or string, 2 strings | bool | Evaluator grants `perm` on the object `type` / `id` |
 
+A call with another number of arguments is refused, never evaluated without the extra ones: `not hasRole('BANNED', 'SUSPENDED')` would otherwise let a suspended user in. In `#[pre_authorize]` and `#[post_authorize]` it is a compile error. With `ExpressionEvaluator`, `SecurityExpression::parse` and `evaluate_str` return `ParseError::InvalidArguments`. For several roles, write `not hasAnyRole('BANNED', 'SUSPENDED')`.
+
 ## Combining Functions
 
 ### With AND

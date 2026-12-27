@@ -13,12 +13,12 @@ use actix_security::http::security::manager::AuthorizationManager;
 use actix_security::http::security::middleware::SecurityTransform;
 use actix_security::http::security::web::{Access, MemoryAuthenticator, RequestMatcherAuthorizer};
 use actix_security::http::security::{
-    AuthenticatedUser, AuthenticationManager, RoleHierarchy, User,
+    AuthenticatedUser, DelegatingPasswordEncoder, RoleHierarchy, User,
 };
 use actix_security::{pre_authorize, roles_allowed, secured};
 
 fn authenticator() -> MemoryAuthenticator {
-    AuthenticationManager::in_memory_authentication()
+    MemoryAuthenticator::with_encoder(DelegatingPasswordEncoder::new().allow_plain_text_passwords())
         .with_user(
             User::with_encoded_password("admin", "{noop}admin".into()).roles(&["ADMIN".into()]),
         )

@@ -13,14 +13,24 @@
 //! ```ignore
 //! use actix_security::http::security::ldap::{LdapConfig, LdapAuthenticator};
 //!
-//! let ldap = LdapConfig::new("ldap://localhost:389")
+//! let ldap = LdapConfig::new("ldaps://ldap.example.com")
 //!     .base_dn("dc=example,dc=com")
 //!     .user_search_filter("(uid={0})")
 //!     .bind_dn("cn=admin,dc=example,dc=com")
 //!     .bind_password("secret");
 //!
-//! let authenticator = LdapAuthenticator::new(ldap, my_ldap_client);
+//! // `my_ldap_client` implements `LdapOperations`: the crate has no client.
+//! let authenticator = LdapAuthenticator::new(ldap, my_ldap_client)?;
 //! ```
+//!
+//! # Transport
+//!
+//! Every login sends a password to the directory.
+//! [`LdapAuthenticator::new`] refuses an `ldap://` URL unless
+//! [`LdapConfig::use_starttls`] is on or
+//! [`LdapConfig::dangerous_allow_cleartext`] is called. The client gets the
+//! configuration through [`LdapOperations::configure`] and is the one that
+//! opens the connection: see the contract on [`LdapOperations`].
 //!
 //! # Injection Protection
 //!
@@ -38,13 +48,16 @@
 //! would let anyone log in as any user. It also reports an unknown user as
 //! `AuthenticationFailed` so that callers cannot enumerate accounts.
 
+#[cfg(any(test, feature = "test-util"))]
 use crate::http::security::constant_time::constant_time_eq_str;
+use crate::http::security::report::{credential, reason, Event, Report};
 use crate::http::security::user::User;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Type alias for mock LDAP user store: (password, attributes, groups)
+#[cfg(any(test, feature = "test-util"))]
 type MockUserEntry = (String, HashMap<String, Vec<String>>, Vec<String>);
 
 /// Message returned for every credential failure, whatever its cause.
@@ -110,85 +123,145 @@ pub fn escape_dn(value: &str) -> String {
     out
 }
 
-/// Split a DN into its RDNs on commas that are not backslash-escaped.
-fn split_dn(dn: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut escaped = false;
-    for (i, c) in dn.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match c {
-            '\\' => escaped = true,
-            ',' => {
-                parts.push(&dn[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&dn[start..]);
-    parts
-}
+/// Attribute type (in lower case) and value (unescaped) of an RDN.
+type Ava = (String, String);
 
-/// Remove RFC 4514 escapes (`\,` and `\2c` forms) from an RDN value.
-fn unescape_dn_value(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// Parse a DN (RFC 4514) into its RDNs, escapes resolved and spaces around the
+/// separators dropped.
+///
+/// Returns `None` for anything it is not sure to read as the directory does:
+/// quoted values, `#` hexadecimal values, unknown escapes, bytes that are not
+/// UTF-8. A DN that cannot be read must not match one that can.
+fn parse_dn(dn: &str) -> Option<Vec<Vec<Ava>>> {
+    let bytes = dn.as_bytes();
+    let mut rdns = Vec::new();
+    let mut rdn = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            // `from_str_radix` would accept a leading `+`, so require two hex
-            // digits explicitly (`\+b` is an escaped plus, not `\x0b`).
-            if i + 2 < bytes.len()
-                && bytes[i + 1].is_ascii_hexdigit()
-                && bytes[i + 2].is_ascii_hexdigit()
-            {
-                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                    if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                        out.push(byte);
-                        i += 3;
-                        continue;
+    loop {
+        let equals = i + dn[i..].find('=')?;
+        let attribute = dn[i..equals].trim_matches(' ');
+        if attribute.is_empty()
+            || !attribute
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+
+        i = equals + 1;
+        while bytes.get(i) == Some(&b' ') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'#') {
+            return None;
+        }
+        let mut value = Vec::new();
+        // Length without the trailing spaces that are not escaped.
+        let mut end = 0;
+        while let Some(&byte) = bytes.get(i) {
+            match byte {
+                b',' | b'+' => break,
+                b'"' | b';' | b'<' | b'>' | 0 => return None,
+                b'\\' => {
+                    let escaped = *bytes.get(i + 1)?;
+                    if b" \"#+,;<=>\\".contains(&escaped) {
+                        value.push(escaped);
+                        i += 1;
+                    } else {
+                        let hex = |b: u8| (b as char).to_digit(16);
+                        let byte = hex(escaped)? * 16 + hex(*bytes.get(i + 2)?)?;
+                        value.push(byte as u8);
+                        i += 2;
+                    }
+                    end = value.len();
+                }
+                _ => {
+                    value.push(byte);
+                    if byte != b' ' {
+                        end = value.len();
                     }
                 }
             }
-            out.push(bytes[i + 1]);
-            i += 2;
-            continue;
+            i += 1;
         }
-        out.push(bytes[i]);
+        value.truncate(end);
+        let value = String::from_utf8(value).ok()?;
+        rdn.push((attribute.to_ascii_lowercase(), value));
+
+        let separator = bytes.get(i);
+        if separator != Some(&b'+') {
+            rdns.push(std::mem::take(&mut rdn));
+        }
+        if separator.is_none() {
+            return Some(rdns);
+        }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Value of the leading RDN of `dn` when its attribute is `attribute`
-/// (case-insensitive), unescaped.
-fn leading_rdn_value(dn: &str, attribute: &str) -> Option<String> {
-    let rdn = split_dn(dn).into_iter().next()?.trim();
-    let (attr, value) = rdn.split_once('=')?;
-    if !attr.trim().eq_ignore_ascii_case(attribute) {
-        return None;
-    }
-    Some(unescape_dn_value(value.trim()))
-}
-
-/// Map group DNs to role names using the configured role attribute, prefix and case rule.
-fn roles_from_groups(groups: &[String], config: &LdapConfig) -> Vec<String> {
-    groups
-        .iter()
-        .filter_map(|group_dn| leading_rdn_value(group_dn, &config.group_role_attribute))
-        .map(|name| {
-            let role = if config.convert_to_uppercase {
-                name.to_uppercase()
-            } else {
-                name
-            };
-            format!("{}{}", config.role_prefix, role)
+/// Two DNs name the same entry when their keys are equal: ASCII letters in
+/// lower case, the parts of a multi-valued RDN sorted.
+fn dn_key(rdns: &[Vec<Ava>]) -> Vec<Vec<Ava>> {
+    rdns.iter()
+        .map(|rdn| {
+            let mut rdn: Vec<Ava> = rdn
+                .iter()
+                .map(|(attribute, value)| (attribute.clone(), value.to_ascii_lowercase()))
+                .collect();
+            rdn.sort();
+            rdn
         })
         .collect()
+}
+
+/// Map group DNs to role names: through the mapping when there is one, else
+/// from the name of the groups under the group search base.
+fn roles_from_groups(groups: &[String], config: &LdapConfig) -> Vec<String> {
+    let groups = groups.iter().filter_map(|group| parse_dn(group));
+
+    if !config.group_role_mappings.is_empty() {
+        let groups: Vec<_> = groups.map(|group| dn_key(&group)).collect();
+        let mut roles = Vec::new();
+        for (group, role) in &config.group_role_mappings {
+            let mapped = parse_dn(group).is_some_and(|group| groups.contains(&dn_key(&group)));
+            if mapped && !roles.contains(role) {
+                roles.push(role.clone());
+            }
+        }
+        return roles;
+    }
+
+    // Without a base, a group named `admins` anywhere in the directory would
+    // give the role.
+    let Some(base) = parse_dn(&config.full_group_search_base()) else {
+        return Vec::new();
+    };
+    let base = dn_key(&base);
+    let mut roles = Vec::new();
+    for group in groups {
+        if group.len() <= base.len() || !dn_key(&group).ends_with(&base) {
+            continue;
+        }
+        // `cn=admins+ou=x` is another group than `cn=admins`.
+        let [(attribute, name)] = group[0].as_slice() else {
+            continue;
+        };
+        if !attribute.eq_ignore_ascii_case(&config.group_role_attribute) || name.is_empty() {
+            continue;
+        }
+        let name = if config.convert_to_uppercase {
+            // Unicode rules would merge names the directory keeps apart,
+            // such as `ß` and `ss`.
+            name.to_ascii_uppercase()
+        } else {
+            name.clone()
+        };
+        let role = format!("{}{}", config.role_prefix, name);
+        if !roles.contains(&role) {
+            roles.push(role);
+        }
+    }
+    roles
 }
 
 /// LDAP connection configuration.
@@ -196,7 +269,8 @@ fn roles_from_groups(groups: &[String], config: &LdapConfig) -> Vec<String> {
 /// The `Debug` output redacts `bind_password`.
 #[derive(Clone)]
 pub struct LdapConfig {
-    /// LDAP server URL (e.g., "ldap://localhost:389" or "ldaps://localhost:636")
+    /// LDAP server URL (e.g., "ldaps://ldap.example.com:636"). `ldap://`
+    /// needs `use_starttls` or `dangerous_allow_cleartext`.
     pub url: String,
     /// Base DN for searches (e.g., "dc=example,dc=com")
     pub base_dn: String,
@@ -204,29 +278,36 @@ pub struct LdapConfig {
     pub user_search_base: String,
     /// User search filter (use {0} for username placeholder)
     pub user_search_filter: String,
-    /// Group search base (relative to base_dn)
+    /// Group search base (relative to base_dn). Without a group mapping,
+    /// only the groups under it give a role.
     pub group_search_base: String,
     /// Group search filter (use {0} for user DN placeholder)
     pub group_search_filter: String,
     /// Group role attribute (e.g., "cn")
     pub group_role_attribute: String,
+    /// Pairs of group DN and role. See [`LdapConfig::group_role_mapping`].
+    pub group_role_mappings: Vec<(String, String)>,
     /// Bind DN for searching (optional, for bind-then-search)
     pub bind_dn: Option<String>,
     /// Bind password
     pub bind_password: Option<String>,
     /// User DN pattern for direct bind (use {0} for username)
     pub user_dn_pattern: Option<String>,
-    /// Connection timeout
+    /// Connection timeout, applied by the client
     pub connect_timeout: Duration,
-    /// Operation timeout
+    /// Longest time a login may take. See [`LdapConfig::operation_timeout`].
     pub operation_timeout: Duration,
-    /// Use StartTLS
+    /// Use StartTLS, applied by the client. See [`LdapConfig::use_starttls`].
     pub use_starttls: bool,
+    /// Accept an `ldap://` URL without StartTLS. See
+    /// [`LdapConfig::dangerous_allow_cleartext`].
+    pub allow_cleartext: bool,
     /// Role prefix (e.g., "ROLE_")
     pub role_prefix: String,
     /// Convert roles to uppercase
     pub convert_to_uppercase: bool,
-    /// Username attribute in LDAP
+    /// Attribute whose value names the user. See
+    /// [`LdapConfig::username_attribute`].
     pub username_attribute: String,
     /// Email attribute in LDAP
     pub email_attribute: String,
@@ -246,6 +327,7 @@ impl std::fmt::Debug for LdapConfig {
             .field("group_search_base", &self.group_search_base)
             .field("group_search_filter", &self.group_search_filter)
             .field("group_role_attribute", &self.group_role_attribute)
+            .field("group_role_mappings", &self.group_role_mappings)
             .field("bind_dn", &self.bind_dn)
             .field(
                 "bind_password",
@@ -255,6 +337,7 @@ impl std::fmt::Debug for LdapConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("operation_timeout", &self.operation_timeout)
             .field("use_starttls", &self.use_starttls)
+            .field("allow_cleartext", &self.allow_cleartext)
             .field("role_prefix", &self.role_prefix)
             .field("convert_to_uppercase", &self.convert_to_uppercase)
             .field("username_attribute", &self.username_attribute)
@@ -275,12 +358,14 @@ impl Default for LdapConfig {
             group_search_base: "ou=groups".to_string(),
             group_search_filter: "(member={0})".to_string(),
             group_role_attribute: "cn".to_string(),
+            group_role_mappings: Vec::new(),
             bind_dn: None,
             bind_password: None,
             user_dn_pattern: None,
             connect_timeout: Duration::from_secs(5),
             operation_timeout: Duration::from_secs(10),
             use_starttls: false,
+            allow_cleartext: false,
             role_prefix: "ROLE_".to_string(),
             convert_to_uppercase: true,
             username_attribute: "uid".to_string(),
@@ -293,6 +378,9 @@ impl Default for LdapConfig {
 
 impl LdapConfig {
     /// Create a new LDAP configuration with the server URL.
+    ///
+    /// Use `ldaps://`, or `ldap://` with
+    /// [`use_starttls`](Self::use_starttls).
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
@@ -339,6 +427,11 @@ impl LdapConfig {
     }
 
     /// Set the group search base (relative to base DN).
+    ///
+    /// Without [`group_role_mapping`](Self::group_role_mapping), a role is
+    /// derived only from the groups under this base. The names of those
+    /// groups are then the roles of the application: whoever may create one
+    /// there, in a sub-unit included, grants the role.
     pub fn group_search_base(mut self, base: impl Into<String>) -> Self {
         self.group_search_base = base.into();
         self
@@ -347,6 +440,38 @@ impl LdapConfig {
     /// Set the group search filter.
     pub fn group_search_filter(mut self, filter: impl Into<String>) -> Self {
         self.group_search_filter = filter.into();
+        self
+    }
+
+    /// Set the attribute of the entry whose value becomes the username, `uid`
+    /// by default and `sAMAccountName` with
+    /// [`active_directory`](Self::active_directory).
+    ///
+    /// The client must return it with the entry. A login fails when the entry
+    /// has no value for it, or several. Pick one that is unique in the
+    /// directory and that users cannot change.
+    pub fn username_attribute(mut self, attribute: impl Into<String>) -> Self {
+        self.username_attribute = attribute.into();
+        self
+    }
+
+    /// Give `role` to the members of the group whose DN is `group_dn`.
+    ///
+    /// Call it once per pair; a group may give several roles. The whole DN
+    /// is compared, after normalization: escapes, spaces around the
+    /// separators and the case of ASCII letters do not count. `role` is used
+    /// as written, without the role prefix.
+    ///
+    /// Once a mapping is set, a group without one gives no role, wherever it
+    /// is. A DN that cannot be parsed is refused by
+    /// [`validate`](Self::validate).
+    pub fn group_role_mapping(
+        mut self,
+        group_dn: impl Into<String>,
+        role: impl Into<String>,
+    ) -> Self {
+        self.group_role_mappings
+            .push((group_dn.into(), role.into()));
         self
     }
 
@@ -369,30 +494,118 @@ impl LdapConfig {
     }
 
     /// Set connection timeout.
+    ///
+    /// The client applies it ([`LdapOperations::configure`]). Whatever the
+    /// client does, [`operation_timeout`](Self::operation_timeout) bounds
+    /// the login, connection included.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
         self
     }
 
-    /// Set operation timeout.
+    /// Set the longest time a login may take, 10 seconds by default.
+    ///
+    /// [`LdapAuthenticator`] applies it to the whole call to
+    /// [`LdapOperations::authenticate`] and then returns
+    /// [`LdapError::Timeout`]. Zero is refused by
+    /// [`validate`](Self::validate).
     pub fn operation_timeout(mut self, timeout: Duration) -> Self {
         self.operation_timeout = timeout;
         self
     }
 
-    /// Enable StartTLS.
+    /// Upgrade the `ldap://` connection with StartTLS.
+    ///
+    /// The client does the upgrade: this crate only passes the choice on. A
+    /// client that cannot must refuse the configuration in
+    /// [`LdapOperations::configure`].
     pub fn use_starttls(mut self, use_tls: bool) -> Self {
         self.use_starttls = use_tls;
         self
     }
 
-    /// Set the role prefix.
+    /// Accept an `ldap://` URL without StartTLS.
+    ///
+    /// # Security
+    /// The password of every user and the one of the service account cross
+    /// the network readable, and whoever can alter the traffic picks who is
+    /// logged in and in which groups. Only for a directory on the same host
+    /// or for tests.
+    pub fn dangerous_allow_cleartext(mut self) -> Self {
+        self.allow_cleartext = true;
+        self
+    }
+
+    /// Checks the configuration. [`LdapAuthenticator::new`] calls it.
+    ///
+    /// # Errors
+    /// [`LdapError::ConfigurationError`] when:
+    /// - the URL is not `ldaps://`, `ldapi://` or `ldap://`;
+    /// - it is `ldap://` without [`use_starttls`](Self::use_starttls) or
+    ///   [`dangerous_allow_cleartext`](Self::dangerous_allow_cleartext);
+    /// - [`operation_timeout`](Self::operation_timeout) is zero;
+    /// - [`username_attribute`](Self::username_attribute) is empty;
+    /// - a DN of [`group_role_mapping`](Self::group_role_mapping), or the
+    ///   group search base when there is no mapping, is not a valid DN.
+    pub fn validate(&self) -> Result<(), LdapError> {
+        let scheme = self.url.split_once("://").map(|(scheme, _)| scheme);
+        match scheme.map(str::to_ascii_lowercase).as_deref() {
+            // `ldapi` is a socket of this host.
+            Some("ldaps" | "ldapi") => {}
+            Some("ldap") if self.use_starttls || self.allow_cleartext => {}
+            Some("ldap") => {
+                return Err(LdapError::ConfigurationError(
+                    "an ldap:// URL sends passwords in clear text: use ldaps://, \
+                     use_starttls(true) or dangerous_allow_cleartext()"
+                        .into(),
+                ))
+            }
+            _ => {
+                return Err(LdapError::ConfigurationError(
+                    "the URL must start with ldaps://, ldap:// or ldapi://".into(),
+                ))
+            }
+        }
+        if self.operation_timeout.is_zero() {
+            return Err(LdapError::ConfigurationError(
+                "operation_timeout must not be zero".into(),
+            ));
+        }
+        if self.username_attribute.is_empty() {
+            return Err(LdapError::ConfigurationError(
+                "username_attribute must not be empty".into(),
+            ));
+        }
+        for (group, _) in &self.group_role_mappings {
+            if parse_dn(group).is_none() {
+                return Err(LdapError::ConfigurationError(format!(
+                    "group_role_mapping: {group:?} is not a valid DN"
+                )));
+            }
+        }
+        let group_base = self.full_group_search_base();
+        if self.group_role_mappings.is_empty()
+            && !group_base.is_empty()
+            && parse_dn(&group_base).is_none()
+        {
+            return Err(LdapError::ConfigurationError(format!(
+                "the group search base {group_base:?} is not a valid DN"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Set the prefix of the roles derived from group names. The roles of
+    /// [`group_role_mapping`](Self::group_role_mapping) do not get it.
     pub fn role_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.role_prefix = prefix.into();
         self
     }
 
-    /// Set whether to convert roles to uppercase.
+    /// Set whether the roles derived from group names are in upper case.
+    ///
+    /// Only ASCII letters are converted, so that two names the directory
+    /// tells apart do not become one role.
     pub fn convert_to_uppercase(mut self, convert: bool) -> Self {
         self.convert_to_uppercase = convert;
         self
@@ -413,6 +626,8 @@ impl LdapConfig {
     pub fn full_user_search_base(&self) -> String {
         if self.user_search_base.is_empty() {
             self.base_dn.clone()
+        } else if self.base_dn.is_empty() {
+            self.user_search_base.clone()
         } else {
             format!("{},{}", self.user_search_base, self.base_dn)
         }
@@ -422,6 +637,8 @@ impl LdapConfig {
     pub fn full_group_search_base(&self) -> String {
         if self.group_search_base.is_empty() {
             self.base_dn.clone()
+        } else if self.base_dn.is_empty() {
+            self.group_search_base.clone()
         } else {
             format!("{},{}", self.group_search_base, self.base_dn)
         }
@@ -505,6 +722,28 @@ impl LdapAuthResult {
             .map(|s| s.as_str())
     }
 
+    /// The name the directory gives to the user: the value of
+    /// [`LdapConfig::username_attribute`], whose name is compared without
+    /// case, as directories do.
+    ///
+    /// # Errors
+    /// [`LdapError::SearchFailed`] when the entry has no value for it, an
+    /// empty one, or several.
+    pub fn username(&self, config: &LdapConfig) -> Result<&str, LdapError> {
+        let mut values = self
+            .attributes
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(&config.username_attribute))
+            .flat_map(|(_, values)| values);
+        match (values.next(), values.next()) {
+            (Some(username), None) if !username.is_empty() => Ok(username),
+            _ => Err(LdapError::SearchFailed(format!(
+                "the entry does not have exactly one value for {}",
+                config.username_attribute
+            ))),
+        }
+    }
+
     /// Get all values for an attribute.
     pub fn get_attribute_values(&self, name: &str) -> Option<&Vec<String>> {
         self.attributes.get(name)
@@ -551,8 +790,33 @@ impl std::error::Error for LdapError {}
 
 /// Trait for LDAP operations.
 ///
-/// This trait abstracts LDAP operations to allow for different implementations
-/// (real LDAP client, mock for testing, etc.)
+/// The crate ships no LDAP client: the application implements this trait over
+/// the one it uses. [`LdapAuthenticator`] calls [`configure`](Self::configure)
+/// once and [`authenticate`](Self::authenticate) for each login; the other
+/// methods are there for the implementation and for direct use.
+///
+/// # What the implementation has to do
+///
+/// [`LdapAuthenticator`] checks the URL, refuses empty credentials, stops a
+/// login after [`LdapConfig::operation_timeout`] and maps the entry to a user.
+/// The connection belongs to the implementation, which must:
+///
+/// - connect to [`LdapConfig::url`], verify the certificate of the server for
+///   `ldaps://`, and give up after [`LdapConfig::connect_timeout`];
+/// - when [`LdapConfig::use_starttls`] is set, complete StartTLS before
+///   sending anything else, and fail with [`LdapError::TlsError`] when the
+///   server refuses it, rather than go on in clear text;
+/// - bind as the entry of the user with the password given, and return a
+///   result only when that bind succeeds;
+/// - find the entry with the filter of the configuration and refuse a search
+///   that returns several;
+/// - return the attributes of the entry with
+///   [`LdapConfig::username_attribute`] among them, as read from the
+///   directory and never filled in from the name the user typed;
+/// - expect the future of `authenticate` to be dropped when the time is up:
+///   a connection in the middle of an exchange must be closed, not returned
+///   to a pool, where the late answer would be read as the one of the next
+///   login.
 ///
 /// # Security
 ///
@@ -568,6 +832,17 @@ impl std::error::Error for LdapError {}
 /// [`LdapConfig::build_user_dn`], which escape the placeholder.
 #[cfg_attr(feature = "ldap", async_trait::async_trait)]
 pub trait LdapOperations: Send + Sync {
+    /// Receives the configuration, once, when the authenticator is built.
+    ///
+    /// Keep what the client needs: the URL, StartTLS, the timeouts, the
+    /// service account, the search bases and filters. There is no default
+    /// implementation, so that none of them is ignored by mistake.
+    ///
+    /// # Errors
+    /// Return [`LdapError::ConfigurationError`] for an option the client
+    /// does not support. [`LdapAuthenticator::new`] returns it.
+    fn configure(&mut self, config: Arc<LdapConfig>) -> Result<(), LdapError>;
+
     /// Connect to the LDAP server.
     async fn connect(&self) -> Result<(), LdapError>;
 
@@ -612,12 +887,25 @@ pub struct LdapAuthenticator {
 
 impl LdapAuthenticator {
     /// Create a new LDAP authenticator with configuration and an LDAP client.
+    ///
+    /// The client receives the configuration through
+    /// [`LdapOperations::configure`].
+    ///
+    /// # Errors
+    /// The error of [`LdapConfig::validate`], or the one of the client when
+    /// it refuses the configuration.
     #[cfg(feature = "ldap")]
-    pub fn new<C: LdapOperations + 'static>(config: LdapConfig, client: C) -> Self {
-        Self {
-            config: Arc::new(config),
+    pub fn new<C: LdapOperations + 'static>(
+        config: LdapConfig,
+        mut client: C,
+    ) -> Result<Self, LdapError> {
+        config.validate()?;
+        let config = Arc::new(config);
+        client.configure(Arc::clone(&config))?;
+        Ok(Self {
+            config,
             client: Arc::new(client),
-        }
+        })
     }
 
     /// Get the configuration.
@@ -627,35 +915,78 @@ impl LdapAuthenticator {
 
     /// Authenticate a user and return a User object.
     ///
+    /// The username of the `User` is the one of the directory
+    /// ([`LdapConfig::username_attribute`]), not `username`: a directory
+    /// accepts several spellings of one name, and each would otherwise be
+    /// another user for the application.
+    ///
     /// Empty usernames and passwords are rejected before the client is called,
     /// and an unknown user is reported as [`LdapError::AuthenticationFailed`]
     /// so that the response does not reveal whether the account exists.
+    ///
+    /// Must run in a Tokio runtime with its timer enabled, as in Actix Web:
+    /// a login longer than [`LdapConfig::operation_timeout`] fails with
+    /// [`LdapError::Timeout`].
     #[cfg(feature = "ldap")]
     pub async fn authenticate(&self, username: &str, password: &str) -> Result<User, LdapError> {
+        // No middleware sees this login: it is reported here.
+        match self.check(username, password).await {
+            Ok(user) => {
+                Report::new(Event::AuthenticationSuccess)
+                    .credential(credential::PASSWORD)
+                    .user(user.get_username())
+                    .emit();
+                Ok(user)
+            }
+            Err((error, report)) => {
+                report.emit();
+                Err(error)
+            }
+        }
+    }
+
+    /// The check, with what the audit log is to say when there is no user.
+    ///
+    /// The name is never in a report: a directory that refuses a bind does
+    /// not tell a wrong password from a name it does not have.
+    async fn check(&self, username: &str, password: &str) -> Result<User, (LdapError, Report)> {
+        let refused = || {
+            (
+                LdapError::AuthenticationFailed(INVALID_CREDENTIALS.to_string()),
+                Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS).regardless(),
+            )
+        };
+        let failed = |error: LdapError| {
+            let report = Report::new(Event::AuthenticationBackendError)
+                .credential(credential::PASSWORD)
+                .error(&error)
+                .regardless();
+            (error, report)
+        };
+
         // An empty password would turn the user bind into an anonymous bind
         // (RFC 4513, section 5.1.2), which most servers accept.
         if username.is_empty() || password.is_empty() {
-            return Err(LdapError::AuthenticationFailed(
-                INVALID_CREDENTIALS.to_string(),
-            ));
+            return Err(refused());
         }
 
-        let result = match self.client.authenticate(username, password).await {
+        let login = self.client.authenticate(username, password);
+        let result = match actix_web::rt::time::timeout(self.config.operation_timeout, login)
+            .await
+            .unwrap_or(Err(LdapError::Timeout))
+        {
             Ok(result) => result,
-            Err(LdapError::UserNotFound(_)) => {
-                return Err(LdapError::AuthenticationFailed(
-                    INVALID_CREDENTIALS.to_string(),
-                ))
-            }
-            Err(e) => return Err(e),
+            Err(LdapError::UserNotFound(_)) => return Err(refused()),
+            // The text of the client goes to the caller, not to the log.
+            Err(e @ LdapError::AuthenticationFailed(_)) => return Err((e, refused().1)),
+            Err(e) => return Err(failed(e)),
         };
 
         if !result.success {
-            return Err(LdapError::AuthenticationFailed(
-                INVALID_CREDENTIALS.to_string(),
-            ));
+            return Err(refused());
         }
 
+        let username = result.username(&self.config).map_err(failed)?;
         Ok(self.build_user_from_result(username, &result))
     }
 
@@ -695,25 +1026,14 @@ impl crate::http::security::AsyncAuthenticator for LdapAuthenticator {
         req: &actix_web::dev::ServiceRequest,
     ) -> futures_util::future::LocalBoxFuture<'static, Option<User>> {
         let credentials = crate::http::security::http_basic::basic_credentials(req);
+        let refusals = crate::http::security::report::Refusals::of(req);
         let authenticator = self.clone();
         Box::pin(async move {
             let (username, password) = credentials?;
-            match authenticator.authenticate(&username, &password).await {
+            match authenticator.check(&username, &password).await {
                 Ok(user) => Some(user),
-                Err(LdapError::AuthenticationFailed(_)) => None,
-                Err(err) => {
-                    // Without this, an unreachable directory only shows up as
-                    // anonymous requests at debug level.
-                    #[cfg(feature = "audit")]
-                    tracing::warn!(
-                        target: "actix_security::audit",
-                        event_type = "AUTHENTICATION_BACKEND_ERROR",
-                        user = ?username,
-                        error = ?err,
-                        "LDAP authentication failed on a backend error"
-                    );
-                    #[cfg(not(feature = "audit"))]
-                    let _ = err;
+                Err((_, report)) => {
+                    refusals.add(report);
                     None
                 }
             }
@@ -722,11 +1042,17 @@ impl crate::http::security::AsyncAuthenticator for LdapAuthenticator {
 }
 
 /// Mock LDAP client for testing.
+///
+/// It keeps the passwords it is given in clear text and opens no connection.
+/// It needs the `test-util` feature, which `full` does not turn on: enable
+/// it from `[dev-dependencies]` only.
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Default)]
 pub struct MockLdapClient {
     users: std::sync::RwLock<HashMap<String, MockUserEntry>>,
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl MockLdapClient {
     /// Create a new mock client.
     pub fn new() -> Self {
@@ -734,6 +1060,10 @@ impl MockLdapClient {
     }
 
     /// Add a test user.
+    ///
+    /// The entry gets `username` as its `uid`, as its DN says, unless
+    /// `attributes` has one. The name is looked up without case, as in a
+    /// directory.
     pub fn add_user(
         &self,
         username: &str,
@@ -741,16 +1071,25 @@ impl MockLdapClient {
         attributes: HashMap<String, Vec<String>>,
         groups: Vec<String>,
     ) {
+        let mut attributes = attributes;
+        attributes
+            .entry("uid".to_string())
+            .or_insert_with(|| vec![username.to_string()]);
         let mut users = self.users.write().unwrap();
         users.insert(
-            username.to_string(),
+            username.to_lowercase(),
             (password.to_string(), attributes, groups),
         );
     }
 }
 
-#[cfg_attr(feature = "ldap", async_trait::async_trait)]
+#[cfg(any(test, feature = "test-util"))]
+#[async_trait::async_trait]
 impl LdapOperations for MockLdapClient {
+    fn configure(&mut self, _config: Arc<LdapConfig>) -> Result<(), LdapError> {
+        Ok(())
+    }
+
     async fn connect(&self) -> Result<(), LdapError> {
         Ok(())
     }
@@ -784,12 +1123,16 @@ impl LdapOperations for MockLdapClient {
 
         let users = self.users.read().unwrap();
 
-        match users.get(username) {
+        match users.get(&username.to_lowercase()) {
             Some((stored_password, attributes, groups))
                 if constant_time_eq_str(stored_password, password) =>
             {
+                let uid = attributes
+                    .get("uid")
+                    .and_then(|values| values.first())
+                    .map_or(username, String::as_str);
                 Ok(LdapAuthResult::success(
-                    format!("uid={},ou=users,dc=example,dc=com", escape_dn(username)),
+                    format!("uid={},ou=users,dc=example,dc=com", escape_dn(uid)),
                     attributes.clone(),
                 )
                 .with_groups(groups.clone()))
@@ -804,7 +1147,8 @@ impl LdapOperations for MockLdapClient {
 
 /// LDAP context mapper for custom user creation.
 pub trait LdapContextMapper: Send + Sync {
-    /// Map LDAP result to a User.
+    /// Map LDAP result to a User. Pass the name of
+    /// [`LdapAuthResult::username`], not the one the user typed.
     fn map_user(&self, username: &str, result: &LdapAuthResult, config: &LdapConfig) -> User;
 }
 
@@ -1030,7 +1374,11 @@ mod tests {
                 "ou=not-a-group,dc=example,dc=com",
             ],
         );
-        let authenticator = LdapAuthenticator::new(LdapConfig::new("ldap://localhost"), client);
+        let authenticator = LdapAuthenticator::new(
+            LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com"),
+            client,
+        )
+        .unwrap();
 
         let user = authenticator
             .authenticate("john", "password123")
@@ -1045,11 +1393,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_principal_is_the_name_of_the_directory() {
+        let login = |attribute: &str, values: &[&str], config_attribute: &str| {
+            let client = MockLdapClient::new();
+            let values = values.iter().map(|value| value.to_string()).collect();
+            client.add_user(
+                "john",
+                "password123",
+                HashMap::from([(attribute.to_string(), values)]),
+                Vec::new(),
+            );
+            let config = LdapConfig::new("ldaps://localhost").username_attribute(config_attribute);
+            let authenticator = LdapAuthenticator::new(config, client).unwrap();
+            async move { authenticator.authenticate("JOHN", "password123").await }
+        };
+
+        for (attribute, config_attribute) in [("uid", "uid"), ("employeeNumber", "employeenumber")]
+        {
+            let user = login(attribute, &["John"], config_attribute).await;
+            let user = user.unwrap();
+            assert_eq!(user.get_username(), "John");
+            assert!(!format!("{:?}", user.get_authorities()).contains("JOHN"));
+        }
+        // One attribute under two spellings has two values.
+        let twice = login("UID", &["John"], "uid").await;
+        assert!(matches!(twice, Err(LdapError::SearchFailed(_))));
+
+        for values in [&[][..], &[""][..], &["john", "jsmith"][..]] {
+            let result = login("employeeNumber", values, "employeeNumber").await;
+            assert!(
+                matches!(result, Err(LdapError::SearchFailed(ref message))
+                    if !message.to_lowercase().contains("john")),
+                "{values:?}"
+            );
+        }
+        let missing = login("mail", &["john@example.com"], "employeeNumber").await;
+        assert!(matches!(missing, Err(LdapError::SearchFailed(_))));
+
+        let unset = LdapConfig::new("ldaps://localhost").username_attribute("");
+        assert!(unset.validate().is_err());
+    }
+
+    #[tokio::test]
     async fn test_authenticator_rejects_empty_password_before_client() {
         struct PanickingClient;
 
         #[async_trait::async_trait]
         impl LdapOperations for PanickingClient {
+            fn configure(&mut self, _config: Arc<LdapConfig>) -> Result<(), LdapError> {
+                Ok(())
+            }
+
             async fn connect(&self) -> Result<(), LdapError> {
                 Ok(())
             }
@@ -1074,7 +1468,7 @@ mod tests {
         }
 
         let authenticator =
-            LdapAuthenticator::new(LdapConfig::new("ldap://localhost"), PanickingClient);
+            LdapAuthenticator::new(LdapConfig::new("ldaps://localhost"), PanickingClient).unwrap();
 
         assert!(matches!(
             authenticator.authenticate("john", "").await,
@@ -1089,7 +1483,8 @@ mod tests {
     #[tokio::test]
     async fn test_authenticator_hides_unknown_user() {
         let client = mock_with_user("john", "password123", &[]);
-        let authenticator = LdapAuthenticator::new(LdapConfig::new("ldap://localhost"), client);
+        let authenticator =
+            LdapAuthenticator::new(LdapConfig::new("ldaps://localhost"), client).unwrap();
 
         let unknown = authenticator.authenticate("nobody", "password123").await;
         let wrong_password = authenticator.authenticate("john", "wrong").await;
@@ -1112,6 +1507,10 @@ mod tests {
 
         #[async_trait::async_trait]
         impl LdapOperations for DownClient {
+            fn configure(&mut self, _config: Arc<LdapConfig>) -> Result<(), LdapError> {
+                Ok(())
+            }
+
             async fn connect(&self) -> Result<(), LdapError> {
                 Err(LdapError::ConnectionFailed("refused".into()))
             }
@@ -1135,7 +1534,8 @@ mod tests {
             }
         }
 
-        let authenticator = LdapAuthenticator::new(LdapConfig::new("ldap://localhost"), DownClient);
+        let authenticator =
+            LdapAuthenticator::new(LdapConfig::new("ldaps://localhost"), DownClient).unwrap();
         assert!(matches!(
             authenticator.authenticate("john", "password").await,
             Err(LdapError::ConnectionFailed(_))
@@ -1143,49 +1543,277 @@ mod tests {
     }
 
     #[test]
-    fn test_split_dn_respects_escaped_commas() {
-        assert_eq!(
-            split_dn("cn=a\\,b,ou=groups,dc=example,dc=com"),
-            vec!["cn=a\\,b", "ou=groups", "dc=example", "dc=com"]
+    fn test_cleartext_url_is_refused() {
+        let refused = |config: LdapConfig| {
+            matches!(
+                LdapAuthenticator::new(config, MockLdapClient::new()),
+                Err(LdapError::ConfigurationError(_))
+            )
+        };
+
+        assert!(refused(LdapConfig::default()));
+        assert!(refused(LdapConfig::new("ldap://ldap.example.com")));
+        assert!(refused(LdapConfig::new("LDAP://ldap.example.com")));
+        assert!(refused(LdapConfig::active_directory(
+            "ldap://dc.example.com",
+            "example.com"
+        )));
+        assert!(!refused(
+            LdapConfig::new("ldap://ldap.example.com").use_starttls(true)
+        ));
+        assert!(!refused(
+            LdapConfig::new("ldap://localhost").dangerous_allow_cleartext()
+        ));
+        assert!(!refused(LdapConfig::new("ldaps://ldap.example.com")));
+        assert!(!refused(LdapConfig::new("LDAPS://ldap.example.com")));
+        assert!(!refused(LdapConfig::new("ldapi://%2Frun%2Fslapd.sock")));
+
+        // The opt-out is about TLS, not about any scheme.
+        for url in ["", "ldap.example.com:389", "http://ldap.example.com"] {
+            assert!(
+                refused(LdapConfig::new(url).dangerous_allow_cleartext()),
+                "{url}"
+            );
+        }
+        assert!(refused(
+            LdapConfig::new("ldaps://ldap.example.com").operation_timeout(Duration::ZERO)
+        ));
+    }
+
+    /// Client without StartTLS that never answers.
+    struct StuckClient(Option<Arc<LdapConfig>>);
+
+    #[async_trait::async_trait]
+    impl LdapOperations for StuckClient {
+        fn configure(&mut self, config: Arc<LdapConfig>) -> Result<(), LdapError> {
+            if config.use_starttls {
+                return Err(LdapError::ConfigurationError("no StartTLS".into()));
+            }
+            self.0 = Some(config);
+            Ok(())
+        }
+        async fn connect(&self) -> Result<(), LdapError> {
+            Ok(())
+        }
+        async fn bind(&self, _dn: &str, _password: &str) -> Result<(), LdapError> {
+            Ok(())
+        }
+        async fn search(
+            &self,
+            _base: &str,
+            _filter: &str,
+            _attrs: &[&str],
+        ) -> Result<Vec<LdapAuthResult>, LdapError> {
+            Ok(Vec::new())
+        }
+        async fn authenticate(
+            &self,
+            _username: &str,
+            _password: &str,
+        ) -> Result<LdapAuthResult, LdapError> {
+            assert_eq!(self.0.as_ref().unwrap().url, "ldaps://localhost");
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_client_gets_the_configuration_and_a_deadline() {
+        let refused = LdapAuthenticator::new(
+            LdapConfig::new("ldap://localhost").use_starttls(true),
+            StuckClient(None),
         );
-        assert_eq!(split_dn("cn=only"), vec!["cn=only"]);
-        assert_eq!(split_dn("cn=trailing\\"), vec!["cn=trailing\\"]);
+        assert!(matches!(refused, Err(LdapError::ConfigurationError(_))));
+
+        let authenticator = LdapAuthenticator::new(
+            LdapConfig::new("ldaps://localhost").operation_timeout(Duration::from_millis(20)),
+            StuckClient(None),
+        )
+        .unwrap();
+        let login = authenticator.authenticate("john", "password");
+        let result = actix_web::rt::time::timeout(Duration::from_secs(10), login)
+            .await
+            .expect("the authenticator stops waiting by itself");
+        assert!(matches!(result, Err(LdapError::Timeout)));
+    }
+
+    fn same_entry(a: &str, b: &str) -> bool {
+        match (parse_dn(a), parse_dn(b)) {
+            (Some(a), Some(b)) => dn_key(&a) == dn_key(&b),
+            _ => false,
+        }
     }
 
     #[test]
-    fn test_unescape_dn_value() {
-        assert_eq!(unescape_dn_value("a\\,b"), "a,b");
-        assert_eq!(unescape_dn_value("a\\2cb"), "a,b");
-        assert_eq!(unescape_dn_value("a\\\\b"), "a\\b");
-        assert_eq!(unescape_dn_value("plain"), "plain");
-        assert_eq!(unescape_dn_value("end\\"), "end\\");
+    fn test_parse_dn() {
+        let ava = |attribute: &str, value: &str| (attribute.to_string(), value.to_string());
+
+        assert_eq!(
+            parse_dn("CN = Sales\\, EMEA , ou=a\\2cb+l=x\\ ,dc=com").unwrap(),
+            vec![
+                vec![ava("cn", "Sales, EMEA")],
+                vec![ava("ou", "a,b"), ava("l", "x ")],
+                vec![ava("dc", "com")],
+            ]
+        );
+        assert_eq!(
+            parse_dn("cn=J\\c3\\b6\\+rn").unwrap(),
+            vec![vec![ava("cn", "J\u{f6}+rn")]]
+        );
+        assert_eq!(
+            parse_dn("cn=a\\,ou\\=groups").unwrap(),
+            vec![vec![ava("cn", "a,ou=groups")]]
+        );
+
+        for bad in [
+            "",
+            "admins",
+            "cn=a,",
+            "cn=a,,dc=com",
+            "=a",
+            "c n=a",
+            "cn=a+",
+            "cn=trailing\\",
+            "cn=a\\2",
+            "cn=a\\zz",
+            "cn=a\\ff",
+            "cn=\"a,ou=groups\"",
+            "cn=#0403616263",
+            "cn=a;ou=b",
+            "cn=\u{e9}\\",
+        ] {
+            assert!(parse_dn(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]
-    fn test_roles_from_groups_with_escaped_commas() {
-        let config = LdapConfig::new("ldap://localhost");
-        let groups = vec![
-            "cn=Sales\\, EMEA,ou=groups,dc=example,dc=com".to_string(),
-            "cn=dev\\2cops,ou=groups,dc=example,dc=com".to_string(),
-            "ou=groups,dc=example,dc=com".to_string(),
-            "garbage".to_string(),
+    fn test_dn_comparison() {
+        let group = "cn=Sales\\, EMEA,ou=groups,dc=example,dc=com";
+        assert!(same_entry(
+            group,
+            "CN=sales\\2C emea, OU=Groups, DC=Example, DC=com"
+        ));
+        assert!(same_entry("cn=a+uid=b,dc=com", "UID=b + cn=A,dc=com"));
+
+        assert!(!same_entry(group, "cn=Sales\\, EMEA,dc=example,dc=com"));
+        // The separators of one are text in the other.
+        assert!(!same_entry("cn=a\\,ou\\=b,dc=com", "cn=a,ou=b,dc=com"));
+        assert!(!same_entry("cn=a\\+uid\\=b,dc=com", "cn=a+uid=b,dc=com"));
+        // Two entries of a directory: only ASCII case is folded.
+        assert!(!same_entry("cn=gro\u{df}", "cn=gross"));
+        assert!(!same_entry("cn=\u{c9}t\u{e9}", "cn=\u{e9}t\u{e9}"));
+        assert!(!same_entry("cn=a\\ ", "cn=a"));
+    }
+
+    fn roles(config: &LdapConfig, groups: &[&str]) -> Vec<String> {
+        let groups: Vec<String> = groups.iter().map(|group| group.to_string()).collect();
+        roles_from_groups(&groups, config)
+    }
+
+    #[test]
+    fn test_roles_from_group_names() {
+        let config = LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com");
+        let groups = [
+            "cn=Sales\\, EMEA,ou=groups,dc=example,dc=com",
+            "cn=dev\\2cops,ou=groups,dc=example,dc=com",
+            "cn=gro\u{df},ou=groups,dc=example,dc=com",
+            "ou=groups,dc=example,dc=com",
+            "ou=unit,ou=groups,dc=example,dc=com",
+            "garbage",
         ];
 
         assert_eq!(
-            roles_from_groups(&groups, &config),
-            vec!["ROLE_SALES, EMEA", "ROLE_DEV,OPS"]
+            roles(&config, &groups),
+            ["ROLE_SALES, EMEA", "ROLE_DEV,OPS", "ROLE_GRO\u{df}"]
         );
-
         let config = config.role_prefix("").convert_to_uppercase(false);
         assert_eq!(
-            roles_from_groups(&groups, &config),
-            vec!["Sales, EMEA", "dev,ops"]
+            roles(&config, &groups),
+            ["Sales, EMEA", "dev,ops", "gro\u{df}"]
         );
+    }
+
+    #[test]
+    fn test_only_groups_under_the_base_give_a_role() {
+        let config = LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com");
+        assert_eq!(
+            roles(&config, &["CN=Admins, OU=Groups, DC=example, DC=com"]),
+            ["ROLE_ADMINS"]
+        );
+        for elsewhere in [
+            "cn=admins,ou=self-service,dc=example,dc=com",
+            "cn=admins,dc=example,dc=com",
+            "cn=admins,ou=groups,dc=evil,dc=com",
+            // The base is part of a value.
+            "cn=admins\\,ou\\=groups\\,dc\\=example\\,dc\\=com",
+            "cn=admins,ou=x\\,ou\\=groups,dc=example,dc=com",
+            // Another entry than cn=admins, under the base.
+            "cn=admins+uid=mallory,ou=groups,dc=example,dc=com",
+        ] {
+            assert!(roles(&config, &[elsewhere]).is_empty(), "{elsewhere}");
+        }
+
+        // No base DN, then no base at all.
+        let config = LdapConfig::new("ldaps://localhost");
+        let group = ["cn=admins,ou=groups,dc=example,dc=com"];
+        assert!(roles(&config, &group).is_empty());
+        assert!(roles(&config.clone().group_search_base(""), &group).is_empty());
+        assert_eq!(
+            roles(
+                &config.group_search_base("ou=groups,dc=example,dc=com"),
+                &group
+            ),
+            ["ROLE_ADMINS"]
+        );
+    }
+
+    #[test]
+    fn test_group_role_mapping() {
+        let config = LdapConfig::new("ldaps://localhost")
+            .base_dn("dc=example,dc=com")
+            .group_role_mapping("cn=erp-admins,ou=apps,dc=example,dc=com", "ADMIN")
+            .group_role_mapping("cn=erp-admins,ou=apps,dc=example,dc=com", "Auditor")
+            .group_role_mapping("cn=staff,ou=groups,dc=example,dc=com", "ADMIN");
+        assert!(config.validate().is_ok());
+
+        assert_eq!(
+            roles(
+                &config,
+                &[
+                    "CN=ERP-Admins, OU=Apps, DC=example, DC=com",
+                    "cn=staff,ou=groups,dc=example,dc=com",
+                ]
+            ),
+            ["ADMIN", "Auditor"]
+        );
+        // Unmapped groups give nothing, under the base or not.
+        assert!(roles(
+            &config,
+            &[
+                "cn=admin,ou=groups,dc=example,dc=com",
+                "cn=erp-admins,ou=groups,dc=example,dc=com",
+                "cn=erp-admins+uid=mallory,ou=apps,dc=example,dc=com",
+            ]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn test_invalid_group_dns_are_refused() {
+        let config = LdapConfig::new("ldaps://localhost");
+        let refused =
+            |config: LdapConfig| matches!(config.validate(), Err(LdapError::ConfigurationError(_)));
+
+        assert!(refused(
+            config.clone().group_role_mapping("erp-admins", "ADMIN")
+        ));
+        assert!(refused(config.clone().base_dn("example.com")));
+        assert!(!refused(config.clone()));
+        assert!(!refused(config.group_search_base("")));
     }
 
     #[test]
     fn test_default_context_mapper() {
-        let config = LdapConfig::new("ldap://localhost");
+        let config = LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com");
         let result = LdapAuthResult::success("uid=john,dc=example,dc=com".into(), HashMap::new())
             .with_groups(vec!["cn=admins,ou=groups,dc=example,dc=com".into()]);
 
@@ -1220,9 +1848,10 @@ mod async_authenticator_tests {
             vec!["cn=admins,ou=groups,dc=example,dc=com".to_string()],
         );
         LdapAuthenticator::new(
-            LdapConfig::new("ldap://localhost:389").base_dn("dc=example,dc=com"),
+            LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com"),
             client,
         )
+        .unwrap()
     }
 
     async fn authenticate(auth: &LdapAuthenticator, header: Option<String>) -> Option<User> {
@@ -1272,6 +1901,10 @@ mod async_authenticator_tests {
 
     #[async_trait::async_trait]
     impl LdapOperations for UnreachableLdapClient {
+        fn configure(&mut self, _config: Arc<LdapConfig>) -> Result<(), LdapError> {
+            Ok(())
+        }
+
         async fn connect(&self) -> Result<(), LdapError> {
             Err(LdapError::ConnectionFailed("connection refused".into()))
         }
@@ -1301,9 +1934,10 @@ mod async_authenticator_tests {
     #[tokio::test]
     async fn unreachable_directory_is_anonymous() {
         let auth = LdapAuthenticator::new(
-            LdapConfig::new("ldap://localhost:389").base_dn("dc=example,dc=com"),
+            LdapConfig::new("ldaps://localhost").base_dn("dc=example,dc=com"),
             UnreachableLdapClient,
-        );
+        )
+        .unwrap();
 
         assert!(authenticate(&auth, Some(basic("alice", "secret")))
             .await

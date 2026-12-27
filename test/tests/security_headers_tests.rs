@@ -252,7 +252,7 @@ async fn test_strict_security_headers() {
     assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
     assert_eq!(
         headers.get("content-security-policy").unwrap(),
-        "default-src 'self'"
+        "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     );
     assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
 }

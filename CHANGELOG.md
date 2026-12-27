@@ -7,6 +7,236 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+### Added
+- `SecurityTransform::method_security_only()`, for an application that
+  protects each handler with a macro or an `AuthenticatedUser` parameter
+  instead of URL rules.
+- `JwkSetConfig::allow_any_issuer()` and `allow_any_audience()` give up the
+  check of the `iss` or `aud` claim.
+- With the `audit` feature, every component reports what it refuses:
+  passwords, JWT, bearer and refresh tokens, API keys, remember-me tokens,
+  sessions, LDAP, SAML, OAuth2, CSRF, rate limiting, request paths, WebSocket
+  handshakes and the security macros. `SESSION_CREATED`, `SESSION_EXPIRED` and
+  `LOGOUT` are reported too. The guide lists the events.
+- `AuditLogger::min_severity(..)`, `SecurityEventSeverity::Debug` and the
+  event types that go with the new events.
+- `AccountLockManager::begin_attempt` and `PendingAttempt`: a login attempt
+  that counts from before its password check. `LoginAttemptGuard::abandoned`
+  is called when a permitted attempt ends without an answer.
+- `LockConfig::identifier_normalizer(..)` and `normalize_identifier`.
+- `MemoryAuthenticator::with_encoder(..)`, available without any password hash
+  feature.
+- `Argon2PasswordEncoder::with_params(memory, iterations, parallelism)`, and
+  `upgrade_encoding` for Argon2.
+- `DelegatingPasswordEncoder::argon2_encoder(..)`, `bcrypt_encoder(..)` and
+  `allow_plain_text_passwords()`.
+- `insecure_for_tests()` on the four password encoders.
+- `oauth2::Nonce` and `oauth2::PkceCodeVerifier` are exported: calling
+  `exchange_code` no longer takes a dependency on `openidconnect`.
+- OAuth2: `OAuth2Config::required_acr_values(..)` and
+  `max_authentication_age(..)` ask the provider for a kind of authentication
+  and check the ID token. `acr`, `amr` and `auth_time` are exposed.
+- OAuth2: `OAuth2User` carries the registration id and the issuer.
+- SAML: `SamlConfig::role_mapping(value, role)`. Once it is used, a value
+  without a mapping gives no role.
+- SAML: `SamlConfig::accept_name_id_format(..)`, and `authn_context_class` and
+  `authn_instant` in `SamlAuthResult`.
+- SAML: `SamlConfig::accept_authn_context_class(..)` and
+  `SamlAuthResult::session_not_on_or_after`.
+- LDAP: `LdapConfig::group_role_mapping(dn, role)`, `username_attribute(..)`
+  and `validate()`, and `LdapAuthResult::username(..)`.
+
+### Changed
+- **Breaking:** `SecurityTransform` panics at startup when it has no
+  authorizer. It let every request reach the handlers. Call
+  `config_authorizer(..)` or `method_security_only()`.
+- **Breaking:** a built-in expression function called with a number of
+  arguments it does not take is a compile error in `#[pre_authorize]` and
+  `#[post_authorize]`, and an error in `SecurityExpression::parse`.
+  `ParseError` has a new variant for it, `InvalidArguments`.
+- **Breaking:** the policy of `SecurityHeaders::strict()` is
+  `default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors
+  'none'; form-action 'self'`.
+- **Breaking:** `SecurityHeaders` panics at startup on a value that cannot be
+  sent as a header. It left the header out with a warning. `validate()` still
+  returns the error.
+- **Breaking:** `add_matcher` panics on a percent-encoded character such as
+  `%2B` or `%20`. Patterns are matched against the decoded path.
+- **Breaking:** jsonwebtoken 12 replaces version 9, with its `rust_crypto`
+  backend. `Algorithm`, `TokenData` and the errors inside `JwtError` are
+  those of version 12, and `Algorithm` is `#[non_exhaustive]`.
+- **Breaking:** `JwkSetDecoder::new` returns an error without an issuer and
+  an audience. Set them, or call `allow_any_issuer()` or
+  `allow_any_audience()`.
+- **Breaking:** the resource server refuses a JWT whose `typ` header is
+  present and is neither `JWT` nor `at+jwt`. `required_typ` replaces this
+  rule.
+- **Breaking:** the username of an API key is its owner, or its id without
+  one. It was its name.
+- **Breaking:** the `session` feature uses actix-session 0.12. Sessions stored
+  by 0.10 are read.
+- **Breaking:** `BCryptPasswordEncoder` accepts a cost from 10 to 16, PBKDF2
+  from 600,000 to 2,000,000 iterations, and scrypt the parameters OWASP
+  recommends or more, N=2^17, r=8, p=1 by default. Weaker stored hashes still
+  verify, and `upgrade_encoding` reports them.
+- **Breaking:** `MemoryAuthenticator::new()` and
+  `AuthenticationManager::in_memory_authentication()` use the first enabled
+  hash of Argon2, BCrypt, scrypt and PBKDF2, and do not exist without one.
+- **Breaking:** `DelegatingPasswordEncoder` refuses `{noop}` passwords unless
+  `allow_plain_text_passwords()` is called. A `DefaultEncoder` variant exists
+  only with the feature of its encoder.
+- **Breaking:** `SamlConfig`, `SamlAssertion`, `SamlAuthResult`,
+  `OAuth2Config`, `OAuth2User`, `IdTokenClaims` and `LdapConfig` have other
+  public fields, and `SamlError` a new variant, `RelayStateTooLong`: struct
+  literals and exhaustive matches need updating.
+- **Breaking:** `AccountLockManager` follows identifiers without surrounding
+  spaces and in lower case, and counts every spelling of a name together,
+  those the user store does not have included. Call `unlock()` for a new
+  account whose name may have been tried before. A successful login clears the
+  failures recorded under the same spelling only. `LockConfig` has a new
+  public field.
+- **Breaking:** `LoginAttemptGuard::permits` of `AccountLockManager` takes one
+  of the attempts of the account, where it only told whether the account was
+  locked. Code that calls it has to end each permitted attempt with one of
+  `failed`, `succeeded` or `abandoned`. Otherwise the logins of that account
+  end up waiting for ever.
+- A stored password that an encoder cannot evaluate, such as `{null}`, a
+  disabled algorithm or a cost above the limit, costs one hash before it is
+  refused. The time of the refusal told that the account exists.
+- **Breaking:** the logger given to `init_global_logger` receives the events of
+  the crate. Handlers run during the request and must not block.
+- **Breaking:** `SecurityEventType` and `SecurityEventSeverity` are
+  `#[non_exhaustive]`, and `SecurityEvent` has a private field.
+- `AUTHENTICATION_SUCCESS` is also reported for logins made by calling an
+  authenticator or a login service. `ACCOUNT_LOCKED` is also reported for
+  locks recorded by a handler. `AUTHENTICATION_REQUIRED` has `challenges`
+  instead of `auth_method`.
+- Login attempts on one account beyond `max_attempts` in progress wait for one
+  to end.
+- **Breaking:** OAuth2: the username is `<registration id>|<subject>`, and
+  `OAuth2User::username()` returns a `String`.
+  `use_bare_subject_as_username(true)` keeps the subject alone.
+- **Breaking:** OAuth2: `OAuth2User::provider` is renamed `registration_id`,
+  and `OAuth2Provider::Custom` needs a `registration_id`. Users stored in
+  sessions have to log in again.
+- **Breaking:** OAuth2: `issuer_uri` turns on OIDC for any provider.
+  `authorization_param` refuses the parameters the client controls, and
+  `max_age`.
+- **Breaking:** OAuth2: the URLs of the provider must use HTTPS, those of the
+  discovery document included, unless `dangerous_allow_http()` is called.
+- **Breaking:** SAML: `idp_entity_id` is required and is a `String`.
+- **Breaking:** SAML: the authentication context class of the assertion must
+  be the configured one or one given to `accept_authn_context_class`. A
+  request that sets `authn_context` to another class needs exactly that class.
+- **Breaking:** SAML: with a `name_id_format` other than `Unspecified`, which
+  the Okta, Azure AD and Google Workspace presets set, the `NameID` of the
+  assertion must have that `Format`. Allow others, a missing one included,
+  with `accept_name_id_format`.
+- **Breaking:** SAML: the response to a request sent with `force_authn(true)`
+  must have an `AuthnInstant` no older than the request, within the clock skew.
+- **Breaking:** SAML: every `AudienceRestriction` must name `entity_id`.
+  `SamlAssertion::audiences` is replaced by `audience_restrictions`, one list
+  for each element.
+- **Breaking:** SAML: `start_login`, `store_pending_request` and
+  `initiate_login` return a `Result`. A relay state over 1024 bytes is
+  refused.
+- **Breaking:** SAML: `map_attribute` accepts only the field `email`, the only
+  one it ever used.
+- **Breaking:** LDAP: `LdapAuthenticator::new` returns a `Result`, and
+  `LdapOperations` has a new method, `configure`, which receives the
+  configuration.
+- **Breaking:** LDAP: an `ldap://` URL without StartTLS is refused, unless
+  `dangerous_allow_cleartext()` is called.
+- **Breaking:** LDAP: the username is the one the directory returns, not the
+  one the user typed.
+- **Breaking:** LDAP: without a mapping, only the groups under the group
+  search base give a role.
+- **Breaking:** LDAP: `MockLdapClient` needs the new `test-util` feature,
+  which `full` does not include.
+- LDAP: a login stops after `operation_timeout`.
+- `JwtAuthenticator::new` and `JwtTokenService::new` panic on an RSA key of
+  less than 2048 bits. Such a key was already unusable.
+- `JwtAuthenticator` refuses a token with a `crit` header it does not know.
+
+### Removed
+- **Breaking:** OAuth2: `jwk_set_uri`. Discovery gives the keys.
+- **Breaking:** SAML: `sign_authn_request`, `sp_private_key`,
+  `sp_certificate`, `sso_binding` and `session_timeout`. They had no effect.
+- **Breaking:** API keys: `ApiKeyConfig::realm` and `get_realm`. They had no
+  effect.
+- The `/saml/demo-response` route of the `saml_auth` example, which signed a
+  user in without a SAML response.
+
+### Fixed
+- `OAuth2Client` reads the signing keys of an OIDC provider again after a
+  rotation, without a restart. A key the provider withdrew stops being
+  accepted. While discovery fails, the former keys serve for one hour.
+- `OAuth2Client`, `ClientCredentialsManager`, `JwkSetDecoder` and the token
+  introspection send a `User-Agent`. GitHub refuses a request without one.
+- `OAuth2Provider::Microsoft` without the `issuer_uri` of a tenant returns
+  `OAuth2Error::Configuration`, which names the option, before any request.
+- `IdTokenClaims::nonce` and `at_hash` are filled. An `at_hash` that does not
+  match the access token refuses the login.
+- The `openid` scope is sent once.
+- SAML: redirects keep the query of the IdP URL. With a URL such as
+  `https://accounts.google.com/o/saml2/idp?idpid=...` the request was lost.
+- `regenerate_token` replaces the CSRF token on a path exempted with
+  `ignore_path`, where it did nothing.
+- `CachingUserDetailsService` keeps a user under the username the store
+  returned: a write or an `invalidate` that names another spelling reaches the
+  cached entry.
+- A user loaded before a cache invalidation is not cached after it, and a
+  write whose request is dropped invalidates the cache.
+- OAuth2: `authorization_param` and `username_attribute` are honored. They
+  were stored and ignored.
+- OAuth2: a user with provider attributes can be read back from a session.
+
+### Security
+- `not hasRole('BANNED', 'SUSPENDED')` ignored the second role and let a
+  suspended user in, and `not hasAnyRole()` was true for everyone in
+  `SecurityExpression`. Both are refused.
+- A URL rule written with `%2B` did not cover a request sent with `+`, which
+  reaches the same handler. Such a pattern is refused.
+- A JWT whose `exp` or `nbf` is not a number is refused. The resource server
+  took a malformed `nbf` for a missing one (GHSA-h395-gr6q-cpjc in
+  jsonwebtoken).
+- The name of an API key can no longer pass for a username in an access rule.
+- The login examples log in through the library: new session id, CSRF tokens
+  in `form_login`, `security_complete` and the single sign-on ones, password
+  checks off the worker threads at the same cost for an unknown user,
+  no signing secret in the source. `security_complete` no longer tells the
+  visitor that an account is locked, and `oauth2_google` and `oidc_keycloak`
+  use `OAuth2Client` with PKCE, nonce and ID token validation. Compare the code
+  copied from an earlier version with the new one.
+- Refused credentials are logged as `AUTHENTICATION_FAILURE`, a warning with
+  the fields `credential` and `reason`. They were logged like a request without
+  credentials, at the debug level.
+- `AUTHENTICATION_BACKEND_ERROR` writes the username only when the store found
+  it: what was typed there may be a password.
+- Wrong passwords sent in parallel share `max_attempts`. Each of them was
+  checked.
+- **Breaking:** bcrypt no longer ignores what follows the 72nd byte of a
+  password. A longer password is stored in the `$bcrypt-sha256$` format and
+  never matches a plain bcrypt hash.
+- A stored password hash with an excessive cost, or that gives a parameter
+  twice, is refused before it is computed.
+- Built without `argon2`, `MemoryAuthenticator::new()` no longer keeps and
+  compares passwords as plain text.
+- OAuth2: the same identifier at two providers is no longer the same user, and
+  `login`, which users can change, is no longer an identifier.
+- OAuth2: the `Debug` output of `AuthorizationRequestState` hides the state,
+  the PKCE verifier and the nonce.
+- SAML: the issuer is always checked.
+- SAML: the request is not signed, so the user can change what it asks for in
+  the browser. The authentication context class, the `NameID` format and the
+  forced authentication are now checked on the assertion. An identity provider
+  that writes the time of the response in `AuthnInstant`, as Keycloak 26.4
+  does, defeats the last check.
+- SAML and LDAP: role names are put in upper case with ASCII rules only, so
+  distinct names no longer become one role.
+
 ## [0.6.1] - 2026-12-26
 
 ### Added
@@ -1189,7 +1419,8 @@ async fn get_settings(tenant_id: Path<i64>, user: AuthenticatedUser) -> impl Res
 - Security headers middleware
 - Security context for accessing current user
 
-[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/tbounsiar/actix-security/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/tbounsiar/actix-security/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/tbounsiar/actix-security/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/tbounsiar/actix-security/compare/v0.4.0...v0.5.0

@@ -126,6 +126,9 @@ Expressions are parsed and validated at compile time:
 // ✓ Valid - combining built-in and custom functions
 #[pre_authorize("hasRole('ADMIN') OR my_custom_check(#resource_id)")]
 
+// ✗ Compile error: 'hasRole' takes exactly one role; use hasAnyRole for several
+#[pre_authorize("NOT hasRole('BANNED', 'SUSPENDED')")]
+
 // ✗ Compile error: Unknown parameter reference
 #[pre_authorize("my_check(#nonexistent_param)")]
 

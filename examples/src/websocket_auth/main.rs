@@ -24,16 +24,21 @@
 //! ```
 
 use actix_security::http::security::{
-    websocket::{OriginValidator, WebSocketSecurityConfig},
-    Argon2PasswordEncoder, JwtAuthenticator, JwtConfig, JwtTokenService, PasswordEncoder, User,
+    middleware::SecurityTransform,
+    websocket::{OriginValidator, WebSocketSecurityConfig, WebSocketUser},
+    Argon2PasswordEncoder, AuthenticationManager, JwtAuthenticator, JwtConfig, JwtTokenService,
+    MemoryAuthenticator, OptionalUser, PasswordCheckError, PasswordEncoder, User,
 };
 use actix_web::{
-    get, post, web, App, HttpMessage, HttpRequest, HttpResponse, HttpServer, Responder,
+    cookie::Key, dev::Server, get, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder,
 };
 use actix_ws::Message;
+use base64::prelude::*;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::env;
+use std::net::TcpListener;
+use std::sync::LazyLock;
 
 /// Login credentials
 #[derive(Deserialize)]
@@ -49,212 +54,171 @@ struct TokenResponse {
     token_type: String,
 }
 
-/// Application state
-struct AppState {
-    users: Vec<User>,
-    encoder: Argon2PasswordEncoder,
-    jwt_service: JwtTokenService,
-    jwt_authenticator: JwtAuthenticator,
-    origin_validator: OriginValidator,
-    ws_config: WebSocketSecurityConfig,
+/// One configuration for the login, which signs the tokens, and for the
+/// middleware, which checks them.
+static JWT_CONFIG: LazyLock<JwtConfig> = LazyLock::new(|| {
+    JwtConfig::new(&signing_secret())
+        .issuer("actix-security-example")
+        .audience("websocket-users")
+        .expiration_secs(3600)
+});
+
+/// The secret that signs the tokens: whoever has it can log in as anyone,
+/// so it stays out of the source. `JwtConfig::new` refuses less than 32
+/// bytes.
+fn signing_secret() -> String {
+    match env::var("JWT_SECRET") {
+        Ok(secret) => secret,
+        // Demo only: with a random secret, the tokens stop working at each
+        // restart and other instances refuse them. In production, refuse to
+        // start instead.
+        Err(env::VarError::NotPresent) => {
+            println!("JWT_SECRET is not set: signing with a random secret for this run");
+            BASE64_STANDARD.encode(Key::generate().master())
+        }
+        Err(error) => panic!("JWT_SECRET cannot be read: {error}"),
+    }
+}
+
+/// Reads the user of each request from its bearer token.
+fn jwt_authenticator() -> JwtAuthenticator {
+    JwtAuthenticator::new(JWT_CONFIG.clone())
+}
+
+/// The users and the check of their passwords. Demo accounts: a real
+/// application loads its users from a store.
+fn users() -> MemoryAuthenticator {
+    let encoder = Argon2PasswordEncoder::new();
+
+    AuthenticationManager::in_memory_authentication()
+        .password_encoder(encoder.clone())
+        .with_user(
+            User::with_encoded_password("admin", encoder.encode("admin"))
+                .roles(&["ADMIN".into(), "USER".into()])
+                .authorities(&["ws:connect".into(), "ws:admin".into()]),
+        )
+        .with_user(
+            User::with_encoded_password("user", encoder.encode("user"))
+                .roles(&["USER".into()])
+                .authorities(&["ws:connect".into()]),
+        )
+        // An account without the ws:connect authority
+        .with_user(
+            User::with_encoded_password("guest", encoder.encode("guest")).roles(&["GUEST".into()]),
+        )
 }
 
 /// Login endpoint - returns JWT token for WebSocket authentication
 #[post("/login")]
 async fn login(
-    data: web::Data<Arc<AppState>>,
+    users: web::Data<MemoryAuthenticator>,
+    tokens: web::Data<JwtTokenService>,
     credentials: web::Json<LoginRequest>,
 ) -> impl Responder {
-    // Find user and verify password
-    let user = data
-        .users
-        .iter()
-        .find(|u| u.get_username() == credentials.username);
-
-    match user {
-        Some(user)
-            if data
-                .encoder
-                .matches(&credentials.password, user.get_password()) =>
-        {
-            // Generate JWT token
-            match data.jwt_service.generate_token(user) {
-                Ok(token) => HttpResponse::Ok().json(TokenResponse {
-                    token,
-                    token_type: "Bearer".to_string(),
-                }),
-                Err(e) => HttpResponse::InternalServerError().body(format!("Token error: {}", e)),
-            }
+    // Runs the check off the worker thread, and spends the same time on a
+    // name that has no account.
+    let user = match users
+        .authenticate(&credentials.username, &credentials.password)
+        .await
+    {
+        Ok(Some(user)) => user,
+        // Too many checks at once: this password was not looked at.
+        Err(PasswordCheckError::Overloaded) => {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
+                .finish()
         }
-        _ => HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": "Invalid credentials"
-        })),
-    }
-}
-
-/// Helper function to extract and validate JWT from request
-fn extract_user_from_jwt(
-    req: &HttpRequest,
-    jwt_authenticator: &JwtAuthenticator,
-) -> Result<User, String> {
-    let auth_header = req
-        .headers()
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok());
-
-    let token = match auth_header {
-        Some(h) if h.starts_with("Bearer ") => &h[7..],
-        _ => return Err("Missing or invalid Authorization header".to_string()),
+        outcome => {
+            if let Err(error) = outcome {
+                log::error!("the password check of a login did not finish: {error}");
+            }
+            return HttpResponse::Unauthorized().json(serde_json::json!({
+                "error": "Invalid credentials"
+            }));
+        }
     };
 
-    match jwt_authenticator.validate_token(token) {
-        Ok(token_data) => {
-            let claims = token_data.claims;
-            Ok(User::new(claims.sub, String::new())
-                .roles(&claims.roles.into_iter().collect::<Vec<_>>())
-                .authorities(&claims.authorities.into_iter().collect::<Vec<_>>()))
+    // Generate JWT token
+    match tokens.generate_token(&user) {
+        Ok(token) => HttpResponse::Ok().json(TokenResponse {
+            token,
+            token_type: "Bearer".to_string(),
+        }),
+        Err(error) => {
+            log::error!("no token issued for {}: {error}", user.get_username());
+            HttpResponse::InternalServerError().finish()
         }
-        Err(e) => Err(format!("Invalid token: {}", e)),
     }
 }
 
-/// WebSocket endpoint with full security (auth + origin)
-///
-/// This demonstrates using WebSocketSecurityConfig for validation.
+/// Upgrades the request, then sends each text message back under the name of
+/// the user. Call it once the origin and the user are checked: the
+/// connection keeps the user of its handshake until it closes, even when the
+/// token expires in the meantime.
+fn echo(
+    req: &HttpRequest,
+    stream: web::Payload,
+    user: Option<User>,
+) -> Result<HttpResponse, actix_web::Error> {
+    let (response, mut session, mut messages) = actix_ws::handle(req, stream)?;
+
+    actix_web::rt::spawn(async move {
+        let name = user.as_ref().map_or("anonymous", User::get_username);
+        if session.text(format!("Welcome, {name}!")).await.is_err() {
+            return;
+        }
+
+        while let Some(Ok(message)) = messages.next().await {
+            let sent = match message {
+                // A message that needs a role checks it: the handshake only
+                // checked who may connect.
+                Message::Text(text) if text.trim() == "admin-command" => {
+                    if user.as_ref().is_some_and(|user| user.has_role("ADMIN")) {
+                        session.text("Admin command executed!").await
+                    } else {
+                        session.text("Error: Admin role required").await
+                    }
+                }
+                Message::Text(text) => session.text(format!("[{name}] {text}")).await,
+                Message::Ping(bytes) => session.pong(&bytes).await,
+                Message::Close(_) => break,
+                _ => Ok(()),
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        log::info!("WebSocket closed for user: {name}");
+    });
+
+    Ok(response)
+}
+
+/// WebSocket endpoint that checks the handshake step by step: origin (CSWSH
+/// prevention), then user (`401`), then authority (`403`).
 #[get("/ws")]
 async fn ws_handler(
     req: HttpRequest,
     stream: web::Payload,
-    data: web::Data<Arc<AppState>>,
+    origins: web::Data<OriginValidator>,
 ) -> Result<HttpResponse, actix_web::Error> {
-    // Step 1: Validate origin (CSWSH prevention)
-    data.origin_validator.validate(&req)?;
+    let user =
+        WebSocketUser::extract_with_origin(&req, &origins)?.require_authority("ws:connect")?;
 
-    // Step 2: Extract and validate JWT
-    let user = extract_user_from_jwt(&req, &data.jwt_authenticator)
-        .map_err(actix_web::error::ErrorUnauthorized)?;
-
-    // Step 3: Check required authority
-    if !user.has_authority("ws:connect") {
-        return Err(actix_web::error::ErrorForbidden(
-            "Missing ws:connect authority",
-        ));
-    }
-
-    log::info!(
-        "WebSocket connection from user: {} (roles: {:?})",
-        user.get_username(),
-        user.get_roles()
-    );
-
-    // Upgrade to WebSocket
-    let (response, mut session, mut msg_stream) = actix_ws::handle(&req, stream)?;
-
-    // Spawn WebSocket handler task
-    actix_web::rt::spawn(async move {
-        // Send welcome message
-        let welcome = format!(
-            "Welcome, {}! You are connected with roles: {:?}",
-            user.get_username(),
-            user.get_roles()
-        );
-        let _ = session.text(welcome).await;
-
-        // Handle incoming messages
-        while let Some(Ok(msg)) = msg_stream.next().await {
-            match msg {
-                Message::Text(text) => {
-                    log::info!("Received from {}: {}", user.get_username(), text);
-
-                    // Echo back with user info
-                    let response = format!("[{}] {}", user.get_username(), text);
-                    if session.text(response).await.is_err() {
-                        break;
-                    }
-
-                    // Example: Role-based message handling
-                    if text.trim() == "admin-command" {
-                        if user.has_role("ADMIN") {
-                            let _ = session.text("Admin command executed!").await;
-                        } else {
-                            let _ = session.text("Error: Admin role required").await;
-                        }
-                    }
-                }
-                Message::Ping(bytes) => {
-                    if session.pong(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => {
-                    log::info!("WebSocket closed for user: {}", user.get_username());
-                    break;
-                }
-                _ => {}
-            }
-        }
-    });
-
-    Ok(response)
+    echo(&req, stream, Some(user.into_inner()))
 }
 
-/// WebSocket endpoint using WebSocketSecurityConfig
-///
-/// This shows how to use the config object for validation.
+/// WebSocket endpoint with the same checks, described once in a
+/// `WebSocketSecurityConfig`.
 #[get("/ws/config")]
 async fn ws_config_handler(
     req: HttpRequest,
     stream: web::Payload,
-    data: web::Data<Arc<AppState>>,
+    config: web::Data<WebSocketSecurityConfig>,
 ) -> Result<HttpResponse, actix_web::Error> {
-    // First validate origin using config
-    data.origin_validator.validate(&req)?;
+    let user = config.validate_upgrade(&req)?.into_user();
 
-    // Then validate JWT and create user
-    let user = extract_user_from_jwt(&req, &data.jwt_authenticator)
-        .map_err(actix_web::error::ErrorUnauthorized)?;
-
-    // Store user in extensions for config validation
-    req.extensions_mut().insert(user.clone());
-
-    // Now use WebSocketSecurityConfig to validate (it will read user from extensions)
-    let _upgrade = data.ws_config.validate_upgrade(&req)?;
-
-    log::info!(
-        "WebSocket (config) connection from user: {}",
-        user.get_username()
-    );
-
-    let (response, mut session, mut msg_stream) = actix_ws::handle(&req, stream)?;
-
-    actix_web::rt::spawn(async move {
-        let _ = session
-            .text(format!(
-                "Welcome, {}! (using WebSocketSecurityConfig)",
-                user.get_username()
-            ))
-            .await;
-
-        while let Some(Ok(msg)) = msg_stream.next().await {
-            match msg {
-                Message::Text(text) => {
-                    let response = format!("[{}] {}", user.get_username(), text);
-                    if session.text(response).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Ping(bytes) => {
-                    if session.pong(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-    });
-
-    Ok(response)
+    echo(&req, stream, user)
 }
 
 /// Public WebSocket endpoint (no auth required, origin check only)
@@ -262,45 +226,12 @@ async fn ws_config_handler(
 async fn ws_public_handler(
     req: HttpRequest,
     stream: web::Payload,
-    data: web::Data<Arc<AppState>>,
+    origins: web::Data<OriginValidator>,
+    user: OptionalUser,
 ) -> Result<HttpResponse, actix_web::Error> {
-    // Only validate origin (CSWSH prevention)
-    data.origin_validator.validate(&req)?;
+    origins.validate(&req)?;
 
-    // Check if user is authenticated (optional)
-    let username = extract_user_from_jwt(&req, &data.jwt_authenticator)
-        .map(|u| u.get_username().to_string())
-        .unwrap_or_else(|_| "anonymous".to_string());
-
-    log::info!("Public WebSocket connection from: {}", username);
-
-    let (response, mut session, mut msg_stream) = actix_ws::handle(&req, stream)?;
-
-    actix_web::rt::spawn(async move {
-        let _ = session
-            .text(format!("Welcome, {}! (public endpoint)", username))
-            .await;
-
-        while let Some(Ok(msg)) = msg_stream.next().await {
-            match msg {
-                Message::Text(text) => {
-                    let response = format!("[{}] {}", username, text);
-                    if session.text(response).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Ping(bytes) => {
-                    if session.pong(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-    });
-
-    Ok(response)
+    echo(&req, stream, user.into_inner())
 }
 
 /// Index page
@@ -395,7 +326,8 @@ websocat "ws://localhost:8080/ws" \
         function log(msg) {
             const el = document.getElementById('log');
             const time = new Date().toLocaleTimeString();
-            el.innerHTML += `[${time}] ${msg}<br>`;
+            // Text, not markup: a message may come from another user
+            el.append(`[${time}] ${msg}`, document.createElement('br'));
             el.scrollTop = el.scrollHeight;
         }
 
@@ -468,59 +400,57 @@ websocat "ws://localhost:8080/ws" \
     )
 }
 
+/// Builds the server on a listener, so that the tests can pick a free port.
+pub fn run(listener: TcpListener) -> std::io::Result<Server> {
+    let users = web::Data::new(users());
+    let tokens = web::Data::new(JwtTokenService::new(JWT_CONFIG.clone()));
+
+    // The origins of the pages that may open a connection. Local development
+    // values: list the `https://` origins of the application in production.
+    let allowed_origins = ["http://localhost:8080", "http://127.0.0.1:8080"];
+
+    let origins = web::Data::new(OriginValidator::new(&allowed_origins));
+
+    let ws_config = web::Data::new(
+        WebSocketSecurityConfig::new()
+            .allowed_origins(allowed_origins.map(String::from).to_vec())
+            .require_authentication(true)
+            .required_authorities(vec!["ws:connect".into()]),
+    );
+
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(users.clone())
+            .app_data(tokens.clone())
+            .app_data(origins.clone())
+            .app_data(ws_config.clone())
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(jwt_authenticator)
+                    // No URL rules: each WebSocket handler checks the user
+                    // itself, the others are public.
+                    .method_security_only(),
+            )
+            .service(index)
+            .service(test_page)
+            .service(login)
+            .service(ws_handler)
+            .service(ws_config_handler)
+            .service(ws_public_handler)
+    })
+    .listen(listener)?
+    .run();
+    Ok(server)
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
-    let encoder = Argon2PasswordEncoder::new();
-
-    // Create test users
-    let users = vec![
-        User::with_encoded_password("admin", encoder.encode("admin"))
-            .roles(&["ADMIN".into(), "USER".into()])
-            .authorities(&["ws:connect".into(), "ws:admin".into()]),
-        User::with_encoded_password("user", encoder.encode("user"))
-            .roles(&["USER".into()])
-            .authorities(&["ws:connect".into()]),
-    ];
-
-    // JWT configuration
-    let jwt_config = JwtConfig::new("my-super-secret-key-for-jwt-signing")
-        .issuer("actix-security-example")
-        .expiration_secs(3600);
-
-    let jwt_service = JwtTokenService::new(jwt_config.clone());
-    let jwt_authenticator = JwtAuthenticator::new(jwt_config);
-
-    // Origin validator for CSWSH prevention
-    let origin_validator = OriginValidator::builder()
-        .allow("http://localhost:8080")
-        .allow("http://127.0.0.1:8080")
-        .allow_localhost_in_dev(true)
-        .build();
-
-    // WebSocket security configuration
-    let ws_config = WebSocketSecurityConfig::new()
-        .allowed_origins(vec![
-            "http://localhost:8080".into(),
-            "http://127.0.0.1:8080".into(),
-        ])
-        .require_authentication(true)
-        .required_authorities(vec!["ws:connect".into()]);
-
-    let state = Arc::new(AppState {
-        users,
-        encoder,
-        jwt_service,
-        jwt_authenticator,
-        origin_validator,
-        ws_config,
-    });
-
     println!("=== WebSocket Authentication Example ===");
     println!("Server running at http://localhost:8080");
     println!();
-    println!("Test users: admin:admin, user:user");
+    println!("Test users: admin:admin, user:user, guest:guest");
     println!();
     println!("Endpoints:");
     println!("  POST /login       - Get JWT token");
@@ -539,17 +469,5 @@ async fn main() -> std::io::Result<()> {
     );
     println!();
 
-    HttpServer::new(move || {
-        App::new()
-            .app_data(web::Data::new(state.clone()))
-            .service(index)
-            .service(test_page)
-            .service(login)
-            .service(ws_handler)
-            .service(ws_config_handler)
-            .service(ws_public_handler)
-    })
-    .bind("127.0.0.1:8080")?
-    .run()
-    .await
+    run(TcpListener::bind("127.0.0.1:8080")?)?.await
 }

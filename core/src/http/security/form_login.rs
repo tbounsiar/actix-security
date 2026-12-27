@@ -27,6 +27,7 @@
 //! ```
 
 use crate::http::security::csrf::regenerate_token;
+use crate::http::security::report::{credential, reason, Event, Report};
 use crate::http::security::session::{
     CredentialAuthenticator, SessionAuthenticator, SessionConfig,
 };
@@ -639,8 +640,22 @@ where
         password: &str,
     ) -> HttpResponse {
         match self.authenticator.authenticate(username, password) {
-            Some(user) => self.handler.on_authentication_success(req, &user, None),
-            None => self.handler.on_authentication_failure(),
+            Some(user) => {
+                Report::new(Event::AuthenticationSuccess)
+                    .credential(credential::PASSWORD)
+                    .user(user.get_username())
+                    .request(req)
+                    .emit();
+                self.handler.on_authentication_success(req, &user, None)
+            }
+            None => {
+                // Without the name: the authenticator does not tell whether
+                // it is one, or a password typed in the wrong field.
+                Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS)
+                    .request(req)
+                    .emit();
+                self.handler.on_authentication_failure()
+            }
         }
     }
 

@@ -3,10 +3,10 @@
 
 [advisories]
 ignore = [
-    # rsa 0.9: Marvin timing attack on private-key operations. This crate only
-    # verifies signatures (SAML, OIDC) and never holds an RSA private key.
-    # Remove when rsa ships a constant-time release and our dependencies move
-    # to it.
+    # rsa 0.9 via the saml feature and openidconnect 4: Marvin timing attack on
+    # private-key operations. Both only verify signatures and never hold an RSA
+    # private key. JWTs are signed with rsa 0.10, which has the fix. Remove when
+    # both move to it.
     "RUSTSEC-2023-0071",
     # h2 0.3 via actix-http 3: unbounded empty DATA frames. No patched 0.3
     # release; remove when actix-web moves to h2 0.4.

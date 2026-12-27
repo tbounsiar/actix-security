@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 
 use super::ast::{BinaryOp, ComparisonOp, Expression, Operand, UnaryOp};
-use super::root::{DefaultExpressionRoot, ExpressionRoot};
+use super::root::{expected_arguments, DefaultExpressionRoot, ExpressionRoot};
 use super::ParseError;
 use crate::http::security::{IpAddressError, PermissionError, User};
 
@@ -16,7 +16,11 @@ use crate::http::security::{IpAddressError, PermissionError, User};
 pub enum EvaluationError {
     /// Unknown function in the expression
     UnknownFunction(String),
-    /// A function called with the wrong number of arguments
+    /// A built-in function called with the wrong number of arguments.
+    ///
+    /// [`SecurityExpression::parse`](super::SecurityExpression::parse)
+    /// already refuses such a call, so this one comes from an
+    /// [`Expression`] built by hand.
     InvalidArguments(String),
     /// A function that needs [`ExpressionEvaluator::evaluate_async`]
     /// (`hasPermission`) was evaluated synchronously
@@ -153,6 +157,9 @@ impl ExpressionEvaluator {
             Expression::Function { name, args } => {
                 match self.root.evaluate_function(name, args, user) {
                     Some(result) => Ok(result),
+                    None if expected_arguments(name, args.len()).is_some() => {
+                        Err(EvaluationError::InvalidArguments(name.clone()))
+                    }
                     // Permission checks await the evaluator: refuse (and so
                     // deny) rather than answer without asking it.
                     None if name == HAS_PERMISSION => {

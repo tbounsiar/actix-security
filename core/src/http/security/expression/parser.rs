@@ -7,6 +7,7 @@ use std::iter::Peekable;
 use std::str::Chars;
 
 use super::ast::{BinaryOp, ComparisonOp, Expression, Operand, UnaryOp};
+use super::root::expected_arguments;
 
 /// Error type for expression parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,15 @@ pub enum ParseError {
     EmptyExpression,
     /// Invalid function call
     InvalidFunction(String),
+    /// Built-in function called with a number of arguments it does not take
+    InvalidArguments {
+        /// Name of the function
+        function: String,
+        /// Number of arguments it takes, e.g. `exactly one`
+        expected: &'static str,
+        /// Number of arguments given
+        found: usize,
+    },
 }
 
 impl fmt::Display for ParseError {
@@ -37,6 +47,15 @@ impl fmt::Display for ParseError {
             ParseError::UnclosedString => write!(f, "unclosed string literal"),
             ParseError::EmptyExpression => write!(f, "empty expression"),
             ParseError::InvalidFunction(name) => write!(f, "invalid function: '{}'", name),
+            ParseError::InvalidArguments {
+                function,
+                expected,
+                found,
+            } => write!(
+                f,
+                "wrong number of arguments for '{}': expected {}, found {}",
+                function, expected, found
+            ),
         }
     }
 }
@@ -99,6 +118,11 @@ impl SecurityExpression {
     ///
     /// # Returns
     /// A parsed `SecurityExpression` or a `ParseError`
+    ///
+    /// A built-in function called with a number of arguments it does not take
+    /// is an error here: parse the expressions of a configuration at startup
+    /// to find it before a request does. A function that is not built in is
+    /// only known to the expression root, and is an error at evaluation.
     ///
     /// # Example
     /// ```ignore
@@ -484,6 +508,14 @@ impl Parser {
             return Err(ParseError::UnclosedParen);
         }
         self.advance();
+
+        if let Some(expected) = expected_arguments(&name, args.len()) {
+            return Err(ParseError::InvalidArguments {
+                function: name,
+                expected,
+                found: args.len(),
+            });
+        }
 
         Ok(Expression::Function { name, args })
     }

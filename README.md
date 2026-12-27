@@ -55,7 +55,7 @@ Add dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.6", features = ["argon2", "http-basic"] }
+actix-security = { version = "0.7", features = ["argon2", "http-basic"] }
 ```
 
 Create a secured application:
@@ -259,9 +259,9 @@ logger.log(SecurityEvent::new(SecurityEventType::AccountLocked)
 use actix_security::http::security::SecurityHeaders;
 
 App::new()
-    .wrap(SecurityHeaders::default())  // Safe defaults
+    .wrap(SecurityHeaders::default())  // No HSTS, no Content-Security-Policy
     // or
-    .wrap(SecurityHeaders::strict())   // Maximum security
+    .wrap(SecurityHeaders::strict())   // Both, for pages served from one origin
 ```
 
 ## Documentation
@@ -298,7 +298,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | [`security_headers`](./examples/src/security_headers/) | Security HTTP headers | (core) |
 | [`oidc_keycloak`](./examples/src/oidc_keycloak/) | OAuth2/OIDC with Keycloak | `oauth2` |
 | [`resource_server`](./examples/src/resource_server/) | API accepting Keycloak access tokens (JWK Set or introspection) | `resource-server` |
-| [`security_complete`](./examples/src/security_complete/) | All features combined | `full` |
+| [`security_complete`](./examples/src/security_complete/) | The main protections combined | `form-login`, `csrf`, `rate-limit`, `account-lock`, `audit` |
 
 ## Feature Flags
 
@@ -323,7 +323,8 @@ cargo run -p actix-security-examples --bin <example_name>
 | `account-lock` | No | Account locking after failed attempts |
 | `ldap` | No | LDAP/Active Directory authentication |
 | `saml` | No | SAML 2.0 Single Sign-On |
-| `full` | No | All features enabled |
+| `full` | No | All of the above |
+| `test-util` | No | `MockLdapClient`, for tests; not part of `full` |
 
 ## Crate Structure
 

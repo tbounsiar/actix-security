@@ -6,8 +6,8 @@ Only the latest minor release gets security fixes. Before 1.0.0, a fix may requi
 
 | Version | Supported |
 |---------|-----------|
-| 0.6.x   | Yes       |
-| < 0.6   | No        |
+| 0.7.x   | Yes       |
+| < 0.7   | No        |
 
 ## Reporting a vulnerability
 
@@ -31,4 +31,4 @@ Bugs in your application's own configuration, and denial of service through requ
 
 ## Audit status
 
-The project has not had an external security audit. An internal review of 0.5.0 led to the fixes of 0.6.0 and 0.6.1 and to the published [advisories](https://github.com/tbounsiar/actix-security/security/advisories). Dependencies are checked with `cargo audit` and `cargo deny` in CI.
+The project has not had an external security audit. An internal review of 0.5.0 led to the fixes of 0.6.0, 0.6.1 and 0.7.0 and to the published [advisories](https://github.com/tbounsiar/actix-security/security/advisories). Dependencies are checked with `cargo audit` and `cargo deny` in CI.

@@ -16,7 +16,7 @@ Enable JWT support in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.6", features = ["jwt"] }
+actix-security = { version = "0.7", features = ["jwt"] }
 ```
 
 ## Quick Start
@@ -97,7 +97,8 @@ The key has to fit the algorithm. `JwtAuthenticator::new` and
 `JwtTokenService::new` panic on a PEM key used with HS256, HS384 or HS512, and
 on a secret used with any other algorithm. A public key used as an HMAC secret
 would let anyone who has it sign tokens. HS256 is the default of
-`JwtConfig::new`, so a PEM key passed to it needs a call to `algorithm`.
+`JwtConfig::new`, so a PEM key passed to it needs a call to `algorithm`. An RSA
+key of less than 2048 bits panics as well.
 
 ### Expiration validation
 
@@ -106,6 +107,27 @@ would let anyone who has it sign tokens. HS256 is the default of
 access token ever signed with the secret then stays valid forever, and a
 refresh token until its session ends, so keep it for offline debugging only.
 The former name `disable_exp_validation()` is deprecated.
+
+### Cryptographic backend
+
+Tokens are signed and verified by [`jsonwebtoken`](https://docs.rs/jsonwebtoken)
+12 with its `rust_crypto` backend, written in Rust. There is nothing to
+install.
+
+If another crate of your build enables the `aws_lc_rs` backend of
+`jsonwebtoken`, both are compiled in and `jsonwebtoken` no longer chooses by
+itself. This crate then installs `rust_crypto` for the whole process, the first
+time it signs or verifies a token. To use `aws_lc_rs` instead, install it at the
+start of `main`:
+
+```rust
+jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
+    .install_default()
+    .expect("no provider installed yet");
+```
+
+`Algorithm` is re-exported from `actix_security::http::security::jwt`, so you
+need `jsonwebtoken` in your own `Cargo.toml` only for its other types.
 
 ## Token Generation
 

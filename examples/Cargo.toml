@@ -1,6 +1,6 @@
 [package]
 name = "actix-security-examples"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 publish = false
 description = "Examples and integration tests for actix-security"
@@ -76,10 +76,11 @@ name = "resource_server"
 path = "src/resource_server/main.rs"
 
 [dependencies]
-actix-security = { path = "../actix-security", features = ["full"] }
+# test-util: the ldap_auth example runs against MockLdapClient.
+actix-security = { path = "../actix-security", features = ["full", "test-util"] }
 actix-web = "4"
 actix-ws = "0.3"
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 actix-rt = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -97,8 +98,8 @@ actix-http = "3"
 actix-web = { version = "4", features = ["macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies"] }
-jsonwebtoken = "9"
-rsa = "0.9"
+jsonwebtoken = "12"
+rsa = { version = "0.9", features = ["sha2"] }
 
 # Integration test files
 [[test]]
@@ -154,9 +155,25 @@ name = "oauth2_tests"
 path = "tests/oauth2_tests.rs"
 
 [[test]]
+name = "oidc_login_tests"
+path = "tests/oidc_login_tests.rs"
+
+[[test]]
+name = "saml_tests"
+path = "tests/saml_tests.rs"
+
+[[test]]
 name = "ldap_tests"
 path = "tests/ldap_tests.rs"
 
 [[test]]
 name = "resource_server_tests"
 path = "tests/resource_server_tests.rs"
+
+[[test]]
+name = "security_complete_tests"
+path = "tests/security_complete_tests.rs"
+
+[[test]]
+name = "custom_expressions_tests"
+path = "tests/custom_expressions_tests.rs"

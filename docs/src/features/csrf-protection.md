@@ -8,8 +8,8 @@ Add the `csrf` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.6", features = ["csrf"] }
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-security = { version = "0.7", features = ["csrf"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 ```
 
 ## Basic Usage
@@ -137,7 +137,7 @@ async fn login(req: HttpRequest /* ... */) -> HttpResponse {
 }
 ```
 
-`regenerate_token` returns `Ok(None)` when no `CsrfProtection` middleware wraps the request.
+It also replaces the token on a path exempted with `ignore_path`, such as a callback an identity provider posts to. It returns `Ok(None)`, and replaces nothing, when no `CsrfProtection` middleware wraps the request.
 
 ## Token Repository
 

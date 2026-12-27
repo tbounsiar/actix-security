@@ -4,7 +4,7 @@
 //!
 //! # Run
 //! ```bash
-//! cargo run --example jwt_auth
+//! cargo run -p actix-security-examples --bin jwt_auth
 //! ```
 //!
 //! # Test
@@ -35,12 +35,19 @@
 
 use actix_security::http::security::jwt::{JwtError, TokenPair};
 use actix_security::http::security::{
-    Argon2PasswordEncoder, InMemoryRefreshTokenStore, JwtAuthenticator, JwtConfig, JwtTokenService,
-    PasswordEncoder, User,
+    middleware::SecurityTransform, Access, Argon2PasswordEncoder, AuthenticatedUser,
+    AuthorizationManager, InMemoryRefreshTokenStore, InMemoryUserDetailsService, JwtAuthenticator,
+    JwtConfig, JwtTokenService, PasswordEncoder, RequestMatcherAuthorizer, User,
+    UserDetailsAuthenticator, UserDetailsError, UserDetailsService,
 };
-use actix_web::{get, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder};
+use actix_web::{
+    cookie::Key, dev::Server, get, post, web, App, HttpResponse, HttpServer, Responder,
+};
+use base64::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::env;
+use std::net::TcpListener;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 /// Login credentials
@@ -70,50 +77,90 @@ impl From<TokenPair> for TokenResponse {
     }
 }
 
-/// Application state
-struct AppState {
-    users: Vec<User>,
-    encoder: Argon2PasswordEncoder,
-    jwt_service: JwtTokenService,
-    jwt_authenticator: JwtAuthenticator,
+/// The users, and the check of their passwords.
+type Users = UserDetailsAuthenticator<InMemoryUserDetailsService, Argon2PasswordEncoder>;
+
+/// One configuration for the login, which signs the tokens, and for the
+/// middleware, which checks them.
+static JWT_CONFIG: LazyLock<JwtConfig> = LazyLock::new(|| {
+    JwtConfig::new(&signing_secret())
+        .issuer("actix-security-example")
+        .audience("api-users")
+        .expiration_secs(3600) // 1 hour
+});
+
+/// The secret that signs the tokens: whoever has it can log in as anyone,
+/// so it stays out of the source. `JwtConfig::new` refuses less than 32
+/// bytes.
+fn signing_secret() -> String {
+    match env::var("JWT_SECRET") {
+        Ok(secret) => secret,
+        // Demo only: with a random secret, the tokens stop working at each
+        // restart and other instances refuse them. In production, refuse to
+        // start instead.
+        Err(env::VarError::NotPresent) => {
+            println!("JWT_SECRET is not set: signing with a random secret for this run");
+            BASE64_STANDARD.encode(Key::generate().master())
+        }
+        Err(error) => panic!("JWT_SECRET cannot be read: {error}"),
+    }
+}
+
+/// Reads the user of each request from its bearer token.
+fn jwt_authenticator() -> JwtAuthenticator {
+    JwtAuthenticator::new(JWT_CONFIG.clone())
+}
+
+/// `401` with `WWW-Authenticate: Bearer` for a request without a valid token
+fn authorizer() -> RequestMatcherAuthorizer {
+    AuthorizationManager::request_matcher()
+        .bearer_challenge()
+        .any_request(Access::new().authenticated())
 }
 
 /// Login endpoint - returns JWT token
 #[post("/login")]
 async fn login(
-    data: web::Data<Arc<AppState>>,
+    users: web::Data<Users>,
+    tokens: web::Data<JwtTokenService>,
     credentials: web::Json<LoginRequest>,
 ) -> impl Responder {
-    // Find user and verify password
-    let user = data
-        .users
-        .iter()
-        .find(|u| u.get_username() == credentials.username);
+    // Runs the check off the worker thread, and spends the same time on a
+    // name that has no account.
+    let user = match users
+        .authenticate(&credentials.username, &credentials.password)
+        .await
+    {
+        Ok(user) => user,
+        // Too many checks at once: this password was not looked at.
+        Err(UserDetailsError::Overloaded) => {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
+                .finish()
+        }
+        Err(error) => {
+            if !matches!(error, UserDetailsError::InvalidCredentials) {
+                log::error!("the password check of a login did not finish: {error}");
+            }
+            return HttpResponse::Unauthorized().json(serde_json::json!({
+                "error": "Invalid credentials"
+            }));
+        }
+    };
 
-    match user {
-        Some(user)
-            if data
-                .encoder
-                .matches(&credentials.password, user.get_password()) =>
-        {
-            // Generate token pair
-            match data.jwt_service.generate_token_pair(user) {
-                Ok(pair) => HttpResponse::Ok().json(TokenResponse::from(pair)),
-                // Nothing is wrong with the credentials, and the cause is
-                // for the log, not for the client.
-                Err(e) => {
-                    log::error!("no token issued for {}: {}", user.get_username(), e);
-                    match e {
-                        // The refresh token store is full or out of reach.
-                        JwtError::Store(_) => HttpResponse::ServiceUnavailable().finish(),
-                        _ => HttpResponse::InternalServerError().finish(),
-                    }
-                }
+    // Generate token pair
+    match tokens.generate_token_pair(&user) {
+        Ok(pair) => HttpResponse::Ok().json(TokenResponse::from(pair)),
+        // Nothing is wrong with the credentials, and the cause is for the
+        // log, not for the client.
+        Err(e) => {
+            log::error!("no token issued for {}: {}", user.get_username(), e);
+            match e {
+                // The refresh token store is full or out of reach.
+                JwtError::Store(_) => HttpResponse::ServiceUnavailable().finish(),
+                _ => HttpResponse::InternalServerError().finish(),
             }
         }
-        _ => HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": "Invalid credentials"
-        })),
     }
 }
 
@@ -137,7 +184,8 @@ fn refresh_failed(error: &JwtError) -> HttpResponse {
 /// Refresh token endpoint
 #[post("/refresh")]
 async fn refresh(
-    data: web::Data<Arc<AppState>>,
+    users: web::Data<Users>,
+    tokens: web::Data<JwtTokenService>,
     body: web::Json<serde_json::Value>,
 ) -> impl Responder {
     let refresh_token = match body.get("refresh_token").and_then(|v| v.as_str()) {
@@ -149,7 +197,7 @@ async fn refresh(
         }
     };
 
-    let claims = match data.jwt_service.validate_refresh_token(refresh_token) {
+    let claims = match tokens.validate_refresh_token(refresh_token) {
         Ok(claims) => claims,
         Err(e) => return refresh_failed(&e),
     };
@@ -157,11 +205,16 @@ async fn refresh(
     // The token says who is asking. What that user may do is read from the
     // user store again: a user removed since the login gets nothing, and a
     // user whose roles changed gets the roles of today.
-    let Some(user) = data.users.iter().find(|u| u.get_username() == claims.sub) else {
-        return refresh_token_refused();
+    let user = match users.service().load_user_by_username(&claims.sub).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return refresh_token_refused(),
+        Err(e) => {
+            log::error!("user store: {e}");
+            return HttpResponse::ServiceUnavailable().finish();
+        }
     };
 
-    match data.jwt_service.refresh_tokens_for(refresh_token, user) {
+    match tokens.refresh_tokens_for(refresh_token, &user) {
         Ok(pair) => HttpResponse::Ok().json(TokenResponse::from(pair)),
         Err(e) => {
             if matches!(e, JwtError::Reused) {
@@ -180,7 +233,7 @@ async fn refresh(
 /// Logout endpoint - ends the session the refresh token belongs to
 #[post("/logout")]
 async fn logout(
-    data: web::Data<Arc<AppState>>,
+    tokens: web::Data<JwtTokenService>,
     body: web::Json<serde_json::Value>,
 ) -> impl Responder {
     let Some(refresh_token) = body.get("refresh_token").and_then(|v| v.as_str()) else {
@@ -189,7 +242,7 @@ async fn logout(
         }));
     };
 
-    match data.jwt_service.revoke_refresh_token(refresh_token) {
+    match tokens.revoke_refresh_token(refresh_token) {
         // The store could not be reached: the session is still open.
         Err(JwtError::Store(_)) => HttpResponse::ServiceUnavailable().finish(),
         // Revoked, an expired token included, or a token that is not one
@@ -200,38 +253,13 @@ async fn logout(
 }
 
 /// Protected endpoint - requires valid JWT
-#[get("/api/me")]
-async fn me(req: HttpRequest, data: web::Data<Arc<AppState>>) -> impl Responder {
-    // Extract token from Authorization header
-    let auth_header = req
-        .headers()
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok());
-
-    let token = match auth_header {
-        Some(h) if h.starts_with("Bearer ") => &h[7..],
-        _ => {
-            return HttpResponse::Unauthorized().json(serde_json::json!({
-                "error": "Missing or invalid Authorization header"
-            }))
-        }
-    };
-
-    // Validate token and get user
-    match data.jwt_authenticator.validate_token(token) {
-        Ok(token_data) => {
-            let claims = token_data.claims;
-            HttpResponse::Ok().json(serde_json::json!({
-                "username": claims.sub,
-                "roles": claims.roles,
-                "authorities": claims.authorities,
-                "expires_at": claims.exp
-            }))
-        }
-        Err(e) => HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": format!("Invalid token: {}", e)
-        })),
-    }
+#[get("/me")]
+async fn me(user: AuthenticatedUser) -> impl Responder {
+    HttpResponse::Ok().json(serde_json::json!({
+        "username": user.get_username(),
+        "roles": user.get_roles(),
+        "authorities": user.get_authorities()
+    }))
 }
 
 /// Public endpoint
@@ -248,46 +276,66 @@ async fn index() -> impl Responder {
     }))
 }
 
-#[actix_web::main]
-async fn main() -> std::io::Result<()> {
-    env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
-
+/// Demo accounts: a real application implements `UserDetailsService` over its
+/// user store.
+async fn users() -> Users {
     let encoder = Argon2PasswordEncoder::new();
+    let service = InMemoryUserDetailsService::with_encoder(encoder.clone());
+    service
+        .add_users(vec![
+            User::with_encoded_password("admin", encoder.encode("admin"))
+                .roles(&["ADMIN".into(), "USER".into()])
+                .authorities(&["users:read".into(), "users:write".into()]),
+            User::with_encoded_password("user", encoder.encode("user"))
+                .roles(&["USER".into()])
+                .authorities(&["users:read".into()]),
+        ])
+        .await;
+    UserDetailsAuthenticator::new(service, encoder)
+}
 
-    // Create test users
-    let users = vec![
-        User::with_encoded_password("admin", encoder.encode("admin"))
-            .roles(&["ADMIN".into(), "USER".into()])
-            .authorities(&["users:read".into(), "users:write".into()]),
-        User::with_encoded_password("user", encoder.encode("user"))
-            .roles(&["USER".into()])
-            .authorities(&["users:read".into()]),
-    ];
-
-    // JWT configuration
-    let jwt_config = JwtConfig::new("my-super-secret-key-for-jwt-signing")
-        .issuer("actix-security-example")
-        .audience("api-users")
-        .expiration_secs(3600); // 1 hour
+/// Builds the server on a listener, so that the tests can pick a free port.
+pub async fn run(listener: TcpListener) -> std::io::Result<Server> {
+    let users = web::Data::new(users().await);
 
     // A refresh token is valid for 7 days and a refresh gives a new one, but
     // the user logs in again 30 days after the login whatever happens. The
     // store makes each refresh token work once and lets /logout revoke the
     // session. It lives in this process: with several instances, implement
     // RefreshTokenStore over a shared database or cache.
-    let jwt_service = JwtTokenService::new(jwt_config.clone())
-        .refresh_expiration_days(7)
-        .max_session_lifetime(Duration::from_secs(30 * 24 * 3600))
-        .refresh_token_store(Arc::new(InMemoryRefreshTokenStore::new()));
+    let tokens = web::Data::new(
+        JwtTokenService::new(JWT_CONFIG.clone())
+            .refresh_expiration_days(7)
+            .max_session_lifetime(Duration::from_secs(30 * 24 * 3600))
+            .refresh_token_store(Arc::new(InMemoryRefreshTokenStore::new())),
+    );
 
-    let jwt_authenticator = JwtAuthenticator::new(jwt_config);
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(users.clone())
+            .app_data(tokens.clone())
+            .service(index)
+            .service(login)
+            .service(refresh)
+            .service(logout)
+            .service(
+                web::scope("/api")
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(jwt_authenticator)
+                            .config_authorizer(authorizer),
+                    )
+                    .service(me),
+            )
+    })
+    .listen(listener)?
+    .run();
+    Ok(server)
+}
 
-    let state = Arc::new(AppState {
-        users,
-        encoder,
-        jwt_service,
-        jwt_authenticator,
-    });
+#[actix_web::main]
+async fn main() -> std::io::Result<()> {
+    env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
     println!("=== JWT Authentication Example ===");
     println!("Server running at http://localhost:8080");
@@ -304,16 +352,5 @@ async fn main() -> std::io::Result<()> {
     println!("  curl -H 'Authorization: Bearer <token>' http://localhost:8080/api/me");
     println!();
 
-    HttpServer::new(move || {
-        App::new()
-            .app_data(web::Data::new(state.clone()))
-            .service(index)
-            .service(login)
-            .service(refresh)
-            .service(logout)
-            .service(me)
-    })
-    .bind("127.0.0.1:8080")?
-    .run()
-    .await
+    run(TcpListener::bind("127.0.0.1:8080")?).await?.await
 }

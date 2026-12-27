@@ -15,8 +15,8 @@ Enable session support in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.6", features = ["session"] }
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-security = { version = "0.7", features = ["session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 ```
 
 ## Quick Start
@@ -149,7 +149,7 @@ Use the same `SessionConfig` (and so the same registry) for the `SessionAuthenti
 
 How it works:
 
-- `login` generates a random session identifier (32 bytes from the OS-seeded CSPRNG), registers it under the username and stores it in the session (key `security_session_id`, see `session_id_key`). Counting the user's sessions and registering the new one happen under one lock, so two logins at the same moment cannot both get past a limit of one.
+- `login` generates a random session identifier (32 bytes from the OS-seeded CSPRNG), registers it under the username of the `User` and stores it in the session (key `security_session_id`, see `session_id_key`). Counting the user's sessions and registering the new one happen under one lock, so two logins at the same moment cannot both get past a limit of one.
 - On each request `SessionAuthenticator` looks the identifier up. A session that was expired, removed or never registered is emptied and the request continues as anonymous: the authorizer answers 401 with a challenge, or redirects to its login URL, as for any unauthenticated request. The browser receives the cookie of a new, empty session, so a login form posted with the old cookie logs in normally.
 - The token of `CsrfProtection` is stored in the session and goes with it. A form that still shows the old token gets 403 if the session was emptied before the token was checked; loading the form again gives a valid one.
 - `get_session_user` and `is_authenticated` make the same check. A handler that reads the session itself, without `SecurityTransform`, gets no user from a session the registry has ended.
@@ -168,6 +168,17 @@ Unlike Spring, a session the registry does not know is rejected rather than let 
 Sessions expired to make room for a new login are removed at once, so repeated logins by one user never hold more than `maximum_sessions` entries.
 
 The registry also serves administration: `get_all_principals`, `get_all_sessions(user, include_expired)` and `expire_session(id)` let you list a user's sessions and end one; its next request is rejected.
+
+A user is registered under the username of the `User` given to `login`, and the registry compares names exactly. Give `login` the `User` the authenticator returned, not one built from the login form: `Alice` and `alice` would each get `maximum_sessions` if the user store takes them for one account. After a password change, or to shut a user out, end the sessions of the name the store returns:
+
+```rust
+let user = users.load_user_by_username(&typed_name).await?;
+if let Some(user) = user {
+    for session in registry.get_all_sessions(user.get_username(), false) {
+        registry.expire_session(session.session_id());
+    }
+}
+```
 
 With `max_sessions_prevents_login(true)`, a user who closes the browser without logging out cannot log in again until the old session times out in the registry or is expired. A login form submitted twice at once can do the same: the refused request's cookie may reach the browser last and replace the accepted one, leaving the slot taken by a session the browser no longer holds. Disable the submit button after the first click.
 
@@ -418,7 +429,7 @@ SessionMiddleware::new(CookieSessionStore::default(), secret_key)
 
 ```toml
 [dependencies]
-actix-session = { version = "0.10", features = ["redis-session"] }
+actix-session = { version = "0.12", features = ["redis-session"] }
 ```
 
 ```rust

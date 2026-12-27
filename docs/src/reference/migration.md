@@ -1,5 +1,174 @@
 # Migration Guide
 
+## Upgrading from 0.6 to 0.7
+
+0.7 finishes the work on the security audit. Several fixes change a default or a signature. `CHANGELOG.md` has the full list; this section covers what can break a 0.6 application or change how it behaves.
+
+```toml
+[dependencies]
+actix-security = "0.7"
+```
+
+### SecurityTransform
+
+An authorizer is required: without one the application no longer starts. If your handlers are protected by macros or extractors, say so:
+
+```rust
+// before
+SecurityTransform::<_, RequestMatcherAuthorizer>::new().config_authenticator(authenticator)
+// after
+SecurityTransform::new().config_authenticator(authenticator).method_security_only()
+```
+
+A handler with neither a security macro nor an `AuthenticatedUser` parameter is then public, as before. A nested `SecurityTransform` needs its own call. Where the type is written out, use `SecurityTransform<MyAuthenticator, MethodSecurityOnly>`.
+
+### URL rules and expressions
+
+URL patterns name decoded characters. Write `/files/a\+b` instead of `/files/a%2Bb`, and `/my docs/.*` instead of `/my%20docs/.*`: `add_matcher` panics on the encoded form.
+
+Built-in expression functions check their number of arguments. Write `hasAnyRole('A', 'B')`, not `hasRole('A', 'B')`. Read again each expression that stops compiling: the extra arguments were ignored, so the rule did not do what it said. A custom `ExpressionRoot` that answers a built-in name with another number of arguments has to rename its function. An exhaustive `match` on `ParseError` needs an arm for `InvalidArguments`.
+
+### Types with other fields
+
+`SamlConfig`, `SamlAssertion`, `SamlAuthResult`, `OAuth2Config`, `OAuth2User`, `IdTokenClaims` and `LdapConfig` have other public fields. Build the configurations with their constructors instead of a full struct literal. An exhaustive `match` on `SamlError` needs an arm for `RelayStateTooLong`.
+
+### Passwords
+
+- bcrypt read the first 72 bytes of a password only. A user whose password is longer and was hashed with bcrypt cannot log in until they reset it. The new hashes of such passwords take 83 characters, 91 with the `{bcrypt}` prefix of `DelegatingPasswordEncoder`: check the width of the column.
+- Hashes made with lower costs still verify. Encode the password again at login when `upgrade_encoding` returns `true`.
+- A stored hash above the new maximum never matches again, and its user has to reset the password: bcrypt above cost 16, Argon2 above 256 MiB of memory, 64 lanes, or 1 GiB of memory times iterations. The first configuration of RFC 9106 (2 GiB) is above it. Look for such hashes before the upgrade.
+- `BCryptPasswordEncoder::with_cost` panics outside 10 to 16. `Pbkdf2PasswordEncoder::with_iterations` returns an error under 600,000, and `SCryptPasswordEncoder::with_params` for less than what OWASP recommends: the defaults of 0.6, 310,000 iterations and `(16, 8, 1)`, are refused. In tests, use `insecure_for_tests()`.
+- scrypt takes 128 MiB for each check with its new default, instead of 64.
+- A variant of `DefaultEncoder` exists only with the feature of its encoder.
+- `{noop}` passwords need `DelegatingPasswordEncoder::new().allow_plain_text_passwords()`.
+- Without a password hash feature, replace `MemoryAuthenticator::new()` with `MemoryAuthenticator::with_encoder(encoder)`, or enable a hash.
+
+### Account locking
+
+`check_login` followed by `record_failure_with_ip` or `record_success_unless_locked` still compiles, but does not bound the attempts sent in parallel. In a login handler, begin the attempt before the check:
+
+```rust
+let Ok(attempt) = locks.begin_attempt(name, ip).await else {
+    return locked();
+};
+if password_ok {
+    if !attempt.succeed() {
+        return locked();
+    }
+} else if attempt.fail().is_locked() {
+    return locked();
+} else {
+    return invalid_credentials();
+}
+// Only a login that stands gets here: create the session.
+```
+
+The built-in authenticators do it already when the manager is their `login_attempt_guard`. Do not call `begin_attempt` around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own `LoginAttemptGuard` has to give back in `abandoned` what `permits` reserves.
+
+`AccountLockManager::permits` was a question, and now takes one of the attempts of the account. If you call it yourself, through the `LoginAttemptGuard` trait, follow every `true` with exactly one of `failed`, `succeeded` or `abandoned`, on an early return as well. Attempts that are not given back add up, and the logins of that account end up waiting for ever. `begin_attempt` gives its attempt back when it is dropped, and `is_locked` only asks.
+
+`Alice` and `alice` share one lock, even if your store knows only one of them. A successful login clears the failures recorded under the same spelling only. If your store merges more than case and surrounding spaces, such as accents, give `identifier_normalizer` a function that merges the same names: otherwise parallel requests can tell which accounts exist. Use `LockConfig::new().identifier_normalizer(str::to_string)` only with a store that compares names exactly. After creating an account, call `locks.unlock(name).await` to clear what was sent under that name before. A `LockConfig { .. }` literal needs `..LockConfig::default()`.
+
+### Audit logs
+
+- Refused credentials are `AUTHENTICATION_FAILURE` warnings. Alert on that event instead of `AUTHENTICATION_ANONYMOUS`, and filter with `actix_security::audit=warn` to drop normal traffic.
+- The logger given to `init_global_logger` now receives what the crate reports. Remove your own `audit_log(..)`, `log_login_success(..)` and `log_login_failure(..)` calls for logins, refusals, locks and logouts, or they are logged twice. The failure ones, copied from the `security_complete` example, also write what the visitor typed as a name.
+- A `SecurityEventHandler` on the global logger runs during the request: hand the event to a bounded channel rather than writing to a remote service there.
+- Add a `_ =>` arm to a `match` on `SecurityEventType` or `SecurityEventSeverity`, and build events with `SecurityEvent::new(..)`.
+
+The events are listed in [Audit Logging](../features/audit-logging.md).
+
+### Sessions
+
+The `session` feature uses actix-session 0.12. Set `actix-session = "0.12"` in your `Cargo.toml`: with 0.10, `Session` is another type and the crate finds no session. Existing sessions are read. A session store of your own has to follow the new `SessionStore` types.
+
+### Security headers
+
+`SecurityHeaders::strict()` has a stricter policy. Set your own with `content_security_policy(..)`, which replaces the whole policy, if your pages:
+
+- use `<base>`, as Angular does: `base-uri 'self'`;
+- are shown in a frame: change `frame-ancestors`. `frame_options(SameOrigin)` is not enough, browsers ignore `X-Frame-Options` when the directive is present;
+- send a form to another origin, or in Chromium to a handler that redirects to one, such as an identity provider: add that origin to `form-action`.
+
+A value that cannot be sent as a header stops the application. Remove line breaks from policies, or call `validate()` first to handle the error.
+
+### Resource server
+
+The issuer and the audience are mandatory:
+
+```rust
+// 0.6
+JwkSetConfig::new(uri)
+// 0.7
+JwkSetConfig::new(uri).issuer("https://idp.example.com").audience("my-api")
+// the provider puts no aud in its access tokens
+JwkSetConfig::new(uri).issuer("https://idp.example.com").allow_any_audience()
+```
+
+If your provider writes a `typ` of its own in access tokens, pass it to `required_typ("...")`.
+
+### API keys
+
+Delete `.realm(..)` on `ApiKeyConfig`: it had no effect.
+
+The username of a request made with a key is the owner of the key, not its name:
+
+```rust
+// 0.6: username "orders"
+ApiKey::new(key).name("orders")
+// 0.7: username "orders-service"
+ApiKey::new(key).name("orders").owner("orders-service")
+```
+
+Without an owner the username is the id. It is random and changes at each restart and in each worker, unless you set `.id(..)`. Set the owner from the account that creates the key, not from what the user typed. Look at whatever used the old name: rules on the username, rate limits per user, audit searches, stored data.
+
+### Code copied from the examples
+
+If your login code comes from `security_complete`, `session_auth`, `form_login`, `jwt_auth`, `websocket_auth`, `oauth2_google` or `oidc_keycloak`, compare it with the new version: log in through `SessionAuthenticator::login` or `FormLoginHandler`, check passwords with an authenticator of the library, protect the login and logout forms with `CsrfProtection`, replace a signing secret copied from the source, and do not show the visitor the state of the lock.
+
+### JWT
+
+- If you use `jsonwebtoken` directly, move to version 12, where `from_secret` returns a `Result`.
+- Add a wildcard arm to a `match` on `Algorithm`.
+- Replace RSA keys of less than 2048 bits.
+- To sign with `aws_lc_rs`, call `jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default()` at the start of `main`.
+
+### OAuth2 and OIDC
+
+- The username names the provider: `google|12345` instead of `12345`. Rename the accounts stored under the old name, or call `.use_bare_subject_as_username(true)` when there is a single provider. `login` no longer stands in for a missing `sub`, `id` or `user_id`.
+- `user.provider` becomes `user.registration_id`, and `OAuth2Provider::Custom` needs `.registration_id("acme")`.
+- Delete `.jwk_set_uri(..)`. A client with an `issuer_uri` is built with `OAuth2Client::new(..).await`, and the nonce has to be passed to `exchange_code`.
+- `.authorization_param("max_age", "300")` becomes `.max_authentication_age(Duration::from_secs(300))`.
+- A provider in `http://`, such as a local Keycloak, needs `.dangerous_allow_http()`.
+- `.username_attribute(..)` was stored and never read. It takes effect now: remove it if you do not mean to rename your users. A value the user can change, such as `preferred_username`, does not identify an account, and `email` is refused.
+- The parameters given to `.authorization_param(..)` are sent now. The names the crate sets itself, such as `state` or `redirect_uri`, are refused.
+- `OAuth2User::username()` returns a `String`.
+- Microsoft needs `.issuer_uri("https://login.microsoftonline.com/<tenant id>/v2.0")`, with the id of the tenant.
+- The discovery document of the provider has to stay reachable while the application runs: the signing keys are read again, and the former ones serve for one hour at most. `exchange_code` can return `OAuth2Error::Discovery`.
+- Users stored in sessions log in again.
+
+### SAML
+
+- Add `.idp_entity_id("<entityID of the IdP metadata>")`. The Okta, Azure AD and ADFS presets set it, Google Workspace does not.
+- Delete the calls to `sign_authn_request`, `sp_private_key`, `sp_certificate`, `sso_binding` and `session_timeout`: they did nothing.
+- `start_login`, `store_pending_request` and `initiate_login` return a `Result`.
+- If you set `authn_context_class`, add `.accept_authn_context_class(..)` for each other class your IdP reports. A request with a class of its own, `request.authn_context = Some(class)`, needs exactly that one.
+- The `NameID` must have the format of `name_id_format`. The Okta, Azure AD and Google Workspace presets ask for `EmailAddress`: set it in the application at the IdP, or add `.accept_name_id_format(NameIdFormat::Unspecified)`. A login refused because the format is missing or unspecified returns a `SamlError` that says so; in the audit log its reason is `invalid_assertion`.
+- With `force_authn(true)`, the IdP has to send `AuthnInstant`. Check that it writes the time of the authentication there: Keycloak 26.4 writes the time of the response, so the check proves nothing with it.
+- `assertion.audiences` becomes `assertion.audience_restrictions`, one list for each element, and each has to name you.
+- `.map_attribute(..)` accepts the field `email` only; `SamlAuthenticator::new` returns an error for any other, which had no effect.
+- Role values keep the case of their non-ASCII letters: `é` is no longer `É`.
+
+### LDAP
+
+- `ldap://host:389` becomes `ldaps://host`, or needs `.use_starttls(true)`, or `.dangerous_allow_cleartext()` for tests.
+- `LdapAuthenticator::new` returns a `Result`.
+- A client implements `configure(&mut self, config: Arc<LdapConfig>)` and returns the `username_attribute` with the entry.
+- Roles come from the groups under `group_search_base` only. Set `base_dn` and `group_search_base` so that they cover your groups, or name each one with `.group_role_mapping("cn=admins,ou=apps,dc=example,dc=com", "ROLE_ADMINS")`. Active Directory groups are often outside the default `ou=groups`.
+- Role names keep the case of their non-ASCII letters, as with SAML.
+- Accounts stored under another spelling of the username have to be renamed.
+- Tests that use `MockLdapClient` enable the `test-util` feature in `[dev-dependencies]`.
+
 ## Upgrading from 0.6.0 to 0.6.1
 
 0.6.1 is a security release without breaking API changes. It requires actix-web 4.15. These configurations worked with 0.6.0 and are refused now:
@@ -223,7 +392,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = "0.6"
+actix-security = "0.7"
 ```
 
 ### Step 2: Update Annotations

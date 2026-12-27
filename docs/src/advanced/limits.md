@@ -12,7 +12,7 @@ The crate does not terminate TLS. HTTP Basic credentials, bearer tokens, API key
 
 Behind `SecurityTransform`, `RequestMatcherAuthorizer` answers `401`, or redirects to the login page, every request without a user, whether a rule matches the path or not. Only its login URL, `/login` unless `login_url` names another, is let through. `#[permit_all]` does not open a route. A public route is registered outside the scope that the middleware wraps: see [Public Routes](../authorization/url-based.md#public-routes).
 
-The refusal is the authorizer's. An authenticator refuses nothing: a request without credentials, or with wrong ones, goes on as an anonymous one. A custom `Authorizer` that lets anonymous requests through, or a `SecurityTransform` built without `config_authorizer` (its type parameters then have to be written out), lets them reach the handlers: only those that take an `AuthenticatedUser`, as the security macros require, answer `401`.
+The refusal is the authorizer's. An authenticator refuses nothing: a request without credentials, or with wrong ones, goes on as an anonymous one. A custom `Authorizer` that lets anonymous requests through, or a `SecurityTransform` built with `method_security_only()`, lets them reach the handlers: only those that take an `AuthenticatedUser`, as the security macros require, answer `401`.
 
 A path that no rule matches is open to every authenticated user. Add `.any_request(Access::new().deny_all())` when a path without a rule has to be refused.
 
@@ -66,11 +66,11 @@ A restart empties them. With several instances behind a load balancer each has i
 
 ## Audit Events
 
-With the `audit` feature the middleware emits `tracing` events under the target `actix_security::audit`. Nothing is written unless the application installs a `tracing` subscriber, and keeping the logs, protecting them and sending them somewhere is its job. The events carry usernames, client addresses and paths: handle the logs as personal data.
+With the `audit` feature the components emit `tracing` events under the target `actix_security::audit`. Nothing is written unless the application installs a `tracing` subscriber or gives a logger to `init_global_logger()`, and keeping the logs, protecting them and sending them somewhere is its job. The events carry usernames, client addresses and paths: handle the logs as personal data.
 
 ## LDAP
 
-The crate has no LDAP client. `LdapAuthenticator` calls an implementation of `LdapOperations` that the application provides; `MockLdapClient` is for tests. That implementation owns the connection (TLS, timeouts) and has to follow the rules of [LDAP Authentication](../features/ldap.md): refuse an empty password, escape the username.
+The crate has no LDAP client. `LdapAuthenticator` calls an implementation of `LdapOperations` that the application provides; `MockLdapClient` is for tests. That implementation owns the connection (TLS, connection timeout) and has to follow the rules of [LDAP Authentication](../features/ldap.md): refuse an empty password, escape the username.
 
 ## Request Checks
 
@@ -82,7 +82,7 @@ The crate has no LDAP client. `LdapAuthenticator` calls an implementation of `Ld
 
 ## Cryptography
 
-`Argon2PasswordEncoder` has fixed parameters, the defaults of the `argon2` crate; the other encoders take theirs at construction (see [Password Encoding](../authentication/password-encoding.md)). The PBKDF2 encoder computes the function of NIST SP 800-132 with a crate that is not a FIPS 140 validated module.
+The password encoders take their parameters at construction, between a floor and a ceiling (see [Password Encoding](../authentication/password-encoding.md)). The PBKDF2 encoder computes the function of NIST SP 800-132 with a crate that is not a FIPS 140 validated module.
 
 ## Examples
 

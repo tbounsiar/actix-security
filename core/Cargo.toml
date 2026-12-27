@@ -1,6 +1,6 @@
 [package]
 name = "actix-security-core"
-version = "0.6.1"
+version = "0.7.0"
 authors = ["tahar.bounsiar <tbounsiar@gmail.com>"]
 edition = "2021"
 rust-version = "1.89"
@@ -23,18 +23,18 @@ name = "actix_security_core"
 # =============================================================================
 # Feature Flags
 # =============================================================================
-# Usage: actix-security-core = { version = "0.6", features = ["argon2"] }
+# Usage: actix-security-core = { version = "0.7", features = ["argon2"] }
 #
 # Default features include the most common security components.
 # Disable default features for minimal builds:
-#   actix-security-core = { version = "0.6", default-features = false }
+#   actix-security-core = { version = "0.7", default-features = false }
 
 [features]
 default = ["argon2", "http-basic"]
 
 # Password Encoders
 argon2 = ["dep:argon2"]           # Argon2 password hashing (recommended)
-bcrypt = ["dep:bcrypt"]           # BCrypt password hashing (compatible)
+bcrypt = ["dep:bcrypt", "dep:base64", "dep:hmac", "dep:sha2"]  # BCrypt password hashing (compatible)
 pbkdf2 = ["dep:pbkdf2"]           # PBKDF2-HMAC-SHA256 password hashing (FIPS-friendly)
 scrypt = ["dep:scrypt"]           # scrypt password hashing (memory-hard)
 
@@ -44,7 +44,7 @@ jwt = ["dep:jsonwebtoken", "dep:serde", "dep:serde_json"]  # JWT Authentication
 session = ["dep:actix-session", "dep:serde", "dep:serde_json"]  # Session-based Authentication
 form-login = ["session", "csrf"]  # Form-based login (requires session + CSRF)
 remember-me = ["session", "dep:base64", "dep:hmac", "dep:sha2"]  # Remember-me authentication
-oauth2 = ["dep:oauth2", "dep:openidconnect", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:url"]  # OAuth2/OIDC
+oauth2 = ["dep:oauth2", "dep:openidconnect", "dep:reqwest", "dep:base64", "dep:serde", "dep:serde_json", "dep:url"]  # OAuth2/OIDC
 resource-server = ["jwt", "dep:reqwest", "dep:base64", "dep:sha2", "dep:url"]  # OAuth2 resource server: bearer JWTs against a JWK Set, opaque tokens by introspection
 api-key = ["dep:urlencoding"]  # API Key authentication
 websocket = []  # WebSocket security (origin validation, auth during handshake)
@@ -52,7 +52,7 @@ websocket = []  # WebSocket security (origin validation, auth during handshake)
 # Security Features
 csrf = ["session", "dep:urlencoding"]  # CSRF protection
 rate-limit = ["dep:sha2"]     # Rate limiting (brute-force protection)
-audit = ["dep:tracing"]  # Security audit logging with tracing
+audit = ["dep:tracing", "tracing/log", "dep:log"]  # Security audit logging with tracing
 account-lock = []   # Account locking on failed attempts
 
 # User Details Service
@@ -62,6 +62,9 @@ user-details-cache = ["user-details"]  # Caching wrapper for UserDetailsService
 # Enterprise Authentication
 ldap = ["dep:async-trait"]  # LDAP/Active Directory Authentication
 saml = ["dep:base64", "dep:urlencoding", "dep:roxmltree", "dep:rsa", "dep:sha2", "dep:sha1", "dep:x509-cert", "dep:flate2"]  # SAML 2.0 Single Sign-On
+
+# Test doubles (MockLdapClient). For dev-dependencies only: not part of `full`
+test-util = []
 
 # Full feature set (includes all available features)
 full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "websocket"]
@@ -92,12 +95,12 @@ scrypt = { version = "0.12.0", default-features = false, features = ["phc", "get
 base64 = { version = "0.23", optional = true }
 
 # JWT Authentication (optional)
-jsonwebtoken = { version = "9", optional = true }
+jsonwebtoken = { version = "12", optional = true, features = ["rust_crypto"] }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
 # Session Authentication (optional)
-actix-session = { version = "0.10", optional = true }
+actix-session = { version = "0.12", optional = true }
 
 # OAuth2/OIDC Authentication (optional)
 oauth2 = { version = "5", optional = true }
@@ -121,9 +124,11 @@ rsa = { version = "0.9", features = ["sha2"], optional = true }
 x509-cert = { version = "0.2", optional = true }
 sha1 = { version = "0.11", optional = true }
 flate2 = { version = "1", optional = true }
+log = { version = "0.4", optional = true }
 
 [dev-dependencies]
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 base64 = "0.23"
+log = "0.4"
 rsa = "0.9"
 tokio = { version = "1", features = ["macros", "rt"] }

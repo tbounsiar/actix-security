@@ -32,6 +32,10 @@ fn spawn_token_endpoint(hits: Hits) -> String {
         hits: web::Data<Hits>,
     ) -> HttpResponse {
         let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+        let user_agent = req.headers().get("user-agent");
+        if user_agent.is_none_or(|v| v != concat!("actix-security/", env!("CARGO_PKG_VERSION"))) {
+            return HttpResponse::Forbidden().finish();
+        }
         let auth = req
             .headers()
             .get("authorization")
@@ -274,7 +278,13 @@ async fn a_waiter_fetches_when_the_request_in_flight_is_cancelled() {
     let cancel_soon = async {
         // Dropping the first fetch mid-request releases the lock without
         // recording an attempt; the waiter must send its own request.
-        let _ = actix_web::rt::time::timeout(Duration::from_millis(100), cancelled).await;
+        let received = async {
+            while hits.load(Ordering::SeqCst) == 0 {
+                actix_web::rt::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let fetch = std::pin::pin!(cancelled);
+        futures_util::future::select(fetch, std::pin::pin!(received)).await;
     };
     let (_, token) = futures_util::join!(cancel_soon, waiter);
     assert_eq!(token.unwrap().secret(), "tok-2");

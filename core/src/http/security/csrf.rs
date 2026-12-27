@@ -41,6 +41,7 @@
 
 use crate::http::security::constant_time::constant_time_eq_str;
 use crate::http::security::firewall::check_path;
+use crate::http::security::report::{Event, Report};
 use actix_session::SessionExt;
 use actix_web::dev::{forward_ready, Payload, Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::http::header::CONTENT_LENGTH;
@@ -400,7 +401,11 @@ impl CsrfConfig {
 ///
 /// Looks up the repository installed by [`CsrfProtection`] in the request
 /// extensions, stores a new token and updates the `CsrfToken` extension.
-/// Returns `Ok(None)` when no CSRF middleware wraps the request.
+///
+/// It works on a path exempted with [`CsrfConfig::ignore_path`] too: the
+/// token of the session is replaced there, although the request did not need
+/// one. `Ok(None)` means that no CSRF middleware wraps the request, so that
+/// nothing was replaced.
 ///
 /// Call it after a successful login. [`FormLoginHandler`] does this for you.
 ///
@@ -504,6 +509,10 @@ where
             let mut req = req;
             let method = req.method().clone();
 
+            // Also for an ignored path: the callback of a login is often one,
+            // and `regenerate_token` has to replace the token there.
+            req.extensions_mut().insert(config.clone());
+
             if config.is_request_ignored(&req) {
                 let res = service.call(req).await?;
                 return Ok(res.map_into_left_body());
@@ -528,7 +537,6 @@ where
             };
 
             req.extensions_mut().insert(token.clone());
-            req.extensions_mut().insert(config.clone());
 
             if !config.requires_protection(&method) {
                 let res = service.call(req).await?;
@@ -543,12 +551,22 @@ where
                     Ok(res.map_into_left_body())
                 }
                 Some(_) => {
+                    Report::new(Event::CsrfValidationFailed)
+                        .reason("token_mismatch")
+                        .user_of(req.request())
+                        .request(req.request())
+                        .emit();
                     let response = HttpResponse::Forbidden()
                         .body("CSRF token mismatch")
                         .map_into_right_body();
                     Ok(req.into_response(response))
                 }
                 None => {
+                    Report::new(Event::CsrfTokenMissing)
+                        .reason("token_missing")
+                        .user_of(req.request())
+                        .request(req.request())
+                        .emit();
                     let response = HttpResponse::Forbidden()
                         .body("CSRF token missing")
                         .map_into_right_body();
@@ -1229,6 +1247,28 @@ mod tests {
             let body = format!("name=bob&_csrf={}", new_token);
             let resp = call_service(&app, form_post("/submit", &cookie, &body).to_request()).await;
             assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        #[actix_web::test]
+        async fn regenerate_token_works_on_an_ignored_path() {
+            let app = app!(CsrfConfig::new().ignore_path("/login"));
+            let (cookie, old_token) = fetch_token!(app);
+
+            let resp = call_service(&app, form_post("/login", &cookie, "").to_request()).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cookie = session_cookie(&resp);
+            let new_token = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
+            assert_ne!(new_token, old_token);
+
+            for (token, status) in [
+                (old_token, StatusCode::FORBIDDEN),
+                (new_token, StatusCode::OK),
+            ] {
+                let body = format!("name=bob&_csrf={token}");
+                let resp =
+                    call_service(&app, form_post("/submit", &cookie, &body).to_request()).await;
+                assert_eq!(resp.status(), status);
+            }
         }
 
         #[actix_web::test]

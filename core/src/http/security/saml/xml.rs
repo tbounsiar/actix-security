@@ -398,11 +398,14 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
     let not_on_or_after = conditions
         .and_then(|c| unqualified_attribute(c, "NotOnOrAfter"))
         .map(String::from);
-    let audiences = conditions
+    let audience_restrictions = conditions
         .map(|c| {
             children(c, NS_ASSERTION, "AudienceRestriction")
-                .flat_map(|r| children(r, NS_ASSERTION, "Audience"))
-                .map(|a| text_content(a).trim().to_string())
+                .map(|restriction| {
+                    children(restriction, NS_ASSERTION, "Audience")
+                        .map(|a| text_content(a).trim().to_string())
+                        .collect()
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -410,6 +413,9 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
     let authn_statement = child(node, NS_ASSERTION, "AuthnStatement");
     let session_index = authn_statement
         .and_then(|s| unqualified_attribute(s, "SessionIndex"))
+        .map(String::from);
+    let authn_instant = authn_statement
+        .and_then(|s| unqualified_attribute(s, "AuthnInstant"))
         .map(String::from);
     let session_not_on_or_after = authn_statement
         .and_then(|s| unqualified_attribute(s, "SessionNotOnOrAfter"))
@@ -445,10 +451,11 @@ fn parse_assertion(node: Node<'_, '_>) -> Result<SamlAssertion, SamlError> {
         name_id_format,
         subject_confirmations,
         session_index,
+        authn_instant,
         session_not_on_or_after,
         not_before,
         not_on_or_after,
-        audiences,
+        audience_restrictions,
         authn_context_class,
         attributes,
     })

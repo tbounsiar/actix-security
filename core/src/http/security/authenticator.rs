@@ -14,14 +14,18 @@ use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
 
 use crate::http::security::config::{AsyncAuthenticator, AuthenticationUnavailable};
-#[cfg(feature = "argon2")]
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 use crate::http::security::crypto::DelegatingPasswordEncoder;
-#[cfg(not(feature = "argon2"))]
-use crate::http::security::crypto::NoOpPasswordEncoder;
 use crate::http::security::crypto::PasswordEncoder;
 use crate::http::security::ip_address::client_address;
 use crate::http::security::login_attempt::{AttemptGuard, LoginAttempt, LoginAttemptGuard};
 use crate::http::security::password_check::{PasswordCheckError, PasswordCheckLimit};
+use crate::http::security::report::{credential, Event, Refusals, Report};
 use crate::http::security::user::User;
 
 #[cfg(feature = "http-basic")]
@@ -74,19 +78,31 @@ pub struct MemoryAuthenticator {
 impl MemoryAuthenticator {
     /// Creates a new in-memory authenticator with no users.
     ///
-    /// The default password encoder is [`DelegatingPasswordEncoder`] (with
-    /// the `argon2` feature), so stored passwords must carry an `{id}` prefix
-    /// such as `{argon2}` or `{noop}`; a bare value never matches.
+    /// The default password encoder is [`DelegatingPasswordEncoder`], so
+    /// stored passwords must carry an `{id}` prefix such as `{argon2}`; a
+    /// bare value never matches, and neither does a `{noop}` one.
+    ///
+    /// Exists with one of the `argon2`, `bcrypt`, `scrypt` and `pbkdf2`
+    /// features. Without a password hash there is no safe default: use
+    /// [`with_encoder`](Self::with_encoder).
+    #[cfg(any(
+        feature = "argon2",
+        feature = "bcrypt",
+        feature = "pbkdf2",
+        feature = "scrypt"
+    ))]
     pub fn new() -> Self {
-        #[cfg(feature = "argon2")]
-        let encoder: Arc<dyn PasswordEncoder> = Arc::new(DelegatingPasswordEncoder::new());
-        #[cfg(not(feature = "argon2"))]
-        let encoder: Arc<dyn PasswordEncoder> = Arc::new(NoOpPasswordEncoder);
+        Self::with_encoder(DelegatingPasswordEncoder::new())
+    }
+
+    /// Creates a new in-memory authenticator with no users, that verifies
+    /// passwords with `encoder`.
+    pub fn with_encoder<E: PasswordEncoder + 'static>(encoder: E) -> Self {
         let dummy_hash = encoder.encode("dummy-password-for-timing-mitigation");
         MemoryAuthenticator {
             users: Arc::new(HashMap::new()),
             logged_users: HashMap::new(),
-            password_encoder: encoder,
+            password_encoder: Arc::new(encoder),
             dummy_hash: dummy_hash.into(),
             allow_header_credentials: false,
             password_checks: PasswordCheckLimit::shared(),
@@ -162,8 +178,9 @@ impl MemoryAuthenticator {
     ///
     /// # Example
     /// ```ignore
-    /// let authenticator = MemoryAuthenticator::new()
-    ///     .with_user(User::new("admin".into(), "password".into()));
+    /// let encoder = Argon2PasswordEncoder::new();
+    /// let authenticator = MemoryAuthenticator::with_encoder(encoder.clone())
+    ///     .with_user(User::with_encoded_password("admin", encoder.encode("password")));
     /// ```
     pub fn with_user(mut self, user: User) -> Self {
         use std::collections::hash_map::Entry;
@@ -256,25 +273,39 @@ impl MemoryAuthenticator {
         password: &str,
         remote_address: Option<IpAddr>,
     ) -> Result<Option<User>, PasswordCheckError> {
-        self.check(username, password.to_string(), remote_address)
-            .await
+        let checked = self
+            .check(username, password.to_string(), remote_address)
+            .await;
+        // No middleware sees this login: it is reported here.
+        match checked {
+            Ok(user) => {
+                Report::new(Event::AuthenticationSuccess)
+                    .credential(credential::PASSWORD)
+                    .user(user.get_username())
+                    .client(remote_address)
+                    .emit();
+                Ok(Some(user))
+            }
+            Err((error, report)) => {
+                report.client(remote_address).emit();
+                error.map_or(Ok(None), Err)
+            }
+        }
     }
 
     /// The check as a future that borrows nothing, so that it can outlive
     /// the request it was built from.
+    ///
+    /// Without a user, the error when the password was not checked, and what
+    /// the audit log is to say.
     fn check(
         &self,
         username: &str,
         password: String,
         remote_address: Option<IpAddr>,
-    ) -> impl Future<Output = Result<Option<User>, PasswordCheckError>> + 'static {
+    ) -> impl Future<Output = Result<User, (Option<PasswordCheckError>, Report)>> + 'static {
         let user = self.users.get(username).cloned();
-        // Spend the same time as a real verification so response timing
-        // does not reveal whether the username exists.
-        let hash = match &user {
-            Some(user) => user.get_password().to_string(),
-            None => self.dummy_hash.to_string(),
-        };
+        let dummy_hash = Arc::clone(&self.dummy_hash);
         let attempt = LoginAttempt::new(username, remote_address);
         let admission = self.login_attempts.admit(match &user {
             Some(_) => attempt,
@@ -284,11 +315,26 @@ impl MemoryAuthenticator {
         let limit = self.password_checks.clone();
         async move {
             let admission = admission.await;
-            // An attempt the guard refused is checked all the same: without
-            // the check, the time taken would tell a locked account from a
-            // wrong password.
-            let matched = limit.run(move || encoder.matches(&password, &hash)).await?;
-            Ok(admission.settle(user.filter(|_| matched)).await)
+            // Spend the same time as a real verification for an unknown user
+            // and for an attempt the guard refused: without the check, the
+            // response time would tell them from a wrong password.
+            let hash = admission.hash_to_check(user.as_ref().map(User::get_password), &dummy_hash);
+            let account = user.as_ref().map(User::get_username);
+            let matched = match limit.run(move || encoder.matches(&password, &hash)).await {
+                Ok(matched) => matched,
+                Err(error) => {
+                    let report = error.report().account(account);
+                    return Err((Some(error), report));
+                }
+            };
+            admission
+                .settle(user.as_ref().filter(|_| matched))
+                .await
+                .cloned()
+                .map_err(|reason| {
+                    let report = Report::failure(credential::PASSWORD, reason);
+                    (None, report.account(account).regardless())
+                })
         }
     }
 
@@ -303,6 +349,12 @@ impl MemoryAuthenticator {
     }
 }
 
+#[cfg(any(
+    feature = "argon2",
+    feature = "bcrypt",
+    feature = "pbkdf2",
+    feature = "scrypt"
+))]
 impl Default for MemoryAuthenticator {
     fn default() -> Self {
         Self::new()
@@ -331,43 +383,29 @@ impl AsyncAuthenticator for MemoryAuthenticator {
         let checks: Vec<_> = basic
             .into_iter()
             .chain(self.header_credentials(req))
-            .map(|(username, password)| {
-                let check = self.check(&username, password, remote_address);
-                (username, check)
-            })
+            .map(|(username, password)| self.check(&username, password, remote_address))
             .collect();
 
         if checks.is_empty() {
             return Box::pin(std::future::ready(None));
         }
         let unavailable = AuthenticationUnavailable::of(req);
+        let refusals = Refusals::of(req);
 
         Box::pin(async move {
-            for (username, check) in checks {
+            for check in checks {
                 match check.await {
-                    Ok(Some(user)) => return Some(user),
-                    Ok(None) => {}
+                    Ok(user) => return Some(user),
                     // Not checked, so not refused: these credentials may
                     // be right. The refusal comes from the load of the
                     // server alone, so saying so tells nothing about the
                     // account.
-                    Err(PasswordCheckError::Overloaded) => unavailable.report(),
+                    Err((Some(PasswordCheckError::Overloaded), _)) => unavailable.report(),
                     // A check that did not finish accepts nothing and is
                     // answered like a wrong password: it may have failed on
                     // the stored hash of this account, and another answer
                     // would tell the account from the others.
-                    Err(err) => {
-                        #[cfg(feature = "audit")]
-                        tracing::warn!(
-                            target: "actix_security::audit",
-                            event_type = "AUTHENTICATION_BACKEND_ERROR",
-                            user = ?username,
-                            error = ?err,
-                            "Password check did not finish"
-                        );
-                        #[cfg(not(feature = "audit"))]
-                        let _ = (&username, err);
-                    }
+                    Err((_, report)) => refusals.add(report),
                 }
             }
             None
@@ -375,9 +413,26 @@ impl AsyncAuthenticator for MemoryAuthenticator {
     }
 }
 
+/// Without a password hash there is no default encoder to fall back to:
+///
+/// ```compile_fail,E0599
+/// actix_security_core::http::security::MemoryAuthenticator::new();
+/// ```
+#[cfg(all(
+    doctest,
+    not(any(
+        feature = "argon2",
+        feature = "bcrypt",
+        feature = "pbkdf2",
+        feature = "scrypt"
+    ))
+))]
+struct NoDefaultEncoderWithoutHash;
+
 #[cfg(all(test, feature = "http-basic"))]
 mod tests {
     use super::*;
+    use crate::http::security::crypto::NoOpPasswordEncoder;
     use actix_web::test::TestRequest;
     use base64::prelude::*;
     use std::sync::Mutex;
@@ -411,8 +466,7 @@ mod tests {
     }
 
     fn authenticator(encoder: &Recording) -> MemoryAuthenticator {
-        MemoryAuthenticator::new()
-            .password_encoder(encoder.clone())
+        MemoryAuthenticator::with_encoder(encoder.clone())
             .password_check_limit(PasswordCheckLimit::new(2, 2))
             .with_user(
                 User::with_encoded_password("alice", encoder.encode("secret"))
@@ -660,8 +714,7 @@ mod tests {
     #[actix_web::test]
     async fn check_that_does_not_finish_accepts_nothing() {
         let limit = PasswordCheckLimit::new(1, 0);
-        let authenticator = MemoryAuthenticator::new()
-            .password_encoder(Panicking)
+        let authenticator = MemoryAuthenticator::with_encoder(Panicking)
             .password_check_limit(limit.clone())
             .with_user(User::with_encoded_password("alice", "secret".to_string()));
 
@@ -682,7 +735,7 @@ mod tests {
     #[test]
     fn passwords_go_through_the_limit_of_the_process_by_default() {
         let encoder = Recording::default();
-        let by_default = MemoryAuthenticator::new().password_encoder(encoder.clone());
+        let by_default = MemoryAuthenticator::with_encoder(encoder.clone());
         assert!(by_default
             .password_checks
             .same_as(&PasswordCheckLimit::shared()));
@@ -797,7 +850,7 @@ mod tests {
     #[actix_web::test]
     async fn changing_the_encoder_changes_the_dummy_hash() {
         let encoder = Recording::default();
-        let authenticator = MemoryAuthenticator::new()
+        let authenticator = MemoryAuthenticator::with_encoder(NoOpPasswordEncoder)
             .password_check_limit(PasswordCheckLimit::new(1, 0))
             .password_encoder(encoder.clone());
 
@@ -807,6 +860,27 @@ mod tests {
             encoder.checks()[0].1,
             encoder.encode("dummy-password-for-timing-mitigation")
         );
+    }
+
+    #[cfg(any(
+        feature = "argon2",
+        feature = "bcrypt",
+        feature = "pbkdf2",
+        feature = "scrypt"
+    ))]
+    #[actix_web::test]
+    async fn plain_text_passwords_never_match_by_default() {
+        let authenticator = MemoryAuthenticator::new()
+            .with_user(User::with_encoded_password("alice", "secret".to_string()))
+            .with_user(User::with_encoded_password(
+                "bob",
+                "{noop}secret".to_string(),
+            ));
+
+        for username in ["alice", "bob"] {
+            let found = authenticator.authenticate(username, "secret").await;
+            assert!(found.expect("checked").is_none(), "{username}");
+        }
     }
 
     #[test]
@@ -871,7 +945,11 @@ mod tests {
 
             let checks = encoder.checks();
             assert_eq!(checks.len(), 2, "a refused attempt costs the same check");
-            assert_eq!(checks[0].1, encoder.encode("secret"));
+            assert_eq!(
+                checks[0].1,
+                encoder.encode("dummy-password-for-timing-mitigation"),
+                "but not against the hash of the account"
+            );
             assert_eq!(guard.names(), ["permits", "permits"]);
         }
 
@@ -939,7 +1017,7 @@ mod tests {
             assert!(unavailable);
             assert_eq!(
                 guard.names(),
-                ["permits"],
+                ["permits", "abandoned"],
                 "neither a failure nor a success"
             );
         }
@@ -947,8 +1025,7 @@ mod tests {
         #[actix_web::test]
         async fn check_that_does_not_finish_is_not_reported_to_the_guard() {
             let guard = Arc::new(RecordingGuard::default());
-            let authenticator = MemoryAuthenticator::new()
-                .password_encoder(Panicking)
+            let authenticator = MemoryAuthenticator::with_encoder(Panicking)
                 .password_check_limit(PasswordCheckLimit::new(1, 0))
                 .with_user(User::with_encoded_password("alice", "secret".to_string()))
                 .login_attempt_guard(Arc::clone(&guard));
@@ -957,7 +1034,7 @@ mod tests {
                 authenticator.authenticate("alice", "secret").await.err(),
                 Some(PasswordCheckError::Interrupted)
             );
-            assert_eq!(guard.names(), ["permits"]);
+            assert_eq!(guard.names(), ["permits", "abandoned"]);
         }
 
         #[actix_web::test]
@@ -1022,6 +1099,7 @@ mod tests {
         mod with_account_locks {
             use super::*;
             use crate::http::security::account::{AccountLockManager, LockConfig};
+            use futures_util::future::join_all;
             use std::time::Duration;
 
             fn locks(max_attempts: u32) -> AccountLockManager {
@@ -1055,6 +1133,133 @@ mod tests {
                 assert!(request(&authenticator, &[basic("alice", "secret")])
                     .await
                     .is_some());
+            }
+
+            /// Names the store compares exactly, and the guard does not: two
+            /// spellings sent together must not be checked together when the account
+            /// exists if they wait for each other when it does not.
+            #[actix_web::test]
+            async fn spellings_sent_together_are_checked_alike_whether_the_account_exists() {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                /// Encoder that remembers how many checks ran at once.
+                #[derive(Clone, Default)]
+                struct Overlap {
+                    running: Arc<AtomicUsize>,
+                    peak: Arc<AtomicUsize>,
+                    made: Arc<AtomicUsize>,
+                }
+
+                impl PasswordEncoder for Overlap {
+                    fn encode(&self, raw_password: &str) -> String {
+                        raw_password.to_string()
+                    }
+
+                    fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
+                        self.made.fetch_add(1, Ordering::SeqCst);
+                        let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                        self.peak.fetch_max(running, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        self.running.fetch_sub(1, Ordering::SeqCst);
+                        raw_password == encoded_password
+                    }
+                }
+
+                for existing in ["alice", "bob"] {
+                    let encoder = Overlap::default();
+                    let locks = AccountLockManager::new(LockConfig::new().max_attempts(5));
+                    let auth = MemoryAuthenticator::with_encoder(encoder.clone())
+                        .with_user(User::with_encoded_password(existing, "secret".to_string()))
+                        .password_check_limit(PasswordCheckLimit::new(4, 4))
+                        .login_attempt_guard(locks);
+
+                    for _ in 0..4 {
+                        let _ = auth.authenticate("ALICE", "wrong").await;
+                    }
+                    let _ = futures_util::future::join(
+                        auth.authenticate("ALICE", "wrong"),
+                        auth.authenticate("alice", "wrong"),
+                    )
+                    .await;
+
+                    assert_eq!(encoder.made.load(Ordering::SeqCst), 6);
+                    assert_eq!(encoder.peak.load(Ordering::SeqCst), 1, "{existing} exists");
+                }
+            }
+
+            /// The passwords beyond the attempts cost a check, against a hash
+            /// that belongs to nobody.
+            #[actix_web::test]
+            async fn parallel_wrong_passwords_share_the_attempts() {
+                let encoder = Recording::default();
+                let locks = locks(5);
+                let authenticator = authenticator(&encoder)
+                    .password_check_limit(PasswordCheckLimit::new(16, 100))
+                    .login_attempt_guard(locks.clone());
+
+                let guesses: Vec<String> = (0..50).map(|i| format!("guess-{i}")).collect();
+                let outcomes = join_all(
+                    guesses
+                        .iter()
+                        .map(|guess| authenticator.authenticate("alice", guess)),
+                )
+                .await;
+
+                assert!(outcomes.into_iter().all(|o| o.expect("checked").is_none()));
+                let stored = encoder.encode("secret");
+                let checks = encoder.checks();
+                let reached = checks.iter().filter(|check| check.1 == stored).count();
+                assert_eq!(reached, 5);
+                assert_eq!(checks.len(), 50, "each costs the same check");
+                assert!(locks.is_locked("alice").await);
+            }
+
+            #[actix_web::test]
+            async fn parallel_requests_of_the_owner_all_get_through() {
+                let encoder = Recording::default();
+                let authenticator = authenticator(&encoder)
+                    .password_check_limit(PasswordCheckLimit::new(16, 100))
+                    .login_attempt_guard(locks(2));
+
+                let outcomes =
+                    join_all((0..30).map(|_| authenticator.authenticate("alice", "secret"))).await;
+
+                assert!(outcomes.into_iter().all(|o| o.expect("checked").is_some()));
+            }
+
+            /// Actix drops the future of a request whose client went away.
+            #[actix_web::test]
+            async fn request_that_is_dropped_leaves_no_attempt_behind() {
+                let (started, mut has_started) = tokio::sync::mpsc::unbounded_channel();
+                let (proceed, gate) = std::sync::mpsc::channel();
+                let locks = locks(1);
+                let authenticator = MemoryAuthenticator::with_encoder(Gated {
+                    started,
+                    proceed: Mutex::new(gate),
+                })
+                .password_check_limit(PasswordCheckLimit::new(2, 0))
+                .with_user(User::with_encoded_password(
+                    "alice",
+                    "encoded:secret".to_string(),
+                ))
+                .login_attempt_guard(locks.clone());
+
+                {
+                    let gone = authenticator.authenticate("alice", "wrong");
+                    let started = has_started.recv();
+                    futures_util::pin_mut!(gone, started);
+                    let first = futures_util::future::select(gone, started).await;
+                    assert!(
+                        matches!(first, futures_util::future::Either::Right(_)),
+                        "dropped in the middle of its check"
+                    );
+                }
+
+                proceed.send(()).unwrap();
+                proceed.send(()).unwrap();
+                let found = authenticator.authenticate("alice", "secret").await;
+                assert!(found.expect("checked").is_some());
+                assert_eq!(locks.get_failed_attempts("alice").await, 0);
             }
 
             #[actix_web::test]
@@ -1101,8 +1306,7 @@ mod tests {
                     proceed: Mutex::new(gate),
                 };
                 let locks = locks(2);
-                let authenticator = MemoryAuthenticator::new()
-                    .password_encoder(encoder)
+                let authenticator = MemoryAuthenticator::with_encoder(encoder)
                     .password_check_limit(PasswordCheckLimit::new(1, 0))
                     .with_user(User::with_encoded_password(
                         "alice",

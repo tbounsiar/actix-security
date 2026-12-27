@@ -2,7 +2,7 @@
 
 SAML 2.0 (Security Assertion Markup Language) enables Single Sign-On (SSO) with enterprise identity providers like Okta, Azure AD, ADFS, and Google Workspace.
 
-`process_response_for` verifies the XML signature of the assertion (and of the response when present) with the configured `idp_certificate`, then checks status, `InResponseTo`, `Destination`, issuer, time conditions, audience, subject confirmation and replay. See [Assertion Validation](#assertion-validation) for the details and for what is not supported (`EncryptedAssertion`, non-RSA keys).
+`process_response_for` verifies the XML signature of the assertion (and of the response when present) with the configured `idp_certificate`, then checks status, `InResponseTo`, `Destination`, issuer, time conditions, audience, authentication context, subject confirmation and replay. See [Assertion Validation](#assertion-validation) for the details and for what is not supported (`EncryptedAssertion`, non-RSA keys).
 
 ## Enabling SAML Authentication
 
@@ -10,8 +10,10 @@ Add the `saml` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.6", features = ["saml"] }
+actix-security = { version = "0.7", features = ["saml"] }
 ```
+
+The [route example](#saml-routes) below also uses `is_safe_redirect`, which comes with the `form-login` feature.
 
 ## Basic Usage
 
@@ -77,6 +79,9 @@ let config = SamlConfig::google_workspace(
     "https://myapp.example.com",            // SP Entity ID
     "https://myapp.example.com/saml/acs",   // ACS URL
 )
+// Both from the Google admin console; they end with the same idpid
+.idp_sso_url("https://accounts.google.com/o/saml2/idp?idpid=C01abcdef")
+.idp_entity_id("https://accounts.google.com/o/saml2?idpid=C01abcdef")
 .idp_certificate(include_str!("google_cert.pem"));
 ```
 
@@ -107,8 +112,8 @@ SamlConfig::new()
     .idp_certificate("-----BEGIN CERTIFICATE-----...") // or the bare base64 from the IdP metadata
 
     // Request settings
-    .name_id_format(NameIdFormat::EmailAddress)
-    .authn_context_class(AuthnContextClass::PasswordProtectedTransport) // Asked for, not checked (see below)
+    .name_id_format(NameIdFormat::EmailAddress) // Asked for and required (see below)
+    .authn_context_class(AuthnContextClass::PasswordProtectedTransport) // Asked for and required (see below)
     .want_assertions_signed(true)           // Default: the assertion must carry a valid signature
     .want_response_signed(false)            // Default: a response signature is verified when present
     .allow_sha1(false)                      // Default: only rsa-sha256 / sha256
@@ -116,21 +121,106 @@ SamlConfig::new()
 
     // Attribute mapping
     .role_attribute("groups")               // Attribute containing roles
+    .role_mapping("erp-administrators", "ADMIN") // Optional: only mapped values give a role
 ```
 
-### Options with a limited effect
+### Authentication Level
 
-- `authn_context_class` is sent to the IdP in the `AuthnRequest`. The class the IdP reports is not compared to it, so an accepted response does not prove that the user went through, say, MFA. To enforce a class, call `SamlResponse::from_base64` on the value that `process_response_for` has just accepted and check `authn_context_class` on its assertion.
-- `sign_authn_request` is not implemented: requests are sent unsigned, and the SP metadata says `AuthnRequestsSigned="false"` whatever the value. `true` only makes `sp_private_key` mandatory. An IdP that requires signed requests cannot be used.
-- `sp_private_key` and `sp_certificate` are not used for anything else, so leave them out. `Debug` output of the configuration hides the key.
-- `session_timeout` has no effect. Set the lifetime of the session where you create it, for instance on the `SessionMiddleware` of `actix-session`.
+`authn_context_class` is sent in the `AuthnRequest`, and the assertion must report the same class: another class, or none, fails with `SamlError::AssertionValidationFailed`. Many IdPs do not report the class they were asked for. Keycloak answers `unspecified` by default, others answer a stronger class. Name each one you accept:
+
+```rust
+SamlConfig::new()
+    // ...
+    .authn_context_class(AuthnContextClass::PasswordProtectedTransport)
+    .accept_authn_context_class(AuthnContextClass::MultiFactor)
+```
+
+`AuthnContextClass::Custom` takes any other URN. Accepting `Unspecified` accepts whatever the IdP does not describe, so it enforces nothing. The class the IdP reported is in `SamlAuthResult::authn_context_class`.
+
+To ask more of one login, set `authn_context` on its request:
+
+```rust
+let mut request = saml.create_authn_request();
+request.authn_context = Some(AuthnContextClass::MultiFactor);
+saml.store_pending_request(&request, Some("/admin".to_string()))?;
+
+let redirect_url = request.to_redirect_url(Some("/admin"));
+// Keep request.id in the cookie, as with start_login
+```
+
+Its response must report that class, and no other. The classes given to `accept_authn_context_class` stand in for the configured class only: accepted for an ordinary login, they do not answer a request that asks for more. Change the request before `store_pending_request`, which records what it asks for.
+
+The user of the browser decides which login to complete. Before an operation that needs the stronger one, look at `authn_context_class` in the result, not at the fact that a login was started for it.
+
+### The Username
+
+The username of the signed-in user is the `NameID`, as the IdP wrote it and with nothing about where it comes from. Two sources can therefore give one name to two people: two IdPs, each with its `alice`, or an IdP next to local accounts, LDAP or another login. Whatever your application keeps under the username, such as data, an account lock, a remember-me token or roles looked up in your own database, is then shared between them. Whoever chooses names at one IdP can also pick the name of a local administrator.
+
+With a single IdP and no other login there is nothing to do. Otherwise, put the source in the name before the user goes into the session. Use one `SamlConfig` and one `SamlAuthenticator` per IdP, each with its own ACS route, so that the route knows which IdP signed the response:
+
+```rust
+use actix_security::http::security::User;
+
+let result = saml.process_response_for(&form.saml_response, expected_request_id)?;
+
+// SAML users have no local password: `{null}` matches none
+let user = User::with_encoded_password(
+    &format!("saml-corp:{}", result.name_id),
+    "{null}".to_string(),
+)
+.roles(result.user.get_roles())
+.authorities(result.user.get_authorities());
+```
+
+Choose a prefix that no other login can produce: a local sign-up form must refuse names that start with it. Or look up `(IdP, NameID)` in a table of linked accounts and sign in the account it names. Do not link an account because the email address is the same, unless you trust that IdP for the addresses of that domain.
+
+An email address can be given to someone else one day. `NameIdFormat::Persistent` asks for an identifier that is not reused. `NameIdFormat::Transient` gives a new one at each login, so it cannot name an account.
+
+### Forcing a New Authentication
+
+An IdP reuses the session it has with the user, so a login says that they signed in there at some point, maybe hours ago. `force_authn` asks the IdP to authenticate them again, before a sensitive operation for example:
+
+```rust
+let request = saml.create_authn_request().force_authn(true);
+saml.store_pending_request(&request, Some("/admin".to_string()))?;
+
+let redirect_url = request.to_redirect_url(Some("/admin"));
+// Keep request.id in the cookie, as with start_login
+```
+
+The browser can take `ForceAuthn` out of the request on its way to the IdP. So the response to such a request must have an `AuthnInstant` no older than the request, and not in the future, both within `max_clock_skew` (2 minutes by default). Without one it fails with `SamlError::AssertionValidationFailed`, with one that cannot be read with `InvalidTimestamp`, and with an older one with `TimeConditionNotMet`.
+
+This rests on the IdP writing the time of the authentication in `AuthnInstant`. Keycloak 26.4 writes the time of the response, even when it reuses its session, so the check always passes there and proves nothing. To see what yours does, sign in twice in the same browser and compare `SamlAuthResult::authn_instant`: the second value must be the first one. With Keycloak, use OpenID Connect and [`max_authentication_age`](../authentication/oauth2.md) when the date of the authentication matters.
+
+`authn_instant` is `None` when the assertion has no date that can be read, which only the response to a forced request is refused for. As with the class, look at it in the result before the sensitive operation: the user of the browser may complete another login than the one you started for it. A response to no request (`allow_unsolicited_responses(true)`) is held to none of what a request asks for; its `in_response_to` is `None`.
+
+### NameID Format
+
+`name_id_format` is sent in the `AuthnRequest`, and the `NameID` of the assertion must have the same `Format`. Another format, `unspecified` or no `Format` at all fails with `SamlError::AssertionValidationFailed`. `Unspecified` is the default and accepts any format. Set another one when the username matters to your application: the request is not signed, so the browser can ask for a format of its own, and some IdPs then give the same person another name.
+
+The Okta, Azure AD and Google Workspace presets ask for `EmailAddress`. Some IdPs take the format from the settings of the application on their side and not from the request, and answer `unspecified` until it is set there. Set it at the IdP first. If you cannot, name what it sends:
+
+```rust
+SamlConfig::new()
+    // ...
+    .name_id_format(NameIdFormat::EmailAddress)
+    .accept_name_id_format(NameIdFormat::Unspecified)
+```
+
+The `NameID` becomes the username, so accept only a format whose values you know: `Unspecified` says nothing about what the IdP puts there.
+
+A format set on one request (`request.name_id_format`) follows the rule of `authn_context`: its response must have that format, whatever is accepted for the configured one.
+
+### Request Signing
+
+`AuthnRequest`s go through the HTTP-Redirect binding and are not signed; the SP metadata says `AuthnRequestsSigned="false"`. An IdP that requires signed requests cannot be used.
 
 ## SAML Routes
 
 You need to set up routes to handle SAML flow:
 
 ```rust
-use actix_security::http::security::SamlAuthenticator;
+use actix_security::http::security::{is_safe_redirect, SamlAuthenticator}; // is_safe_redirect: feature form-login
 use actix_web::cookie::{time::Duration, Cookie, SameSite};
 use actix_web::{web, HttpRequest, HttpResponse};
 use serde::Deserialize;
@@ -157,7 +247,14 @@ async fn saml_login(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
     // start_login creates and stores the AuthnRequest. The relay state is
     // handed back by process_response_for; it must be a relative path on
     // this application, never a value taken from the request.
-    let login = saml.start_login(Some("/dashboard"));
+    let login = match saml.start_login(Some("/dashboard")) {
+        Ok(login) => login,
+        Err(e) => {
+            // The relay state is too long.
+            log::warn!("SAML login refused: {}", e);
+            return HttpResponse::BadRequest().finish();
+        }
+    };
 
     HttpResponse::Found()
         .insert_header(("Location", login.redirect_url))
@@ -177,13 +274,14 @@ async fn saml_acs(
 
     match saml.process_response_for(&form.saml_response, expected_request_id) {
         Ok(auth_result) => {
-            // auth_result contains: user, session_index, name_id, attributes,
-            // relay_state, in_response_to. Store the user in the session,
+            // auth_result contains: user, session_index, session_not_on_or_after,
+            // authn_context_class, authn_instant, name_id, name_id_format,
+            // attributes, relay_state, in_response_to. Store the user in the session,
             // then redirect to the stored relay state after checking it is a
-            // relative path.
+            // local path.
             let target = auth_result
                 .relay_state
-                .filter(|s| s.starts_with('/') && !s.starts_with("//"))
+                .filter(|s| is_safe_redirect(s))
                 .unwrap_or_else(|| "/".to_string());
             cookie.make_removal();
             HttpResponse::Found()
@@ -235,9 +333,13 @@ App::new().service(
 
 `process_response_for` has its own limit, `max_response_size`, on the `SAMLResponse` value: see [Limits on a response](#limits-on-a-response).
 
+### Session Lifetime
+
+`SamlAuthResult::session_not_on_or_after` is the time at which the IdP wants the session to end, when it sends one (`SessionNotOnOrAfter`). The library refuses a response past it, and does not end your session later: store it with the user and log the user out by then.
+
 ### Pending Requests
 
-The requests that wait for a response are kept in memory by the `SamlAuthenticator`, for 10 minutes at most and up to 100,000 of them. When the table is full, a new login takes the place of the oldest one, whose response is then rejected: that user has to log in again. Anyone can start logins, so limit the rate of the login route like that of the ACS (see [Security Considerations](#security-considerations)). The relay state is stored with the request: keep it short.
+The requests that wait for a response are kept in memory by the `SamlAuthenticator`, for 10 minutes at most and up to 100,000 of them. When the table is full, a new login takes the place of the oldest one, whose response is then rejected: that user has to log in again. Anyone can start logins, so limit the rate of the login route like that of the ACS (see [Security Considerations](#security-considerations)). The relay state is stored with the request and may take 1024 bytes: `start_login` and `store_pending_request` return `SamlError::RelayStateTooLong` for a longer one. It also travels through the IdP. The SAML bindings specification allows 80 bytes there, so an IdP may refuse more: for a long return path, keep the path in your session and pass a short key.
 
 ## SP Metadata Generation
 
@@ -261,9 +363,12 @@ async fn saml_metadata(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 - **InResponseTo**: must equal the request ID passed as `expected_request_id` ([Tying the Response to the Browser](#tying-the-response-to-the-browser)) and name a request stored by `start_login` or `store_pending_request` less than 10 minutes ago. The stored request is removed once the signatures verify, whatever happens next, so a rejected signed response cannot be retried; an unsigned or wrongly signed response leaves it in place. A response without `InResponseTo` is rejected unless `allow_unsolicited_responses(true)` is set. Without that option, a signature must also cover the request ID: either the response itself is signed, or the signed assertion carries `InResponseTo` on a `SubjectConfirmationData`. The SAML Web Browser SSO profile requires the latter of every IdP that answers a request.
 - **Status**: must be `urn:oasis:names:tc:SAML:2.0:status:Success`.
 - **Destination**: required, must equal `acs_url`.
-- **Issuer**: the response and assertion issuer must equal `idp_entity_id` when it is configured.
+- **Issuer**: the response and assertion issuer must equal `idp_entity_id`, which is required.
 - **Timing**: `Conditions/NotOnOrAfter` is required. It, `NotBefore` and `SessionNotOnOrAfter` must be valid `xs:dateTime` values (`SamlError::InvalidTimestamp` otherwise) and hold at the current time, within `max_clock_skew`.
-- **Audience**: the assertion must list `entity_id` in an `AudienceRestriction`; an assertion without one is rejected.
+- **Audience**: the assertion must have an `AudienceRestriction`, and `entity_id` must be one of the audiences of each of them.
+- **Authentication context**: the class must be the configured one or an accepted one, when there is one, or the class this request asked for when it is another. See [Authentication Level](#authentication-level).
+- **New authentication**: the response to a request sent with `force_authn(true)` must have an `AuthnInstant` no older than that request. See [Forcing a New Authentication](#forcing-a-new-authentication).
+- **NameID format**: the `Format` must be the configured one or an accepted one, unless the configured one is `Unspecified`. See [NameID Format](#nameid-format).
 - **Subject confirmation**: at least one `SubjectConfirmation` must use the `bearer` method, with `SubjectConfirmationData` whose `Recipient` equals `acs_url` and whose `NotOnOrAfter` (required) and `NotBefore` hold at the current time. Other confirmations are ignored. Any `InResponseTo` on a confirmation must equal the response's.
 - **Replay**: the response ID and the assertion ID are remembered until the assertion's `NotOnOrAfter` plus `max_clock_skew`, and a second response reusing either is rejected. Unexpired IDs are never evicted: when the cache (100,000 entries) is full, responses are rejected. The cache lives in the `SamlAuthenticator`, so it is per process; several instances behind a load balancer need sticky sessions or a shared replay store.
 
@@ -314,10 +419,11 @@ match result {
     Err(SamlError::InvalidResponse(msg)) => {}             // size, InResponseTo, Destination, issuer, replay
     Err(SamlError::XmlParsingError(msg)) => {}             // malformed XML, a limit exceeded, required element missing
     Err(SamlError::InvalidTimestamp(attribute)) => {}      // NotBefore/NotOnOrAfter not an xs:dateTime
-    Err(SamlError::TimeConditionNotMet(msg)) => {}         // assertion expired or not yet valid
+    Err(SamlError::TimeConditionNotMet(msg)) => {}         // assertion expired or not yet valid, authentication too old
     Err(SamlError::AudienceRestrictionNotMet(msg)) => {}   // entity_id not an audience
-    Err(SamlError::AssertionValidationFailed(msg)) => {}   // missing NotOnOrAfter or NameID, issuer mismatch
+    Err(SamlError::AssertionValidationFailed(msg)) => {}   // missing NotOnOrAfter, issuer, class or NameID format mismatch
     Err(SamlError::IdpError(SamlStatusCode::AuthnFailed, message)) => {} // IdP status
+    // Err(SamlError::RelayStateTooLong) comes from start_login
     Err(other) => {}
     Ok(auth_result) => {}
 }
@@ -330,10 +436,24 @@ Map SAML attributes to application roles and authorities:
 ```rust
 let config = SamlConfig::new()
     // ... base configuration
-    .role_attribute("groups")          // each value becomes an upper-cased role
+    .role_attribute("groups")          // each value becomes a role, in upper case (ASCII letters only)
     .authority_attribute("permissions") // each value becomes an authority
     .default_roles(vec!["USER".to_string()]);
 ```
+
+Without a mapping, the names chosen at the IdP are your roles: whoever can create a group named `admin` there makes administrators here. Name the values you trust instead:
+
+```rust
+let config = SamlConfig::new()
+    // ... base configuration
+    .role_attribute("groups")
+    .role_mapping("erp-administrators", "ADMIN")
+    .role_mapping("erp-users", "USER");
+```
+
+The value is compared exactly, case included, and the role is used as written. Once one `role_mapping` is set, a value without a mapping gives no role. `default_roles` are given to every user in both cases; the default is `USER`.
+
+`map_attribute("mail", "email")` turns the first value of the `mail` attribute into the authority `email:<value>`. `email` is the only field it takes. Read the other attributes from `SamlAuthResult::attributes`.
 
 ## Single Logout (SLO)
 
@@ -371,9 +491,10 @@ async fn saml_logout(saml: web::Data<SamlAuthenticator>) -> HttpResponse {
 1. **Keep signatures required**: `want_assertions_signed(false)` without `want_response_signed(true)` accepts unsigned responses, so anyone who can post to the ACS URL picks the user. Only use it on a development machine.
 2. **Use HTTPS**: Always use HTTPS for ACS URL in production
 3. **Tie the response to the browser**: call `process_response_for` with the request ID kept for this browser, not the deprecated `process_response`, which accepts the response to anyone's request. See [Tying the Response to the Browser](#tying-the-response-to-the-browser).
-4. **Relay state**: `SamlAuthResult::relay_state` is the value your application stored, not the form field posted by the IdP. Still check it is a relative path before redirecting.
+4. **Relay state**: `SamlAuthResult::relay_state` is the value your application stored, not the form field posted by the IdP. Still check it with `is_safe_redirect` before redirecting: a filter on `//` alone lets `/\evil.example` through, which browsers read as another host.
 5. **Error responses**: return a generic 401 and log the `SamlError`; its message names the failed check.
 6. **Certificate Management**: Keep IdP certificates up to date; an IdP key rollover means updating `idp_certificate`
 7. **Clock Synchronization**: Ensure servers have synchronized time
-8. **Authentication level**: requesting an `authn_context_class` does not enforce it. See [Options with a limited effect](#options-with-a-limited-effect).
-9. **Rate-limit the login route and the ACS URL**: logins started fast enough push out those of other users ([Pending Requests](#pending-requests)). The ACS accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.
+8. **Authentication level**: set `authn_context_class` when the application depends on MFA or another kind of authentication. Without it any class is accepted. See [Authentication Level](#authentication-level).
+9. **Usernames**: with more than one IdP, or other logins next to SAML, put the source in the username. See [The Username](#the-username).
+10. **Rate-limit the login route and the ACS URL**: logins started fast enough push out those of other users ([Pending Requests](#pending-requests)). The ACS accepts unauthenticated posts, and each one is parsed before its signature can be checked. The [limits](#limits-on-a-response) bound the cost of one response, not their number. Put a [rate limiter](./rate-limiting.md) or a reverse proxy limit in front of it.

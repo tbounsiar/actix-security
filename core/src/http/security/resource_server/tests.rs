@@ -18,6 +18,7 @@ const AUDIENCE: &str = "orders-api";
 
 static KEY_A: OnceLock<RsaPrivateKey> = OnceLock::new();
 static KEY_B: OnceLock<RsaPrivateKey> = OnceLock::new();
+const URI: &str = "https://idp.example.com/jwks";
 
 fn key_a() -> &'static RsaPrivateKey {
     KEY_A.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
@@ -139,9 +140,11 @@ impl std::future::Future for YieldOnce {
 }
 
 fn config() -> JwkSetConfig {
-    JwkSetConfig::new("https://idp.example.com/jwks")
-        .issuer(ISSUER)
-        .audience(AUDIENCE)
+    config_for(URI)
+}
+
+fn config_for(uri: &str) -> JwkSetConfig {
+    JwkSetConfig::new(uri).issuer(ISSUER).audience(AUDIENCE)
 }
 
 fn decoder(config: JwkSetConfig, fetcher: &FakeFetcher) -> JwkSetDecoder {
@@ -153,19 +156,54 @@ mod configuration {
 
     #[test]
     fn requires_https() {
-        let err = JwkSetDecoder::new(JwkSetConfig::new("http://idp.example.com/jwks")).unwrap_err();
+        let err = JwkSetDecoder::new(config_for("http://idp.example.com/jwks")).unwrap_err();
         assert!(matches!(err, ResourceServerError::Configuration(_)));
-        assert!(JwkSetDecoder::new(JwkSetConfig::new("https://idp.example.com/jwks")).is_ok());
+        assert!(JwkSetDecoder::new(config()).is_ok());
         assert!(JwkSetDecoder::new(
-            JwkSetConfig::new("http://localhost:8080/jwks").dangerous_allow_http()
+            config_for("http://localhost:8080/jwks").dangerous_allow_http()
         )
         .is_ok());
     }
 
     #[test]
     fn rejects_invalid_uri() {
-        assert!(JwkSetDecoder::new(JwkSetConfig::new("not a uri")).is_err());
-        assert!(JwkSetDecoder::new(JwkSetConfig::new("file:///etc/jwks.json")).is_err());
+        assert!(JwkSetDecoder::new(config_for("not a uri")).is_err());
+        assert!(JwkSetDecoder::new(config_for("file:///etc/jwks.json")).is_err());
+    }
+
+    fn refusal(config: JwkSetConfig) -> String {
+        match JwkSetDecoder::new(config) {
+            Err(ResourceServerError::Configuration(message)) => message,
+            other => panic!("built or failed otherwise: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issuer_and_audience_are_required_unless_given_up() {
+        let bare = || JwkSetConfig::new(URI);
+
+        assert!(refusal(bare()).contains("allow_any_issuer"));
+        assert!(refusal(bare().audience(AUDIENCE)).contains("allow_any_issuer"));
+        assert!(refusal(bare().allow_any_audience()).contains("allow_any_issuer"));
+        assert!(refusal(bare().issuer(ISSUER)).contains("allow_any_audience"));
+        assert!(refusal(bare().allow_any_issuer()).contains("allow_any_audience"));
+
+        for config in [
+            bare().issuer(ISSUER).audience(AUDIENCE),
+            bare().issuer(ISSUER).allow_any_audience(),
+            bare().allow_any_issuer().audience(AUDIENCE),
+            bare().allow_any_issuer().allow_any_audience(),
+        ] {
+            assert!(JwkSetDecoder::new(config).is_ok());
+        }
+    }
+
+    #[test]
+    fn contradictory_or_blank_issuer_and_audience_are_refused() {
+        assert!(refusal(config().allow_any_issuer()).contains("contradict"));
+        assert!(refusal(config().allow_any_audience()).contains("contradict"));
+        assert!(refusal(config().issuer(" ")).contains("blank"));
+        assert!(refusal(config().audience("")).contains("blank"));
     }
 
     #[test]
@@ -271,13 +309,63 @@ mod decoding {
     }
 
     #[actix_web::test]
-    async fn audience_is_not_checked_unless_configured() {
+    async fn each_opt_out_gives_up_its_own_check_only() {
         let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
-        let decoder = decoder(JwkSetConfig::new("https://idp.example.com/jwks"), &fetcher);
-        let mut other = claims();
-        other["aud"] = json!("other-api");
-        other["iss"] = json!("https://other.example.com");
-        assert!(decoder.decode(&sign(key_a(), "a", &other)).await.is_ok());
+        let any_audience = decoder(
+            JwkSetConfig::new(URI).issuer(ISSUER).allow_any_audience(),
+            &fetcher,
+        );
+        let any_issuer = decoder(
+            JwkSetConfig::new(URI).allow_any_issuer().audience(AUDIENCE),
+            &fetcher,
+        );
+        let mut other_aud = claims();
+        other_aud["aud"] = json!("other-api");
+        let mut no_aud = claims();
+        no_aud.as_object_mut().unwrap().remove("aud");
+        let mut other_iss = claims();
+        other_iss["iss"] = json!("https://other.example.com");
+        let mut no_iss = claims();
+        no_iss.as_object_mut().unwrap().remove("iss");
+
+        for claims in [other_aud, no_aud] {
+            let token = sign(key_a(), "a", &claims);
+            assert!(any_audience.decode(&token).await.is_ok(), "{claims}");
+            assert!(any_issuer.decode(&token).await.is_err(), "{claims}");
+        }
+        for claims in [other_iss, no_iss] {
+            let token = sign(key_a(), "a", &claims);
+            assert!(any_issuer.decode(&token).await.is_ok(), "{claims}");
+            assert!(any_audience.decode(&token).await.is_err(), "{claims}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn dates_that_are_not_numbers_are_rejected() {
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
+        let decoder = decoder(config(), &fetcher);
+        let mut dated = claims();
+        dated["nbf"] = json!(now() - 60);
+        assert!(decoder.decode(&sign(key_a(), "a", &dated)).await.is_ok());
+
+        for name in ["exp", "nbf"] {
+            for value in [
+                json!(now().to_string()),
+                json!("never"),
+                json!(true),
+                json!(null),
+                json!([now()]),
+                json!({ "at": now() }),
+            ] {
+                let mut claims = dated.clone();
+                claims[name] = value;
+                assert_eq!(
+                    decoder.decode(&sign(key_a(), "a", &claims)).await,
+                    Err(ResourceServerError::InvalidToken),
+                    "{claims}"
+                );
+            }
+        }
     }
 
     #[actix_web::test]
@@ -305,7 +393,12 @@ mod decoding {
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some("a".into());
         let public_der = key_a().n().to_bytes_be();
-        let token = encode(&header, &claims(), &EncodingKey::from_secret(&public_der)).unwrap();
+        let token = encode(
+            &header,
+            &claims(),
+            &EncodingKey::from_secret(&public_der).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             decoder.decode(&token).await,
             Err(ResourceServerError::InvalidToken)
@@ -377,9 +470,53 @@ mod decoding {
     }
 
     #[actix_web::test]
-    async fn typ_is_checked_only_when_required() {
+    async fn typ_of_another_kind_of_token_is_rejected_by_default() {
         let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
-        let any = decoder(config(), &fetcher);
+        let decoder = decoder(config(), &fetcher);
+
+        let mut accepted = vec![json!({"alg": "RS256", "kid": "a"})];
+        for typ in [
+            "JWT",
+            "jwt",
+            "application/jwt",
+            "at+jwt",
+            "AT+JWT",
+            "application/at+jwt",
+        ] {
+            accepted.push(json!({"alg": "RS256", "kid": "a", "typ": typ}));
+        }
+        for header in accepted {
+            assert!(
+                decoder.decode(&sign_with_header(&header)).await.is_ok(),
+                "{header}"
+            );
+        }
+
+        for typ in [
+            json!("logout+jwt"),
+            json!("dpop+jwt"),
+            json!("secevent+jwt"),
+            json!("application/logout+jwt"),
+            json!("id_token"),
+            json!("JOSE"),
+            json!(""),
+            json!("application/"),
+            json!("text/jwt"),
+            json!(7),
+        ] {
+            let header = json!({"alg": "RS256", "kid": "a", "typ": typ});
+            assert_eq!(
+                decoder.decode(&sign_with_header(&header)).await,
+                Err(ResourceServerError::InvalidToken),
+                "{header}"
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn required_typ_replaces_the_default_rule() {
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
+        let custom = decoder(config().required_typ("example-at+jwt"), &fetcher);
         let access_only = decoder(config().required_typ("at+jwt"), &fetcher);
         let full_name = decoder(config().required_typ("application/at+jwt"), &fetcher);
 
@@ -393,6 +530,11 @@ mod decoding {
             assert!(access_only.decode(&token).await.is_ok(), "{typ}");
             assert!(full_name.decode(&token).await.is_ok(), "{typ}");
         }
+
+        let token = sign_with_header(&json!({"alg": "RS256", "kid": "a", "typ": "example-at+jwt"}));
+        assert!(custom.decode(&token).await.is_ok());
+        let token = sign(key_a(), "a", &claims());
+        assert!(custom.decode(&token).await.is_err());
 
         let untyped = json!({"alg": "RS256", "kid": "a"});
         let mut others = vec![untyped.clone()];
@@ -410,7 +552,6 @@ mod decoding {
         }
         for header in others {
             let token = sign_with_header(&header);
-            assert!(any.decode(&token).await.is_ok(), "{header}");
             assert_eq!(
                 access_only.decode(&token).await,
                 Err(ResourceServerError::InvalidToken),
@@ -473,11 +614,61 @@ mod key_set {
     #[actix_web::test]
     async fn unsupported_keys_do_not_discard_the_set() {
         let unknown = json!({"kty": "XYZ", "kid": "x"});
+        let malformed = json!({"kty": "RSA", "kid": 7});
         let mut odd_alg = jwk(key_b(), "b");
         odd_alg["alg"] = json!("ES999");
-        let fetcher = FakeFetcher::serving(jwk_set(vec![unknown, odd_alg, jwk(key_a(), "a")]));
+        let fetcher = FakeFetcher::serving(jwk_set(vec![
+            unknown,
+            malformed,
+            json!("not a key"),
+            odd_alg,
+            jwk(key_a(), "a"),
+        ]));
         let decoder = decoder(config(), &fetcher);
         assert!(decoder.decode(&sign(key_a(), "a", &claims())).await.is_ok());
+    }
+
+    #[actix_web::test]
+    async fn short_rsa_keys_are_ignored() {
+        let short = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(&short, "short"), jwk(key_a(), "a")]));
+        let decoder = decoder(config(), &fetcher);
+        assert_eq!(
+            decoder.decode(&sign(&short, "short", &claims())).await,
+            Err(ResourceServerError::UnknownKey)
+        );
+        assert!(decoder.decode(&sign(key_a(), "a", &claims())).await.is_ok());
+    }
+
+    #[actix_web::test]
+    async fn ed25519_key_verifies_its_own_algorithm() {
+        use jsonwebtoken::jwk::Jwk;
+
+        // PKCS#8 of an Ed25519 key: a fixed prefix, then 32 random bytes.
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(&rand::random::<[u8; 32]>());
+        let key = EncodingKey::from_ed_der(&der);
+        let mut public = Jwk::from_encoding_key(&key, Algorithm::EdDSA).unwrap();
+        public.common.key_id = Some("ed".into());
+
+        let fetcher = FakeFetcher::serving(jwk_set(vec![serde_json::to_value(&public).unwrap()]));
+        let decoder = decoder(
+            config().algorithms(vec![Algorithm::RS256, Algorithm::EdDSA]),
+            &fetcher,
+        );
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("ed".into());
+        let token = encode(&header, &claims(), &key).unwrap();
+        assert!(decoder.decode(&token).await.is_ok());
+        let (message, _) = token.rsplit_once('.').unwrap();
+        let forged = format!("{message}.{}", URL_SAFE_NO_PAD.encode([7u8; 64]));
+        assert_eq!(
+            decoder.decode(&forged).await,
+            Err(ResourceServerError::InvalidToken)
+        );
     }
 
     #[actix_web::test]
@@ -603,6 +794,34 @@ mod key_set {
         );
         assert!(first.is_ok() && second.is_ok() && third.is_ok());
         assert_eq!(fetcher.calls(), 1);
+    }
+
+    /// The token may be a good one: that is not a refused login.
+    #[cfg(feature = "audit")]
+    #[actix_web::test]
+    async fn outage_is_not_a_failed_login_in_the_audit_log() {
+        use crate::http::security::audit::testing::Captured;
+        use crate::http::security::{report, AsyncAuthenticator};
+        use actix_web::test::TestRequest;
+
+        let captured = Captured::start();
+        let authenticator =
+            BearerTokenAuthenticator::new(decoder(config(), &FakeFetcher::default()));
+        let token = sign(key_a(), "a", &claims());
+        let req = TestRequest::default()
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_srv_request();
+
+        assert!(authenticator.authenticate_request(&req).await.is_none());
+        report::authentication(&req, None, false, true);
+
+        assert_eq!(
+            captured.types(),
+            ["JWKS_REFRESH_FAILED", "AUTHENTICATION_BACKEND_ERROR"]
+        );
+        let events = captured.all();
+        assert_eq!(events[1].field("error"), "\"JWK Set unavailable\"");
+        captured.assert_without(&[&token]);
     }
 
     #[actix_web::test]
@@ -759,6 +978,44 @@ mod through_middleware {
         assert_eq!(status(Some(token), "/admin").await, StatusCode::FORBIDDEN);
     }
 
+    #[cfg(feature = "audit")]
+    #[actix_web::test]
+    async fn refused_token_is_reported_once() {
+        use crate::http::security::audit::testing::Captured;
+
+        let captured = Captured::start();
+        let mut expired = claims();
+        expired["exp"] = json!(now() - 3600);
+        for (token, reason) in [
+            (sign(key_b(), "a", &claims()), "invalid_token"),
+            (sign(key_a(), "a", &expired), "expired_token"),
+            (sign(key_a(), "unheard-of", &claims()), "unknown_key"),
+            ("two words".to_owned(), "malformed_credentials"),
+        ] {
+            assert_eq!(
+                status(Some(token.clone()), "/orders").await,
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                captured.types(),
+                ["AUTHENTICATION_FAILURE", "AUTHENTICATION_REQUIRED"]
+            );
+            let event = &captured.all()[0];
+            assert_eq!(event.field("reason"), reason);
+            assert_eq!(event.field("credential"), "bearer_token");
+            captured.assert_without(&[&token]);
+            captured.clear();
+        }
+
+        let token = sign(key_a(), "a", &claims());
+        status(Some(token.clone()), "/orders").await;
+        assert_eq!(
+            captured.types(),
+            ["AUTHENTICATION_SUCCESS", "ACCESS_GRANTED"]
+        );
+        captured.assert_without(&[&token]);
+    }
+
     #[actix_web::test]
     async fn role_from_nested_claim_grants_access() {
         let mut admin = claims();
@@ -784,7 +1041,7 @@ mod through_middleware {
 
 mod http_fetch {
     use super::*;
-    use actix_web::{web, App, HttpResponse, HttpServer};
+    use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer};
 
     /// Serves `/jwks`, a `/redirect` to it, and an oversized `/big` document
     /// on a random local port.
@@ -795,9 +1052,15 @@ mod http_fetch {
             App::new()
                 .route(
                     "/jwks",
-                    web::get().to(move || {
+                    web::get().to(move |req: HttpRequest| {
                         let body = body.clone();
                         async move {
+                            let user_agent = req.headers().get("user-agent");
+                            if user_agent.is_none_or(|v| {
+                                v != concat!("actix-security/", env!("CARGO_PKG_VERSION"))
+                            }) {
+                                return HttpResponse::Forbidden().finish();
+                            }
                             HttpResponse::Ok()
                                 .content_type("application/json")
                                 .body(body)

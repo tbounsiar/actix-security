@@ -116,23 +116,29 @@ Implement custom password hashing.
 ### Implement the Trait
 
 ```rust
-use actix_security::http::security::PasswordEncoder;
+use actix_security::http::security::{Argon2PasswordEncoder, PasswordEncoder};
 
+/// Argon2, with a key that is not in the database
 #[derive(Clone)]
-pub struct BcryptEncoder {
-    cost: u32,
+pub struct PepperedEncoder {
+    inner: Argon2PasswordEncoder,
+    pepper: [u8; 32],
 }
 
-impl PasswordEncoder for BcryptEncoder {
+impl PasswordEncoder for PepperedEncoder {
     fn encode(&self, raw_password: &str) -> String {
-        bcrypt::hash(raw_password, self.cost).unwrap()
+        self.inner.encode(&hmac_sha256_hex(&self.pepper, raw_password))
     }
 
     fn matches(&self, raw_password: &str, encoded_password: &str) -> bool {
-        bcrypt::verify(raw_password, encoded_password).unwrap_or(false)
+        self.inner
+            .matches(&hmac_sha256_hex(&self.pepper, raw_password), encoded_password)
     }
 }
 ```
+
+`encode` gets what a user typed: take the whole password, whatever its length.
+bcrypt reads 72 bytes and ignores the rest, for example.
 
 ### Use with DelegatingPasswordEncoder
 

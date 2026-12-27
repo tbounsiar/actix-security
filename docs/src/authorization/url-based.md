@@ -120,7 +120,10 @@ path, after percent-decoding. The library anchors it as `^(?:pattern)$`, so:
   the router decodes it, so encoding a path cannot escape a rule;
 - an invalid pattern panics when the authorizer is built, never silently
   disappears. So does a pattern with an Ant-style wildcard
-  ([Coming From Ant Patterns](#coming-from-ant-patterns)).
+  ([Coming From Ant Patterns](#coming-from-ant-patterns));
+- a pattern names the decoded character, `/my docs/.*` and not
+  `/my%20docs/.*`. A percent-encoded character in a pattern panics too: the
+  rule would miss the requests it was written for.
 
 Paths that the router and the rules could read differently are rejected with
 `400 Bad Request` before authentication: encoded slashes (`%2F`), encoded dots
@@ -172,7 +175,9 @@ The same goes for a plus sign sent as `%2B`. The router keeps `%2B` in the path
 it matches, while the `web::Path` extractor decodes it, so a handler gets the
 same name for `/files/a+b` and `/files/a%2Bb`. A request sent with `%2B` has to
 satisfy the rule for the path as sent and the pattern that matches it with `+`.
-Write `\+` in the pattern: `/files/a\+b` protects both spellings.
+Write `\+` in the pattern: `/files/a\+b` protects both spellings. `add_matcher`
+panics on a pattern that contains `%2B` itself, which would not cover a request
+sent with `+`.
 
 ## Unauthenticated Requests
 

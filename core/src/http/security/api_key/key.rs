@@ -10,9 +10,10 @@ const ID_RANDOM_LEN: usize = 16;
 
 /// Represents an API key with associated metadata and permissions.
 ///
-/// Every key gets an opaque, random `id` at construction. It is the fallback
-/// principal name when a key has neither a name nor an owner, so the secret
-/// key value itself never shows up as a username in logs or audit events.
+/// The key authenticates as its [`owner`](Self::owner). Every key also gets
+/// an opaque, random `id` at construction, the principal of a key without an
+/// owner, so the secret key value itself never shows up as a username in logs
+/// or audit events. The [`name`](Self::name) is a label, never an identity.
 /// The `Debug` output redacts the key value.
 ///
 /// # Example
@@ -33,7 +34,7 @@ pub struct ApiKey {
     key: String,
     /// Opaque identifier, unrelated to the key value
     id: String,
-    /// Human-readable name for the key
+    /// Human-readable label of the key
     name: Option<String>,
     /// Owner of the key (e.g., email, service name)
     owner: Option<String>,
@@ -110,19 +111,28 @@ impl ApiKey {
     /// Sets the opaque identifier, replacing the generated one.
     ///
     /// Use this when keys are persisted so the same id is reported across
-    /// restarts. The id must not be derived from the key value.
+    /// restarts. The id must not be derived from the key value. It is the
+    /// principal of a key without an owner: do not let users choose it.
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
     }
 
-    /// Sets the human-readable name for this key.
+    /// Sets the human-readable label of this key.
+    ///
+    /// It identifies nobody: the owner or the id is the authenticated
+    /// principal ([`principal_name`](Self::principal_name)), so users may
+    /// label their own keys freely.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
     }
 
-    /// Sets the owner of this key.
+    /// Sets the owner of this key, the username requests made with it get.
+    ///
+    /// It has to come from the application, not from whoever creates the
+    /// key: a rule on the username (`#owner == authentication.name`) treats
+    /// the key as this user.
     pub fn owner(mut self, owner: impl Into<String>) -> Self {
         self.owner = Some(owner.into());
         self
@@ -176,16 +186,18 @@ impl ApiKey {
         &self.id
     }
 
-    /// Returns the name used as the authenticated principal: the name, else
-    /// the owner, else the opaque id. Never the key value.
+    /// Returns the name used as the authenticated principal: the owner, or
+    /// the opaque id when there is none (or a blank one). Never the key
+    /// value, nor the label set with [`name`](Self::name): a user who labels
+    /// a key `admin` must not become `admin`.
     pub fn principal_name(&self) -> &str {
-        self.name
+        self.owner
             .as_deref()
-            .or(self.owner.as_deref())
+            .filter(|owner| !owner.trim().is_empty())
             .unwrap_or(&self.id)
     }
 
-    /// Returns the human-readable name.
+    /// Returns the human-readable label.
     pub fn get_name(&self) -> Option<&str> {
         self.name.as_deref()
     }
@@ -288,13 +300,13 @@ impl ApiKeyBuilder {
         self
     }
 
-    /// Sets the human-readable name.
+    /// Sets the human-readable label. See [`ApiKey::name`].
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.key.name = Some(name.into());
         self
     }
 
-    /// Sets the owner.
+    /// Sets the owner. See [`ApiKey::owner`].
     pub fn owner(mut self, owner: impl Into<String>) -> Self {
         self.key.owner = Some(owner.into());
         self
@@ -386,13 +398,21 @@ mod tests {
         let owned = ApiKey::new("sk_test_123").owner("svc@example.com");
         assert_eq!(owned.principal_name(), "svc@example.com");
 
-        let named = ApiKey::new("sk_test_123")
-            .owner("svc@example.com")
-            .name("Named");
-        assert_eq!(named.principal_name(), "Named");
+        let blank = ApiKey::new("sk_test_123").owner(" ");
+        assert_eq!(blank.principal_name(), blank.get_id());
 
         let explicit = ApiKey::builder("sk_test_123").id("key-42").build();
         assert_eq!(explicit.principal_name(), "key-42");
+    }
+
+    #[test]
+    fn label_is_never_the_principal() {
+        let owned = ApiKey::new("sk_test_123").owner("mallory").name("admin");
+        assert_eq!(owned.principal_name(), "mallory");
+        assert_eq!(owned.get_name(), Some("admin"));
+
+        let unowned = ApiKey::builder("sk_test_123").name("admin").build();
+        assert_eq!(unowned.principal_name(), unowned.get_id());
     }
 
     #[test]

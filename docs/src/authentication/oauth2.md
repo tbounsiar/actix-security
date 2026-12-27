@@ -16,7 +16,7 @@ Enable OAuth2 support in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.6", features = ["oauth2"] }
+actix-security = { version = "0.7", features = ["oauth2"] }
 ```
 
 ## Quick Start
@@ -60,6 +60,27 @@ let config = OAuth2Config::new(
 // GitHub doesn't support OIDC, so no discovery needed
 let client = OAuth2Client::new_basic(config)?;
 ```
+
+### Microsoft
+
+Microsoft has one issuer per tenant, so `issuer_uri` is required:
+
+```rust
+let config = OAuth2Config::new(
+    std::env::var("MICROSOFT_CLIENT_ID").unwrap(),
+    std::env::var("MICROSOFT_CLIENT_SECRET").unwrap(),
+    "https://app.example.com/oauth2/callback/microsoft"
+)
+.provider(OAuth2Provider::Microsoft)
+.issuer_uri("https://login.microsoftonline.com/<tenant id>/v2.0");
+```
+
+Use the tenant id (a GUID), not a domain name: it is what the issuer contains.
+Without `issuer_uri`, or with the shared `common`, `organizations` or
+`consumers` endpoint, `OAuth2Client::new` returns `OAuth2Error::Configuration`
+before it sends anything. The ID tokens of those endpoints carry the tenant of
+the user as issuer, and accepting any tenant would let anyone with a Microsoft
+account sign in.
 
 ## Supported Providers
 
@@ -108,23 +129,17 @@ let config = OAuth2Config::new(id, secret, redirect)
 assert_eq!(config.registration_id, "my-google-oauth");
 ```
 
+It is also the first part of the [principal name](#principal-name), so it cannot be empty or contain `|`, and changing it renames every user of the provider. `OAuth2Provider::Custom` has no default: set one, different for each provider. `OAuth2ClientRepository::from_configs` refuses two configurations with the same ID.
+
 ## Configuration Options
 
 ```rust
 let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
     // Use a pre-configured provider
-    .provider(OAuth2Provider::Google)
+    .provider(OAuth2Provider::Keycloak)
 
-    // Or configure custom endpoints
-    .authorization_uri("https://auth.example.com/authorize")
-    .token_uri("https://auth.example.com/token")
-    .userinfo_uri("https://auth.example.com/userinfo")
-
-    // OIDC issuer for auto-discovery
-    .issuer_uri("https://auth.example.com")
-
-    // Issuer in ID tokens, when it differs from issuer_uri (see below)
-    .public_issuer_uri("https://sso.example.com")
+    // OIDC: discovery gives the endpoints and the signing keys
+    .issuer_uri("https://auth.example.com/realms/demo")
 
     // Scopes
     .scopes(vec!["openid", "email", "profile"])
@@ -133,25 +148,56 @@ let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
     // PKCE (enabled by default, for every provider)
     .use_pkce(true)
 
-    // Username attribute extraction
+    // Claim that gives the subject part of the principal name (default: "sub")
     .username_attribute("sub")
 
-    // Use the verified email as principal instead of sub (opt-in, see below)
-    .use_email_as_username(true)
+    // Extra parameters of the authorization URL
+    .authorization_param("prompt", "consent")
 
-    // Custom authorization parameters
-    .authorization_param("prompt", "consent");
+    // What the ID token must say about the authentication
+    .required_acr_values(["gold"])
+    .max_authentication_age(Duration::from_secs(3600));
 ```
+
+For a provider without OIDC, set `authorization_uri`, `token_uri` and `userinfo_uri` instead of `issuer_uri`. With OIDC they are not used.
+
+`authorization_param` is refused, when the client is built, for the parameters the client controls: `client_id`, `redirect_uri`, `response_type`, `response_mode`, `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`, `request` and `request_uri`. `max_age` is refused too: use `max_authentication_age`, which also checks the answer.
 
 ### OIDC providers and discovery
 
-For providers where `supports_oidc()` is true (Google, Microsoft, Apple,
-Okta, Auth0, Keycloak), `OAuth2Client::new` runs OIDC discovery against
-`issuer_uri`, or the provider's well-known issuer when none is set. If
-discovery fails, `new` returns `OAuth2Error::Discovery`; an OIDC provider
-without any issuer returns `OAuth2Error::Configuration`. Use
-`OAuth2Client::new_basic` when you deliberately want an OAuth2-only client
-without ID token validation.
+`OAuth2Client::new` uses OIDC when `issuer_uri` is set, whatever the provider,
+and for the providers where `supports_oidc()` is true (Google, Microsoft,
+Apple, Okta, Auth0, Keycloak). It runs discovery against `issuer_uri`, or the
+provider's well-known issuer when none is set (Google and Apple). Logins then need a nonce and a
+valid ID token. If discovery fails, `new` returns `OAuth2Error::Discovery`; an
+OIDC provider without any issuer returns `OAuth2Error::Configuration`.
+
+Use `OAuth2Client::new_basic` when you deliberately want an OAuth2-only client
+without ID token validation. It returns `OAuth2Error::Configuration` when the
+configuration relies on an ID token: `issuer_uri`, `public_issuer_uri`,
+`required_acr_values` or `max_authentication_age`.
+
+### Requiring a kind of authentication
+
+`required_acr_values` lists the `acr` values you accept, and
+`max_authentication_age` limits how long ago the user signed in at the
+provider:
+
+```rust
+let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
+    .provider(OAuth2Provider::Keycloak)
+    .issuer_uri("https://sso.example.com/realms/demo")
+    .required_acr_values(["gold"])
+    .max_authentication_age(Duration::from_secs(600));
+```
+
+The client sends `acr_values` and `max_age` in the authorization URL, then
+checks the ID token, because a provider may ignore the request. A login whose
+`acr` is missing or not in the list, or whose `auth_time` is missing or too
+old, fails with `OAuth2Error::TokenValidation`. The age is checked with 60
+seconds of tolerance. The meaning of an `acr` value is up to the provider. The
+three claims are also available as `acr`, `amr` and `auth_time` in
+`IdTokenClaims`.
 
 ### Internal and public issuer
 
@@ -164,7 +210,9 @@ address the application can reach and `public_issuer_uri` to the one in the
 let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
     .provider(OAuth2Provider::Keycloak)
     .issuer_uri("http://keycloak:8080/realms/demo")
-    .public_issuer_uri("https://sso.example.com/realms/demo");
+    .public_issuer_uri("https://sso.example.com/realms/demo")
+    // http:// inside the Compose network (see "Requests to the provider")
+    .dangerous_allow_http();
 ```
 
 Discovery fetches `http://keycloak:8080/realms/demo/.well-known/openid-configuration`
@@ -181,61 +229,112 @@ browsers can reach and token and JWKS endpoints the application can reach
 Each discovery, token and userinfo request ends after 10 seconds, the
 connection included, and a response over 512 KiB is refused: a provider that
 stops answering fails the login instead of holding it. Redirects are not
-followed.
+followed. The user agent is `actix-security/<version>`; GitHub refuses requests
+without one.
 
-`http://` endpoints are accepted, so that a provider on the development
-machine works. Nothing warns about one in production: use `https://` for every
-endpoint there, because the client secret, the authorization codes and the
-tokens go through these requests.
+Every provider URL must use `https://`: the client secret, the authorization
+codes and the tokens go through these requests. `OAuth2Client::new` and
+`new_basic` return `OAuth2Error::Configuration` for a configured `http://`
+URL, and `OAuth2Error::Discovery` for one in the discovery document. There is
+no exception for `localhost`. For a provider on the same host or on a private
+container network, call `dangerous_allow_http()`; everything above then
+crosses that network in clear text. The redirect URI is not concerned.
+
+### Key rotation
+
+`OAuth2Client::new` reads the signing keys of an OIDC provider. The client
+reads them again, by running discovery with all its checks:
+
+- when no key it has verifies an ID token. The same token is then checked once
+  more, so the user of the first login after a rotation notices nothing;
+- at the first login after the keys are 5 minutes old, so that a key the
+  provider withdrew stops being accepted.
+
+Two discoveries are at least 30 seconds apart, and concurrent logins share one.
+If discovery fails, the keys already read serve until they are one hour old.
+After that, or when an ID token needs a key that could not be read,
+`exchange_code` returns `OAuth2Error::Discovery` until the provider answers
+again. With the `audit` feature, each failure logs a `JWKS_REFRESH_FAILED`
+warning. These limits are fixed.
+
+Build the client once, before `HttpServer::new`, and clone it for each worker:
+clones share the keys.
 
 ## Authorization Code Flow
 
-### Step 1: Generate Authorization URL
+The handlers below need the `session` and `csrf` features next to `oauth2`.
+
+### Step 1: Start the login
+
+`authorization_url` returns what the callback needs to check that it answers this login. Keep it in the session:
 
 ```rust
-use actix_web::{get, web, HttpResponse};
+use actix_security::http::security::oauth2::OAuth2ClientRepository;
 use actix_session::Session;
+use actix_web::http::header::LOCATION;
+use actix_web::{post, web, HttpResponse};
+use serde::{Deserialize, Serialize};
 
-#[get("/oauth2/authorize/{provider}")]
+const PENDING_LOGIN: &str = "pending_login";
+
+#[derive(Serialize, Deserialize)]
+struct PendingLogin {
+    provider: String,
+    state: String,
+    pkce_verifier: Option<String>,
+    nonce: Option<String>,
+}
+
+#[post("/oauth2/authorize/{provider}")]
 async fn authorize(
     provider: web::Path<String>,
     session: Session,
     clients: web::Data<OAuth2ClientRepository>,
 ) -> HttpResponse {
-    let client = clients.get_client(&provider).unwrap();
-
-    // Generate authorization URL with PKCE and nonce
-    let (auth_url, state, pkce_verifier, nonce) = client.authorization_url();
-
-    // Store state in session for CSRF protection
-    session.insert("oauth2_state", state.secret()).unwrap();
-
-    // Store PKCE verifier for token exchange
-    if let Some(verifier) = pkce_verifier {
-        session.insert("oauth2_pkce", verifier.secret()).unwrap();
+    let Some(client) = clients.get_client(&provider) else {
+        return HttpResponse::NotFound().finish();
+    };
+    let (url, state, pkce_verifier, nonce) = client.authorization_url();
+    let pending = PendingLogin {
+        provider: provider.into_inner(),
+        state: state.secret().clone(),
+        pkce_verifier: pkce_verifier.map(|verifier| verifier.secret().clone()),
+        nonce: nonce.map(|nonce| nonce.secret().clone()),
+    };
+    if session.insert(PENDING_LOGIN, pending).is_err() {
+        return HttpResponse::InternalServerError().finish();
     }
+    see_other(url.as_str())
+}
 
-    // Store nonce for OIDC token validation
-    if let Some(n) = nonce {
-        session.insert("oauth2_nonce", n.secret()).unwrap();
-    }
-
-    HttpResponse::Found()
-        .append_header(("Location", auth_url.to_string()))
+fn see_other(location: &str) -> HttpResponse {
+    HttpResponse::SeeOther()
+        .insert_header((LOCATION, location))
         .finish()
 }
 ```
 
-### Step 2: Handle Callback
+### Step 2: Handle the callback
+
+The callback takes the pending login out of the session before it checks anything, so that it serves once, whatever becomes of it. `SessionAuthenticator::login` then stores the user:
 
 ```rust
-use actix_security::http::security::oauth2::validate_state;
-use oauth2::{CsrfToken, PkceCodeVerifier};
-use openidconnect::Nonce;
+use std::sync::LazyLock;
+
+use actix_security::http::security::oauth2::{validate_state, Nonce, PkceCodeVerifier};
+use actix_security::http::security::{
+    SessionAuthenticator, SessionConfig, SessionFixationStrategy,
+};
+use actix_web::get;
+
+/// Shared by the handlers and the authenticator. `NewSession`: a login starts
+/// from an empty session, with a new CSRF token.
+static SESSION_CONFIG: LazyLock<SessionConfig> =
+    LazyLock::new(|| SessionConfig::new().fixation_strategy(SessionFixationStrategy::NewSession));
 
 #[derive(Deserialize)]
 struct CallbackQuery {
-    code: String,
+    code: Option<String>,
     state: Option<String>,
 }
 
@@ -246,45 +345,43 @@ async fn callback(
     session: Session,
     clients: web::Data<OAuth2ClientRepository>,
 ) -> HttpResponse {
-    let client = clients.get_client(&provider).unwrap();
-
-    // Verify state (CSRF protection): both sides must be present and are
-    // compared in constant time
-    let stored_state: Option<String> = session.get("oauth2_state").ok().flatten();
-    session.remove("oauth2_state");
-    if !validate_state(stored_state.as_deref(), query.state.as_deref()) {
-        return HttpResponse::BadRequest().body("Invalid state");
+    let pending = session
+        .remove_as::<PendingLogin>(PENDING_LOGIN)
+        .and_then(Result::ok)
+        // The code of one provider must not be sent to another.
+        .filter(|pending| pending.provider == *provider);
+    let expected_state = pending.as_ref().map(|pending| pending.state.as_str());
+    if !validate_state(expected_state, query.state.as_deref()) {
+        return HttpResponse::BadRequest().body("No login in progress, or not this one");
     }
+    let (Some(pending), Some(client), Some(code)) = (
+        pending,
+        clients.get_client(&provider),
+        query.code.as_deref(),
+    ) else {
+        // The provider sends an `error` instead of a code when the user refuses.
+        return HttpResponse::Unauthorized().body("Login refused");
+    };
 
-    // Retrieve PKCE verifier
-    let pkce_verifier = session
-        .get::<String>("oauth2_pkce")
-        .unwrap()
-        .map(|s| PkceCodeVerifier::new(s));
-
-    // Retrieve nonce for OIDC: required by exchange_code on the OIDC path
-    let nonce = session
-        .get::<String>("oauth2_nonce")
-        .unwrap()
-        .map(|s| Nonce::new(s));
-
-    // Exchange code for tokens
-    let (oauth2_user, oidc_user) = client
-        .exchange_code(&query.code, pkce_verifier, nonce.as_ref())
-        .await
-        .map_err(|e| HttpResponse::InternalServerError().body(e.to_string()))?;
-
-    // Convert to authenticated user
-    let user = oauth2_user.to_user();
-
-    // Store user in session
-    session.insert("user", serde_json::to_string(&oauth2_user).unwrap()).unwrap();
-
-    HttpResponse::Found()
-        .append_header(("Location", "/"))
-        .finish()
+    let result = client
+        .exchange_code(
+            code,
+            pending.pkce_verifier.map(PkceCodeVerifier::new),
+            pending.nonce.map(Nonce::new).as_ref(),
+        )
+        .await;
+    // The second value is the `OidcUser`, with the claims of the ID token.
+    let Ok((user, _)) = result else {
+        return HttpResponse::Unauthorized().body("Login failed");
+    };
+    if SessionAuthenticator::login(&session, &user.to_user(), &SESSION_CONFIG).is_err() {
+        return HttpResponse::InternalServerError().finish();
+    }
+    see_other("/profile")
 }
 ```
+
+`PkceCodeVerifier` and `Nonce` are the types of the `oauth2` and `openidconnect` crates, exported by the module: the application does not depend on these crates.
 
 ## OAuth2User
 
@@ -292,7 +389,9 @@ The `OAuth2User` contains information retrieved from the OAuth2 provider:
 
 ```rust
 pub struct OAuth2User {
-    pub sub: String,              // Unique identifier
+    pub sub: String,              // Subject: identifier at the provider
+    pub registration_id: String,  // Which provider
+    pub issuer: Option<String>,   // Issuer of the ID token (OIDC only)
     pub name: Option<String>,
     pub email: Option<String>,
     pub email_verified: Option<bool>,
@@ -302,11 +401,12 @@ pub struct OAuth2User {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
     pub expires_at: Option<i64>,
-    pub provider: String,
+    pub username_subject: Option<String>,
     pub use_email_as_username: bool,
+    pub use_bare_subject_as_username: bool,
 }
 
-// Get the principal name: sub by default
+// Get the principal name, "google|1234567890" for instance
 let username = oauth2_user.username();
 
 // Convert to security User
@@ -316,12 +416,39 @@ let user = oauth2_user.to_user();
 
 ### Principal name
 
-`username()` returns `sub`, the provider's stable unique identifier. It
-returns the email only when both conditions hold:
+`username()` returns `<registration id>|<subject>`, for example
+`github|583231`. The subject alone is only unique at one provider: without the
+prefix, whoever holds the subject `583231` at another provider would be the
+same user. `sub`, `registration_id` and `issuer` are also there separately, for
+an account table keyed by provider and subject.
+
+The subject is the `sub` claim of the ID token. Without OIDC it is the first of
+`sub`, `id` and `user_id` in the userinfo response. A login name such as
+GitHub's `login` is never used: a user can change it and someone else can take
+the old one. `username_attribute` names another claim, for instance `oid` at
+Microsoft. It has to be stable and unique at the provider, and a login without
+it fails. `email` is refused there.
+
+An application with a single provider can keep the bare subject:
+
+```rust
+let config = OAuth2Config::new("client-id", "client-secret", "redirect-uri")
+    .provider(OAuth2Provider::Google)
+    .use_bare_subject_as_username(true);
+```
+
+Remove that option before adding a second provider.
+
+`username()` returns the email only when both conditions hold:
 
 - the configuration opted in with `OAuth2Config::use_email_as_username(true)`
   (copied to `OAuth2User::use_email_as_username`), and
 - the provider reported `email_verified == true`.
+
+Reserve it to a provider that is authoritative for the address, such as the
+directory of your organization. The name then says nothing about the provider,
+so each provider with this option can sign in as any address it declares
+verified.
 
 An unverified or missing email never becomes the principal: at a provider
 that does not verify addresses, an attacker could otherwise register a
@@ -349,11 +476,17 @@ pub struct IdTokenClaims {
     pub aud: Vec<String>,  // Audience
     pub exp: i64,       // Expiration
     pub iat: i64,       // Issued at
-    pub auth_time: Option<i64>,
-    pub nonce: Option<String>,
-    pub at_hash: Option<String>,
+    pub auth_time: Option<i64>,  // When the user signed in at the provider
+    pub acr: Option<String>,     // Level of authentication
+    pub amr: Vec<String>,        // Methods: "pwd", "otp"...
+    pub nonce: Option<String>,   // Nonce of the login
+    pub at_hash: Option<String>, // Hash of the access token, if the provider sends it
 }
 ```
+
+`exchange_code` has already checked them. When the ID token has an `at_hash`
+that is not the one of the access token received with it, the login fails with
+`OAuth2Error::TokenValidation`.
 
 ## Multiple Providers
 
@@ -381,80 +514,115 @@ App::new()
 
 ## Custom Provider
 
-Configure a custom OAuth2/OIDC provider:
+For an OIDC provider, the issuer is enough:
 
 ```rust
 let config = OAuth2Config::new("client-id", "secret", "redirect-uri")
-    .registration_id("custom")
-    .authorization_uri("https://custom.example.com/oauth/authorize")
-    .token_uri("https://custom.example.com/oauth/token")
-    .userinfo_uri("https://custom.example.com/oauth/userinfo")
-    // For OIDC with discovery:
-    .issuer_uri("https://custom.example.com")
+    .registration_id("corporate")
+    .issuer_uri("https://sso.example.com")
     .scopes(vec!["openid", "email", "profile"]);
+let client = OAuth2Client::new(config).await?;
+```
+
+For a plain OAuth2 provider, give the three endpoints:
+
+```rust
+let config = OAuth2Config::new("client-id", "secret", "redirect-uri")
+    .registration_id("forge")
+    .authorization_uri("https://forge.example.com/oauth/authorize")
+    .token_uri("https://forge.example.com/oauth/token")
+    .userinfo_uri("https://forge.example.com/oauth/userinfo")
+    .scopes(vec!["read_user"]);
+let client = OAuth2Client::new_basic(config)?;
 ```
 
 ## Complete Example
 
+The rest of the application around the two handlers above:
+
 ```rust
-use actix_web::{get, web, App, HttpServer, HttpResponse};
-use actix_session::{Session, SessionMiddleware, storage::CookieSessionStore};
+use actix_security::http::security::middleware::SecurityTransform;
+use actix_security::http::security::oauth2::{OAuth2Config, OAuth2Provider};
+use actix_security::http::security::{AuthenticatedUser, CsrfConfig, CsrfProtection, CsrfToken};
+use actix_session::{storage::CookieSessionStore, SessionMiddleware};
 use actix_web::cookie::Key;
-use actix_security::http::security::oauth2::{
-    OAuth2Config, OAuth2Provider, OAuth2Client, OAuth2ClientRepository
-};
+use actix_web::{App, HttpServer};
+
+#[get("/")]
+async fn index(csrf: web::ReqData<CsrfToken>) -> HttpResponse {
+    let token = csrf.value();
+    HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .body(format!(
+            r#"<form method="post" action="/oauth2/authorize/google">
+    <input type="hidden" name="_csrf" value="{token}">
+    <button type="submit">Sign in with Google</button>
+</form>
+<form method="post" action="/logout">
+    <input type="hidden" name="_csrf" value="{token}">
+    <button type="submit">Logout</button>
+</form>"#
+        ))
+}
+
+/// The `AuthenticatedUser` extractor answers 401 when nobody is signed in.
+#[get("/profile")]
+async fn profile(user: AuthenticatedUser) -> String {
+    format!("Signed in as {}", user.get_username())
+}
+
+/// Ends the session of this application. The user stays signed in at Google.
+#[post("/logout")]
+async fn logout(session: Session) -> HttpResponse {
+    SessionAuthenticator::logout(&session, &SESSION_CONFIG);
+    see_other("/")
+}
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    // Configure OAuth2 providers
-    let google_config = OAuth2Config::new(
-        std::env::var("GOOGLE_CLIENT_ID").unwrap(),
-        std::env::var("GOOGLE_CLIENT_SECRET").unwrap(),
-        "http://localhost:8080/oauth2/callback/google"
+    let google = OAuth2Config::new(
+        std::env::var("GOOGLE_CLIENT_ID").expect("GOOGLE_CLIENT_ID"),
+        std::env::var("GOOGLE_CLIENT_SECRET").expect("GOOGLE_CLIENT_SECRET"),
+        "http://localhost:8080/oauth2/callback/google",
     )
     .provider(OAuth2Provider::Google);
 
-    let repository = OAuth2ClientRepository::from_configs(vec![google_config])
+    let clients = OAuth2ClientRepository::from_configs(vec![google])
         .await
-        .expect("Failed to create OAuth2 repository");
+        .expect("OAuth2 clients");
 
-    let secret_key = Key::generate();
+    // Load it from your secret store: with a new key at each start, a restart
+    // ends every session.
+    let session_key = Key::generate();
 
     HttpServer::new(move || {
         App::new()
+            .app_data(web::Data::new(clients.clone()))
+            // The last middleware registered runs first: the CSRF check and
+            // the authenticator read the session.
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(|| SessionAuthenticator::new(SESSION_CONFIG.clone()))
+                    .method_security_only(),
+            )
+            .wrap(CsrfProtection::new(CsrfConfig::new()))
             .wrap(SessionMiddleware::new(
                 CookieSessionStore::default(),
-                secret_key.clone()
+                session_key.clone(),
             ))
-            .app_data(web::Data::new(repository.clone()))
-            .service(login_page)
+            .service(index)
             .service(authorize)
             .service(callback)
             .service(profile)
+            .service(logout)
     })
     .bind("127.0.0.1:8080")?
     .run()
     .await
 }
-
-#[get("/login")]
-async fn login_page() -> HttpResponse {
-    HttpResponse::Ok().body(r#"
-        <a href="/oauth2/authorize/google">Login with Google</a>
-    "#)
-}
-
-#[get("/profile")]
-async fn profile(session: Session) -> HttpResponse {
-    if let Some(user_json) = session.get::<String>("user").unwrap() {
-        HttpResponse::Ok().body(format!("Logged in as: {}", user_json))
-    } else {
-        HttpResponse::Found()
-            .append_header(("Location", "/login"))
-            .finish()
-    }
-}
 ```
+
+`examples/src/oauth2_google` and `examples/src/oidc_keycloak` are complete programs built this way. The second one also takes roles from the access token and signs the user out of Keycloak.
 
 ## Client Credentials (service-to-service)
 

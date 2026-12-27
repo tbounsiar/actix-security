@@ -4,6 +4,7 @@ use super::config::{ApiKeyConfig, ApiKeyLocation};
 use super::error::ApiKeyError;
 use super::key::ApiKey;
 use super::repository::{ApiKeyRepository, AsyncApiKeyRepository};
+use crate::http::security::report::{credential, Refusals, Report};
 use crate::http::security::{AsyncAuthenticator, Authenticator, User};
 use actix_web::dev::ServiceRequest;
 use futures_util::future::LocalBoxFuture;
@@ -67,7 +68,9 @@ impl<R: ApiKeyRepository> ApiKeyAuthenticator<R> {
 impl<R: ApiKeyRepository + 'static> Authenticator for ApiKeyAuthenticator<R> {
     fn get_user(&self, req: &ServiceRequest) -> Option<User> {
         let key_value = extract_key(&self.config, req)?;
-        self.validate_key(&key_value).ok()
+        self.validate_key(&key_value)
+            .map_err(|error| refusal(&error).defer(req))
+            .ok()
     }
 }
 
@@ -129,7 +132,14 @@ impl<R: AsyncApiKeyRepository + 'static> AsyncAuthenticator for AsyncApiKeyAuthe
     fn authenticate_request(&self, req: &ServiceRequest) -> LocalBoxFuture<'static, Option<User>> {
         let key_value = extract_key(&self.config, req);
         let authenticator = self.clone();
-        Box::pin(async move { authenticator.validate_key(&key_value?).await.ok() })
+        let refusals = Refusals::of(req);
+        Box::pin(async move {
+            authenticator
+                .validate_key(&key_value?)
+                .await
+                .map_err(|error| refusals.add(refusal(&error)))
+                .ok()
+        })
     }
 }
 
@@ -140,6 +150,16 @@ impl<R: AsyncApiKeyRepository> Clone for AsyncApiKeyAuthenticator<R> {
             config: Arc::clone(&self.config),
         }
     }
+}
+
+/// What the audit log says of a key that was not accepted.
+fn refusal(error: &ApiKeyError) -> Report {
+    let reason = match error {
+        ApiKeyError::Expired => "expired_api_key",
+        ApiKeyError::Disabled => "disabled_api_key",
+        _ => "invalid_api_key",
+    };
+    Report::failure(credential::API_KEY, reason)
 }
 
 /// Extracts the API key from the request based on configured locations.
@@ -204,7 +224,7 @@ fn check_key(config: &ApiKeyConfig, api_key: Option<ApiKey>) -> Result<User, Api
         return Err(ApiKeyError::Expired);
     }
 
-    // The principal is name, owner or opaque id, never the key itself.
+    // The principal is the owner or the opaque id, never the key itself.
     let mut user = User::new(
         api_key.principal_name().to_string(),
         String::new(), // No password for API keys
@@ -236,6 +256,7 @@ mod tests {
             .with_key(
                 ApiKey::new("valid_key")
                     .name("Test Key")
+                    .owner("alice")
                     .roles(vec!["API_USER".into()])
                     .authorities(vec!["api:read".into()]),
             )
@@ -262,7 +283,7 @@ mod tests {
 
         let user = auth.get_user(&req);
         assert!(user.is_some());
-        assert_eq!(user.unwrap().get_username(), "Test Key");
+        assert_eq!(user.unwrap().get_username(), "alice");
     }
 
     #[test]
@@ -387,7 +408,7 @@ mod tests {
             .uri("/?api_key=valid_key")
             .insert_header(("X-API-Key", ""))
             .to_srv_request();
-        assert_eq!(auth.get_user(&req).unwrap().get_username(), "Test Key");
+        assert_eq!(auth.get_user(&req).unwrap().get_username(), "alice");
     }
 
     #[test]
@@ -462,6 +483,21 @@ mod tests {
     }
 
     #[test]
+    fn label_of_a_key_does_not_impersonate_a_user() {
+        let repo = InMemoryApiKeyRepository::new()
+            .with_key(ApiKey::new("sk_owned").owner("mallory").name("admin"))
+            .with_key(ApiKey::new("sk_unowned").id("key-42").name("admin"));
+        let auth = ApiKeyAuthenticator::new(repo);
+
+        for (key, principal) in [("sk_owned", "mallory"), ("sk_unowned", "key-42")] {
+            let req = TestRequest::default()
+                .insert_header(("X-API-Key", key))
+                .to_srv_request();
+            assert_eq!(auth.get_user(&req).unwrap().get_username(), principal);
+        }
+    }
+
+    #[test]
     fn username_never_equals_the_key() {
         let repo = InMemoryApiKeyRepository::new()
             .with_key(ApiKey::new("sk_bare_key"))
@@ -515,6 +551,7 @@ mod async_tests {
         let keys = [
             ApiKey::new("valid_key")
                 .name("Test Key")
+                .owner("alice")
                 .roles(vec!["API_USER".into()]),
             ApiKey::new("disabled_key").enabled(false),
             ApiKey::new("expired_key").expires_at(SystemTime::UNIX_EPOCH),
@@ -543,7 +580,7 @@ mod async_tests {
             .await
             .expect("authenticated");
 
-        assert_eq!(user.get_username(), "Test Key");
+        assert_eq!(user.get_username(), "alice");
         assert!(user.has_role("API_USER"));
     }
 
@@ -611,7 +648,7 @@ mod async_tests {
         assert_eq!(count(), 2);
 
         let with_value = AsyncApiKeyAuthenticator::new(AnswersWith(
-            ApiKey::new("stored-value").name("set-key"),
+            ApiKey::new("stored-value").owner("set-key"),
             lookups.clone(),
         ))
         .config(ApiKeyConfig::header("X-API-Key"));

@@ -54,6 +54,8 @@ use std::time::Instant;
 
 use tokio::sync::Semaphore;
 
+use crate::http::security::report::{credential, Event, Report};
+
 /// Checks that may wait for each one that runs, in the shared limit.
 const SHARED_WAITING_PER_CHECK: usize = 16;
 
@@ -89,6 +91,19 @@ pub enum PasswordCheckError {
     /// that account from the others.
     #[display("the password check did not finish")]
     Interrupted,
+}
+
+impl PasswordCheckError {
+    /// What the audit log says of a password that was not checked.
+    pub(crate) fn report(self) -> Report {
+        match self {
+            Self::Overloaded => Report::new(Event::AuthenticationUnavailable).reason("overloaded"),
+            Self::Interrupted => Report::new(Event::AuthenticationBackendError)
+                .credential(credential::PASSWORD)
+                .error(&self)
+                .regardless(),
+        }
+    }
 }
 
 /// Runs password checks on the blocking thread pool, a bounded number at a
@@ -310,14 +325,11 @@ impl PasswordCheckLimit {
     #[cfg(feature = "audit")]
     fn log_refusal(&self, refused: u64) {
         if self.takes_the_log_line(self.inner.created.elapsed().as_secs()) {
-            tracing::warn!(
-                target: "actix_security::audit",
-                event_type = "PASSWORD_CHECK_REFUSED",
-                refused_total = refused,
-                concurrent = self.inner.concurrent,
-                waiting = self.inner.waiting,
-                "Password checks refused: too many are running or waiting"
-            );
+            Report::new(Event::PasswordCheckRefused)
+                .detail("refused_total", &refused)
+                .detail("concurrent", &self.inner.concurrent)
+                .detail("waiting", &self.inner.waiting)
+                .emit();
         }
     }
 

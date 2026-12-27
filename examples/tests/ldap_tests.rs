@@ -1,79 +1,19 @@
 //! Integration tests for the ldap_auth example.
 //!
-//! `LdapAuthenticator` is given to `SecurityTransform` directly: these tests
-//! check that the awaited bind reaches the authorizer and the handlers.
+//! They run the routes of the example itself, and check that the awaited bind
+//! reaches the authorizer and the handlers.
 
-use actix_security::http::security::middleware::SecurityTransform;
-use actix_security::http::security::web::{Access, RequestMatcherAuthorizer};
-use actix_security::http::security::{
-    AuthenticatedUser, AuthorizationManager, LdapAuthenticator, LdapConfig, MockLdapClient,
-};
+#[allow(dead_code)]
+#[path = "../src/ldap_auth/main.rs"]
+mod example;
+
 use actix_security_examples::credentials::basic_auth;
 use actix_security_examples::server::{assert_forbidden, assert_ok, assert_unauthorized};
-use actix_web::{get, test, web, App, HttpResponse, Responder};
-use std::collections::HashMap;
-
-#[get("/profile")]
-async fn profile(user: AuthenticatedUser) -> impl Responder {
-    HttpResponse::Ok().body(user.get_username().to_string())
-}
-
-#[get("/admin")]
-async fn admin(user: AuthenticatedUser) -> impl Responder {
-    HttpResponse::Ok().body(format!("Admin: {}", user.get_username()))
-}
-
-#[get("/health")]
-async fn health() -> impl Responder {
-    HttpResponse::Ok().body("healthy")
-}
-
-fn authenticator() -> LdapAuthenticator {
-    let mock = MockLdapClient::new();
-    mock.add_user(
-        "john.doe",
-        "password",
-        HashMap::new(),
-        vec!["cn=users,ou=groups,dc=example,dc=com".to_string()],
-    );
-    mock.add_user(
-        "admin",
-        "admin123",
-        HashMap::new(),
-        vec![
-            "cn=users,ou=groups,dc=example,dc=com".to_string(),
-            "cn=admins,ou=groups,dc=example,dc=com".to_string(),
-        ],
-    );
-    let config = LdapConfig::new("ldap://localhost:389")
-        .base_dn("dc=example,dc=com")
-        .role_prefix("ROLE_")
-        .convert_to_uppercase(true);
-    LdapAuthenticator::new(config, mock)
-}
-
-fn authorizer() -> RequestMatcherAuthorizer {
-    AuthorizationManager::request_matcher()
-        .http_basic()
-        .add_matcher("/admin.*", Access::new().roles(vec!["ROLE_ADMINS"]))
-        .add_matcher("/profile.*", Access::new().roles(vec!["ROLE_USERS"]))
-}
+use actix_web::{test, App};
 
 macro_rules! app {
     () => {
-        test::init_service(
-            App::new().service(health).service(
-                web::scope("")
-                    .wrap(
-                        SecurityTransform::new()
-                            .config_authenticator(authenticator)
-                            .config_authorizer(authorizer),
-                    )
-                    .service(profile)
-                    .service(admin),
-            ),
-        )
-        .await
+        test::init_service(App::new().configure(example::routes)).await
     };
 }
 
@@ -87,7 +27,9 @@ async fn valid_credentials_reach_the_handler() {
     let res = test::call_service(&app, req).await;
 
     assert_ok(&res);
-    assert_eq!(test::read_body(res).await, "john.doe");
+    let body: serde_json::Value = test::read_body_json(res).await;
+    assert_eq!(body["username"], "john.doe");
+    assert_eq!(body["roles"], serde_json::json!(["ROLE_USERS"]));
 }
 
 #[actix_web::test]

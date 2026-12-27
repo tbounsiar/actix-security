@@ -56,6 +56,7 @@ use futures_util::future::LocalBoxFuture;
 use super::ant_matcher::AntMatcher;
 use super::firewall::check_path;
 use super::ip_address::IpAddressMatcher;
+use super::report::{Event, Report};
 
 /// Channel security requirement
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -436,6 +437,10 @@ where
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
         if let Err(err) = check_path(req.path()) {
+            Report::new(Event::FirewallRejected)
+                .reason(err.reason())
+                .request(req.request())
+                .emit();
             let response = err.error_response().map_into_right_body();
             let (http_req, _) = req.into_parts();
             return Box::pin(async move { Ok(ServiceResponse::new(http_req, response)) });
@@ -812,11 +817,9 @@ mod tests {
                     .wrap(ChannelSecurity::new(require_https()))
                     .route("/admin", web::get().to(HttpResponse::Ok)),
                 |_| {
-                    actix_web::dev::AppConfig::__priv_test_new(
-                        true,
-                        "example.com".into(),
-                        "127.0.0.1:443".parse().unwrap(),
-                    )
+                    actix_web::dev::AppConfig::new("127.0.0.1:443".parse().unwrap())
+                        .with_secure(true)
+                        .with_host("example.com")
                 },
             ))
             .await;

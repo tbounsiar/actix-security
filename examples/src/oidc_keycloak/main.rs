@@ -1,6 +1,8 @@
-//! OIDC Authentication with Keycloak Example
+//! OIDC Login with Keycloak Example
 //!
-//! This example demonstrates OpenID Connect authentication with Keycloak.
+//! `OAuth2Client` runs the authorization code flow: discovery, PKCE, state,
+//! nonce, validation of the ID token. The realm roles come from the access
+//! token, once `JwkSetDecoder` has verified it.
 //!
 //! # Prerequisites
 //!
@@ -11,433 +13,397 @@
 //! ```
 //!
 //! # Run
+//!
+//! The client secret is required. This one is the demo secret of the imported
+//! realm:
 //! ```bash
-//! cargo run -p actix-security-examples --bin oidc_keycloak
+//! KEYCLOAK_CLIENT_SECRET=actix-app-local cargo run -p actix-security-examples --bin oidc_keycloak
 //! ```
 //!
-//! The defaults match the imported realm. Override them with `KEYCLOAK_URL`,
-//! `KEYCLOAK_REALM`, `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET` and
-//! `REDIRECT_URI` to use another Keycloak.
+//! The other settings default to the imported realm. Override them with
+//! `KEYCLOAK_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_CLIENT_ID` and `REDIRECT_URI`
+//! to use another Keycloak.
 //!
 //! # Test
 //! Open http://localhost:8081 in a browser, click "Login with Keycloak" and
 //! sign in as `alice` / `password` (roles `user`, `admin`) or `bob` / `password`.
 
-use actix_security::http::security::oauth2::{generate_state, validate_state};
-use actix_security::http::security::OAuth2Config;
+use actix_security::http::security::middleware::SecurityTransform;
+use actix_security::http::security::oauth2::{validate_state, Nonce, PkceCodeVerifier};
+use actix_security::http::security::{
+    AuthenticatedUser, CsrfConfig, CsrfProtection, CsrfToken, JwkSetConfig, JwkSetDecoder,
+    OAuth2Client, OAuth2Config, OAuth2Provider, OAuth2User, OptionalUser, SessionAuthenticator,
+    SessionConfig, SessionFixationStrategy,
+};
+use actix_security::secured;
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
-use actix_web::{cookie::Key, get, web, App, HttpResponse, HttpServer, Responder};
+use actix_web::http::header::LOCATION;
+use actix_web::{cookie::Key, get, post, web, App, HttpResponse, HttpServer};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::env;
-use std::sync::Arc;
+use std::sync::LazyLock;
 
-/// Application configuration
+/// Session key of the login in progress.
+const PENDING_LOGIN: &str = "pending_login";
+/// Session key of the address shown on the home page.
+const EMAIL: &str = "email";
+
+/// Shared by the authenticator and the handlers.
+///
+/// `NewSession`: a login starts from an empty session, with a new CSRF token.
+/// What someone planted in this browser before is worth nothing after.
+static SESSION_CONFIG: LazyLock<SessionConfig> =
+    LazyLock::new(|| SessionConfig::new().fixation_strategy(SessionFixationStrategy::NewSession));
+
+pub struct Settings {
+    /// `<Keycloak URL>/realms/<realm>`
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+}
+
+/// The realm, as seen by this application.
 #[derive(Clone)]
-struct AppConfig {
-    keycloak_url: String,
-    realm: String,
-    client_id: String,
-    client_secret: String,
-    redirect_uri: String,
+pub struct Keycloak {
+    client: OAuth2Client,
+    access_tokens: JwkSetDecoder,
+    logout_url: Url,
 }
 
-impl AppConfig {
-    fn from_env() -> Self {
-        Self {
-            keycloak_url: env::var("KEYCLOAK_URL")
-                .unwrap_or_else(|_| "http://localhost:8180".to_string()),
-            realm: env::var("KEYCLOAK_REALM").unwrap_or_else(|_| "actix-demo".to_string()),
-            client_id: env::var("KEYCLOAK_CLIENT_ID").unwrap_or_else(|_| "actix-app".to_string()),
-            // Demo secret of the client in examples/keycloak/realm-actix-demo.json.
-            client_secret: env::var("KEYCLOAK_CLIENT_SECRET")
-                .unwrap_or_else(|_| "actix-app-local".to_string()),
-            redirect_uri: env::var("REDIRECT_URI")
-                .unwrap_or_else(|_| "http://localhost:8081/auth/callback".to_string()),
+impl Keycloak {
+    /// Reads the endpoints and the signing keys of the realm: Keycloak has to
+    /// be running.
+    pub async fn connect(settings: &Settings) -> Result<Self, String> {
+        let issuer = settings.issuer.as_str();
+        let mut oidc = OAuth2Config::new(
+            &settings.client_id,
+            &settings.client_secret,
+            &settings.redirect_uri,
+        )
+        .provider(OAuth2Provider::Keycloak)
+        .issuer_uri(issuer)
+        .scopes(vec!["openid", "email"]);
+        // Keycloak puts no audience for the client itself in its access
+        // tokens: `realm_roles` checks `azp` in its place.
+        let mut access_tokens =
+            JwkSetConfig::new(format!("{issuer}/protocol/openid-connect/certs"))
+                .issuer(issuer)
+                .allow_any_audience();
+        if is_local(issuer) {
+            // Not for production: the client secret and the tokens travel in
+            // clear text. The demo Keycloak runs without TLS on this machine;
+            // any other one has to be reached over HTTPS.
+            oidc = oidc.dangerous_allow_http();
+            access_tokens = access_tokens.dangerous_allow_http();
         }
-    }
 
-    fn issuer_url(&self) -> String {
-        format!("{}/realms/{}", self.keycloak_url, self.realm)
-    }
-
-    fn authorization_endpoint(&self) -> String {
-        format!(
-            "{}/realms/{}/protocol/openid-connect/auth",
-            self.keycloak_url, self.realm
+        let home = Url::parse(&settings.redirect_uri)
+            .and_then(|url| url.join("/"))
+            .map_err(|e| format!("invalid redirect URI: {e}"))?;
+        // Without an `id_token_hint`, Keycloak asks the user to confirm.
+        let logout_url = Url::parse_with_params(
+            &format!("{issuer}/protocol/openid-connect/logout"),
+            [
+                ("client_id", settings.client_id.as_str()),
+                ("post_logout_redirect_uri", home.as_str()),
+            ],
         )
+        .map_err(|e| format!("invalid issuer: {e}"))?;
+
+        Ok(Self {
+            client: OAuth2Client::new(oidc).await.map_err(|e| e.to_string())?,
+            access_tokens: JwkSetDecoder::new(access_tokens).map_err(|e| e.to_string())?,
+            logout_url,
+        })
     }
 
-    fn token_endpoint(&self) -> String {
-        format!(
-            "{}/realms/{}/protocol/openid-connect/token",
-            self.keycloak_url, self.realm
-        )
-    }
+    /// Realm roles of a user who just logged in. They are only in the access
+    /// token, which is verified before anything is read from it: signature,
+    /// issuer, expiry, then that it was issued to this client for this user.
+    async fn realm_roles(&self, user: &OAuth2User) -> Result<Vec<String>, String> {
+        let token = user.access_token.as_deref().ok_or("no access token")?;
+        let claims = self
+            .access_tokens
+            .decode(token)
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = |name: &str| claims.get(name).and_then(Value::as_str);
+        if text("azp") != Some(self.client.config().client_id.as_str())
+            || text("sub") != Some(user.sub.as_str())
+        {
+            return Err("the access token is not for this client and user".to_string());
+        }
 
-    fn userinfo_endpoint(&self) -> String {
-        format!(
-            "{}/realms/{}/protocol/openid-connect/userinfo",
-            self.keycloak_url, self.realm
-        )
-    }
-
-    fn logout_endpoint(&self) -> String {
-        format!(
-            "{}/realms/{}/protocol/openid-connect/logout",
-            self.keycloak_url, self.realm
-        )
+        Ok(claims
+            .get("realm_access")
+            .and_then(|access| access.get("roles"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|role| role.as_str().map(str::to_owned))
+            .collect())
     }
 }
 
-/// Stored user information in session
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SessionUser {
-    username: String,
-    email: Option<String>,
-    name: Option<String>,
-    roles: Vec<String>,
+/// What the callback needs to check that it answers the login this browser
+/// started.
+#[derive(Serialize, Deserialize)]
+struct PendingLogin {
+    state: String,
+    pkce_verifier: Option<String>,
+    nonce: Option<String>,
 }
 
-/// Application state
-struct AppState {
-    config: AppConfig,
-    #[allow(dead_code)] // Kept for reference/future use
-    oauth2_config: OAuth2Config,
+#[derive(Deserialize)]
+struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
 }
 
 /// Home page
 #[get("/")]
-async fn index(session: Session) -> impl Responder {
-    // Check if user is logged in
-    let user: Option<SessionUser> = session.get("user").ok().flatten();
-
-    match user {
+async fn index(
+    user: OptionalUser,
+    session: Session,
+    csrf: web::ReqData<CsrfToken>,
+) -> HttpResponse {
+    let content = match user.into_inner() {
         Some(user) => {
-            let html = format!(
-                r#"<!DOCTYPE html>
-<html>
-<head>
-    <title>Home - OIDC Keycloak Example</title>
-    <style>
-        body {{ font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; }}
-        .user-info {{ background: #f5f5f5; padding: 20px; border-radius: 8px; margin: 20px 0; }}
-        .user-info h2 {{ margin-top: 0; }}
-        button {{ padding: 10px 20px; font-size: 16px; cursor: pointer; }}
-        .logout {{ background: #dc3545; color: white; border: none; }}
-    </style>
-</head>
-<body>
-    <h1>Welcome!</h1>
-    <div class="user-info">
-        <h2>{}</h2>
-        <p><strong>Username:</strong> {}</p>
-        <p><strong>Email:</strong> {}</p>
-        <p><strong>Roles:</strong> {:?}</p>
-    </div>
-    <form action="/logout" method="get">
-        <button type="submit" class="logout">Logout</button>
-    </form>
-</body>
-</html>"#,
-                user.name.as_deref().unwrap_or(&user.username),
-                user.username,
-                user.email.as_deref().unwrap_or("N/A"),
-                user.roles
-            );
-            HttpResponse::Ok().content_type("text/html").body(html)
+            let email: Option<String> = session.get(EMAIL).ok().flatten();
+            format!(
+                r#"<p>Principal: <code>{}</code></p>
+    <p>Email: {}</p>
+    <p>Roles: {}</p>
+    <p><a href="/admin">Admin page</a></p>
+    <form method="post" action="/logout">
+        <input type="hidden" name="_csrf" value="{}">
+        <button type="submit">Logout</button>
+    </form>"#,
+                escape_html(user.get_username()),
+                escape_html(email.as_deref().unwrap_or("not verified by Keycloak")),
+                escape_html(&user.get_roles().join(", ")),
+                csrf.value(),
+            )
         }
-        None => {
-            let html = r#"<!DOCTYPE html>
+        None => format!(
+            r#"<form method="post" action="/auth/login">
+        <input type="hidden" name="_csrf" value="{}">
+        <button type="submit">Login with Keycloak</button>
+    </form>"#,
+            csrf.value(),
+        ),
+    };
+
+    HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .body(format!(
+            r#"<!DOCTYPE html>
 <html>
-<head>
-    <title>OIDC Keycloak Example</title>
-    <style>
-        body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; text-align: center; }
-        .login-btn {
-            display: inline-block; padding: 15px 30px; font-size: 18px;
-            background: #007bff; color: white; text-decoration: none;
-            border-radius: 4px; margin-top: 20px;
-        }
-        .login-btn:hover { background: #0056b3; }
-        .info { color: #666; margin-top: 30px; }
-    </style>
-</head>
+<head><title>OIDC Keycloak Example</title></head>
 <body>
     <h1>OIDC Keycloak Example</h1>
-    <p>This example demonstrates OpenID Connect authentication with Keycloak.</p>
-    <a href="/auth/login" class="login-btn">Login with Keycloak</a>
-    <div class="info">
-        <p>Make sure Keycloak is running at the configured URL.</p>
-        <p>Test users: <code>alice</code> / <code>password</code>, <code>bob</code> / <code>password</code>.</p>
-    </div>
+    {content}
 </body>
-</html>"#;
-            HttpResponse::Ok().content_type("text/html").body(html)
-        }
+</html>"#
+        ))
+}
+
+/// For users with the realm role `admin`
+#[secured("admin")]
+#[get("/admin")]
+async fn admin(user: AuthenticatedUser) -> HttpResponse {
+    HttpResponse::Ok().body(format!("Admin page for {}", user.get_username()))
+}
+
+/// Starts a login: redirects to Keycloak with a new state, nonce and PKCE
+/// challenge.
+#[post("/auth/login")]
+async fn login(session: Session, keycloak: web::Data<Keycloak>) -> HttpResponse {
+    let (url, state, pkce_verifier, nonce) = keycloak.client.authorization_url();
+    let pending = PendingLogin {
+        state: state.secret().clone(),
+        pkce_verifier: pkce_verifier.map(|verifier| verifier.secret().clone()),
+        nonce: nonce.map(|nonce| nonce.secret().clone()),
+    };
+    if session.insert(PENDING_LOGIN, pending).is_err() {
+        return HttpResponse::InternalServerError().finish();
     }
+    see_other(url.as_str())
 }
 
-/// Start OAuth2/OIDC login flow
-#[get("/auth/login")]
-async fn login(session: Session, data: web::Data<Arc<AppState>>) -> impl Responder {
-    // Generate state for CSRF protection
-    let state = generate_state();
-    session.insert("oauth2_state", &state).ok();
-
-    // Build authorization URL
-    let auth_url = format!(
-        "{}?client_id={}&redirect_uri={}&response_type=code&scope=openid%20profile%20email&state={}",
-        data.config.authorization_endpoint(),
-        data.config.client_id,
-        urlencoding::encode(&data.config.redirect_uri),
-        state
-    );
-
-    HttpResponse::Found()
-        .append_header(("Location", auth_url))
-        .finish()
-}
-
-/// OAuth2 callback - exchange code for tokens
+/// Keycloak sends the browser back here with a code.
 #[get("/auth/callback")]
 async fn callback(
     session: Session,
-    data: web::Data<Arc<AppState>>,
+    keycloak: web::Data<Keycloak>,
     query: web::Query<CallbackQuery>,
-) -> impl Responder {
-    // Verify state: both sides must be present and match in constant time
-    let stored_state: Option<String> = session.get("oauth2_state").ok().flatten();
-    session.remove("oauth2_state");
-    if !validate_state(stored_state.as_deref(), query.state.as_deref()) {
-        return HttpResponse::BadRequest().body("Invalid state parameter");
+) -> HttpResponse {
+    // Removed before anything is checked: a pending login serves once,
+    // whatever becomes of it.
+    let pending = session
+        .remove_as::<PendingLogin>(PENDING_LOGIN)
+        .and_then(Result::ok);
+    let expected_state = pending.as_ref().map(|pending| pending.state.as_str());
+    if !validate_state(expected_state, query.state.as_deref()) {
+        return HttpResponse::BadRequest().body("No login in progress, or not this one");
     }
+    let (Some(pending), Some(code)) = (pending, query.code.as_deref()) else {
+        // Keycloak sends an `error` instead of a code when the login fails.
+        return HttpResponse::Unauthorized().body("Login refused");
+    };
 
-    // Exchange code for tokens
-    // A 307/308 would resend the form, client secret included, to the new location.
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let user = match keycloak
+        .client
+        .exchange_code(
+            code,
+            pending.pkce_verifier.map(PkceCodeVerifier::new),
+            pending.nonce.map(Nonce::new).as_ref(),
+        )
+        .await
     {
-        Ok(client) => client,
-        Err(_) => return HttpResponse::InternalServerError().body("HTTP client error"),
-    };
-    let token_response = client
-        .post(data.config.token_endpoint())
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", &data.config.client_id),
-            ("client_secret", &data.config.client_secret),
-            ("code", &query.code),
-            ("redirect_uri", &data.config.redirect_uri),
-        ])
-        .send()
-        .await;
-
-    let tokens: TokenResponse = match token_response {
-        Ok(resp) if resp.status().is_success() => match resp.json().await {
-            Ok(t) => t,
-            Err(_) => return HttpResponse::BadGateway().body("Token exchange failed"),
-        },
-        Ok(resp) => {
-            log::warn!("token exchange failed with HTTP {}", resp.status());
-            return HttpResponse::BadGateway().body("Token exchange failed");
+        Ok((user, _)) => user,
+        Err(e) => {
+            log::warn!("Keycloak login failed: {e}");
+            return HttpResponse::Unauthorized().body("Login failed");
         }
-        Err(_) => return HttpResponse::BadGateway().body("Token exchange failed"),
+    };
+    let roles = match keycloak.realm_roles(&user).await {
+        Ok(roles) => roles,
+        Err(e) => {
+            log::warn!("Keycloak access token refused: {e}");
+            return HttpResponse::Unauthorized().body("Login failed");
+        }
     };
 
-    // Get user info
-    let userinfo_response = client
-        .get(data.config.userinfo_endpoint())
-        .bearer_auth(&tokens.access_token)
-        .send()
-        .await;
+    // The principal is `keycloak|<sub>`. `preferred_username` can change and
+    // be given to someone else: display it if you like, never key on it.
+    let principal = user.to_user().roles(&roles);
 
-    let userinfo: UserInfoResponse = match userinfo_response {
-        Ok(resp) => match resp.json().await {
-            Ok(u) => u,
-            Err(_) => return HttpResponse::BadGateway().body("Userinfo request failed"),
-        },
-        Err(_) => return HttpResponse::BadGateway().body("Userinfo request failed"),
-    };
+    let email = user
+        .email
+        .as_ref()
+        .filter(|_| user.email_verified == Some(true));
+    if SessionAuthenticator::login(&session, &principal, &SESSION_CONFIG).is_err()
+        || session.insert(EMAIL, email).is_err()
+    {
+        return HttpResponse::InternalServerError().finish();
+    }
+    see_other("/")
+}
 
-    // Extract roles from Keycloak token (realm_access.roles or resource_access)
-    let roles = extract_roles_from_token(&tokens.access_token);
+/// Ends the session of this application, then the one at Keycloak.
+#[post("/logout")]
+async fn logout(session: Session, keycloak: web::Data<Keycloak>) -> HttpResponse {
+    SessionAuthenticator::logout(&session, &SESSION_CONFIG);
+    see_other(keycloak.logout_url.as_str())
+}
 
-    // Store user in session
-    let session_user = SessionUser {
-        username: userinfo
-            .preferred_username
-            .unwrap_or_else(|| userinfo.sub.clone()),
-        email: userinfo.email,
-        name: userinfo.name,
-        roles,
-    };
-    session.insert("user", &session_user).ok();
-
-    // Redirect to home
-    HttpResponse::Found()
-        .append_header(("Location", "/"))
+fn see_other(location: &str) -> HttpResponse {
+    HttpResponse::SeeOther()
+        .insert_header((LOCATION, location))
         .finish()
 }
 
-/// Logout
-#[get("/logout")]
-async fn logout(session: Session, data: web::Data<Arc<AppState>>) -> impl Responder {
-    session.purge();
+/// Names and addresses come from the provider: never write them raw in a page.
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
 
-    // Keycloak 18+ rejects `redirect_uri`; without an id_token_hint it shows
-    // a logout confirmation page, then redirects.
-    let logout_url = format!(
-        "{}?client_id={}&post_logout_redirect_uri={}",
-        data.config.logout_endpoint(),
-        urlencoding::encode(&data.config.client_id),
-        urlencoding::encode("http://localhost:8081/")
+fn is_local(uri: &str) -> bool {
+    let url = Url::parse(uri).ok();
+    let host = url.as_ref().and_then(Url::host_str);
+    matches!(host, Some("localhost" | "127.0.0.1"))
+}
+
+fn authenticator() -> SessionAuthenticator {
+    SessionAuthenticator::new(SESSION_CONFIG.clone())
+}
+
+/// The routes with their middlewares.
+pub fn routes(cfg: &mut web::ServiceConfig, keycloak: &Keycloak, session_key: &Key) {
+    let https = keycloak
+        .client
+        .config()
+        .redirect_uri
+        .starts_with("https://");
+    let session = SessionMiddleware::builder(CookieSessionStore::default(), session_key.clone())
+        // Without `Secure` only for a redirect URI in http://, that is on a
+        // development machine. In production the cookie must be `Secure`.
+        .cookie_secure(https)
+        .build();
+
+    cfg.app_data(web::Data::new(keycloak.clone())).service(
+        web::scope("")
+            // The last middleware registered runs first: the session has to
+            // be loaded before the CSRF check and the authenticator read it.
+            .wrap(
+                SecurityTransform::new()
+                    .config_authenticator(authenticator)
+                    .method_security_only(),
+            )
+            .wrap(CsrfProtection::new(CsrfConfig::new()))
+            .wrap(session)
+            .service(index)
+            .service(admin)
+            .service(login)
+            .service(callback)
+            .service(logout),
     );
-
-    HttpResponse::Found()
-        .append_header(("Location", logout_url))
-        .finish()
 }
 
-/// OAuth2 callback query parameters
-#[derive(Deserialize)]
-struct CallbackQuery {
-    code: String,
-    state: Option<String>,
-}
-
-/// Token response from Keycloak
-#[derive(Deserialize)]
-#[allow(dead_code)] // Fields deserialized from API response
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    id_token: Option<String>,
-    token_type: String,
-    expires_in: u64,
-}
-
-/// UserInfo response from Keycloak
-#[derive(Deserialize)]
-#[allow(dead_code)] // Fields deserialized from API response
-struct UserInfoResponse {
-    sub: String,
-    #[serde(default)]
-    preferred_username: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    email_verified: Option<bool>,
-}
-
-/// Extract roles from JWT access token (Keycloak format)
-fn extract_roles_from_token(token: &str) -> Vec<String> {
-    // Decode JWT payload (second part)
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
-        return vec![];
-    }
-
-    // Decode base64url
-    let payload = match base64_url_decode(parts[1]) {
-        Some(p) => p,
-        None => return vec![],
-    };
-
-    // Parse JSON
-    let claims: serde_json::Value = match serde_json::from_slice(&payload) {
-        Ok(c) => c,
-        Err(_) => return vec![],
-    };
-
-    // Extract roles from realm_access.roles
-    let mut roles = vec![];
-    if let Some(realm_access) = claims.get("realm_access") {
-        if let Some(realm_roles) = realm_access.get("roles").and_then(|r| r.as_array()) {
-            for role in realm_roles {
-                if let Some(r) = role.as_str() {
-                    roles.push(r.to_string());
-                }
-            }
-        }
-    }
-
-    roles
-}
-
-fn base64_url_decode(input: &str) -> Option<Vec<u8>> {
-    use base64::prelude::*;
-
-    // Add padding if needed
-    let padded = match input.len() % 4 {
-        2 => format!("{}==", input),
-        3 => format!("{}=", input),
-        _ => input.to_string(),
-    };
-
-    // Replace URL-safe characters
-    let standard = padded.replace('-', "+").replace('_', "/");
-
-    BASE64_STANDARD.decode(&standard).ok()
+fn settings_from_env() -> Result<Settings, String> {
+    let or_default =
+        |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.to_string());
+    let client_secret = env::var("KEYCLOAK_CLIENT_SECRET")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or(
+            "KEYCLOAK_CLIENT_SECRET is not set. It is in the Credentials tab of the client; \
+             the README gives the one of the demo realm.",
+        )?;
+    Ok(Settings {
+        issuer: format!(
+            "{}/realms/{}",
+            or_default("KEYCLOAK_URL", "http://localhost:8180").trim_end_matches('/'),
+            or_default("KEYCLOAK_REALM", "actix-demo")
+        ),
+        client_id: or_default("KEYCLOAK_CLIENT_ID", "actix-app"),
+        client_secret,
+        redirect_uri: or_default("REDIRECT_URI", "http://localhost:8081/auth/callback"),
+    })
 }
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
-    let config = AppConfig::from_env();
-
-    // Build OAuth2 config (for reference, we do manual flow here for clarity)
-    let oauth2_config = OAuth2Config::new(
-        &config.client_id,
-        &config.client_secret,
-        &config.redirect_uri,
-    )
-    .authorization_uri(config.authorization_endpoint())
-    .token_uri(config.token_endpoint())
-    .userinfo_uri(config.userinfo_endpoint())
-    .scopes(vec!["openid", "profile", "email"]);
-
-    let state = Arc::new(AppState {
-        config: config.clone(),
-        oauth2_config,
+    let settings = settings_from_env().unwrap_or_else(|message| {
+        eprintln!("error: {message}");
+        std::process::exit(1);
+    });
+    let keycloak = Keycloak::connect(&settings).await.unwrap_or_else(|e| {
+        eprintln!("error: {e}. Is Keycloak running at {}?", settings.issuer);
+        std::process::exit(1);
     });
 
-    let secret_key = Key::generate();
+    // Demo only: a key generated at startup ends every session at each
+    // restart. In production, load it from your secret store.
+    let session_key = Key::generate();
 
     println!("=== OIDC Keycloak Example ===");
-    println!("Server running at http://localhost:8081");
-    println!();
-    println!("Keycloak configuration:");
-    println!("  URL: {}", config.keycloak_url);
-    println!("  Realm: {}", config.realm);
-    println!("  Client ID: {}", config.client_id);
-    println!("  Issuer: {}", config.issuer_url());
-    println!();
-    println!("Make sure Keycloak is running:");
-    println!("  docker compose -f examples/keycloak/compose.yaml up -d --wait");
-    println!();
+    println!("Issuer: {}", settings.issuer);
+    println!("Client ID: {}", settings.client_id);
     println!("Open http://localhost:8081 in your browser.");
-    println!();
 
-    HttpServer::new(move || {
-        App::new()
-            .wrap(
-                SessionMiddleware::builder(CookieSessionStore::default(), secret_key.clone())
-                    .cookie_secure(false)
-                    .build(),
-            )
-            .app_data(web::Data::new(state.clone()))
-            .service(index)
-            .service(login)
-            .service(callback)
-            .service(logout)
-    })
-    .bind("127.0.0.1:8081")?
-    .run()
-    .await
+    HttpServer::new(move || App::new().configure(|cfg| routes(cfg, &keycloak, &session_key)))
+        .bind("127.0.0.1:8081")?
+        .run()
+        .await
 }

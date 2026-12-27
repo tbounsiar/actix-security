@@ -128,6 +128,12 @@ pub struct SessionLimit {
 
 /// Registry of the sessions created by login.
 ///
+/// A principal is the username of the [`User`](crate::http::security::User)
+/// given to [`SessionAuthenticator::login`](super::SessionAuthenticator::login):
+/// the one the user store returned, not the one that was typed. The registry
+/// compares it exactly. To end the sessions of a user, load the user from the
+/// store and ask for its username.
+///
 /// # Spring Security Equivalent
 /// `SessionRegistry`
 ///

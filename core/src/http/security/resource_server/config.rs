@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use jsonwebtoken::Algorithm;
 
+use super::error::ResourceServerError;
+
 /// Configuration of a [`JwkSetDecoder`](super::JwkSetDecoder).
 ///
 /// # Spring Equivalent
@@ -27,7 +29,9 @@ use jsonwebtoken::Algorithm;
 pub struct JwkSetConfig {
     pub(crate) jwk_set_uri: String,
     pub(crate) issuer: Option<String>,
+    pub(crate) any_issuer: bool,
     pub(crate) audiences: Vec<String>,
+    pub(crate) any_audience: bool,
     pub(crate) required_typ: Option<String>,
     pub(crate) algorithms: Vec<Algorithm>,
     pub(crate) leeway_secs: u64,
@@ -54,15 +58,21 @@ impl JwkSetConfig {
 
     /// Creates a configuration that reads signing keys from `jwk_set_uri`.
     ///
-    /// Defaults: `RS256` only, no issuer or audience check, 60 seconds of
-    /// clock leeway, keys cached for 5 minutes and kept at most one hour when
-    /// the provider cannot be reached, at most one fetch every 30 seconds,
-    /// HTTPS required.
+    /// An issuer and an audience have to be set:
+    /// [`JwkSetDecoder::new`](super::JwkSetDecoder::new) refuses a
+    /// configuration without them. See [`issuer`](Self::issuer) and
+    /// [`audience`](Self::audience).
+    ///
+    /// Defaults: `RS256` only, 60 seconds of clock leeway, keys cached for 5
+    /// minutes and kept at most one hour when the provider cannot be reached,
+    /// at most one fetch every 30 seconds, HTTPS required.
     pub fn new(jwk_set_uri: impl Into<String>) -> Self {
         Self {
             jwk_set_uri: jwk_set_uri.into(),
             issuer: None,
+            any_issuer: false,
             audiences: Vec::new(),
+            any_audience: false,
             required_typ: None,
             algorithms: vec![Algorithm::RS256],
             leeway_secs: 60,
@@ -76,22 +86,57 @@ impl JwkSetConfig {
     }
 
     /// Requires the `iss` claim to equal `issuer`.
+    ///
+    /// Needed unless [`allow_any_issuer`](Self::allow_any_issuer) is called.
     pub fn issuer(mut self, issuer: impl Into<String>) -> Self {
         self.issuer = Some(issuer.into());
+        self
+    }
+
+    /// Does not check the `iss` claim.
+    ///
+    /// # Security
+    ///
+    /// Any token signed by a key of the JWK Set is then accepted, whoever it
+    /// says it comes from. Some providers publish one JWK Set for all their
+    /// tenants: a token of another tenant passes. Only use it when every
+    /// issuer that shares the keys is trusted, or when the application checks
+    /// `iss` itself.
+    pub fn allow_any_issuer(mut self) -> Self {
+        self.any_issuer = true;
         self
     }
 
     /// Requires the `aud` claim to contain `audience`. Can be called several
     /// times; the token must then carry at least one of them.
     ///
-    /// Without an audience, a token the provider issued for any other client
-    /// is accepted too.
+    /// Needed unless [`allow_any_audience`](Self::allow_any_audience) is
+    /// called.
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
         self.audiences.push(audience.into());
         self
     }
 
-    /// Requires the `typ` header parameter to be `typ` (default: not checked).
+    /// Does not check the `aud` claim.
+    ///
+    /// # Security
+    ///
+    /// A token the provider issued for any other API or client is then
+    /// accepted, ID tokens included. Whoever receives such a token can replay
+    /// it here. Only use it with a provider that puts no `aud` in its access
+    /// tokens, and look at another claim (`client_id`, `azp`, `scope`) in the
+    /// application.
+    pub fn allow_any_audience(mut self) -> Self {
+        self.any_audience = true;
+        self
+    }
+
+    /// Requires the `typ` header parameter to be `typ`.
+    ///
+    /// By default a token without `typ` is accepted, and one that has it must
+    /// say `JWT` or `at+jwt`: a logout token (`logout+jwt`) or a DPoP proof
+    /// (`dpop+jwt`) signed with the same keys is not an access token. A `typ`
+    /// set here replaces that rule, and the parameter becomes mandatory.
     ///
     /// With a provider that follows RFC 9068, `at+jwt` refuses anything that
     /// is not an access token, an ID token in particular. Many providers put
@@ -102,6 +147,41 @@ impl JwkSetConfig {
     pub fn required_typ(mut self, typ: impl Into<String>) -> Self {
         self.required_typ = Some(typ.into());
         self
+    }
+
+    /// Checks that the issuer and the audience are either set or given up
+    /// explicitly.
+    pub(crate) fn check_token_origin(&self) -> Result<(), ResourceServerError> {
+        let error = |message: &str| Err(ResourceServerError::Configuration(message.into()));
+        match (&self.issuer, self.any_issuer) {
+            (None, false) => {
+                return error(
+                    "an issuer is required: call JwkSetConfig::issuer, \
+                     or allow_any_issuer to accept tokens of any issuer",
+                )
+            }
+            (Some(_), true) => {
+                return error("issuer and allow_any_issuer contradict each other: keep one")
+            }
+            // An unset environment variable read as an empty string, say.
+            (Some(issuer), false) if issuer.trim().is_empty() => {
+                return error("the issuer is blank")
+            }
+            _ => {}
+        }
+        match (self.audiences.as_slice(), self.any_audience) {
+            ([], false) => error(
+                "an audience is required: call JwkSetConfig::audience, \
+                 or allow_any_audience to accept tokens issued for any other API",
+            ),
+            ([_, ..], true) => {
+                error("audience and allow_any_audience contradict each other: keep one")
+            }
+            (audiences, false) if audiences.iter().any(|aud| aud.trim().is_empty()) => {
+                error("an audience is blank")
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Sets the accepted signature algorithms (default: `RS256`).
@@ -271,6 +351,11 @@ impl IntrospectionConfig {
 
     /// Requires the `aud` member of the response to contain `audience`. Can
     /// be called several times; the token must then carry at least one.
+    ///
+    /// Without an audience, a token the provider issued for another API is
+    /// accepted when the endpoint reports it active. It is not mandatory
+    /// because `aud` is optional in a response (RFC 7662): set it whenever
+    /// the provider sends it.
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
         self.audiences.push(audience.into());
         self

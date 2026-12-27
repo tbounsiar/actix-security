@@ -50,7 +50,7 @@ What the authenticators do with it:
 - An account that the store of `UserDetailsAuthenticator` refuses with an error, `AccountDisabled` for example, waits and is counted like the others. Whatever its password, a login on it is a failure: after `max_attempts` of them the account is locked too, and stays so for a while if it is enabled in the meantime. The manager only has the name that was typed, and follows it like a name without account: `is_locked()` does not show that lock before a login on the account once it is enabled, and `unlock()` lifts it.
 - The client address kept with the record is the one `SecurityTransform` resolved with its `trusted_proxies`. A login handler gives it itself, with `authenticate_from` (see [The Address of the Client](#the-address-of-the-client)).
 - A right password clears the failures that came from its own address and leaves the others (see below).
-- With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning. A lock on a name that does not exist is logged with `unknown_user` and without the name. When failures sent under another spelling lock an account that the manager already follows, the event names the account.
+- With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning. A lock on a name that does not exist is logged with `unknown_user` and without the name; a login handler has to say that it does not exist, with `fail_unknown_user()`. When failures sent under another spelling lock an account that the manager already follows, the event names the account.
 
 What to set up:
 
@@ -176,6 +176,9 @@ async fn login(
         return locked();
     };
 
+    // For every login, so that the time taken is the same
+    let known = account_exists(username);
+
     // Attempt authentication
     if authenticate(username, &form.password) {
         // The account may have been locked while the password was being
@@ -185,9 +188,16 @@ async fn login(
         }
         HttpResponse::Ok().body("Logged in")
     } else {
+        // Without account, the name is kept out of the audit log. The status
+        // is the same, and so must be the answer
+        let status = if known {
+            attempt.fail()
+        } else {
+            attempt.fail_unknown_user()
+        };
         // The answer of the refused login above: another one would tell
         // which of the passwords sent together was right
-        if attempt.fail().is_locked() {
+        if status.is_locked() {
             return locked();
         }
         HttpResponse::Unauthorized().body("Invalid username or password")
@@ -195,7 +205,9 @@ async fn login(
 }
 ```
 
-`begin_attempt` returns a `PendingAttempt`. Call `succeed()` or `fail()` on it once the password is checked. Dropping it, by returning early with `?` or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it. With the `audit` feature it logs the success, the failure and the lock: do not log them again.
+`begin_attempt` returns a `PendingAttempt`. Call `succeed()`, `fail()` or, for a name that has no account, `fail_unknown_user()` on it once the password is checked. Dropping it, by returning early with `?` or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it. With the `audit` feature it logs the success, the failure and the lock: do not log them again.
+
+A name without account may be a password typed in the wrong field. After `fail()`, the manager takes the name for an account: the lock and the logins refused afterwards are logged with it. After `fail_unknown_user()` they are logged without it. Look for the account at every login, as above, and not after a wrong password only: the time it takes would tell the two apart.
 
 **Never put `begin_attempt` around an authenticator that has the same manager as its login attempt guard.** The authenticator begins an attempt of its own. When the attempts of the handler hold all those the account has left, which one request does after `max_attempts - 1` failures, the inner attempt waits for the outer one, which waits for the authenticator: the request never ends, and neither does the next login of that account. Use one or the other:
 
@@ -210,7 +222,7 @@ Give the address to `begin_attempt`: a success clears the failures of its own ad
 
 `authenticate` stands for the password check of the application. Check a password for a name that has no account too, against a hash kept for that purpose, and log in only a name that has an account: a name that is answered at once is a name that does not exist. Run the check with `PasswordCheckLimit::shared().run(...)` (see [Every request costs a password check](../authentication/http-basic.md#every-request-costs-a-password-check)). It takes the check off the worker thread and refuses it when too many are running or waiting, where `web::block` alone lets hundreds run at once. A refused check (`PasswordCheckError::Overloaded`) is answered `503`: drop the attempt, it is neither a failure nor a success. The built-in authenticators do all of this.
 
-This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below). Do not show the lock state or `get_remaining_attempts` from a manager that is also the guard of an authenticator: the manager shows nothing for a user that does not exist, so these answers tell which names do.
+This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below), apart from the accounts if the attempt ends with `fail_unknown_user()`. Do not show the lock state or `get_remaining_attempts` from a manager that is also the guard of an authenticator: the manager shows nothing for a user that does not exist, so these answers tell which names do.
 
 ## Configuration Options
 

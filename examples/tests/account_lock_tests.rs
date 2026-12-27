@@ -3,7 +3,7 @@
 use actix_security::http::security::account::{
     check_login, AccountLockManager, LockConfig, LockStatus, LoginCheckResult,
 };
-use actix_security::http::security::{MemoryAuthenticator, PasswordEncoder, User};
+use actix_security::http::security::{PasswordEncoder, User};
 use std::time::Duration;
 
 #[path = "../src/account_locking/main.rs"]
@@ -356,10 +356,8 @@ impl PasswordEncoder for Fragile {
 
 #[actix_web::test]
 async fn example_locks_an_account_whose_password_check_breaks_off() {
-    let users = MemoryAuthenticator::with_encoder(Fragile).with_user(User::with_encoded_password(
-        "broken",
-        "unreadable".to_string(),
-    ));
+    let broken = User::with_encoded_password("broken", "unreadable".to_string());
+    let users = example::Users::new(Fragile, vec![broken]);
     let url = support::start(|listener| example::run(listener, users, example::lock_config()));
 
     for n in 1..=4 {

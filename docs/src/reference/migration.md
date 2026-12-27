@@ -63,7 +63,7 @@ if password_ok {
 // Only a login that stands gets here: create the session.
 ```
 
-The built-in authenticators do it already when the manager is their `login_attempt_guard`. Do not call `begin_attempt` around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own `LoginAttemptGuard` has to give back in `abandoned` what `permits` reserves.
+For a name that has no account, call `attempt.fail_unknown_user()` instead of `fail()` (0.7.1 and later): the audit log then does not have the name. The built-in authenticators do all of this already when the manager is their `login_attempt_guard`. Do not call `begin_attempt` around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own `LoginAttemptGuard` has to give back in `abandoned` what `permits` reserves.
 
 `AccountLockManager::permits` was a question, and now takes one of the attempts of the account. If you call it yourself, through the `LoginAttemptGuard` trait, follow every `true` with exactly one of `failed`, `succeeded` or `abandoned`, on an early return as well. An attempt that is not given back holds its place, and the logins of that account may wait for it: for one minute since 0.7.1, on a runtime with timers as Actix's is, and for ever before. `begin_attempt` gives its attempt back when it is dropped, and `is_locked` only asks.
 

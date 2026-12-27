@@ -647,7 +647,14 @@ enum Place {
     /// woken, or after that time, when a place may have been given back
     /// without a word. The caller is counted among those that wait.
     Wait(Arc<Notify>, Duration),
-    Locked(LockStatus),
+    Locked(Refusal),
+}
+
+/// Why an attempt did not begin.
+struct Refusal {
+    status: LockStatus,
+    /// Whether the locked record is the one of an account.
+    of_account: bool,
 }
 
 /// An attempt that waits for a place, whether it gets one or is dropped.
@@ -919,7 +926,10 @@ impl AccountLockManager {
         let now = Instant::now();
         let failures = match self.record(table, key, unknown_user) {
             Some(record) if record.lock_status.is_locked() => {
-                let status = record.lock_status.clone();
+                let refusal = Refusal {
+                    status: record.lock_status.clone(),
+                    of_account: !record.unknown,
+                };
                 if let Some(pending) = table.pending.get(key).filter(|p| p.waiting > 0) {
                     // None of those that wait has anything to wait for: each
                     // one that is told comes here and tells the next. Not
@@ -927,7 +937,7 @@ impl AccountLockManager {
                     // counted as waiting and are not asleep yet.
                     pending.freed.notify_one();
                 }
-                return Place::Locked(status);
+                return Place::Locked(refusal);
             }
             Some(record) => self.recent_failures(record, now),
             None => 0,
@@ -961,17 +971,12 @@ impl AccountLockManager {
     ///
     /// Nothing is awaited once the place is taken: a caller that goes away
     /// leaves none behind.
-    async fn reserve(
-        &self,
-        key: &str,
-        unknown_user: bool,
-        holder: Holder,
-    ) -> Result<(), LockStatus> {
+    async fn reserve(&self, key: &str, unknown_user: bool, holder: Holder) -> Result<(), Refusal> {
         loop {
             let place = self.step(|table| self.take_place(table, key, unknown_user, holder));
             let (freed, at_most) = match place {
                 Place::Taken => return Ok(()),
-                Place::Locked(status) => return Err(status),
+                Place::Locked(refusal) => return Err(refusal),
                 Place::Wait(freed, at_most) => (freed, at_most),
             };
             let _waiting = Waiting { locks: self, key };
@@ -999,6 +1004,11 @@ impl AccountLockManager {
     /// [`PendingAttempt::succeed`] returns `false`, and after
     /// [`PendingAttempt::fail`] returns a locked status. Check a password in
     /// all three cases, or the time taken tells what the answer hides.
+    ///
+    /// End the attempt with [`PendingAttempt::fail_unknown_user`] when no
+    /// account has the name. The methods that show accounts, such as
+    /// [`is_locked`](Self::is_locked), do not show such a name, and the audit
+    /// log does not have it.
     ///
     /// `ip_address` is the text of the client address, used as by
     /// [`record_failure_with_ip`](Self::record_failure_with_ip) and
@@ -1044,9 +1054,11 @@ impl AccountLockManager {
         ip_address: Option<&str>,
     ) -> Result<PendingAttempt, LockStatus> {
         let key = self.record_key(identifier);
-        if let Err(status) = self.reserve(&key, false, Holder::Pending).await {
-            report_refused(&key, ip_address);
-            return Err(status);
+        // As for an unknown name: the caller tells at the end whether there is
+        // an account, and nothing is to be written about a name before that.
+        if let Err(refusal) = self.reserve(&key, true, Holder::Pending).await {
+            report_refused(refusal.of_account.then_some(&key), ip_address);
+            return Err(refusal.status);
         }
         Ok(PendingAttempt {
             locks: self.clone(),
@@ -1587,20 +1599,56 @@ pub struct PendingAttempt {
 impl PendingAttempt {
     /// The password was wrong. Returns the status that follows: when it is
     /// locked, answer like for an account that was locked from the start.
-    pub fn fail(mut self) -> LockStatus {
+    ///
+    /// The name is taken for the one of an account: with the `audit` feature
+    /// the lock is logged with it. When no account has it, call
+    /// [`fail_unknown_user`](Self::fail_unknown_user).
+    pub fn fail(self) -> LockStatus {
+        self.end_as_failure(false)
+    }
+
+    /// The user store has no such user. Returns the status that follows, the
+    /// one [`fail`](Self::fail) returns after as many failures: give the
+    /// client the same answers.
+    ///
+    /// The name may be a password typed in the wrong field. The audit log does
+    /// not have it, neither now nor when the later attempts on it are refused,
+    /// unless it is another spelling of an account that is followed: the
+    /// events then have the name of that account. The failure is kept apart
+    /// from those of the accounts, as the ones that the authenticators report
+    /// (see [`LoginAttempt::unknown_user`]).
+    ///
+    /// Take the answer from the lookup that gave the password check its hash,
+    /// not from another one. A lookup by exact case, next to a store that
+    /// ignores case, calls an account unknown: its lock holds, but
+    /// [`AccountLockManager::is_locked`] hides it, and made-up names can push
+    /// it out of the table.
+    pub fn fail_unknown_user(self) -> LockStatus {
+        self.end_as_failure(true)
+    }
+
+    fn end_as_failure(mut self, unknown_user: bool) -> LockStatus {
         self.settled = true;
         let ip_address = self.ip_address.as_deref();
-        let failure =
-            self.locks
-                .settle_failure(&self.key, self.origin, ip_address, false, Holder::Pending);
-        // Without the name: the manager cannot tell an account from a
-        // password typed in the wrong field.
-        Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS)
-            .client(parse_address(ip_address))
-            .emit();
+        let failure = self.locks.settle_failure(
+            &self.key,
+            self.origin,
+            ip_address,
+            unknown_user,
+            Holder::Pending,
+        );
+        let failed = Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS)
+            .client(parse_address(ip_address));
+        // Without the name after `fail` too: a caller may not know that the
+        // name has no account.
+        if unknown_user {
+            failed.account(None).emit();
+        } else {
+            failed.emit();
+        }
         if failure.locked_now {
             report_lock(&failure.status, ip_address)
-                .user(&self.key)
+                .account(failure.of_account.then_some(self.key.as_str()))
                 .emit();
         }
         failure.status
@@ -1626,7 +1674,7 @@ impl PendingAttempt {
                 .client(parse_address(ip_address))
                 .emit();
         } else {
-            report_refused(&self.key, ip_address);
+            report_refused(Some(&self.key), ip_address);
         }
         stands
     }
@@ -1638,12 +1686,16 @@ fn parse_address(ip_address: Option<&str>) -> Option<IpAddr> {
     ip_address.and_then(|text| text.parse().ok())
 }
 
-/// A login refused because `key` is locked.
-fn report_refused(key: &str, ip_address: Option<&str>) {
-    Report::failure(credential::PASSWORD, reason::ACCOUNT_LOCKED)
-        .user(key)
-        .client(parse_address(ip_address))
-        .emit();
+/// A login refused because of a lock, on `account` if it is known to be one.
+/// Without it nothing is said of the name: it may be made up, or another
+/// spelling of an account.
+fn report_refused(account: Option<&String>, ip_address: Option<&str>) {
+    let mut report = Report::failure(credential::PASSWORD, reason::ACCOUNT_LOCKED)
+        .client(parse_address(ip_address));
+    if let Some(account) = account {
+        report = report.user(account);
+    }
+    report.emit();
 }
 
 /// A failure that locked an account.
@@ -3795,6 +3847,34 @@ mod tests {
             assert_eq!(pending(&manager), 0);
         }
 
+        /// What a handler gets for a name without account is what it gets for
+        /// an account, and takes no place among the accounts.
+        #[tokio::test]
+        async fn handler_gets_the_same_for_an_unknown_name() {
+            let manager = locks(2);
+            for n in 1..=3 {
+                let known = manager.begin_attempt("alice", None).await;
+                let unknown = manager.begin_attempt("ghost", None).await;
+                assert_eq!(known.is_ok(), n < 3);
+                assert_eq!(unknown.is_ok(), n < 3);
+                if let (Ok(known), Ok(unknown)) = (known, unknown) {
+                    let locked = known.fail().is_locked();
+                    assert_eq!(locked, n == 2);
+                    assert_eq!(unknown.fail_unknown_user().is_locked(), locked);
+                }
+            }
+            assert_eq!(manager.record_count().await, 1);
+            assert_unknown(&manager, 1);
+            assert_eq!(pending(&manager), 0);
+
+            // Made by both, the record is the one of the account.
+            let attempt = manager.begin_attempt("bob", None).await.unwrap();
+            attempt.fail_unknown_user();
+            let attempt = manager.begin_attempt("bob", None).await.unwrap();
+            assert!(attempt.fail().is_locked());
+            assert_eq!(manager.record_count().await, 2);
+        }
+
         #[tokio::test]
         async fn attempts_in_progress_outlive_their_record() {
             let manager = AccountLockManager::new(LockConfig::new().max_attempts(2).max_records(1));
@@ -4384,6 +4464,57 @@ mod tests {
 
             assert!(begin().await.is_err());
             captured.only("AUTHENTICATION_FAILURE", "account_locked", &[]);
+        }
+
+        /// The name may be a password typed in the wrong field.
+        #[tokio::test]
+        async fn unknown_name_begun_by_a_handler_is_never_logged() {
+            let captured = Captured::start();
+            let manager = locks_after(2);
+            let begin = || manager.begin_attempt("ghost", Some("192.0.2.7"));
+
+            assert!(!begin().await.unwrap().fail_unknown_user().is_locked());
+            let (event, _) = captured.only("AUTHENTICATION_FAILURE", "bad_credentials", &["ghost"]);
+            assert_eq!(event.field("unknown_user"), "true");
+            captured.clear();
+
+            let last = begin().await.unwrap();
+            let late = begin();
+            assert!(last.fail_unknown_user().is_locked());
+            assert_eq!(
+                captured.types(),
+                ["AUTHENTICATION_FAILURE", "ACCOUNT_LOCKED"]
+            );
+            captured.assert_without(&["ghost"]);
+            captured.clear();
+
+            assert!(late.await.is_err());
+            captured.only("AUTHENTICATION_FAILURE", "account_locked", &["ghost"]);
+        }
+
+        /// The record of an account names it, whatever was typed.
+        #[tokio::test]
+        async fn unknown_name_that_locks_an_account_names_the_account() {
+            let captured = Captured::start();
+            let manager = locks_after(2);
+            let begin = |name| manager.begin_attempt(name, None);
+
+            begin("alice").await.unwrap().fail();
+            captured.clear();
+            assert!(begin("ALICE")
+                .await
+                .unwrap()
+                .fail_unknown_user()
+                .is_locked());
+
+            captured.assert_without(&["ALICE"]);
+            let events = captured.of_type("ACCOUNT_LOCKED");
+            assert_eq!(events[0].field("user"), "\"alice\"");
+            captured.clear();
+
+            assert!(begin("alice").await.is_err());
+            let (event, _) = captured.only("AUTHENTICATION_FAILURE", "account_locked", &[]);
+            assert_eq!(event.field("user"), "\"alice\"");
         }
 
         /// The address a handler gives may be a header it copied.

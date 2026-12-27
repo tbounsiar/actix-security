@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A login attempt whose password check panics is a failure for the login
   attempt guard of `MemoryAuthenticator` and `UserDetailsAuthenticator`. It was
   not counted.
+- `PendingAttempt::fail_unknown_user` ends an attempt on a name that has no
+  account, and keeps the name out of the audit log. A login handler that calls
+  `begin_attempt` could only call `fail`, and the lock of a made-up name was
+  logged with it: it may be a password typed in the wrong field. Call the new
+  method in such a handler. If the name is another spelling of an account that
+  the manager already follows, the name of that account is still logged.
 - Resource server and OIDC logins: a request dropped while the signing keys are
   being fetched no longer cancels the fetch nor the delay before the next one.
   Clients that connect and leave could cause a fetch each.

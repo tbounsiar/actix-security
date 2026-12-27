@@ -86,7 +86,11 @@ else {
     return locked();
 };
 
+// For every login, so that the time taken is the same
+let known = users.names.contains(&credentials.username);
+
 match users
+    .passwords
     .authenticate(&credentials.username, &credentials.password)
     .await
 {
@@ -104,7 +108,12 @@ match users
     }
     // A wrong password, an unknown name, or a check that broke off
     outcome => {
-        if attempt.fail().is_locked() {
+        let status = if known {
+            attempt.fail()
+        } else {
+            attempt.fail_unknown_user()
+        };
+        if status.is_locked() {
             return locked();
         }
         // ... 401
@@ -117,8 +126,11 @@ match users
 | How the check ended | Call | Effect |
 |---------------------|------|--------|
 | Right password | `succeed()` | Clears the failures sent from this address. `false` if the account was locked meanwhile |
-| Wrong password, unknown name, check that broke off | `fail()` | Records a failure. Returns the lock status that follows |
+| Wrong password, check that broke off | `fail()` | Records a failure. Returns the lock status that follows |
+| Unknown name | `fail_unknown_user()` | The same, and keeps the name out of the audit log |
 | Refused, too many at once | drop the attempt | Gives the attempt back and records nothing |
+
+The client gets the same answers after `fail()` and `fail_unknown_user()`. Only the log differs: a name without account may be a password typed in the wrong field.
 
 An attempt that is held for longer than the check keeps the other logins of the account waiting.
 

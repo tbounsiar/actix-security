@@ -54,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `is_locked`, `get_lock_status`, `get_account_stats` and `check_login` show a
   lock made by failures under another spelling of the name at once, not from
   the next attempt on the account.
+- A shared Microsoft issuer written with capitals gets the error that says what
+  to configure, not a discovery failure.
 
 ## [0.7.0] - 2026-12-27
 

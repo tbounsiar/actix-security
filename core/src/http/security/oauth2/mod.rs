@@ -1190,10 +1190,11 @@ impl OAuth2Client {
                 ))
             }
         };
-        if MICROSOFT_SHARED_ISSUERS
-            .iter()
-            .any(|shared| issuer.starts_with(shared))
-        {
+        if MICROSOFT_SHARED_ISSUERS.iter().any(|shared| {
+            issuer
+                .get(..shared.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(shared))
+        }) {
             return Err(configuration(
                 "Microsoft needs the issuer of your tenant: \
                  .issuer_uri(\"https://login.microsoftonline.com/<tenant id>/v2.0\"); \
@@ -2199,7 +2200,10 @@ mod tests {
             let issuer = format!("https://login.microsoftonline.com/{tenant}/v2.0");
             config.clone().issuer_uri(issuer)
         });
-        for config in shared.into_iter().chain([config]) {
+        let other_case = config
+            .clone()
+            .issuer_uri("https://Login.MicrosoftOnline.com/Common/v2.0");
+        for config in shared.into_iter().chain([other_case, config]) {
             // A discovery error would mean that a request was sent.
             match OAuth2Client::new(config).await.err() {
                 Some(OAuth2Error::Configuration(message)) => assert!(

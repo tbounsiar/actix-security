@@ -1,0 +1,379 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Domain Object Permissions - Actix Security</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="Spring Security-inspired authentication and authorization for Actix Web">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="../highlight.css">
+        <link rel="stylesheet" href="../tomorrow-night.css">
+        <link rel="stylesheet" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/pagetoc.css">
+
+    </head>
+    <body class="sidebar-visible no-js">
+    <div id="body-container">
+        <!-- Provide site root to javascript -->
+        <script>
+            var path_to_root = "../";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "ayu" : "light";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                var theme = localStorage.getItem('mdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            var theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('light')
+            html.classList.add(theme);
+            var body = document.querySelector('body');
+            body.classList.remove('no-js')
+            body.classList.add('js');
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            var body = document.querySelector('body');
+            var sidebar = null;
+            var sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            body.classList.remove('sidebar-visible');
+            body.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item affix "><a href="../introduction.html">Introduction</a></li><li class="chapter-item affix "><li class="part-title">Getting Started</li><li class="chapter-item "><a href="../getting-started/quick-start.html"><strong aria-hidden="true">1.</strong> Quick Start</a></li><li class="chapter-item "><a href="../getting-started/installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item "><a href="../getting-started/first-app.html"><strong aria-hidden="true">3.</strong> Your First Secured App</a></li><li class="chapter-item affix "><li class="part-title">Core Concepts</li><li class="chapter-item "><a href="../authentication/index.html"><strong aria-hidden="true">4.</strong> Authentication</a><a class="toggle"><div>❱</div></a></li><li><ol class="section"><li class="chapter-item "><a href="../authentication/memory.html"><strong aria-hidden="true">4.1.</strong> In-Memory Authentication</a></li><li class="chapter-item "><a href="../authentication/password-encoding.html"><strong aria-hidden="true">4.2.</strong> Password Encoding</a></li><li class="chapter-item "><a href="../authentication/http-basic.html"><strong aria-hidden="true">4.3.</strong> HTTP Basic</a></li><li class="chapter-item "><a href="../authentication/jwt.html"><strong aria-hidden="true">4.4.</strong> JWT Authentication</a></li><li class="chapter-item "><a href="../authentication/session-auth.html"><strong aria-hidden="true">4.5.</strong> Session Authentication</a></li><li class="chapter-item "><a href="../authentication/oauth2.html"><strong aria-hidden="true">4.6.</strong> OAuth2 / OIDC</a></li><li class="chapter-item "><a href="../authentication/custom.html"><strong aria-hidden="true">4.7.</strong> Custom Authenticators</a></li></ol></li><li class="chapter-item expanded "><a href="../authorization/index.html"><strong aria-hidden="true">5.</strong> Authorization</a><a class="toggle"><div>❱</div></a></li><li><ol class="section"><li class="chapter-item "><a href="../authorization/url-based.html"><strong aria-hidden="true">5.1.</strong> URL-Based Authorization</a></li><li class="chapter-item "><a href="../authorization/method-security.html"><strong aria-hidden="true">5.2.</strong> Method Security</a></li><li class="chapter-item "><a href="../authorization/roles-authorities.html"><strong aria-hidden="true">5.3.</strong> Roles vs Authorities</a></li><li class="chapter-item "><a href="../authorization/role-hierarchy.html"><strong aria-hidden="true">5.4.</strong> Role Hierarchy</a></li><li class="chapter-item expanded "><a href="../authorization/permissions.html" class="active"><strong aria-hidden="true">5.5.</strong> Domain Object Permissions</a></li><li class="chapter-item "><a href="../authorization/custom.html"><strong aria-hidden="true">5.6.</strong> Custom Authorizers</a></li></ol></li><li class="chapter-item "><li class="part-title">Macros & Annotations</li><li class="chapter-item "><a href="../macros/index.html"><strong aria-hidden="true">6.</strong> Overview</a></li><li class="chapter-item "><a href="../macros/secured.html"><strong aria-hidden="true">7.</strong> @secured</a></li><li class="chapter-item "><a href="../macros/pre-authorize.html"><strong aria-hidden="true">8.</strong> @pre_authorize</a></li><li class="chapter-item "><a href="../macros/post-authorize.html"><strong aria-hidden="true">9.</strong> @post_authorize</a></li><li class="chapter-item "><a href="../macros/permit-all.html"><strong aria-hidden="true">10.</strong> @permit_all</a></li><li class="chapter-item "><a href="../macros/deny-all.html"><strong aria-hidden="true">11.</strong> @deny_all</a></li><li class="chapter-item "><a href="../macros/roles-allowed.html"><strong aria-hidden="true">12.</strong> @roles_allowed</a></li><li class="chapter-item affix "><li class="part-title">Security Expressions</li><li class="chapter-item "><a href="../expressions/index.html"><strong aria-hidden="true">13.</strong> Expression Language</a></li><li class="chapter-item "><a href="../expressions/builtin.html"><strong aria-hidden="true">14.</strong> Built-in Functions</a></li><li class="chapter-item "><a href="../expressions/custom.html"><strong aria-hidden="true">15.</strong> Custom Expressions</a></li><li class="chapter-item affix "><li class="part-title">Additional Features</li><li class="chapter-item "><a href="../features/security-headers.html"><strong aria-hidden="true">16.</strong> Security Headers</a></li><li class="chapter-item "><a href="../features/security-context.html"><strong aria-hidden="true">17.</strong> Security Context</a></li><li class="chapter-item "><a href="../features/csrf-protection.html"><strong aria-hidden="true">18.</strong> CSRF Protection</a></li><li class="chapter-item "><a href="../features/rate-limiting.html"><strong aria-hidden="true">19.</strong> Rate Limiting</a></li><li class="chapter-item "><a href="../features/account-locking.html"><strong aria-hidden="true">20.</strong> Account Locking</a></li><li class="chapter-item "><a href="../features/audit-logging.html"><strong aria-hidden="true">21.</strong> Audit Logging</a></li><li class="chapter-item "><a href="../features/remember-me.html"><strong aria-hidden="true">22.</strong> Remember-Me</a></li><li class="chapter-item "><a href="../features/channel-security.html"><strong aria-hidden="true">23.</strong> Channel Security</a></li><li class="chapter-item "><a href="../features/websocket.html"><strong aria-hidden="true">24.</strong> WebSocket Security</a></li><li class="chapter-item "><a href="../features/api-key.html"><strong aria-hidden="true">25.</strong> API Key Authentication</a></li><li class="chapter-item "><a href="../features/resource-server.html"><strong aria-hidden="true">26.</strong> OAuth2 Resource Server</a></li><li class="chapter-item "><a href="../features/ldap.html"><strong aria-hidden="true">27.</strong> LDAP Authentication</a></li><li class="chapter-item "><a href="../features/saml.html"><strong aria-hidden="true">28.</strong> SAML 2.0 Authentication</a></li><li class="chapter-item affix "><li class="part-title">Advanced Topics</li><li class="chapter-item "><a href="../advanced/architecture.html"><strong aria-hidden="true">29.</strong> Architecture</a></li><li class="chapter-item "><a href="../advanced/extending.html"><strong aria-hidden="true">30.</strong> Extending the Framework</a></li><li class="chapter-item "><a href="../advanced/testing.html"><strong aria-hidden="true">31.</strong> Testing</a></li><li class="chapter-item "><a href="../advanced/limits.html"><strong aria-hidden="true">32.</strong> Limits and Responsibilities</a></li><li class="chapter-item affix "><li class="part-title">Reference</li><li class="chapter-item "><a href="../reference/api.html"><strong aria-hidden="true">33.</strong> API Documentation</a></li><li class="chapter-item "><a href="../reference/spring-comparison.html"><strong aria-hidden="true">34.</strong> Spring Security Comparison</a></li><li class="chapter-item "><a href="../reference/migration.html"><strong aria-hidden="true">35.</strong> Migration Guide</a></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <!-- Track and set sidebar scroll position -->
+        <script>
+            var sidebarScrollbox = document.querySelector('#sidebar .sidebar-scrollbox');
+            sidebarScrollbox.addEventListener('click', function(e) {
+                if (e.target.tagName === 'A') {
+                    sessionStorage.setItem('sidebar-scroll', sidebarScrollbox.scrollTop);
+                }
+            }, { passive: true });
+            var sidebarScrollTop = sessionStorage.getItem('sidebar-scroll');
+            sessionStorage.removeItem('sidebar-scroll');
+            if (sidebarScrollTop) {
+                // preserve sidebar scroll position when navigating via links within sidebar
+                sidebarScrollbox.scrollTop = sidebarScrollTop;
+            } else {
+                // scroll sidebar to current active section when navigating via "next/previous chapter" buttons
+                var activeSection = document.querySelector('#sidebar .active');
+                if (activeSection) {
+                    activeSection.scrollIntoView({ block: 'center' });
+                }
+            }
+        </script>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Actix Security</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/tbounsiar/actix-security" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/tbounsiar/actix-security/edit/main/docs/src/authorization/permissions.md" title="Suggest an edit" aria-label="Suggest an edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="domain-object-permissions"><a class="header" href="#domain-object-permissions">Domain Object Permissions</a></h1>
+<p>Roles and authorities decide whether a user may call an endpoint. Some decisions depend on the object the request touches: <code>alice</code> may edit post 42 because she wrote it, <code>bob</code> may not. <code>hasPermission</code> hands that decision to a <code>PermissionEvaluator</code> that you write, usually backed by your database.</p>
+<p>No Cargo feature is needed: <code>PermissionEvaluator</code> is always available.</p>
+<h2 id="writing-an-evaluator"><a class="header" href="#writing-an-evaluator">Writing an evaluator</a></h2>
+<p><code>PermissionEvaluator</code> has one method per Spring form. Both return a boxed future, so the evaluator can await a database query, and both answer <code>Ok(false)</code> by default: implement only the form your expressions use.</p>
+<pre><code class="language-rust">use std::any::Any;
+
+use actix_security::http::security::permission::BoxFuture;
+use actix_security::http::security::{PermissionError, PermissionEvaluator, User};
+
+struct PostPermissions {
+    db: Database,
+}
+
+impl PermissionEvaluator for PostPermissions {
+    // hasPermission(#post, 'edit')
+    fn has_permission&lt;'a&gt;(
+        &amp;'a self,
+        user: &amp;'a User,
+        target: &amp;'a (dyn Any + Send + Sync),
+        permission: &amp;'a str,
+    ) -&gt; BoxFuture&lt;'a, Result&lt;bool, PermissionError&gt;&gt; {
+        Box::pin(async move {
+            // Deny targets of a type this evaluator does not handle.
+            let Some(post) = target.downcast_ref::&lt;Post&gt;() else {
+                return Ok(false);
+            };
+            if permission != "edit" {
+                return Ok(false);
+            }
+            // The post comes from the request: its `author` field is what
+            // the client sent. Only its id is trusted, to read the author
+            // of the stored post.
+            let author = self
+                .db
+                .post_author(&amp;post.id.to_string())
+                .await
+                .map_err(|_| PermissionError::new("post lookup failed"))?;
+            Ok(author.as_deref() == Some(user.get_username()))
+        })
+    }
+
+    // hasPermission(#id, 'Post', 'edit')
+    fn has_permission_by_id&lt;'a&gt;(
+        &amp;'a self,
+        user: &amp;'a User,
+        target_id: &amp;'a str,
+        target_type: &amp;'a str,
+        permission: &amp;'a str,
+    ) -&gt; BoxFuture&lt;'a, Result&lt;bool, PermissionError&gt;&gt; {
+        Box::pin(async move {
+            if target_type != "Post" || permission != "edit" {
+                return Ok(false);
+            }
+            let author = self
+                .db
+                .post_author(target_id)
+                .await
+                .map_err(|_| PermissionError::new("post lookup failed"))?;
+            Ok(author.as_deref() == Some(user.get_username()))
+        })
+    }
+}</code></pre>
+<p>An evaluator written with <code>#[async_trait]</code> works too: the futures it produces have the same type.</p>
+<p>Return <code>Ok(false)</code> for a target, target type or permission you do not recognise. Return <code>Err(PermissionError)</code> when you cannot decide, for example when the database is down. With the <code>audit</code> feature, errors and a missing evaluator are logged as <code>PERMISSION_EVALUATION_ERROR</code> warnings that include the message, so keep secrets out of it. Without <code>audit</code> nothing is logged: log inside your evaluator if you need it.</p>
+<h2 id="setup"><a class="header" href="#setup">Setup</a></h2>
+<p>Give the evaluator to the middleware:</p>
+<pre><code class="language-rust">use actix_security::http::security::middleware::SecurityTransform;
+
+App::new().wrap(
+    SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .config_authorizer(authorizer)
+        .permission_evaluator(PostPermissions { db }),
+)</code></pre>
+<p>The middleware attaches the evaluator to every authenticated user, the same way it attaches a <a href="./role-hierarchy.html">role hierarchy</a>.</p>
+<h2 id="using-it-in-expressions"><a class="header" href="#using-it-in-expressions">Using it in expressions</a></h2>
+<pre><code class="language-rust">use actix_web::web::{Json, Path};
+
+#[pre_authorize("hasPermission(#id, 'Post', 'edit')")]
+#[put("/posts/{id}")]
+async fn edit_post(id: Path&lt;i64&gt;, user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}
+
+#[pre_authorize("hasRole('ADMIN') or hasPermission(#post, 'publish')")]
+#[post("/posts/publish")]
+async fn publish(post: Json&lt;Post&gt;, user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}</code></pre>
+<ul>
+<li><code>#name</code> refers to a handler parameter whose type is <code>Path&lt;T&gt;</code>, <code>Query&lt;T&gt;</code>, <code>Json&lt;T&gt;</code> or <code>Form&lt;T&gt;</code>. An unknown name does not compile.</li>
+<li>In <code>hasPermission(#post, 'perm')</code>, the evaluator receives <code>&amp;T</code> as <code>&amp;dyn Any</code>. <code>T</code> must be <code>Send + Sync + 'static</code>. That object is built from the request body, query or path: every field of it is what the client sent. Do not decide from an owner or a tenant read there. Use its identifier to load the stored object, as the evaluator above does.</li>
+<li>In <code>hasPermission(#id, 'Type', 'perm')</code>, the evaluator receives <code>id.to_string()</code>, so <code>T</code> must implement <code>Display</code> (<code>i64</code>, <code>Uuid</code> and <code>String</code> do).</li>
+<li>A quoted literal can replace <code>#name</code>: <code>hasPermission('42', 'Post', 'read')</code>. In the two-argument form the literal reaches the evaluator as a <code>String</code>.</li>
+<li>The target type and the permission must be quoted. <code>hasPermission(id, 'Post', 'edit')</code> (missing <code>#</code>) and <code>hasPermission(#id, 'Post', edit)</code> do not compile, nor does a call with any other number of arguments.</li>
+<li>In <code>#[pre_authorize]</code>, <code>has_permission</code> (snake case) is accepted, like the other built-in functions. Runtime expressions (<code>ExpressionEvaluator</code>) only know <code>hasPermission</code>.</li>
+</ul>
+<h2 id="when-access-is-refused"><a class="header" href="#when-access-is-refused">When access is refused</a></h2>
+<p>Only <code>Ok(true)</code> from the evaluator grants. The rest falls into two cases:</p>
+<div class="table-wrapper"><table><thead><tr><th>Situation</th><th><code>hasPermission(...)</code></th><th><code>not hasPermission(...)</code></th></tr></thead><tbody>
+<tr><td>Evaluator answers <code>Ok(false)</code> (not the owner, unknown target or type)</td><td>false</td><td>true</td></tr>
+<tr><td><code>DenyAllPermissionEvaluator</code> configured</td><td>false</td><td>true</td></tr>
+<tr><td>Evaluator returns <code>Err(_)</code></td><td>403</td><td>403</td></tr>
+<tr><td>No evaluator configured</td><td>403</td><td>403</td></tr>
+</tbody></table>
+</div>
+<p>An error or a missing evaluator refuses the request outright instead of counting as <code>false</code>, because <code>not</code> would turn a <code>false</code> into a grant. Parts of the expression evaluated before the check still short-circuit: with <code>hasRole('ADMIN') or hasPermission(...)</code>, an admin is let in without asking the evaluator.</p>
+<h2 id="in-handler-code"><a class="header" href="#in-handler-code">In handler code</a></h2>
+<p>The same checks are available on the user:</p>
+<pre><code class="language-rust">async fn show(id: Path&lt;i64&gt;, user: AuthenticatedUser) -&gt; impl Responder {
+    if user.has_permission_by_id(*id, "Post", "read").await {
+        // ...
+    }
+}</code></pre>
+<p><code>has_permission</code> and <code>has_permission_by_id</code> return <code>false</code> on an error or without an evaluator. Do not negate them: <code>!user.has_permission(..)</code> would be <code>true</code> when the database is down. <code>check_permission</code> and <code>check_permission_by_id</code> return the <code>Result</code> instead.</p>
+<p>For string expressions evaluated at runtime, use <code>ExpressionEvaluator::evaluate_async</code>. The synchronous <code>evaluate</code> cannot await the evaluator and returns an error for <code>hasPermission</code>. Without a user, <code>evaluate_async</code> returns an error for <code>hasPermission</code>, so <code>NOT hasPermission(...)</code> does not grant anonymous callers.</p>
+<h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>actix-security</th></tr></thead><tbody>
+<tr><td><code>PermissionEvaluator</code></td><td><code>PermissionEvaluator</code></td></tr>
+<tr><td><code>hasPermission(Authentication, Object, Object)</code></td><td><code>PermissionEvaluator::has_permission</code></td></tr>
+<tr><td><code>hasPermission(Authentication, Serializable, String, Object)</code></td><td><code>PermissionEvaluator::has_permission_by_id</code></td></tr>
+<tr><td><code>DenyAllPermissionEvaluator</code></td><td><code>DenyAllPermissionEvaluator</code></td></tr>
+<tr><td><code>DefaultMethodSecurityExpressionHandler.setPermissionEvaluator(...)</code></td><td><code>SecurityTransform::permission_evaluator(...)</code></td></tr>
+<tr><td><code>@PreAuthorize("hasPermission(#post, 'edit')")</code></td><td><code>#[pre_authorize("hasPermission(#post, 'edit')")]</code></td></tr>
+<tr><td><code>AclPermissionEvaluator</code></td><td>none</td></tr>
+</tbody></table>
+</div>
+<p>Differences:</p>
+<ul>
+<li>Evaluation is asynchronous and returns <code>Result&lt;bool, PermissionError&gt;</code>. An error refuses access, like an exception thrown by a Spring evaluator.</li>
+<li>Spring uses <code>DenyAllPermissionEvaluator</code> when none is configured, so <code>not hasPermission(...)</code> is true. Here a missing evaluator refuses every expression that calls <code>hasPermission</code>. Configure <code>DenyAllPermissionEvaluator</code> explicitly to get Spring's behaviour.</li>
+<li>The permission is a string, and the target id is passed as a string.</li>
+<li>The target must be a <code>#param</code> or a quoted literal; Spring evaluates any SpEL expression there.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../authorization/role-hierarchy.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../authorization/custom.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../authorization/role-hierarchy.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../authorization/custom.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+        <script>
+            window.playground_line_numbers = true;
+        </script>
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+        <script src="../ace.js"></script>
+        <script src="../editor.js"></script>
+        <script src="../mode-rust.js"></script>
+        <script src="../theme-dawn.js"></script>
+        <script src="../theme-tomorrow_night.js"></script>
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/pagetoc.js"></script>
+        <script src="../theme/version-selector.js"></script>
+
+
+    </div>
+    </body>
+</html>

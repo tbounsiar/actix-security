@@ -106,7 +106,7 @@ pub use firewall::{check_path, FirewallError};
 #[cfg(feature = "form-login")]
 pub use form_login::{
     is_safe_redirect, FormLoginConfig, FormLoginError, FormLoginHandler, FormLoginService,
-    LoginForm,
+    LoginFields, LoginForm, LoginFormError,
 };
 pub use headers::SecurityHeaders;
 #[cfg(feature = "http-basic")]

@@ -230,6 +230,51 @@ async fn login(
 
 `config` and `users` come from the application data, registered as in the [complete example](#complete-example).
 
+### Form Field Names
+
+With the `form-login` feature, the `LoginForm` of the library can replace the one above. `web::Form<LoginForm>` reads `username`, `password` and the remember-me checkbox, named `remember-me` or `remember_me`. `is_remember_me()` is true for the values `on`, which a browser sends for a checkbox without a `value`, `true` and `1`.
+
+To give the fields other names, set them on `FormLoginConfig`, take the form as `LoginFields` and read it with the configuration:
+
+```rust
+use actix_security::http::security::{
+    FormLoginConfig, FormLoginHandler, LoginFields, MemoryAuthenticator, PasswordCheckError,
+    SessionConfig,
+};
+use actix_web::{web, HttpRequest, HttpResponse};
+
+fn form_login() -> FormLoginHandler {
+    FormLoginHandler::new(
+        FormLoginConfig::new()
+            .username_parameter("email")
+            .password_parameter("pass")
+            .remember_me_parameter("keep-me"),
+        SessionConfig::new(),
+    )
+}
+
+async fn login(
+    req: HttpRequest,
+    fields: web::Form<LoginFields>,
+    handler: web::Data<FormLoginHandler>,
+    users: web::Data<MemoryAuthenticator>,
+) -> actix_web::Result<HttpResponse> {
+    let form = handler.config().read_form(fields.into_inner())?;
+
+    Ok(match users.authenticate(&form.username, &form.password).await {
+        Ok(Some(user)) => handler.on_authentication_success(&req, &user, None),
+        Err(PasswordCheckError::Overloaded) => HttpResponse::ServiceUnavailable()
+            .insert_header(("Retry-After", "1"))
+            .finish(),
+        Ok(None) | Err(_) => handler.on_authentication_failure(),
+    })
+}
+```
+
+`web::Form<LoginForm>` does not know the configuration and always reads the default names. Once `remember_me_parameter` is set, `read_form` reads that name only. If `RememberMeConfig::parameter_name` is changed, give the same name to both.
+
+Both ways answer 400 to a form without a username or a password, with one of these fields sent twice, or with the checkbox sent under both default names. `read_form` answers 500 when the configuration gives one name to two fields. The error never contains a submitted value.
+
 ### Logout Handler
 
 `logout` purges the session: the state is deleted and a removal cookie is sent. Removing only the user keys would leave the session id valid.

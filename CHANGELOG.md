@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `FormLoginConfig::read_form(..)` reads a login form, taken as
+  `Form<LoginFields>`, with the parameter names of the configuration. It
+  refuses a missing username or password and a field sent twice, with a
+  `LoginFormError`.
+
+### Fixed
+- `LoginForm` reads the remember-me checkbox named `remember-me`, the default
+  of `RememberMeConfig`. It was ignored; `remember_me` still works. A form that
+  sends both names is refused with a 400.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

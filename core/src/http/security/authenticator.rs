@@ -320,12 +320,18 @@ impl MemoryAuthenticator {
             // response time would tell them from a wrong password.
             let hash = admission.hash_to_check(user.as_ref().map(User::get_password), &dummy_hash);
             let account = user.as_ref().map(User::get_username);
-            let matched = match limit.run(move || encoder.matches(&password, &hash)).await {
-                Ok(matched) => matched,
-                Err(error) => {
-                    let report = error.report().account(account);
-                    return Err((Some(error), report));
-                }
+            let refused =
+                |error: PasswordCheckError| (Some(error), error.report().account(account));
+            let checked = limit
+                .run_catching(move || encoder.matches(&password, &hash))
+                .await
+                .map_err(refused)?;
+            let Some(matched) = checked else {
+                // The password was given to the encoder: a client whose
+                // attempts end this way would otherwise have as many as it
+                // wants.
+                let _ = admission.settle(None::<&User>).await;
+                return Err(refused(PasswordCheckError::Interrupted));
             };
             admission
                 .settle(user.as_ref().filter(|_| matched))
@@ -1023,7 +1029,7 @@ mod tests {
         }
 
         #[actix_web::test]
-        async fn check_that_does_not_finish_is_not_reported_to_the_guard() {
+        async fn check_that_panics_is_reported_as_a_failure() {
             let guard = Arc::new(RecordingGuard::default());
             let authenticator = MemoryAuthenticator::with_encoder(Panicking)
                 .password_check_limit(PasswordCheckLimit::new(1, 0))
@@ -1034,7 +1040,7 @@ mod tests {
                 authenticator.authenticate("alice", "secret").await.err(),
                 Some(PasswordCheckError::Interrupted)
             );
-            assert_eq!(guard.names(), ["permits", "abandoned"]);
+            assert_eq!(guard.names(), ["permits", "failed"]);
         }
 
         #[actix_web::test]

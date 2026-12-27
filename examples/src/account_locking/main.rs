@@ -29,6 +29,7 @@ use actix_security::http::security::{
 };
 use actix_web::{dev::Server, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::net::TcpListener;
 use std::time::Duration;
 
@@ -39,24 +40,40 @@ struct LoginRequest {
     password: String,
 }
 
-/// The users and the check of their passwords. Demo accounts: a real
-/// application loads its users from a store.
+/// The users and the check of their passwords.
 ///
 /// No `login_attempt_guard` here, because `login` counts the attempts. With
 /// both, the authenticator would wait for the attempt that the handler
 /// holds, and the request would never end.
-pub fn users() -> MemoryAuthenticator {
-    let encoder = Argon2PasswordEncoder::new();
+pub struct Users {
+    /// `MemoryAuthenticator` does not tell a wrong password from an unknown
+    /// name.
+    names: HashSet<String>,
+    passwords: MemoryAuthenticator,
+}
 
-    AuthenticationManager::in_memory_authentication()
-        .password_encoder(encoder.clone())
-        .with_user(
-            User::with_encoded_password("admin", encoder.encode("admin"))
-                .roles(&["ADMIN".into(), "USER".into()]),
-        )
-        .with_user(
-            User::with_encoded_password("user", encoder.encode("user")).roles(&["USER".into()]),
-        )
+impl Users {
+    pub fn new(encoder: impl PasswordEncoder + 'static, users: Vec<User>) -> Self {
+        let mut passwords =
+            AuthenticationManager::in_memory_authentication().password_encoder(encoder);
+        let mut names = HashSet::new();
+        for user in users {
+            names.insert(user.get_username().to_string());
+            passwords = passwords.with_user(user);
+        }
+        Self { names, passwords }
+    }
+}
+
+/// Demo accounts: a real application loads its users from a store.
+pub fn users() -> Users {
+    let encoder = Argon2PasswordEncoder::new();
+    let users = vec![
+        User::with_encoded_password("admin", encoder.encode("admin"))
+            .roles(&["ADMIN".into(), "USER".into()]),
+        User::with_encoded_password("user", encoder.encode("user")).roles(&["USER".into()]),
+    ];
+    Users::new(encoder, users)
 }
 
 /// 3 attempts within an hour, then a lock of 15 minutes
@@ -70,8 +87,7 @@ pub fn lock_config() -> LockConfig {
         .progressive_lockout(true)
         .max_lockout_duration(Duration::from_secs(60 * 60))
         // `cleanup` forgets an account, and how long its last lock was, two
-        // windows after its last failure. Keep the longest lock well under
-        // that, or the next one would be the shortest again.
+        // windows after its last failure or the end of that lock.
         .attempt_window(Duration::from_secs(60 * 60))
 }
 
@@ -87,7 +103,7 @@ fn locked() -> HttpResponse {
 #[post("/login")]
 async fn login(
     req: HttpRequest,
-    users: web::Data<MemoryAuthenticator>,
+    users: web::Data<Users>,
     locks: web::Data<AccountLockManager>,
     credentials: web::Json<LoginRequest>,
 ) -> impl Responder {
@@ -104,8 +120,13 @@ async fn login(
         return locked();
     };
 
-    // Each branch ends the attempt: `succeed`, `fail`, or dropping it.
+    // Asked for every login: a query made for some of them only would show in
+    // the time of the answer.
+    let known = users.names.contains(&credentials.username);
+
+    // Each branch ends the attempt, with one of its methods or by dropping it.
     match users
+        .passwords
         .authenticate(&credentials.username, &credentials.password)
         .await
     {
@@ -136,7 +157,14 @@ async fn login(
             if let Err(error) = outcome {
                 log::error!("the password check of a login did not finish: {error}");
             }
-            if attempt.fail().is_locked() {
+            // The name goes to the audit log for an account only. It may be a
+            // password typed in the wrong field.
+            let status = if known {
+                attempt.fail()
+            } else {
+                attempt.fail_unknown_user()
+            };
+            if status.is_locked() {
                 return locked();
             }
             HttpResponse::Unauthorized().json(serde_json::json!({
@@ -147,11 +175,7 @@ async fn login(
 }
 
 /// Builds the server on a listener, so that the tests can pick a free port.
-pub fn run(
-    listener: TcpListener,
-    users: MemoryAuthenticator,
-    config: LockConfig,
-) -> std::io::Result<Server> {
+pub fn run(listener: TcpListener, users: Users, config: LockConfig) -> std::io::Result<Server> {
     // One manager for the process: made inside the closure below, there would
     // be one for each worker thread, and as many times the 3 attempts.
     let locks = AccountLockManager::new(config);

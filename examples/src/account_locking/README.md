@@ -86,7 +86,11 @@ else {
     return locked();
 };
 
+// For every login, so that the time taken is the same
+let known = users.names.contains(&credentials.username);
+
 match users
+    .passwords
     .authenticate(&credentials.username, &credentials.password)
     .await
 {
@@ -104,7 +108,12 @@ match users
     }
     // A wrong password, an unknown name, or a check that broke off
     outcome => {
-        if attempt.fail().is_locked() {
+        let status = if known {
+            attempt.fail()
+        } else {
+            attempt.fail_unknown_user()
+        };
+        if status.is_locked() {
             return locked();
         }
         // ... 401
@@ -117,8 +126,11 @@ match users
 | How the check ended | Call | Effect |
 |---------------------|------|--------|
 | Right password | `succeed()` | Clears the failures sent from this address. `false` if the account was locked meanwhile |
-| Wrong password, unknown name, check that broke off | `fail()` | Records a failure. Returns the lock status that follows |
+| Wrong password, check that broke off | `fail()` | Records a failure. Returns the lock status that follows |
+| Unknown name | `fail_unknown_user()` | The same, and keeps the name out of the audit log |
 | Refused, too many at once | drop the attempt | Gives the attempt back and records nothing |
+
+The client gets the same answers after `fail()` and `fail_unknown_user()`. Only the log differs: a name without account may be a password typed in the wrong field.
 
 An attempt that is held for longer than the check keeps the other logins of the account waiting.
 
@@ -139,7 +151,7 @@ Never do both with the same manager: the authenticator waits for the attempt tha
 - Anyone who knows a username can lock its account with three wrong passwords. Choose the thresholds with that in mind, and give an administrator a way to call `AccountLockManager::unlock`.
 - Put a [rate limiter](../rate_limiting/README.md) in front of `/login`. A lock does nothing against one password tried on many accounts, and the names that have no account take a place in the table of the manager.
 - Behind a reverse proxy, `client_address` returns the address of the proxy. Call `resolve_client_address(&req, &proxies)` with your proxies, or the login of a user clears the failures sent by everyone else.
-- `cleanup` forgets an account two `attempt_window`s after its last failure, unless it is locked. Keep `max_lockout_duration` well under that, as here: otherwise a long lock can be forgotten as soon as it ends, and the next one is short again.
+- `cleanup` forgets an account, and how long its last lock was, two `attempt_window`s after its last failure or the end of its last lock. The next lock is then the shortest again.
 - The locks live in the process. A restart clears them, and several instances do not share them.
 
 [Account Locking](../../../docs/src/features/account-locking.md) in the guide explains each of these points.

@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A login attempt whose password check panics is a failure for the login
   attempt guard of `MemoryAuthenticator` and `UserDetailsAuthenticator`. It was
   not counted.
+- Resource server and OIDC logins: a request dropped while the signing keys are
+  being fetched no longer cancels the fetch nor the delay before the next one.
+  Clients that connect and leave could cause a fetch each.
 
 ### Added
 - `FormLoginConfig::read_form(..)` reads a login form, taken as

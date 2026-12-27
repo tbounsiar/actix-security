@@ -107,7 +107,7 @@ If the provider marks access tokens with `"typ": "at+jwt"` (RFC 9068), set `requ
 
 Keys are fetched on the first request, or earlier with `decoder.refresh().await`, and cached for `cache_ttl`. A token whose `kid` is not in the cache triggers a new fetch, so a key the provider just introduced is accepted at once. A key the provider removed stops working at the next fetch.
 
-Fetches are spaced by at least `refresh_cooldown`, so clients sending made-up key ids cannot make the server flood the provider. Concurrent requests that need a fetch share it. If a fetch fails, the cached keys stay in use until they are `max_stale` old (one hour by default); after that every token is rejected until a fetch succeeds, so a key the provider withdrew cannot stay accepted just because fetches keep failing. With the `audit` feature, a `JWKS_REFRESH_FAILED` warning is logged, and a request rejected because no key could be loaded logs `AUTHENTICATION_BACKEND_ERROR`.
+Fetches are spaced by at least `refresh_cooldown`, so clients sending made-up key ids cannot make the server flood the provider. Concurrent requests that need a fetch share it, and a fetch goes on when the client that caused it leaves. If a fetch fails, the cached keys stay in use until they are `max_stale` old (one hour by default); after that every token is rejected until a fetch succeeds, so a key the provider withdrew cannot stay accepted just because fetches keep failing. With the `audit` feature, a `JWKS_REFRESH_FAILED` warning is logged, and a request rejected because no key could be loaded logs `AUTHENTICATION_BACKEND_ERROR`.
 
 ## Configuration Options
 

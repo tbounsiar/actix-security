@@ -75,6 +75,18 @@ path = "src/oauth2_google/main.rs"
 name = "resource_server"
 path = "src/resource_server/main.rs"
 
+[[bin]]
+name = "rate_limiting"
+path = "src/rate_limiting/main.rs"
+
+[[bin]]
+name = "account_locking"
+path = "src/account_locking/main.rs"
+
+[[bin]]
+name = "remember_me"
+path = "src/remember_me/main.rs"
+
 [dependencies]
 # test-util: the ldap_auth example runs against MockLdapClient.
 actix-security = { path = "../actix-security", features = ["full", "test-util"] }

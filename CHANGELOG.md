@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Form<LoginFields>`, with the parameter names of the configuration. It
   refuses a username or a password that is missing, empty or sent twice, with
   a `LoginFormError`.
+- Examples `rate_limiting`, `account_locking` and `remember_me`, each with a
+  README and tests of the requests it refuses.
+
+### Changed
+- `argon2` 0.6. Hashes stored by earlier versions still verify, and the limits
+  on stored parameters are the same.
 
 ### Fixed
 - `LoginForm` reads the remember-me checkbox named `remember-me`, the default

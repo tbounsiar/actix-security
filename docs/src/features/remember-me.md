@@ -255,6 +255,10 @@ let remember_me = PersistentRememberMeServices::new(
 );
 ```
 
+## Example
+
+[`examples/src/remember_me`](https://github.com/tbounsiar/actix-security/tree/main/examples/src/remember_me) is a complete program: login, session opened from the cookie, page that needs the password, logout.
+
 ## Spring Security Comparison
 
 | Spring Security | Actix Security |

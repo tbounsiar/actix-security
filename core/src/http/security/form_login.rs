@@ -37,7 +37,8 @@ use actix_web::cookie::{Cookie, SameSite};
 use actix_web::http::header::LOCATION;
 use actix_web::http::StatusCode;
 use actix_web::{HttpRequest, HttpResponse, ResponseError};
-use serde::Deserialize;
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 /// Returns `true` if `url` is a local path safe to redirect to.
 ///
@@ -348,10 +349,12 @@ impl FormLoginConfig {
     /// Other fields, such as the CSRF token, are ignored.
     ///
     /// # Errors
-    /// The form is refused rather than guessed at: a missing username or
-    /// password, a field sent twice, or the remember-me choice sent under both
-    /// default names. [`LoginFormError`] is a `ResponseError`, so a handler
-    /// that returns `actix_web::Result` can use `?`.
+    /// A username or a password that is missing, empty or sent twice is
+    /// refused. The remember-me checkbox may be repeated, as with a hidden
+    /// input next to it: it is on if one of its values is.
+    ///
+    /// [`LoginFormError`] is a `ResponseError`, so a handler that returns
+    /// `actix_web::Result` can use `?`.
     ///
     /// # Example
     /// ```rust
@@ -391,9 +394,10 @@ impl FormLoginConfig {
                 &mut username
             } else if name == self.password_parameter {
                 &mut password
-            } else if remember_me_names.contains(&name.as_str()) {
-                &mut remember_me
             } else {
+                if remember_me_names.contains(&name.as_str()) {
+                    add_checkbox_value(&mut remember_me, value);
+                }
                 continue;
             };
             if slot.replace(value).is_some() {
@@ -401,10 +405,14 @@ impl FormLoginConfig {
             }
         }
 
-        let missing = |name: &str| LoginFormError::MissingParameter(name.to_string());
+        let required = |value: Option<String>, name: &str| {
+            value
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| LoginFormError::MissingParameter(name.to_string()))
+        };
         Ok(LoginForm {
-            username: username.ok_or_else(|| missing(&self.username_parameter))?,
-            password: password.ok_or_else(|| missing(&self.password_parameter))?,
+            username: required(username, &self.username_parameter)?,
+            password: required(password, &self.password_parameter)?,
             remember_me,
         })
     }
@@ -433,22 +441,32 @@ impl FormLoginConfig {
 /// Names of the remember-me checkbox read when none is configured.
 const DEFAULT_REMEMBER_ME_PARAMETERS: [&str; 2] = ["remember-me", "remember_me"];
 
+fn is_checked(value: &str) -> bool {
+    matches!(value, "on" | "true" | "1")
+}
+
+/// Keeps a value that means "on" over one that does not, in any order.
+fn add_checkbox_value(current: &mut Option<String>, value: String) {
+    if current.is_none() || is_checked(&value) {
+        *current = Some(value);
+    }
+}
+
 /// Login form data structure.
 ///
 /// `Form<LoginForm>` reads the default names: `username`, `password`, and
-/// `remember-me` or `remember_me`. It refuses a form that sends one of them
-/// twice, or both names of the checkbox. For the names of a
-/// [`FormLoginConfig`], use [`FormLoginConfig::read_form`].
+/// `remember-me` or `remember_me`. It refuses a missing or repeated username
+/// or password, and accepts an empty one. The checkbox may be repeated: it is
+/// on if one of its values is. For the names of a [`FormLoginConfig`], use
+/// [`FormLoginConfig::read_form`].
 ///
 /// `Debug` output redacts the password.
-#[derive(Deserialize)]
 pub struct LoginForm {
     /// Username from form
     pub username: String,
     /// Password from form
     pub password: String,
     /// Remember-me checkbox (optional)
-    #[serde(default, alias = "remember-me")]
     pub remember_me: Option<String>,
 }
 
@@ -465,10 +483,88 @@ impl std::fmt::Debug for LoginForm {
 impl LoginForm {
     /// Check if remember-me is enabled.
     pub fn is_remember_me(&self) -> bool {
-        self.remember_me
-            .as_ref()
-            .map(|v| v == "on" || v == "true" || v == "1")
-            .unwrap_or(false)
+        self.remember_me.as_deref().is_some_and(is_checked)
+    }
+}
+
+// Written by hand: the derived code refuses a field sent twice, and a checkbox
+// is, when a hidden input goes with it.
+impl<'de> Deserialize<'de> for LoginForm {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier)]
+        enum Field {
+            #[serde(rename = "username")]
+            Username,
+            #[serde(rename = "password")]
+            Password,
+            #[serde(rename = "remember_me")]
+            RememberMe,
+            #[serde(rename = "remember-me")]
+            RememberMeHyphen,
+            #[serde(other)]
+            Other,
+        }
+
+        /// 0.7.0 ignored `remember-me`, so a value of another type must not
+        /// fail the login.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Lenient {
+            Text(String),
+            Other(IgnoredAny),
+        }
+
+        struct FormVisitor;
+
+        impl<'de> Visitor<'de> for FormVisitor {
+            type Value = LoginForm;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a login form")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LoginForm, A::Error> {
+                let mut username = None;
+                let mut password = None;
+                let mut remember_me = None;
+                while let Some(field) = map.next_key()? {
+                    match field {
+                        Field::Username => {
+                            if username.replace(map.next_value()?).is_some() {
+                                return Err(A::Error::duplicate_field("username"));
+                            }
+                        }
+                        Field::Password => {
+                            if password.replace(map.next_value()?).is_some() {
+                                return Err(A::Error::duplicate_field("password"));
+                            }
+                        }
+                        Field::RememberMe => {
+                            if let Some(value) = map.next_value::<Option<String>>()? {
+                                add_checkbox_value(&mut remember_me, value);
+                            }
+                        }
+                        Field::RememberMeHyphen => {
+                            if let Lenient::Text(value) = map.next_value()? {
+                                add_checkbox_value(&mut remember_me, value);
+                            }
+                        }
+                        Field::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(LoginForm {
+                    username: username.ok_or_else(|| A::Error::missing_field("username"))?,
+                    password: password.ok_or_else(|| A::Error::missing_field("password"))?,
+                    remember_me,
+                })
+            }
+        }
+
+        const FIELDS: &[&str] = &["username", "password", "remember_me", "remember-me"];
+        deserializer.deserialize_struct("LoginForm", FIELDS, FormVisitor)
     }
 }
 
@@ -495,9 +591,9 @@ impl std::fmt::Debug for LoginFields {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoginFormError {
-    /// The username or the password is not in the form
+    /// The username or the password is not in the form, or is empty
     MissingParameter(String),
-    /// A field is sent twice, or the remember-me choice under both default names
+    /// The username or the password is sent twice
     RepeatedParameter(String),
     /// The configuration gives the same name to two fields
     ConflictingNames,
@@ -1128,11 +1224,70 @@ mod tests {
                 "username=alice",
                 "username=alice&username=bob&password=hunter2",
                 "username=alice&password=hunter2&password=hunter3",
-                "username=alice&password=hunter2&remember-me=on&remember_me=on",
             ] {
                 let (status, answer) = post!(plain, body);
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
                 assert!(!answer.contains("hunter"), "{answer}");
+            }
+        }
+
+        /// Checkbox fields sent more than once, and whether they mean "on".
+        const REPEATED_CHECKBOX: [(&str, bool); 8] = [
+            ("remember-me=false&remember-me=on", true),
+            ("remember-me=on&remember-me=false", true),
+            ("remember_me=false&remember_me=true", true),
+            ("remember_me=on&remember-me=on", true),
+            ("remember_me=false&remember-me=on", true),
+            ("remember-me=false&remember_me=on", true),
+            ("remember-me=false", false),
+            ("remember-me=false&remember_me=false", false),
+        ];
+
+        #[actix_web::test]
+        async fn a_repeated_checkbox_is_on_if_one_value_is() {
+            for (fields, remembered) in REPEATED_CHECKBOX {
+                let body = format!("username=alice&password=hunter2&{fields}");
+                let expected = (StatusCode::OK, format!("alice|hunter2|{remembered}"));
+                assert_eq!(post!(plain, body.clone()), expected, "{fields}");
+                assert_eq!(post!(configured, body), expected, "{fields}");
+            }
+            assert_eq!(
+                post!(
+                    renamed(),
+                    configured,
+                    "email=alice&pass+word=hunter2&keep=false&keep=on"
+                ),
+                (StatusCode::OK, "alice|hunter2|true".to_string())
+            );
+        }
+
+        #[test]
+        fn login_form_reads_json_as_before() {
+            let read = |json| serde_json::from_str::<LoginForm>(json);
+            let form = read(r#"{"username":"alice","password":"p","remember_me":null}"#).unwrap();
+            assert_eq!(form.remember_me, None);
+            let form = read(r#"{"username":"alice","password":"p","remember_me":"on"}"#).unwrap();
+            assert!(form.is_remember_me());
+            // An unknown field until the name was read, so any type is let through
+            let form = read(r#"{"username":"alice","password":"p","remember-me":true,"x":[1]}"#);
+            assert_eq!(form.unwrap().remember_me, None);
+        }
+
+        #[actix_web::test]
+        async fn only_login_form_accepts_an_empty_username_or_password() {
+            for (body, form, name) in [
+                ("username=&password=hunter2", "|hunter2|false", "username"),
+                ("username=alice&password=", "alice||false", "password"),
+                ("username=alice&password", "alice||false", "password"),
+            ] {
+                assert_eq!(post!(plain, body), (StatusCode::OK, form.to_string()));
+                assert_eq!(
+                    post!(configured, body),
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("Missing parameter: {name}")
+                    )
+                );
             }
         }
 
@@ -1209,16 +1364,6 @@ mod tests {
                     renamed(),
                     "email=alice&pass+word=hunter2&pass%20word=hunter3",
                     "Repeated parameter: pass word",
-                ),
-                (
-                    renamed(),
-                    "email=alice&pass+word=hunter2&keep=on&keep=false",
-                    "Repeated parameter: keep",
-                ),
-                (
-                    FormLoginConfig::new(),
-                    "username=alice&password=hunter2&remember-me=on&remember_me=on",
-                    "Repeated parameter: remember_me",
                 ),
             ] {
                 assert_eq!(

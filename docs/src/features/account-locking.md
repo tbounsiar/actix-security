@@ -343,6 +343,10 @@ if let Some(text) = result.client_message() {
 }
 ```
 
+## Example
+
+[`examples/src/account_locking`](https://github.com/tbounsiar/actix-security/tree/main/examples/src/account_locking) is a complete program with the login handler above. [`examples/src/security_complete`](https://github.com/tbounsiar/actix-security/tree/main/examples/src/security_complete) gives the manager to the authenticator instead.
+
 ## Spring Security Comparison
 
 | Spring Security | Actix Security |

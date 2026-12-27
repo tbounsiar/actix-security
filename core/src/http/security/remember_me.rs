@@ -12,7 +12,7 @@
 //! The signing key must be at least 32 bytes from a CSPRNG and must not be
 //! committed to source control. Tokens are invalidated by a password change
 //! (the signature covers the stored password hash) but not by logout on
-//! another device: for server-side revocation use a persistent token store.
+//! another device: the library keeps no record of the tokens it issues.
 //!
 //! # Example
 //! ```rust,ignore

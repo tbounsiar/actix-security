@@ -57,7 +57,7 @@ use crate::http::security::report::{credential, reason, Event, Report};
 use crate::http::security::User;
 use actix_web::cookie::{Cookie, SameSite};
 use base64::prelude::*;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -520,6 +520,17 @@ mod tests {
         User::new("testuser".to_string(), "hash-of-password".to_string()).roles(&["USER".into()])
     }
 
+    /// Signed by 0.7.0 with `KEY` for `test_user`, valid until 2100.
+    const COOKIE_OF_0_7_0: &str = "dGVzdHVzZXI6NDEwMjQ0NDgwMDplNGFkN2VjYTQ4ZmNl\
+        YjU5MGM0MzJjMjQ5MTRlZjJmNzViNzI4M2Q5NjdhYTI4NWZhODhjZjUxOTIwN2FkMzRh";
+    /// Same, for "test:user" and `LONG_KEY`.
+    const LONG_KEY_COOKIE_OF_0_7_0: &str = "dGVzdDp1c2VyOjQxMDI0NDQ4MDA6YzliZjAw\
+        NDEzMjIwYTUyNWJjZmFiNzc4Mzg5NjAwZTkyMjM2YjU3MWE3MWU0OGU1ZGM3NTM2YzA3NDMx\
+        ZmQ5NQ==";
+    /// Longer than a SHA-256 block: HMAC hashes such a key first.
+    const LONG_KEY: &str = "not-a-real-key-not-a-real-key-not-a-real-key-\
+        not-a-real-key-not-a-real-key-not-a-real-key-";
+
     fn lookup(username: &str) -> Option<User> {
         (username == "testuser").then(test_user)
     }
@@ -592,6 +603,54 @@ mod tests {
         let mut forged = token;
         forged.signature = "00".repeat(32);
         assert!(!forged.validate(KEY, "hash"));
+    }
+
+    #[test]
+    fn cookies_signed_by_0_7_0_are_still_accepted() {
+        let services = RememberMeServices::new(RememberMeConfig::new(KEY));
+        let user = services.auto_login(COOKIE_OF_0_7_0, lookup).unwrap();
+        assert_eq!(user.get_username(), "testuser");
+
+        let long_key = RememberMeServices::new(RememberMeConfig::new(LONG_KEY));
+        let lookup_any = |name: &str| Some(User::new(name.into(), "hash-of-password".into()));
+        let user = long_key
+            .auto_login(LONG_KEY_COOKIE_OF_0_7_0, lookup_any)
+            .unwrap();
+        assert_eq!(user.get_username(), "test:user");
+        assert!(services
+            .auto_login(LONG_KEY_COOKIE_OF_0_7_0, lookup_any)
+            .is_none());
+    }
+
+    #[test]
+    fn altered_cookies_signed_by_0_7_0_are_refused() {
+        let services = RememberMeServices::new(RememberMeConfig::new(KEY));
+        let lookup_any = |name: &str| Some(User::new(name.into(), "hash-of-password".into()));
+        let original = RememberMeToken::decode(COOKIE_OF_0_7_0).unwrap();
+        assert!(services
+            .auto_login(&original.encode(), lookup_any)
+            .is_some());
+
+        let mut renamed = original.clone();
+        renamed.username = "admin".into();
+        let mut extended = original.clone();
+        extended.expiry += 1;
+        let mut last_digit = original.clone();
+        assert_eq!(last_digit.signature.pop(), Some('a'));
+        last_digit.signature.push('b');
+        let mut truncated = original.clone();
+        truncated.signature.pop();
+        let mut unsigned = original;
+        unsigned.signature.clear();
+        for altered in [renamed, extended, last_digit, truncated, unsigned] {
+            assert!(
+                services.auto_login(&altered.encode(), lookup_any).is_none(),
+                "{}:{}:{}",
+                altered.username,
+                altered.expiry,
+                altered.signature
+            );
+        }
     }
 
     #[test]

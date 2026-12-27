@@ -60,15 +60,15 @@ impl HashAlgorithm {
     fn digest(self, data: &[u8]) -> Vec<u8> {
         match self {
             HashAlgorithm::Sha256 => Sha256::digest(data).to_vec(),
-            // `sha1` 0.11 implements a later `digest` than `sha2` 0.10, so
-            // the `Digest` in scope does not cover it.
-            HashAlgorithm::Sha1 => <Sha1 as sha1::Digest>::digest(data).to_vec(),
+            HashAlgorithm::Sha1 => Sha1::digest(data).to_vec(),
         }
     }
 
     fn pkcs1v15(self) -> Pkcs1v15Sign {
         match self {
-            HashAlgorithm::Sha256 => Pkcs1v15Sign::new::<Sha256>(),
+            // `rsa` 0.9 implements an earlier `digest` than `sha2` 0.11, so
+            // the padding takes the `sha2` that `rsa` itself exports.
+            HashAlgorithm::Sha256 => Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
             HashAlgorithm::Sha1 => Pkcs1v15Sign {
                 hash_len: Some(20),
                 prefix: Box::new(SHA1_DIGEST_INFO_PREFIX),

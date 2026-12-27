@@ -18,7 +18,7 @@ Note: The `remember-me` feature automatically enables the `session` feature.
 ```rust
 use actix_security::http::security::{RememberMeServices, RememberMeConfig};
 use actix_session::{SessionMiddleware, storage::CookieSessionStore};
-use actix_web::{App, HttpServer, cookie::Key};
+use actix_web::{web, App, HttpServer, cookie::Key};
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -37,8 +37,8 @@ async fn main() -> std::io::Result<()> {
                 CookieSessionStore::default(),
                 secret_key.clone(),
             ))
-            // Configure with SecurityTransform
-            // ...
+            .app_data(web::Data::new(remember_me.clone()))
+            // SecurityTransform and the routes: see below
     })
     .bind("127.0.0.1:8080")?
     .run()
@@ -60,92 +60,109 @@ RememberMeConfig::new(&remember_me_key)
     // Cookie path (default: "/")
     .cookie_path("/")
 
-    // Secure cookie (HTTPS only)
+    // Cookie domain (default: none, the host that set the cookie)
+    .cookie_domain("example.com")
+
+    // Secure cookie, HTTPS only (default: true)
     .cookie_secure(true)
 
-    // HttpOnly cookie (not accessible via JavaScript)
+    // HttpOnly cookie, not accessible via JavaScript (default: true)
     .cookie_http_only(true)
 
-    // SameSite policy
+    // SameSite policy (default: Lax)
     .cookie_same_site(SameSite::Lax)
 ```
 
+`SameSite` is `actix_web::cookie::SameSite`.
+
+`parameter_name(..)` and `always_remember(..)` are kept for the application to read: `RememberMeServices` sees neither the form nor the checkbox, and `login_success` always returns a cookie.
+
 ## Login with Remember-Me
 
-When processing login, check if the user wants to be remembered:
+`LoginForm` comes with the `form-login` feature. `is_remember_me()` tells whether the box was checked; the login handler then adds the cookie of `login_success`:
 
 ```rust
-use actix_security::http::security::RememberMeServices;
-use actix_web::{web, HttpResponse, HttpRequest};
+use actix_security::http::security::{
+    LoginForm, MemoryAuthenticator, PasswordCheckError, RememberMeServices, SessionAuthenticator,
+    SessionConfig,
+};
+use actix_session::Session;
+use actix_web::{web, HttpResponse};
 
 async fn login(
+    session: Session,
     form: web::Form<LoginForm>,
+    users: web::Data<MemoryAuthenticator>,
+    config: web::Data<SessionConfig>,
     remember_me: web::Data<RememberMeServices>,
-    req: HttpRequest,
 ) -> HttpResponse {
-    // Authenticate user
-    if let Some(user) = authenticate(&form.username, &form.password) {
-        // Create session
-        create_session(&user);
-
-        // If remember-me checkbox was checked
-        if form.remember_me {
-            // Generate and set remember-me cookie
-            let cookie = remember_me.create_token(&user);
-
-            HttpResponse::Found()
-                .cookie(cookie)
-                .insert_header(("Location", "/dashboard"))
-                .finish()
-        } else {
-            HttpResponse::Found()
-                .insert_header(("Location", "/dashboard"))
+    let user = match users.authenticate(&form.username, &form.password).await {
+        Ok(Some(user)) => user,
+        // Too many password checks at once: this one was not made
+        Err(PasswordCheckError::Overloaded) => {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
                 .finish()
         }
-    } else {
-        HttpResponse::Unauthorized().body("Invalid credentials")
-    }
-}
+        // Wrong credentials, or a check that did not finish
+        Ok(None) | Err(_) => return HttpResponse::Unauthorized().body("Invalid credentials"),
+    };
 
-#[derive(serde::Deserialize)]
-struct LoginForm {
-    username: String,
-    password: String,
-    #[serde(default)]
-    remember_me: bool,
+    if SessionAuthenticator::login(&session, &user, &config).is_err() {
+        return HttpResponse::InternalServerError().finish();
+    }
+
+    // Without the choice, remove a cookie left by an earlier login: it would
+    // bring its own user back at the end of this session
+    let cookie = if form.is_remember_me() {
+        remember_me.login_success(&user)
+    } else {
+        remember_me.logout()
+    };
+
+    HttpResponse::Found()
+        .cookie(cookie)
+        .insert_header(("Location", "/dashboard"))
+        .finish()
 }
 ```
+
+`users` and `config` come from the application data, as in [Session Authentication](../authentication/session-auth.md#complete-example). Behind `CsrfProtection`, also call `regenerate_token(&req)` after the login (see [CSRF Protection](./csrf-protection.md)). For other field names, see [Form Field Names](../authentication/session-auth.md#form-field-names).
 
 ## Auto-Login from Remember-Me Token
 
-Check for remember-me token on requests:
+An `Authenticator` reads the user from the session or, without one, from the cookie. `find_user` stands for the lookup in your user store:
 
 ```rust
-use actix_security::http::security::RememberMeServices;
+use actix_security::http::security::{
+    Authenticator, RememberMeServices, SessionAuthenticator, SessionConfig, User,
+};
+use actix_session::SessionExt;
+use actix_web::{dev::ServiceRequest, web};
 
-async fn check_remember_me(
-    remember_me: web::Data<RememberMeServices>,
-    session: Session,
-    req: HttpRequest,
-) -> Option<User> {
-    // Check if already logged in
-    if let Some(user) = session.get::<User>("user").ok().flatten() {
-        return Some(user);
+struct RememberMeAuthenticator;
+
+impl Authenticator for RememberMeAuthenticator {
+    fn get_user(&self, req: &ServiceRequest) -> Option<User> {
+        let config = req.app_data::<web::Data<SessionConfig>>()?;
+        let session = req.get_session();
+        if let Some(user) = SessionAuthenticator::get_session_user(&session, config) {
+            return Some(user);
+        }
+
+        // The closure loads the current user, with the stored password hash:
+        // the token is checked against it. Return None for a disabled account.
+        let remember_me = req.app_data::<web::Data<RememberMeServices>>()?;
+        let cookie = req.cookie(remember_me.cookie_name())?;
+        let user = remember_me.auto_login(cookie.value(), |username| find_user(username))?;
+
+        SessionAuthenticator::login(&session, &user, config).ok()?;
+        Some(user)
     }
-
-    // Try to authenticate from remember-me cookie. The lookup closure loads
-    // the current user so the token is checked against the current password
-    // hash: a password change invalidates outstanding tokens.
-    let cookie = req.cookie(remember_me.cookie_name())?;
-    if let Some(user) = remember_me.auto_login(cookie.value(), |username| find_user(username)) {
-        // Create new session
-        session.insert("user", &user).ok();
-        return Some(user);
-    }
-
-    None
 }
 ```
+
+Give it to `SecurityTransform::config_authenticator`, with the session middleware outside the transform.
 
 Users returned by `auto_login` are marked as remember-me logins
 (`User::is_remember_me()`). `SessionUser` keeps the mark when the user is
@@ -153,6 +170,10 @@ stored in the session. Use `isFullyAuthenticated()` to ask for a fresh login
 before sensitive operations:
 
 ```rust
+use actix_security::http::security::AuthenticatedUser;
+use actix_security::pre_authorize;
+use actix_web::{post, HttpResponse, Responder};
+
 #[pre_authorize("isFullyAuthenticated()")]
 #[post("/account/password")]
 async fn change_password(user: AuthenticatedUser) -> impl Responder {
@@ -166,15 +187,20 @@ call `User::with_remember_me(true)` itself.
 
 ## Logout with Remember-Me
 
-Clear the remember-me cookie on logout:
+Remove the remember-me cookie on logout, or it opens a new session at the next request:
 
 ```rust
+use actix_security::http::security::{RememberMeServices, SessionAuthenticator, SessionConfig};
+use actix_session::Session;
+use actix_web::{web, HttpResponse};
+
 async fn logout(
     remember_me: web::Data<RememberMeServices>,
+    config: web::Data<SessionConfig>,
     session: Session,
 ) -> HttpResponse {
-    // Clear session
-    session.purge();
+    // End the session
+    SessionAuthenticator::logout(&session, &config);
 
     // Clear remember-me cookie
     let removal_cookie = remember_me.logout();
@@ -213,6 +239,8 @@ The secret key must be at least 32 bytes, generated from a CSPRNG and loaded
 from the environment (`RememberMeConfig::new` panics on a shorter key).
 Signatures are compared in constant time.
 
+The token is signed, not encrypted: whoever has the cookie can read the username.
+
 ## HTML Form Example
 
 ```html
@@ -221,7 +249,7 @@ Signatures are compared in constant time.
     <input type="password" name="password" placeholder="Password">
 
     <label>
-        <input type="checkbox" name="remember_me" value="true">
+        <input type="checkbox" name="remember-me">
         Remember me for 14 days
     </label>
 
@@ -229,31 +257,18 @@ Signatures are compared in constant time.
 </form>
 ```
 
-## Token Repository
+Behind `CsrfProtection`, the form also carries the [CSRF token](./csrf-protection.md).
 
-For persistent token storage (more secure):
+## Revoking a Cookie
 
-```rust
-use actix_security::http::security::{
-    PersistentRememberMeServices,
-    PersistentTokenRepository,
-};
+The library keeps no record of the cookies it issues. A token is accepted until one of these happens:
 
-// Implement your own token repository
-struct DatabaseTokenRepository { /* ... */ }
+- it expires, after `token_validity_days`;
+- the stored password hash of the user changes. This ends all the remember-me cookies of that user, on every device;
+- the lookup given to `auto_login` returns no user, because the account was deleted or your lookup refuses it;
+- the signing key changes. This ends the cookies of all users.
 
-impl PersistentTokenRepository for DatabaseTokenRepository {
-    fn create_token(&self, username: &str) -> RememberMeToken;
-    fn get_token(&self, series: &str) -> Option<RememberMeToken>;
-    fn update_token(&self, series: &str, token_value: &str, last_used: DateTime);
-    fn remove_user_tokens(&self, username: &str);
-}
-
-let remember_me = PersistentRememberMeServices::new(
-    DatabaseTokenRepository::new(db_pool),
-    "secret-key",
-);
-```
+A logout removes the cookie from the browser that logs out. A copy of the cookie made before still works. The library cannot end one cookie among those of a user, list them, or detect that one was stolen, and it does not renew a token when it is used. There is no counterpart of Spring's `PersistentTokenBasedRememberMeServices`: an application that needs this has to store its own tokens and check them in its `Authenticator`, instead of using `RememberMeServices`.
 
 ## Example
 
@@ -265,26 +280,25 @@ let remember_me = PersistentRememberMeServices::new(
 |-----------------|----------------|
 | `RememberMeServices` | `RememberMeServices` |
 | `RememberMeConfigurer` | `RememberMeConfig` |
-| `TokenBasedRememberMeServices` | `RememberMeServices` (default) |
-| `PersistentTokenBasedRememberMeServices` | `PersistentRememberMeServices` |
-| `PersistentTokenRepository` | `PersistentTokenRepository` trait |
-| `.rememberMe().key()` | `.key()` |
-| `.tokenValiditySeconds()` | `.validity_seconds()` |
+| `TokenBasedRememberMeServices` | `RememberMeServices` |
+| `PersistentTokenBasedRememberMeServices` | None, see [Revoking a Cookie](#revoking-a-cookie) |
+| `.rememberMe().key()` | `RememberMeConfig::new(key)` |
+| `.tokenValiditySeconds()` | `.token_validity_seconds()` |
+| `.rememberMeParameter()` | `FormLoginConfig::remember_me_parameter()` |
 | `RememberMeAuthenticationToken` | `User::is_remember_me()` |
 | `isFullyAuthenticated()` / `isRememberMe()` | `isFullyAuthenticated()` / `isRememberMe()` |
 
 ## Security Considerations
 
 1. **Strong Secret Key**: Use a cryptographically random key, at least 32 bytes
-2. **Secure Cookies**: Enable `secure(true)` in production (HTTPS only)
-3. **HttpOnly**: Always use `http_only(true)` to prevent XSS attacks
-4. **Token Rotation**: Consider using persistent tokens with rotation for better security
-5. **Limited Scope**: Remember-me should not grant access to sensitive operations
-6. **Session Binding**: Optionally bind remember-me tokens to additional factors (IP, user-agent)
+2. **Secure Cookies**: Keep `cookie_secure(true)`, the default, in production (HTTPS only)
+3. **HttpOnly**: Keep `cookie_http_only(true)`, the default: scripts of the page cannot read the cookie
+4. **Limited Scope**: Remember-me should not grant access to sensitive operations
+5. **Stolen Cookie**: The token is not bound to a device or an address. A copy logs in until the token ends (see [Revoking a Cookie](#revoking-a-cookie))
 
 ## Best Practices
 
 - Don't use remember-me for sensitive operations (payments, password changes)
-- Provide users a way to invalidate all remember-me tokens (logout everywhere)
+- Tell users that changing the password ends their remember-me cookies on every device
 - Monitor for suspicious remember-me usage patterns
 - Consider shorter validity periods for higher security requirements

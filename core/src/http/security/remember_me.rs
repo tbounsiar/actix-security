@@ -12,7 +12,7 @@
 //! The signing key must be at least 32 bytes from a CSPRNG and must not be
 //! committed to source control. Tokens are invalidated by a password change
 //! (the signature covers the stored password hash) but not by logout on
-//! another device: for server-side revocation use a persistent token store.
+//! another device: the library keeps no record of the tokens it issues.
 //!
 //! # Example
 //! ```rust,ignore
@@ -34,7 +34,7 @@
 //!     let user = validate_user(&form.username, &form.password)?;
 //!
 //!     // Create remember-me cookie if checkbox is checked
-//!     if form.remember_me {
+//!     if form.is_remember_me() {
 //!         let cookie = remember_me.login_success(&user);
 //!         return HttpResponse::Ok()
 //!             .cookie(cookie)
@@ -173,6 +173,10 @@ impl RememberMeConfig {
     }
 
     /// Set the form parameter name for remember-me checkbox.
+    ///
+    /// This service does not read the form. With form login, give the same
+    /// name to `FormLoginConfig::remember_me_parameter` and read the form with
+    /// `FormLoginConfig::read_form`.
     pub fn parameter_name(mut self, name: &str) -> Self {
         self.parameter_name = name.to_string();
         self

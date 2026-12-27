@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `FormLoginConfig::read_form(..)` reads a login form, taken as
+  `Form<LoginFields>`, with the parameter names of the configuration. It
+  refuses a username or a password that is missing, empty or sent twice, with
+  a `LoginFormError`.
 - Examples `rate_limiting`, `account_locking` and `remember_me`, each with a
   README and tests of the requests it refuses.
 
@@ -16,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on stored parameters are the same.
 - `hmac` 0.13 and `sha2` 0.11. Remember-me cookies signed by 0.7.0 and
   `$bcrypt-sha256$` hashes are still accepted.
+
+### Fixed
+- `LoginForm` reads the remember-me checkbox named `remember-me`, the default
+  of `RememberMeConfig`. It was ignored; `remember_me` still works.
+- `LoginForm` accepts a remember-me checkbox sent more than once, as with a
+  hidden input next to it: it is on if one of the values is.
 
 ## [0.7.0] - 2026-12-27
 

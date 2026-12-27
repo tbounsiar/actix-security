@@ -93,13 +93,15 @@ let config = LockConfig::new().identifier_normalizer(|identifier| {
 });
 ```
 
-`fold_accents_and_width` is yours to write, with a Unicode normalization crate for example. Merging too much is the safe side: two accounts that share a count are locked together, and neither gets more attempts. This happens with `MemoryAuthenticator`, which tells `Alice` from `alice`: do not give two of its users names that differ by case only. `identifier_normalizer(str::to_string)` follows the exact name, as before 0.7: use it only with a store that compares names exactly.
+`fold_accents_and_width` is yours to write, with a Unicode normalization crate for example. Merging too much is the safe side: two accounts that share a count are locked together, and neither gets more attempts: a login clears the failures recorded under its own name, never those of the other. This happens with `MemoryAuthenticator`, which tells `Alice` from `alice`: do not give two of its users names that differ by case only. `identifier_normalizer(str::to_string)` follows the exact name, as before 0.7: use it only with a store that compares names exactly.
 
 No function can merge names that have nothing in common. If users can log in with a username or an e-mail address, a client that has both can tell from parallel requests that they belong to one account.
 
 ## The Address of the Client
 
 A successful login clears the failures of its own address only, so the manager has to get the same address for the failures and for the successes of one client.
+
+The name counts too: a login as `alice` leaves the failures sent as `Alice`, which some stores take for another account. The authenticators give the name the store returned. A login handler of your own that gives what the user typed keeps the failures of the other spellings until the end of the attempt window.
 
 Inside `SecurityTransform` (HTTP Basic) the authenticators get the address the middleware resolved: the socket peer, or the one read from `X-Forwarded-For` when the peer is one of its `trusted_proxies`.
 

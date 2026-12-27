@@ -52,8 +52,9 @@
 //! could not be checked, is neither a failure nor a success.
 //!
 //! `address` is the text of the client address, the same for a failure and
-//! for a success: a success clears the failures of its own address only
-//! (see [`LockConfig::reset_on_success`]). Read it with
+//! for a success: a success clears the failures of its own address only, and
+//! of the name exactly as it was given (see
+//! [`LockConfig::reset_on_success`]). Read it with
 //! [`client_address`](super::client_address), not from a header the client
 //! writes.
 //!
@@ -243,7 +244,10 @@ pub struct LockConfig {
     /// authenticators call, clears the failures that came from the address
     /// of the login and leaves the others: a login says nothing about the
     /// attempts of other clients. Wrong passwords sent from elsewhere
-    /// between the logins of the owner therefore add up to a lock. If they
+    /// between the logins of the owner therefore add up to a lock. So do
+    /// those recorded under another spelling of the name that shares its
+    /// count: with a store that tells `Alice` from `alice`, the login of one
+    /// clears nothing of the other. If they
     /// were cleared too, an account that logs in often, with HTTP Basic at
     /// every request, would never be locked. Clients that share an address
     /// clear each other's failures: behind one NAT, behind a reverse proxy
@@ -381,7 +385,8 @@ impl LockConfig {
     /// exists.
     ///
     /// Merging too much is the safe side: accounts that share a
-    /// count are locked together, and none gets more attempts.
+    /// count are locked together, and none gets more attempts. A login under
+    /// one name does not clear the failures recorded under the other.
     ///
     /// The function gets what the client sent and runs on the thread that
     /// serves the request: it must not block.
@@ -457,13 +462,23 @@ impl LockConfig {
     }
 }
 
+/// Whose attempt it is, as [`AccountLockManager::origin`] gives it.
+///
+/// Several names can share a record, and not be one account for the user
+/// store: a login only answers for the failures made under its own name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Origin {
+    /// The name as it was given, before `identifier_normalizer`.
+    name: u64,
+    /// `None` when no address was given.
+    address: Option<u64>,
+}
+
 /// One failed attempt.
 #[derive(Debug, Clone, Copy)]
 struct FailedAttempt {
     at: Instant,
-    /// Where it came from, as [`AccountLockManager::address_tag`] gives it:
-    /// `None` when no address was given.
-    from: Option<u64>,
+    origin: Origin,
 }
 
 /// Failed attempt record.
@@ -475,6 +490,9 @@ struct AttemptRecord {
     lock_count: u32,
     /// Current lock status
     lock_status: LockStatus,
+    /// The name of the failures that made the last lock, when they all had
+    /// the same one: [`Origin::name`].
+    locked_by: Option<u64>,
     /// Most recent IP addresses associated with failures
     ip_addresses: Vec<String>,
     /// Last time this record was updated
@@ -496,6 +514,7 @@ impl AttemptRecord {
             attempts: Vec::new(),
             lock_count: 0,
             lock_status: LockStatus::Unlocked,
+            locked_by: None,
             ip_addresses: Vec::new(),
             last_seen: now,
             pinned: false,
@@ -890,6 +909,7 @@ impl AccountLockManager {
         Ok(PendingAttempt {
             locks: self.clone(),
             key,
+            origin: self.origin(identifier, ip_address),
             ip_address: ip_address.map(|ip| bounded(ip, MAX_IP_LEN).to_string()),
             settled: false,
         })
@@ -930,12 +950,16 @@ impl AccountLockManager {
             .count() as u32
     }
 
-    /// What a failed attempt keeps of the address it came from, to tell
-    /// later whether a successful login came from the same one. A hash
-    /// keeps the record small whatever text is given, and it is keyed so
-    /// that a client cannot find another address with the tag of its own.
-    fn address_tag(&self, ip_address: Option<&str>) -> Option<u64> {
-        ip_address.map(|ip| self.key_hasher.hash_one(bounded(ip, MAX_IP_LEN)))
+    /// What a failed attempt keeps of its name and of the address it came
+    /// from, to tell later whether a successful login has the same ones.
+    /// Hashes keep the record small whatever text is given, and they are
+    /// keyed so that a client cannot find another text with the hash of its
+    /// own.
+    fn origin(&self, identifier: &str, ip_address: Option<&str>) -> Origin {
+        Origin {
+            name: self.key_hasher.hash_one(identifier),
+            address: ip_address.map(|ip| self.key_hasher.hash_one(bounded(ip, MAX_IP_LEN))),
+        }
     }
 
     /// Check if an account is locked.
@@ -1004,7 +1028,9 @@ impl AccountLockManager {
         ip_address: Option<&str>,
     ) -> LockStatus {
         let key = self.record_key(identifier);
-        let failure = self.step(|table| self.register_failure(table, &key, ip_address, false));
+        let origin = self.origin(identifier, ip_address);
+        let failure =
+            self.step(|table| self.register_failure(table, &key, origin, ip_address, false));
         if failure.locked_now {
             report_lock(&failure.status, ip_address).user(&key).emit();
         }
@@ -1016,12 +1042,13 @@ impl AccountLockManager {
         &self,
         table: &mut Table,
         key: &str,
+        origin: Origin,
         ip_address: Option<&str>,
         unknown_user: bool,
     ) -> Failure {
         let now = Instant::now();
         if let Some(record) = self.record(table, key, unknown_user) {
-            return self.count_failure(record, ip_address, now);
+            return self.count_failure(record, origin, ip_address, now);
         }
         if table.counted(unknown_user) >= self.config.max_records {
             self.make_room(table, now, unknown_user);
@@ -1033,15 +1060,21 @@ impl AccountLockManager {
             .records
             .entry(key.to_string())
             .or_insert_with(|| AttemptRecord::new(now, unknown_user));
-        self.count_failure(record, ip_address, now)
+        self.count_failure(record, origin, ip_address, now)
     }
 
     /// Ends an attempt in progress as a failure. The failure is counted and
     /// the place given back in one step: between the two, a waiting attempt
     /// would find a place that is not there.
-    fn settle_failure(&self, key: &str, ip_address: Option<&str>, unknown_user: bool) -> Failure {
+    fn settle_failure(
+        &self,
+        key: &str,
+        origin: Origin,
+        ip_address: Option<&str>,
+        unknown_user: bool,
+    ) -> Failure {
         self.step(|table| {
-            let failure = self.register_failure(table, key, ip_address, unknown_user);
+            let failure = self.register_failure(table, key, origin, ip_address, unknown_user);
             table.release(key);
             failure
         })
@@ -1049,9 +1082,9 @@ impl AccountLockManager {
 
     /// Ends an attempt in progress as a success. Returns whether the login
     /// stands.
-    fn settle_success(&self, key: &str, ip_address: Option<&str>, unknown_user: bool) -> bool {
+    fn settle_success(&self, key: &str, origin: Origin, unknown_user: bool) -> bool {
         self.step(|table| {
-            let stands = self.confirm_success(table, key, ip_address, unknown_user);
+            let stands = self.confirm_success(table, key, origin, unknown_user);
             table.release(key);
             stands
         })
@@ -1061,6 +1094,7 @@ impl AccountLockManager {
     fn count_failure(
         &self,
         record: &mut AttemptRecord,
+        origin: Origin,
         ip_address: Option<&str>,
         now: Instant,
     ) -> Failure {
@@ -1080,10 +1114,7 @@ impl AccountLockManager {
         record
             .attempts
             .retain(|attempt| now.duration_since(attempt.at) < self.config.attempt_window);
-        record.attempts.push(FailedAttempt {
-            at: now,
-            from: self.address_tag(ip_address),
-        });
+        record.attempts.push(FailedAttempt { at: now, origin });
 
         if let Some(ip) = ip_address {
             record.remember_ip(ip);
@@ -1091,6 +1122,11 @@ impl AccountLockManager {
 
         if record.attempts.len() as u32 >= self.config.max_attempts {
             record.lock_count += 1;
+            record.locked_by = record
+                .attempts
+                .iter()
+                .all(|attempt| attempt.origin.name == origin.name)
+                .then_some(origin.name);
 
             if let Some(threshold) = self.config.permanent_lock_threshold {
                 if record.lock_count >= threshold {
@@ -1134,17 +1170,21 @@ impl AccountLockManager {
     /// Record a successful login.
     ///
     /// This resets the failed attempt counter if `reset_on_success` is
-    /// enabled: every failure, whichever address it came from.
+    /// enabled: every failure recorded under this very name, whichever
+    /// address it came from. Those of another spelling that shares the count
+    /// stay: it may be the name of another account.
     ///
-    /// It also lifts a temporary lock, whoever set it: around a password
-    /// check, use [`begin_attempt`](Self::begin_attempt), or the failures of
-    /// attempts made alongside this one are forgotten.
+    /// It also lifts a temporary lock made by failures under this name only,
+    /// whoever sent them: around a password check, use
+    /// [`begin_attempt`](Self::begin_attempt), or the failures of attempts
+    /// made alongside this one are forgotten.
     pub async fn record_success(&self, identifier: &str) {
         if !self.config.reset_on_success {
             return;
         }
 
         let key = self.record_key(identifier);
+        let name = self.origin(identifier, None).name;
         self.step(|table| {
             let Some(record) = self.record(table, &key, false) else {
                 return;
@@ -1152,8 +1192,12 @@ impl AccountLockManager {
             // A permanent lock survives a correct password; lock_count is
             // kept so the lockout history stays visible in the stats.
             if !matches!(record.lock_status, LockStatus::PermanentlyLocked { .. }) {
-                record.attempts.clear();
-                record.lock_status = LockStatus::Unlocked;
+                record
+                    .attempts
+                    .retain(|attempt| attempt.origin.name != name);
+                if record.locked_by == Some(name) {
+                    record.lock_status = LockStatus::Unlocked;
+                }
                 record.last_seen = Instant::now();
             }
         });
@@ -1174,10 +1218,12 @@ impl AccountLockManager {
     /// `false` nothing changed, and the login has to be refused however
     /// right its password was.
     ///
-    /// With `reset_on_success`, the failures recorded from `ip_address` are
-    /// cleared, and those of other addresses stay: the owner of an account
-    /// who logs in does not answer for whoever else is trying its password
-    /// (see [`LockConfig::reset_on_success`]). Pass the text that
+    /// With `reset_on_success`, the failures recorded under this very name
+    /// from `ip_address` are cleared, and those of other addresses stay: the
+    /// owner of an account who logs in does not answer for whoever else is
+    /// trying its password (see [`LockConfig::reset_on_success`]). Give the
+    /// name as the user store writes it, for the failures too: those of
+    /// another spelling stay. Pass the text that
     /// [`record_failure_with_ip`](Self::record_failure_with_ip) gets for the
     /// same client; `None` clears the failures recorded without an address.
     /// Two texts are one address when their first 64 bytes are the same,
@@ -1196,14 +1242,15 @@ impl AccountLockManager {
         ip_address: Option<&str>,
     ) -> bool {
         let key = self.record_key(identifier);
-        self.step(|table| self.confirm_success(table, &key, ip_address, false))
+        let origin = self.origin(identifier, ip_address);
+        self.step(|table| self.confirm_success(table, &key, origin, false))
     }
 
     fn confirm_success(
         &self,
         table: &mut Table,
         key: &str,
-        ip_address: Option<&str>,
+        origin: Origin,
         unknown_user: bool,
     ) -> bool {
         let Some(record) = self.record(table, key, unknown_user) else {
@@ -1213,8 +1260,7 @@ impl AccountLockManager {
             return false;
         }
         if self.config.reset_on_success {
-            let from = self.address_tag(ip_address);
-            record.attempts.retain(|attempt| attempt.from != from);
+            record.attempts.retain(|attempt| attempt.origin != origin);
         }
         true
     }
@@ -1365,6 +1411,7 @@ impl Default for AccountLockManager {
 pub struct PendingAttempt {
     locks: AccountLockManager,
     key: String,
+    origin: Origin,
     ip_address: Option<String>,
     settled: bool,
 }
@@ -1375,7 +1422,9 @@ impl PendingAttempt {
     pub fn fail(mut self) -> LockStatus {
         self.settled = true;
         let ip_address = self.ip_address.as_deref();
-        let failure = self.locks.settle_failure(&self.key, ip_address, false);
+        let failure = self
+            .locks
+            .settle_failure(&self.key, self.origin, ip_address, false);
         // Without the name: the manager cannot tell an account from a
         // password typed in the wrong field.
         Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS)
@@ -1393,12 +1442,13 @@ impl PendingAttempt {
     /// the account was locked in the meantime, and the login has to be refused.
     ///
     /// With `reset_on_success`, a login that stands clears the failures that
-    /// came from its own address (see [`LockConfig::reset_on_success`]).
+    /// came from its own address under its own name (see
+    /// [`LockConfig::reset_on_success`]).
     #[must_use = "a login that does not stand has to be refused"]
     pub fn succeed(mut self) -> bool {
         self.settled = true;
         let ip_address = self.ip_address.as_deref();
-        let stands = self.locks.settle_success(&self.key, ip_address, false);
+        let stands = self.locks.settle_success(&self.key, self.origin, false);
         if stands {
             Report::new(Event::AuthenticationSuccess)
                 .credential(credential::PASSWORD)
@@ -1464,7 +1514,7 @@ impl std::fmt::Debug for PendingAttempt {
 ///   client address is kept with the record (see
 ///   [`AccountStats::associated_ips`]).
 /// - A right password clears the failures that came from its own address
-///   (see [`LockConfig::reset_on_success`]): wrong passwords sent from
+///   under its own name (see [`LockConfig::reset_on_success`]): wrong passwords sent from
 ///   elsewhere between the logins of the owner still add up to a lock.
 /// - A name the store does not have waits and is refused like an account, so
 ///   that the time of an answer does not tell which names exist. Made-up
@@ -1493,7 +1543,9 @@ impl LoginAttemptGuard for AccountLockManager {
         Box::pin(async move {
             let address = attempt.remote_address().map(|address| address.to_string());
             let key = self.record_key(attempt.username());
-            let failure = self.settle_failure(&key, address.as_deref(), attempt.is_unknown_user());
+            let origin = self.origin(attempt.username(), address.as_deref());
+            let failure =
+                self.settle_failure(&key, origin, address.as_deref(), attempt.is_unknown_user());
             if failure.locked_now {
                 let account = if !attempt.is_unknown_user() {
                     Some(attempt.username())
@@ -1516,7 +1568,7 @@ impl LoginAttemptGuard for AccountLockManager {
             let address = attempt.remote_address().map(|address| address.to_string());
             self.settle_success(
                 &self.record_key(attempt.username()),
-                address.as_deref(),
+                self.origin(attempt.username(), address.as_deref()),
                 attempt.is_unknown_user(),
             )
         })
@@ -2770,6 +2822,66 @@ mod tests {
         assert_eq!(manager.get_failed_attempts("user").await, 1);
     }
 
+    /// A store may tell `Alice` from `alice`: whoever owns the first must not
+    /// get more guesses on the second by logging in between them.
+    #[tokio::test]
+    async fn success_under_another_spelling_clears_nothing() {
+        let address = Some("203.0.113.66");
+        let manager = AccountLockManager::new(
+            LockConfig::new()
+                .max_attempts(3)
+                .lockout_duration(Duration::from_secs(3600)),
+        );
+
+        for _ in 0..2 {
+            manager.record_failure_with_ip("alice", address).await;
+        }
+        assert!(manager.record_success_unless_locked("Alice", address).await);
+        assert!(manager
+            .begin_attempt("Alice", address)
+            .await
+            .unwrap()
+            .succeed());
+        manager.record_success("Alice").await;
+        assert_eq!(manager.get_failed_attempts("alice").await, 2);
+
+        manager.record_failure_with_ip("alice", address).await;
+        assert!(manager.is_locked("alice").await);
+        manager.record_success("Alice").await;
+        assert!(manager.is_locked("alice").await);
+        manager.record_success("alice").await;
+        assert!(!manager.is_locked("alice").await);
+    }
+
+    #[tokio::test]
+    async fn lock_made_under_two_spellings_is_lifted_by_neither() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(2));
+        manager.record_failure("alice").await;
+        manager.record_failure("Alice").await;
+
+        for name in ["alice", "Alice"] {
+            manager.record_success(name).await;
+            assert!(manager.is_locked("alice").await, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_keeps_the_failures_of_another_spelling() {
+        let manager = AccountLockManager::new(LockConfig::new().max_attempts(3));
+        let guess = attempt_from("alice", "203.0.113.66");
+        let own = attempt_from("Alice", "203.0.113.66");
+
+        for _ in 0..2 {
+            assert!(manager.permits(&guess).await);
+            manager.failed(&guess).await;
+            assert!(manager.permits(&own).await);
+            assert!(manager.succeeded(&own).await);
+        }
+        assert!(manager.permits(&guess).await);
+        manager.failed(&guess).await;
+        assert!(!manager.permits(&guess).await);
+    }
+
     #[tokio::test]
     async fn success_without_an_address_clears_the_failures_that_have_none() {
         let manager = AccountLockManager::new(LockConfig::new().max_attempts(5));
@@ -3640,19 +3752,19 @@ mod tests {
 
         let Failure {
             status, locked_now, ..
-        } = manager.settle_failure("user", None, false);
+        } = manager.settle_failure("user", manager.origin("user", None), None, false);
         assert_eq!((status, locked_now), (LockStatus::Unlocked, false));
 
         let Failure {
             status, locked_now, ..
-        } = manager.settle_failure("user", None, false);
+        } = manager.settle_failure("user", manager.origin("user", None), None, false);
         assert!(status.is_locked());
         assert!(locked_now);
 
         // Already locked: the failure changes nothing and locks nothing.
         let Failure {
             status, locked_now, ..
-        } = manager.settle_failure("user", None, false);
+        } = manager.settle_failure("user", manager.origin("user", None), None, false);
         assert!(status.is_locked());
         assert!(!locked_now);
     }
@@ -3667,7 +3779,7 @@ mod tests {
 
         let Failure {
             status, locked_now, ..
-        } = manager.settle_failure("user", None, false);
+        } = manager.settle_failure("user", manager.origin("user", None), None, false);
 
         assert!(matches!(status, LockStatus::PermanentlyLocked { .. }));
         assert!(locked_now);

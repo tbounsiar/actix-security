@@ -65,7 +65,9 @@ if password_ok {
 
 The built-in authenticators do it already when the manager is their `login_attempt_guard`. Do not call `begin_attempt` around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own `LoginAttemptGuard` has to give back in `abandoned` what `permits` reserves.
 
-`Alice` and `alice` share one lock, even if your store knows only one of them. If your store merges more than case and surrounding spaces, such as accents, give `identifier_normalizer` a function that merges the same names: otherwise parallel requests can tell which accounts exist. Use `LockConfig::new().identifier_normalizer(str::to_string)` only with a store that compares names exactly. After creating an account, call `locks.unlock(name).await` to clear what was sent under that name before. A `LockConfig { .. }` literal needs `..LockConfig::default()`.
+`AccountLockManager::permits` was a question, and now takes one of the attempts of the account. If you call it yourself, through the `LoginAttemptGuard` trait, follow every `true` with exactly one of `failed`, `succeeded` or `abandoned`, on an early return as well. Attempts that are not given back add up, and the logins of that account end up waiting for ever. `begin_attempt` gives its attempt back when it is dropped, and `is_locked` only asks.
+
+`Alice` and `alice` share one lock, even if your store knows only one of them. A successful login clears the failures recorded under the same spelling only. If your store merges more than case and surrounding spaces, such as accents, give `identifier_normalizer` a function that merges the same names: otherwise parallel requests can tell which accounts exist. Use `LockConfig::new().identifier_normalizer(str::to_string)` only with a store that compares names exactly. After creating an account, call `locks.unlock(name).await` to clear what was sent under that name before. A `LockConfig { .. }` literal needs `..LockConfig::default()`.
 
 ### Audit logs
 

@@ -94,8 +94,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `AccountLockManager` follows identifiers without surrounding
   spaces and in lower case, and counts every spelling of a name together,
   those the user store does not have included. Call `unlock()` for a new
-  account whose name may have been tried before. `LockConfig` has a new public
-  field.
+  account whose name may have been tried before. A successful login clears the
+  failures recorded under the same spelling only. `LockConfig` has a new
+  public field.
+- **Breaking:** `LoginAttemptGuard::permits` of `AccountLockManager` takes one
+  of the attempts of the account, where it only told whether the account was
+  locked. Code that calls it has to end each permitted attempt with one of
+  `failed`, `succeeded` or `abandoned`. Otherwise the logins of that account
+  end up waiting for ever.
 - A stored password that an encoder cannot evaluate, such as `{null}`, a
   disabled algorithm or a cost above the limit, costs one hash before it is
   refused. The time of the refusal told that the account exists.

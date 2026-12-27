@@ -739,6 +739,11 @@ impl SamlConfig {
     /// `SubjectConfirmationData`, as the Web Browser SSO profile requires of
     /// the IdP. On an unsigned response the attribute alone proves nothing:
     /// anyone can add it to an assertion issued without a request.
+    ///
+    /// With `true`, a response that names no request is held to none of what
+    /// a request asks for, such as [`AuthnRequest::force_authn`]: look at
+    /// [`SamlAuthResult::in_response_to`] and
+    /// [`SamlAuthResult::authn_instant`] before a sensitive operation.
     pub fn allow_unsolicited_responses(mut self, allow: bool) -> Self {
         self.allow_unsolicited_responses = allow;
         self
@@ -1035,7 +1040,8 @@ impl AuthnRequest {
     ///
     /// The check is worth what the IdP writes there. One that puts the time
     /// of the response, whenever the user signed in, defeats it: Keycloak
-    /// 26.4 does.
+    /// 26.4 does. A response to no request, which
+    /// [`SamlConfig::allow_unsolicited_responses`] accepts, is not checked.
     pub fn force_authn(mut self, force: bool) -> Self {
         self.force_authn = force;
         self

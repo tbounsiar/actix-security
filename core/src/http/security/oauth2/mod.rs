@@ -955,7 +955,9 @@ impl fmt::Debug for OidcUser {
 }
 
 /// ID Token claims
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` does not print the nonce.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct IdTokenClaims {
     /// Issuer
     pub iss: String,
@@ -981,6 +983,23 @@ pub struct IdTokenClaims {
     /// Access token hash, when the provider sends one. Checked against the
     /// access token by [`OAuth2Client::exchange_code`].
     pub at_hash: Option<String>,
+}
+
+impl fmt::Debug for IdTokenClaims {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdTokenClaims")
+            .field("iss", &self.iss)
+            .field("sub", &self.sub)
+            .field("aud", &self.aud)
+            .field("exp", &self.exp)
+            .field("iat", &self.iat)
+            .field("auth_time", &self.auth_time)
+            .field("acr", &self.acr)
+            .field("amr", &self.amr)
+            .field("nonce", &self.nonce.as_ref().map(|_| REDACTED))
+            .field("at_hash", &self.at_hash)
+            .finish()
+    }
 }
 
 impl OidcUser {
@@ -1958,6 +1977,33 @@ mod tests {
             assert!(!debug.contains(secret), "{debug}");
         }
         assert!(debug.contains("google") && debug.contains("/account"));
+    }
+
+    #[test]
+    fn id_token_claims_debug_redacts_the_nonce() {
+        let claims = IdTokenClaims {
+            iss: "https://issuer.example".to_string(),
+            sub: "12345".to_string(),
+            aud: vec!["client-id".to_string()],
+            exp: 2,
+            iat: 1,
+            auth_time: None,
+            acr: Some("silver".to_string()),
+            amr: vec!["otp".to_string()],
+            nonce: Some("nonce-value".to_string()),
+            at_hash: Some("hash-value".to_string()),
+        };
+        let user = OidcUser {
+            oauth2_user: OAuth2User::new("12345", "corporate"),
+            id_token_claims: Some(claims.clone()),
+            id_token: None,
+        };
+        for debug in [format!("{claims:?}"), format!("{user:?}")] {
+            assert!(!debug.contains("nonce-value"), "{debug}");
+            for shown in ["issuer.example", "client-id", "silver", "otp", "hash-value"] {
+                assert!(debug.contains(shown), "{debug}");
+            }
+        }
     }
 
     fn github() -> OAuth2Config {

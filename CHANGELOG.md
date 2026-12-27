@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the next attempt on the account.
 - A shared Microsoft issuer written with capitals gets the error that says what
   to configure, not a discovery failure.
+- `Debug` of `IdTokenClaims` and `OidcUser` does not print the nonce.
 
 ## [0.7.0] - 2026-12-27
 

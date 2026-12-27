@@ -11,9 +11,7 @@
 
 use crate::http::security::constant_time::constant_time_eq_str;
 #[cfg(feature = "argon2")]
-use argon2::password_hash::rand_core::OsRng;
-#[cfg(feature = "argon2")]
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 #[cfg(feature = "argon2")]
 use argon2::Argon2;
 
@@ -274,9 +272,9 @@ impl Argon2PasswordEncoder {
     }
 
     /// Parses a stored hash and checks its parameters are within limits.
-    fn parse(encoded_password: &str) -> Option<(PasswordHash<'_>, argon2::Params)> {
+    fn parse(encoded_password: &str) -> Option<(PasswordHash, argon2::Params)> {
         let hash = PasswordHash::new(encoded_password).ok()?;
-        argon2::Algorithm::try_from(hash.algorithm).ok()?;
+        argon2::Algorithm::new(hash.algorithm.as_str()).ok()?;
         if repeats(hash.params.iter().map(|(name, _)| name)) {
             return None;
         }
@@ -309,9 +307,8 @@ impl Default for Argon2PasswordEncoder {
 #[cfg(feature = "argon2")]
 impl PasswordEncoder for Argon2PasswordEncoder {
     fn encode(&self, raw_password: &str) -> String {
-        let salt = SaltString::generate(&mut OsRng);
         self.argon2
-            .hash_password(raw_password.as_bytes(), &salt)
+            .hash_password(raw_password.as_bytes())
             .expect("Failed to hash password")
             .to_string()
     }
@@ -342,11 +339,12 @@ impl HashEncoder for Argon2PasswordEncoder {
         let (hash, _) = Self::parse(encoded_password)?;
         // Without them `verify_password` answers like for a wrong password,
         // and computes nothing.
-        hash.salt?;
-        hash.hash?;
+        if hash.salt.is_none() || hash.hash.is_none() {
+            return None;
+        }
         match self.argon2.verify_password(raw_password.as_bytes(), &hash) {
             Ok(()) => Some(true),
-            Err(argon2::password_hash::Error::Password) => Some(false),
+            Err(argon2::password_hash::Error::PasswordInvalid) => Some(false),
             Err(_) => None,
         }
     }
@@ -1672,6 +1670,20 @@ mod argon2_tests {
     const KNOWN_ARGON2I_V16: &str = "$argon2i$v=16$m=256,t=2,p=1$c29tZXNhbHQ\
         $/U3YPXYsSb3q9XxHvc0MLxur+GP960kN9j7emXX8zwY";
 
+    /// Written by `argon2` 0.5.3, password "not-a-real-password".
+    const STORED_BY_0_5: [&str; 5] = [
+        "$argon2id$v=19$m=19456,t=2,p=1$GQZg6mS/JWD5UR2YVn82cw\
+            $2fRKZXOH23JQ5IF6gf+2XvnwGy8XrsLrxGLV4HgHZ84",
+        "$argon2id$v=19$m=20000,t=3,p=2$7P+ekzezI3dcagLnC8Cfzw\
+            $kok6XtKkRYA3/cnzpkOvPdof+6NdYQ/3lSv7cwEQNY4",
+        "$argon2i$v=19$m=256,t=2,p=1$DZBHQw8QIhkqamCcA+2WCw\
+            $n/rKhSE2+k+ZvFxhbkeff6rL+nyGXZ/Yxm4AX9hteFE",
+        "$argon2d$v=19$m=256,t=2,p=1$HT4gwmE4VHcG7I7EAvScMw\
+            $AFHeROEt6TMLEmLiu22bRHnz9gvANvDtAfAS/xnzb1Q",
+        "$argon2id$v=16$m=256,t=2,p=1$Qlq0eDpfvk4qbYqlDbdC0A\
+            $GvTbmF1cfpwqLIzffYtSXYx/9MqPsM399V2QcNTdOe8",
+    ];
+
     fn hash(params: &str) -> String {
         format!("$argon2id$v=19${params}${SALT_AND_HASH}")
     }
@@ -1683,6 +1695,20 @@ mod argon2_tests {
             assert!(encoder.matches("password", known), "{known}");
             assert!(!encoder.matches("passworD", known), "{known}");
         }
+    }
+
+    #[test]
+    fn hashes_stored_by_argon2_0_5_still_verify() {
+        let encoder = Argon2PasswordEncoder::new();
+        let delegating = DelegatingPasswordEncoder::new();
+        for stored in STORED_BY_0_5 {
+            assert!(encoder.matches("not-a-real-password", stored), "{stored}");
+            assert!(!encoder.matches("not-a-real-passworD", stored), "{stored}");
+            let prefixed = format!("{{argon2}}{stored}");
+            assert!(delegating.matches("not-a-real-password", &prefixed));
+            assert!(!delegating.matches("not-a-real-passworD", &prefixed));
+        }
+        assert!(!encoder.upgrade_encoding(STORED_BY_0_5[0]));
     }
 
     #[test]

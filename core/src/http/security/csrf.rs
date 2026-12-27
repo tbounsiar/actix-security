@@ -518,9 +518,14 @@ where
                 return Ok(res.map_into_left_body());
             }
 
-            // Load or generate token
+            let protected = config.requires_protection(&method);
             let token = match config.repository.load_token(req.request()) {
-                Some(token) => token,
+                Some(token) => Some(token),
+                // The request will be refused. A token saved for it would
+                // start a session, and a form of another site is sent without
+                // the session cookie: the answer would replace the session of
+                // the visitor, who is then logged out.
+                None if protected => None,
                 None => {
                     let token = config.repository.generate_token();
                     if config.repository.save_token(req.request(), &token).is_err() {
@@ -532,13 +537,15 @@ where
                             .map_into_right_body();
                         return Ok(req.into_response(response));
                     }
-                    token
+                    Some(token)
                 }
             };
 
-            req.extensions_mut().insert(token.clone());
+            if let Some(token) = &token {
+                req.extensions_mut().insert(token.clone());
+            }
 
-            if !config.requires_protection(&method) {
+            if !protected {
                 let res = service.call(req).await?;
                 return Ok(res.map_into_left_body());
             }
@@ -546,7 +553,11 @@ where
             let request_token = get_token_from_request(&mut req, &config).await;
 
             match request_token {
-                Some(submitted) if constant_time_eq_str(&submitted, &token.token) => {
+                Some(submitted)
+                    if token
+                        .as_ref()
+                        .is_some_and(|token| constant_time_eq_str(&submitted, &token.token)) =>
+                {
                     let res = service.call(req).await?;
                     Ok(res.map_into_left_body())
                 }
@@ -1091,6 +1102,34 @@ mod tests {
                 .to_request();
             let resp = call_service(&app, req).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        /// A form of another site is sent without the session cookie. An answer
+        /// that sets a new one replaces the session of the visitor.
+        #[actix_web::test]
+        async fn refused_request_leaves_the_session_alone() {
+            let app = app!(CsrfConfig::new());
+            let (cookie, token) = fetch_token!(app);
+
+            for (body, answer) in [
+                ("name=bob".to_string(), "CSRF token missing"),
+                (format!("name=bob&_csrf={token}"), "CSRF token mismatch"),
+                ("name=bob&_csrf=".to_string(), "CSRF token mismatch"),
+            ] {
+                let req = TestRequest::post()
+                    .uri("/submit")
+                    .insert_header(("content-type", "application/x-www-form-urlencoded"))
+                    .set_payload(body.clone())
+                    .to_request();
+                let resp = call_service(&app, req).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{body}");
+                assert_eq!(resp.response().cookies().count(), 0, "{body}");
+                assert_eq!(read_body(resp).await, answer, "{body}");
+            }
+
+            let body = format!("name=bob&_csrf={token}");
+            let resp = call_service(&app, form_post("/submit", &cookie, &body).to_request()).await;
+            assert_eq!(resp.status(), StatusCode::OK);
         }
 
         #[actix_web::test]

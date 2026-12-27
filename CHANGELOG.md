@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- CSRF: a refused request no longer writes to its session. A form posted from
+  another site, sent without the session cookie, was answered `403` with a new
+  session cookie that replaced the one of the visitor: with cookie sessions,
+  any site could log a visitor out.
+
 ### Added
 - `FormLoginConfig::read_form(..)` reads a login form, taken as
   `Form<LoginFields>`, with the parameter names of the configuration. It

@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of `RememberMeConfig`. It was ignored; `remember_me` still works.
 - `LoginForm` accepts a remember-me checkbox sent more than once, as with a
   hidden input next to it: it is on if one of the values is.
+- `AccountLockManager` frees the place of an attempt that `permits` let through
+  after one minute, when `failed`, `succeeded` or `abandoned` is never called.
+  The logins of the account ended up waiting for ever. The limit needs a Tokio
+  runtime with timers, as Actix's is.
 
 ## [0.7.0] - 2026-12-27
 

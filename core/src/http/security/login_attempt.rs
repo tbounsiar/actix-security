@@ -87,7 +87,11 @@
 
 use std::net::IpAddr;
 use std::panic::{RefUnwindSafe, UnwindSafe};
+#[cfg(feature = "account-lock")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(feature = "account-lock")]
+use std::time::Instant;
 
 use futures_util::future::BoxFuture;
 
@@ -96,11 +100,38 @@ use crate::http::security::report::reason;
 /// One attempt to log in with a username and a password.
 ///
 /// It carries no password: a guard decides on who tries, and from where.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct LoginAttempt {
     username: String,
     remote_address: Option<IpAddr>,
     unknown_user: bool,
+    /// Tells this attempt from the others of the process, for a guard that
+    /// has to know which one ended. Clones share it.
+    #[cfg(feature = "account-lock")]
+    id: u64,
+    #[cfg(feature = "account-lock")]
+    created: Instant,
+}
+
+/// Two attempts are equal when they say the same of who tries and from where.
+impl PartialEq for LoginAttempt {
+    fn eq(&self, other: &Self) -> bool {
+        self.username == other.username
+            && self.remote_address == other.remote_address
+            && self.unknown_user == other.unknown_user
+    }
+}
+
+impl Eq for LoginAttempt {}
+
+impl std::fmt::Debug for LoginAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginAttempt")
+            .field("username", &self.username)
+            .field("remote_address", &self.remote_address)
+            .field("unknown_user", &self.unknown_user)
+            .finish()
+    }
 }
 
 impl LoginAttempt {
@@ -111,7 +142,24 @@ impl LoginAttempt {
             username: username.into(),
             remote_address,
             unknown_user: false,
+            #[cfg(feature = "account-lock")]
+            id: {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
+            #[cfg(feature = "account-lock")]
+            created: Instant::now(),
         }
+    }
+
+    #[cfg(feature = "account-lock")]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[cfg(feature = "account-lock")]
+    pub(crate) fn created(&self) -> Instant {
+        self.created
     }
 
     /// Marks the attempt as one for a user the store does not have.

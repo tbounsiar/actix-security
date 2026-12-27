@@ -66,7 +66,7 @@ What a lock costs:
 
 `LdapAuthenticator` takes no guard. A directory decides which spellings name one entry (case, spaces, accents in Active Directory), and a count kept by the name the client sent could be escaped with another spelling. Use the lockout policy of the directory.
 
-`AccountLockManager` implements the `LoginAttemptGuard` trait. Implement it yourself to count in a store shared by several instances, or by client address: its documentation says what an implementation has to guarantee.
+`AccountLockManager` implements the `LoginAttemptGuard` trait. A caller of its methods other than the authenticators has to end each attempt that `permits` let through with `failed`, `succeeded` or `abandoned`: until then the attempt holds its place, for one minute at most, and other logins of the account may wait for it. Implement the trait yourself to count in a store shared by several instances, or by client address: its documentation says what an implementation has to guarantee.
 
 ## Requests Sent in Parallel
 

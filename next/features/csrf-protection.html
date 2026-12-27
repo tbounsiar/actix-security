@@ -304,7 +304,7 @@ impl CsrfTokenRepository for MyRepository {
 
 CsrfConfig::new().repository(MyRepository);</code></pre>
 <h2 id="error-handling"><a class="header" href="#error-handling">Error Handling</a></h2>
-<p>A request without a valid token gets <code>403 Forbidden</code>. If the token cannot be saved to the session, the middleware answers <code>500 Internal Server Error</code> rather than serving a page whose form could never be submitted.</p>
+<p>A request without a valid token gets <code>403 Forbidden</code>, and nothing is written to its session. If the token cannot be saved to the session, the middleware answers <code>500 Internal Server Error</code> rather than serving a page whose form could never be submitted.</p>
 <pre><code class="language-rust">use actix_security::http::security::CsrfError;
 
 // CsrfError variants:

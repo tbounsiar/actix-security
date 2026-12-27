@@ -284,6 +284,8 @@ RateLimitConfig::strict_login()
 
 // Lenient for API (1000/minute)
 RateLimitConfig::lenient_api()</code></pre>
+<h2 id="example"><a class="header" href="#example">Example</a></h2>
+<p><a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/rate_limiting"><code>examples/src/rate_limiting</code></a> is a complete program with one limiter outside <code>SecurityTransform</code>, by address, and one inside it, by user.</p>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td>Custom filter or Bucket4j</td><td><code>RateLimiter</code> middleware</td></tr>

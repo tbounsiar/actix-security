@@ -386,6 +386,8 @@ let remember_me = PersistentRememberMeServices::new(
     DatabaseTokenRepository::new(db_pool),
     "secret-key",
 );</code></pre>
+<h2 id="example"><a class="header" href="#example">Example</a></h2>
+<p><a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/remember_me"><code>examples/src/remember_me</code></a> is a complete program: login, session opened from the cookie, page that needs the password, logout.</p>
 <h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>RememberMeServices</code></td><td><code>RememberMeServices</code></td></tr>

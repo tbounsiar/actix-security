@@ -6918,6 +6918,8 @@ RateLimitConfig::strict_login()
 
 // Lenient for API (1000/minute)
 RateLimitConfig::lenient_api()</code></pre>
+<h2 id="example"><a class="header" href="#example">Example</a></h2>
+<p><a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/rate_limiting"><code>examples/src/rate_limiting</code></a> is a complete program with one limiter outside <code>SecurityTransform</code>, by address, and one inside it, by user.</p>
 <h2 id="spring-security-comparison-24"><a class="header" href="#spring-security-comparison-24">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td>Custom filter or Bucket4j</td><td><code>RateLimiter</code> middleware</td></tr>
@@ -7186,6 +7188,8 @@ match result {
 if let Some(text) = result.client_message() {
     return HttpResponse::Forbidden().body(text);
 }</code></pre>
+<h2 id="example-1"><a class="header" href="#example-1">Example</a></h2>
+<p><a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/account_locking"><code>examples/src/account_locking</code></a> is a complete program with the login handler above. <a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/security_complete"><code>examples/src/security_complete</code></a> gives the manager to the authenticator instead.</p>
 <h2 id="spring-security-comparison-25"><a class="header" href="#spring-security-comparison-25">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>LockedException</code></td><td><code>LockStatus::TemporarilyLocked</code></td></tr>
@@ -7724,6 +7728,8 @@ let remember_me = PersistentRememberMeServices::new(
     DatabaseTokenRepository::new(db_pool),
     "secret-key",
 );</code></pre>
+<h2 id="example-2"><a class="header" href="#example-2">Example</a></h2>
+<p><a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/remember_me"><code>examples/src/remember_me</code></a> is a complete program: login, session opened from the cookie, page that needs the password, logout.</p>
 <h2 id="spring-security-comparison-27"><a class="header" href="#spring-security-comparison-27">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>RememberMeServices</code></td><td><code>RememberMeServices</code></td></tr>
@@ -8617,7 +8623,7 @@ INTROSPECTOR.set(introspector).unwrap();</code></pre>
 </tbody></table>
 </div>
 <p>Without a cache, a token revoked at the provider is refused on the next request. With <code>cache_ttl</code>, it stays accepted until its entry expires, so keep the TTL short. The cache is keyed by a SHA-256 of the token, so tokens are not kept in memory; inactive answers are not cached. Redirects are not followed, and <code>Debug</code> output hides the client secret.</p>
-<h2 id="example"><a class="header" href="#example">Example</a></h2>
+<h2 id="example-3"><a class="header" href="#example-3">Example</a></h2>
 <p>The <code>resource_server</code> example runs against the demo Keycloak in <code>examples/keycloak/</code>:</p>
 <pre><code class="language-bash">docker compose -f examples/keycloak/compose.yaml up -d --wait
 cargo run -p actix-security-examples --bin resource_server

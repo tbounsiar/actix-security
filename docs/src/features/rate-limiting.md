@@ -161,6 +161,10 @@ RateLimitConfig::strict_login()
 RateLimitConfig::lenient_api()
 ```
 
+## Example
+
+[`examples/src/rate_limiting`](https://github.com/tbounsiar/actix-security/tree/main/examples/src/rate_limiting) is a complete program with one limiter outside `SecurityTransform`, by address, and one inside it, by user.
+
 ## Spring Security Comparison
 
 | Spring Security | Actix Security |

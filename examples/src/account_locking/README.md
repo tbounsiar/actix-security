@@ -1,0 +1,169 @@
+# Account Locking Example
+
+This example is a login endpoint that locks an account after three wrong passwords, and tells the client that it is locked.
+
+## Quick Start
+
+Add these dependencies to your `Cargo.toml`:
+
+```toml
+[dependencies]
+actix-web = "4"
+actix-security = { version = "0.7", features = ["account-lock", "argon2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+```
+
+## Features
+
+- 3 failed attempts lock an account for 15 minutes, then twice as long each time, at most 24 hours
+- Attempts counted before the password check, so that requests sent together do not get more of them
+- One answer for a locked account, whichever password is sent
+- The same answers for a name that has no account
+
+## Running the Example
+
+```bash
+cargo run -p actix-security-examples --bin account_locking
+```
+
+The server will start at `http://localhost:8080`.
+
+## Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/login` | POST | Check the credentials (JSON body) |
+
+| Status | Meaning |
+|--------|---------|
+| `200` | The password is right |
+| `401` | Wrong password or unknown name |
+| `403` | The account is locked |
+| `503` | Too many password checks at once: try again |
+
+The example opens no session. [session_auth](../session_auth/README.md) shows how to do it once the password is accepted.
+
+## Test Users
+
+| Username | Password | Roles |
+|----------|----------|-------|
+| admin | admin | ADMIN, USER |
+| user | user | USER |
+
+## Testing
+
+```bash
+login() {
+  curl -s -w ' %{http_code}\n' http://localhost:8080/login \
+    -H "Content-Type: application/json" \
+    -d "{\"username\":\"$1\",\"password\":\"$2\"}"
+}
+
+login user wrong1   # 401
+login user wrong2   # 401
+login user wrong3   # 403, locked
+
+# The right password is refused until the lock ends
+login user user     # 403
+
+# The other accounts are not affected
+login admin admin   # 200
+```
+
+Restart the server to clear the lock.
+
+## Code Overview
+
+```rust
+// Counts from here on, before the password is checked
+let Ok(attempt) = locks
+    .begin_attempt(&credentials.username, address.as_deref())
+    .await
+else {
+    return locked();
+};
+
+match users
+    .authenticate(&credentials.username, &credentials.password)
+    .await
+{
+    Ok(Some(user)) => {
+        // Locked during the password check: the login does not stand
+        if !attempt.succeed() {
+            return locked();
+        }
+        // ... 200
+    }
+    Ok(None) => {
+        if attempt.fail().is_locked() {
+            return locked();
+        }
+        invalid_credentials()
+    }
+    // The check was not made: neither a failure nor a success
+    Err(error) => {
+        drop(attempt);
+        // ... see main.rs
+    }
+}
+```
+
+`begin_attempt` takes one of the three attempts of the account. Each branch has to end it:
+
+| How the check ended | Call | Effect |
+|---------------------|------|--------|
+| Right password | `succeed()` | Clears the failures sent from this address. `false` if the account was locked meanwhile |
+| Wrong password, unknown name | `fail()` | Records a failure. Returns the lock status that follows |
+| Not made | drop the attempt | Gives the attempt back and records nothing |
+
+An attempt that is held for longer than the check keeps the other logins of the account waiting.
+
+`authenticate` runs the check off the worker threads and takes the same time for an unknown name.
+
+### Handler or Guard
+
+`MemoryAuthenticator` and `UserDetailsAuthenticator` can count the attempts themselves, with `login_attempt_guard(locks)`. It is less code, and a locked account is answered like a wrong password. [security_complete](../security_complete/README.md) does that. Call `begin_attempt` yourself when the client has to be told about the lock.
+
+Never do both with the same manager: the authenticator waits for the attempt that the handler holds, and the request never ends.
+
+## Before Production
+
+- Serve the application over HTTPS.
+- Load the users from a store instead of writing them in the source.
+- Anyone who knows a username can lock its account with three wrong passwords. Choose the thresholds with that in mind, and give an administrator a way to call `AccountLockManager::unlock`.
+- Put a [rate limiter](../rate_limiting/README.md) in front of `/login`. A lock does nothing against one password tried on many accounts, and the names that have no account take a place in the table of the manager.
+- Behind a reverse proxy, `client_address` returns the address of the proxy. Call `resolve_client_address(&req, &proxies)` with your proxies, or the login of a user clears the failures sent by everyone else.
+- The locks live in the process. A restart clears them, and several instances do not share them.
+
+[Account Locking](../../../docs/src/features/account-locking.md) in the guide explains each of these points.
+
+## Spring Security Equivalent
+
+```java
+@Component
+public class LoginAttemptListener {
+    @EventListener
+    public void onFailure(AuthenticationFailureBadCredentialsEvent event) {
+        attempts.recordFailure(event.getAuthentication().getName());
+    }
+
+    @EventListener
+    public void onSuccess(AuthenticationSuccessEvent event) {
+        attempts.clear(event.getAuthentication().getName());
+    }
+}
+
+// UserDetails.isAccountNonLocked() reads the attempts:
+// DaoAuthenticationProvider then throws a LockedException
+```
+
+Spring Security counts nothing itself: `attempts` is a class of the application.
+
+## Related Examples
+
+- [Rate Limiting](../rate_limiting/README.md) - Limits by address and by user
+- [Session Auth](../session_auth/README.md) - Session management
+- [Security Complete](../security_complete/README.md) - The main protections combined

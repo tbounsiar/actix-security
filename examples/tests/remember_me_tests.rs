@@ -5,6 +5,11 @@
 use actix_security::http::security::{RememberMeConfig, RememberMeServices, User};
 use std::time::Duration;
 
+#[path = "../src/remember_me/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
 const KEY: &str = "an-example-remember-me-key-of-32-bytes!";
 const OTHER_KEY: &str = "another-remember-me-key-of-32-bytes!!";
 
@@ -165,4 +170,157 @@ fn test_remember_me_multiple_users() {
     );
 
     assert_ne!(cookie1.value(), cookie2.value());
+}
+
+// The remember_me example, seen from a client
+
+fn start_example(config: RememberMeConfig) -> String {
+    support::start(|listener| example::run(listener, config))
+}
+
+/// Logs in and returns the `Set-Cookie` header of the remember-me cookie.
+async fn log_in(client: &reqwest::Client, url: &str, remember_me: bool) -> String {
+    let response = client
+        .post(format!("{url}/login"))
+        .json(&serde_json::json!({
+            "username": "user", "password": "user", "remember_me": remember_me
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    remember_me_cookie(&response)
+}
+
+fn remember_me_cookie(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|cookie| cookie.to_str().unwrap())
+        .find(|cookie| cookie.starts_with("remember-me="))
+        .expect("remember-me cookie")
+        .to_string()
+}
+
+fn cookie_value(cookie: &str) -> &str {
+    let pair = cookie.split(';').next().unwrap();
+    pair.strip_prefix("remember-me=").unwrap()
+}
+
+/// The status of a page for a client that has the remember-me cookie and no
+/// session.
+async fn status_with(url: &str, path: &str, token: &str) -> u16 {
+    let response = support::browser()
+        .get(format!("{url}{path}"))
+        .header("Cookie", format!("remember-me={token}"))
+        .send()
+        .await
+        .unwrap();
+    response.status().as_u16()
+}
+
+#[actix_web::test]
+async fn example_opens_a_session_from_the_cookie() {
+    let url = start_example(example::remember_me_config(KEY));
+    let cookie = log_in(&support::browser(), &url, true).await;
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"));
+    let token = cookie_value(&cookie);
+
+    let client = support::browser();
+    let response = client
+        .get(format!("{url}/dashboard"))
+        .header("Cookie", format!("remember-me={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    // From now on the session is enough, and it keeps the mark
+    let response = support::get(&client, format!("{url}/dashboard")).await;
+    assert_eq!(response.status(), 200);
+    let page: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(page["remembered"], true);
+    let response = support::get(&client, format!("{url}/account")).await;
+    assert_eq!(response.status(), 403);
+}
+
+#[actix_web::test]
+async fn example_asks_for_the_password_before_a_sensitive_page() {
+    let url = start_example(example::remember_me_config(KEY));
+    let client = support::browser();
+
+    let response = support::get(&client, format!("{url}/account")).await;
+    assert_eq!(response.status(), 401);
+
+    let cookie = log_in(&client, &url, true).await;
+    let response = support::get(&client, format!("{url}/account")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        status_with(&url, "/account", cookie_value(&cookie)).await,
+        403
+    );
+}
+
+#[actix_web::test]
+async fn example_refuses_an_altered_cookie() {
+    use base64::prelude::*;
+
+    let url = start_example(example::remember_me_config(KEY));
+    let cookie = log_in(&support::browser(), &url, true).await;
+    let token = String::from_utf8(BASE64_STANDARD.decode(cookie_value(&cookie)).unwrap()).unwrap();
+    let [username, expiry, signature] = token.split(':').collect::<Vec<_>>()[..] else {
+        panic!("three parts");
+    };
+    let later = expiry.parse::<u64>().unwrap() + 1;
+    let flipped = if signature.starts_with('0') { '1' } else { '0' };
+
+    for altered in [
+        format!("admin:{expiry}:{signature}"),
+        format!("{username}:{later}:{signature}"),
+        format!("{username}:{expiry}:{flipped}{}", &signature[1..]),
+        format!("{username}:{expiry}:"),
+    ] {
+        let value = BASE64_STANDARD.encode(&altered);
+        assert_eq!(
+            status_with(&url, "/dashboard", &value).await,
+            401,
+            "{altered}"
+        );
+    }
+    assert_eq!(status_with(&url, "/dashboard", "not-a-token").await, 401);
+    // The one that was not altered, to show that the format above is right
+    let value = BASE64_STANDARD.encode(&token);
+    assert_eq!(status_with(&url, "/dashboard", &value).await, 200);
+}
+
+#[actix_web::test]
+async fn example_refuses_an_expired_cookie() {
+    // Counted in whole seconds: valid for 2 to 3 seconds
+    let url = start_example(example::remember_me_config(KEY).token_validity_seconds(2));
+    let cookie = log_in(&support::browser(), &url, true).await;
+    let token = cookie_value(&cookie);
+    assert_eq!(status_with(&url, "/dashboard", token).await, 200);
+
+    // A client can keep the cookie longer than its Max-Age
+    actix_web::rt::time::sleep(Duration::from_millis(3100)).await;
+    assert_eq!(status_with(&url, "/dashboard", token).await, 401);
+}
+
+#[actix_web::test]
+async fn example_removes_the_cookie_at_logout_and_when_not_chosen() {
+    let url = start_example(example::remember_me_config(KEY));
+    let client = support::browser();
+
+    log_in(&client, &url, true).await;
+    let response = client.post(format!("{url}/logout")).send().await.unwrap();
+    let removal = remember_me_cookie(&response);
+    assert_eq!(cookie_value(&removal), "");
+    assert!(removal.contains("Max-Age=0"));
+    let response = support::get(&client, format!("{url}/dashboard")).await;
+    assert_eq!(response.status(), 401);
+
+    log_in(&client, &url, true).await;
+    let cookie = log_in(&client, &url, false).await;
+    assert_eq!(cookie_value(&cookie), "");
 }

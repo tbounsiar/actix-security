@@ -27,6 +27,15 @@ examples/
 │   ├── oidc_keycloak/          # OIDC with Keycloak
 │   │   ├── main.rs
 │   │   └── README.md
+│   ├── rate_limiting/         # Limits by address and by user
+│   │   ├── main.rs
+│   │   └── README.md
+│   ├── account_locking/       # Lock after repeated wrong passwords
+│   │   ├── main.rs
+│   │   └── README.md
+│   ├── remember_me/           # Login that outlives the session
+│   │   ├── main.rs
+│   │   └── README.md
 │   └── security_complete/      # The main protections combined
 │       ├── main.rs
 │       └── README.md
@@ -39,6 +48,7 @@ examples/
     ├── security_headers_tests.rs
     ├── rate_limit_tests.rs
     ├── account_lock_tests.rs
+    ├── remember_me_tests.rs
     ├── audit_tests.rs
     ├── custom_expressions_tests.rs
     ├── security_complete_tests.rs
@@ -61,6 +71,9 @@ cargo run --bin session_auth
 cargo run --bin form_login
 cargo run --bin security_headers
 cargo run --bin oidc_keycloak
+cargo run --bin rate_limiting
+cargo run --bin account_locking
+cargo run --bin remember_me
 cargo run --bin security_complete
 ```
 
@@ -78,6 +91,7 @@ cargo test -p actix-security-examples --test form_login_tests
 cargo test -p actix-security-examples --test security_headers_tests
 cargo test -p actix-security-examples --test rate_limit_tests
 cargo test -p actix-security-examples --test account_lock_tests
+cargo test -p actix-security-examples --test remember_me_tests
 cargo test -p actix-security-examples --test audit_tests
 cargo test -p actix-security-examples --test security_complete_tests
 
@@ -95,6 +109,9 @@ cargo test -p actix-security-examples -- --nocapture
 | [`form_login`](src/form_login/) | Form-based login with redirect | `form-login`, `csrf` | 8080 |
 | [`security_headers`](src/security_headers/) | Security HTTP headers | (core) | 8080 |
 | [`oidc_keycloak`](src/oidc_keycloak/) | OIDC with Keycloak | `oauth2`, `resource-server`, `session`, `csrf` | 8081 |
+| [`rate_limiting`](src/rate_limiting/) | Rate limits by client address and by user | `rate-limit`, `http-basic`, `argon2` | 8080 |
+| [`account_locking`](src/account_locking/) | Account lock after repeated wrong passwords | `account-lock`, `argon2` | 8080 |
+| [`remember_me`](src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `argon2` | 8080 |
 | [`security_complete`](src/security_complete/) | The main protections combined | `form-login`, `csrf`, `rate-limit`, `account-lock`, `audit` | 8082 |
 
 ## Example Details
@@ -191,6 +208,57 @@ open http://localhost:8081
 ```
 
 See [oidc_keycloak/README.md](src/oidc_keycloak/README.md) for full details.
+
+### rate_limiting
+
+Two limits on an API with HTTP Basic: 10 requests a minute for each client address, 5 for each user.
+
+```bash
+cargo run --bin rate_limiting
+
+# The 6th request within a minute is refused (429)
+for i in {1..6}; do
+  curl -s -o /dev/null -w '%{http_code}\n' -u user:user http://localhost:8080/api/quote
+done
+```
+
+See [rate_limiting/README.md](src/rate_limiting/README.md) for full details.
+
+### account_locking
+
+A login endpoint that locks an account for 15 minutes after 3 wrong passwords.
+
+```bash
+cargo run --bin account_locking
+
+# 401, 401, then 403: the account is locked
+for i in {1..3}; do
+  curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/login \
+    -H "Content-Type: application/json" \
+    -d '{"username":"user","password":"wrong"}'
+done
+```
+
+See [account_locking/README.md](src/account_locking/README.md) for full details.
+
+### remember_me
+
+A session login with a remember-me cookie, and a page that asks a remembered user for the password.
+
+```bash
+cargo run --bin remember_me
+
+# Login, with the remember-me cookie
+curl -c cookies.txt http://localhost:8080/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"user","password":"user","remember_me":true}'
+
+# Without the session cookie: still logged in
+grep -v "session-id" cookies.txt > remembered.txt
+curl -b remembered.txt http://localhost:8080/dashboard
+```
+
+See [remember_me/README.md](src/remember_me/README.md) for full details.
 
 ### security_complete
 

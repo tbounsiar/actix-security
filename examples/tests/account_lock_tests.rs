@@ -5,6 +5,11 @@ use actix_security::http::security::account::{
 };
 use std::time::Duration;
 
+#[path = "../src/account_locking/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
+
 #[tokio::test]
 async fn test_account_not_locked_initially() {
     let manager = AccountLockManager::with_defaults();
@@ -250,4 +255,82 @@ async fn test_permanent_lock() {
     // Cannot unlock via record_success
     manager.record_success("bad_user").await;
     assert!(manager.is_locked("bad_user").await);
+}
+
+// The account_locking example, seen from a client
+
+async fn log_in(url: &str, username: &str, password: &str) -> (u16, String) {
+    let response = support::browser()
+        .post(format!("{url}/login"))
+        .json(&serde_json::json!({ "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+#[actix_web::test]
+async fn example_refuses_the_right_password_of_a_locked_account() {
+    let url = support::start(|listener| example::run(listener, example::lock_config()));
+
+    assert_eq!(log_in(&url, "user", "wrong").await.0, 401);
+    // Another spelling of the name counts for the same account
+    assert_eq!(log_in(&url, "USER", "wrong").await.0, 401);
+    let locking = log_in(&url, "user", "wrong").await;
+    assert_eq!(locking.0, 403);
+
+    // The same answer whichever password is sent
+    assert_eq!(log_in(&url, "user", "user").await, locking);
+    assert_eq!(log_in(&url, "user", "wrong").await, locking);
+
+    assert_eq!(log_in(&url, "admin", "admin").await.0, 200);
+}
+
+#[actix_web::test]
+async fn example_does_not_tell_which_names_exist() {
+    let url = support::start(|listener| example::run(listener, example::lock_config()));
+
+    for n in 1..=4 {
+        let known = log_in(&url, "user", "wrong").await;
+        assert_eq!(known.0, if n < 3 { 401 } else { 403 });
+        assert_eq!(known, log_in(&url, "nobody", "wrong").await, "attempt {n}");
+    }
+}
+
+#[actix_web::test]
+async fn example_forgets_the_failures_after_a_login() {
+    let url = support::start(|listener| example::run(listener, example::lock_config()));
+
+    for _ in 0..2 {
+        for _ in 0..2 {
+            assert_eq!(log_in(&url, "user", "wrong").await.0, 401);
+        }
+        assert_eq!(log_in(&url, "user", "user").await.0, 200);
+    }
+}
+
+#[actix_web::test]
+async fn example_shares_the_attempts_between_parallel_requests() {
+    let url = support::start(|listener| example::run(listener, example::lock_config()));
+
+    let logins = (0..12).map(|_| log_in(&url, "user", "wrong"));
+    let answers = futures_util::future::join_all(logins).await;
+
+    let checked = answers.iter().filter(|(status, _)| *status == 401).count();
+    let locked = answers.iter().filter(|(status, _)| *status == 403).count();
+    assert_eq!((checked, locked), (2, 10));
+}
+
+#[actix_web::test]
+async fn example_accepts_the_right_password_once_the_lock_ends() {
+    let config = example::lock_config().lockout_duration(Duration::from_secs(2));
+    let url = support::start(|listener| example::run(listener, config));
+
+    for _ in 0..3 {
+        log_in(&url, "user", "wrong").await;
+    }
+    assert_eq!(log_in(&url, "user", "user").await.0, 403);
+
+    actix_web::rt::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(log_in(&url, "user", "user").await.0, 200);
 }

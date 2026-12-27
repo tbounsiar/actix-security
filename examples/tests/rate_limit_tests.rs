@@ -5,7 +5,7 @@ use actix_security::http::security::rate_limit::{
 };
 use actix_security::http::security::web::RequestMatcherAuthorizer;
 use actix_security::http::security::{
-    middleware::SecurityTransform, Authenticator, AuthorizationManager, User,
+    middleware::SecurityTransform, Authenticator, AuthorizationManager, IpAddressMatcher, User,
 };
 use actix_web::dev::{Service, ServiceRequest, ServiceResponse};
 use actix_web::http::StatusCode;
@@ -14,6 +14,11 @@ use actix_web::{web, App, Error};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+#[path = "../src/rate_limiting/main.rs"]
+#[allow(dead_code)]
+mod example;
+mod support;
 
 fn peer(ip: &str) -> SocketAddr {
     format!("{}:4000", ip).parse().unwrap()
@@ -332,4 +337,82 @@ async fn test_throttled_request_never_reaches_authenticator() {
         .iter()
         .all(|s| *s == StatusCode::TOO_MANY_REQUESTS));
     assert_eq!(AUTHENTICATOR_CALLS.load(Ordering::SeqCst) - before, 1);
+}
+
+// The rate_limiting example, seen from a client
+
+fn start_example(trusted_proxies: &[&str]) -> String {
+    let proxies = trusted_proxies
+        .iter()
+        .map(|spec| IpAddressMatcher::new(spec).unwrap())
+        .collect();
+    support::start(|listener| example::run(listener, proxies))
+}
+
+/// Asks for the quote as a proxy forwards the request of the client at
+/// `address`.
+async fn quote(url: &str, address: &str, username: &str, password: &str) -> reqwest::Response {
+    support::browser()
+        .get(format!("{url}/api/quote"))
+        .header("X-Forwarded-For", address)
+        .basic_auth(username, Some(password))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[actix_web::test]
+async fn example_refuses_a_user_over_the_limit_from_any_address() {
+    let url = start_example(&["127.0.0.1"]);
+
+    for n in 1..=5 {
+        let address = format!("203.0.113.{n}");
+        let response = quote(&url, &address, "user", "user").await;
+        assert_eq!(response.status(), 200, "request {n}");
+        let remaining = response.headers()["x-ratelimit-remaining"].to_str();
+        // The limiter of the address answers last: its headers are sent
+        assert_eq!(remaining.unwrap(), "9");
+    }
+
+    let response = quote(&url, "203.0.113.6", "user", "user").await;
+    assert_eq!(response.status(), 429);
+    assert!(response.headers().contains_key("retry-after"));
+    assert!(!response.text().await.unwrap().contains("quote"));
+
+    let response = quote(&url, "203.0.113.6", "admin", "admin").await;
+    assert_eq!(response.status(), 200, "another user has its own limit");
+}
+
+#[actix_web::test]
+async fn example_counts_wrong_passwords_by_address() {
+    let url = start_example(&["127.0.0.1"]);
+
+    for n in 1..=10 {
+        let response = quote(&url, "203.0.113.1", "user", "wrong").await;
+        assert_eq!(response.status(), 401, "request {n}");
+    }
+    let response = quote(&url, "203.0.113.1", "user", "user").await;
+    assert_eq!(response.status(), 429, "the right password is refused too");
+
+    let response = quote(&url, "203.0.113.2", "user", "user").await;
+    assert_eq!(
+        response.status(),
+        200,
+        "wrong passwords cost the user nothing"
+    );
+}
+
+#[actix_web::test]
+async fn example_ignores_the_address_that_an_unknown_peer_forwards() {
+    let url = start_example(&[]);
+
+    for n in 1..=11 {
+        let address = format!("203.0.113.{n}");
+        let response = quote(&url, &address, "user", "wrong").await;
+        let expected = if n <= 10 { 401 } else { 429 };
+        assert_eq!(response.status(), expected, "request {n}");
+    }
+
+    let response = support::get(&support::browser(), format!("{url}/health")).await;
+    assert_eq!(response.status(), 200, "the health check has no limit");
 }

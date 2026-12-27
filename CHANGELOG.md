@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Examples `rate_limiting`, `account_locking` and `remember_me`, each with a
+  README and tests of the requests it refuses.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

@@ -643,7 +643,10 @@ where
 /// [`UserDetailsError::InvalidCredentials`], and the unknown-user path
 /// still runs one password verification against a hash computed at
 /// construction, so response time does not reveal whether the account
-/// exists.
+/// exists. So does a login that ends on an error of the service, such as
+/// [`UserDetailsError::AccountDisabled`] or a storage error. The time the
+/// service takes to answer is not hidden: one that looks up a disabled
+/// account more slowly than a missing one shows it.
 ///
 /// With the `http-basic` feature it implements
 /// [`AsyncAuthenticator`](crate::http::security::AsyncAuthenticator) and can
@@ -736,6 +739,17 @@ where
     /// that two spellings a store takes for one account count as one. A
     /// name the store does not know is given as the client sent it, marked
     /// as an unknown user.
+    ///
+    /// An account the store refuses with an error, disabled or expired for
+    /// example, is given as the client sent it, marked as an unknown user: the
+    /// store returned no other name. Its attempts are failures, whatever the
+    /// password. A store that
+    /// fails ([`UserDetailsError::StorageError`],
+    /// [`UserDetailsError::Other`]) makes no failure, so that an outage locks
+    /// nobody. Two differences remain, for a client that sends enough wrong
+    /// passwords in parallel: a name on which the store always fails is never
+    /// locked, and the spellings of a refused account that only the store
+    /// takes for one do not share their attempts.
     ///
     /// `SecurityTransform` builds one authenticator per worker thread: keep
     /// the guard in a `static` and give each a clone, or every worker
@@ -840,32 +854,51 @@ where
             .refuse_if_full()
             .map_err(|error| (not_checked(error), error.report()))?;
 
-        let user = self
-            .service
-            .load_user_by_username(username)
-            .await
-            .map_err(|error| {
-                let report = store_report(&error, username);
-                (error, report)
-            })?;
-        let account = user.as_ref().map(User::get_username);
-        let attempt = match &user {
-            Some(user) => LoginAttempt::new(user.get_username(), remote_address),
-            None => LoginAttempt::new(username, remote_address).unknown_user(),
+        let loaded = self.service.load_user_by_username(username).await;
+        let attempt = match &loaded {
+            // The answer of a full limit, not of an account.
+            Err(error @ UserDetailsError::Overloaded) => {
+                return Err((UserDetailsError::Overloaded, store_report(error, username)));
+            }
+            Ok(Some(user)) => LoginAttempt::new(user.get_username(), remote_address),
+            // With an error too: the name is the one that was typed. A store may
+            // take many spellings for the account it refuses, and each would
+            // have a place among the accounts.
+            Ok(None) | Err(_) => LoginAttempt::new(username, remote_address).unknown_user(),
         };
         let admission = self.login_attempts.admit(attempt).await;
+        let user = match loaded {
+            Ok(user) => user,
+            Err(error) => {
+                // The store may refuse this one account, or fail on it: it
+                // waits for the guard and costs a password check like the
+                // others, or the time of the answer tells it from them.
+                let decoy = admission.hash_to_check(None, &self.dummy_hash);
+                match self.matches(password, decoy).await {
+                    Err(full @ PasswordCheckError::Overloaded) => {
+                        return Err((not_checked(full), full.report()));
+                    }
+                    Ok(_) if refuses_the_login(&error) => {
+                        let _ = admission.settle(None::<&User>).await;
+                    }
+                    // An outage must not lock the accounts it hides.
+                    _ => drop(admission),
+                }
+                let report = store_report(&error, username);
+                return Err((error, report));
+            }
+        };
+        let account = user.as_ref().map(User::get_username);
         let hash = admission.hash_to_check(user.as_ref().map(User::get_password), &self.dummy_hash);
 
-        // A hash check costs tens of milliseconds of CPU (Argon2, bcrypt).
-        // Run inline, it would stall every connection on the worker, and any
-        // client can trigger it with made-up Basic credentials.
-        let encoder = Arc::clone(&self.encoder);
-        let password = password.to_string();
-        let matches = self
-            .password_checks
-            .run(move || encoder.matches(&password, &hash))
-            .await
-            .map_err(|error| (not_checked(error), error.report().account(account)))?;
+        let refused =
+            |error: PasswordCheckError| (not_checked(error), error.report().account(account));
+        let Some(matches) = self.matches(password, hash).await.map_err(refused)? else {
+            // The password was given to the encoder: a client whose attempts
+            // end this way would otherwise have as many as it wants.
+            let _ = admission.settle(None::<&User>).await;
+            return Err(refused(PasswordCheckError::Interrupted));
+        };
 
         // The unknown-user path verified the dummy hash above, and so did an
         // attempt the guard refused: each costs the same as a wrong
@@ -882,6 +915,25 @@ where
             })
     }
 
+    /// Checks a password against a hash, `None` when the encoder panics.
+    async fn matches(
+        &self,
+        password: &str,
+        hash: String,
+    ) -> Result<Option<bool>, PasswordCheckError>
+    where
+        E: 'static,
+    {
+        // A hash check costs tens of milliseconds of CPU (Argon2, bcrypt).
+        // Run inline, it would stall every connection on the worker, and any
+        // client can trigger it with made-up Basic credentials.
+        let encoder = Arc::clone(&self.encoder);
+        let password = password.to_string();
+        self.password_checks
+            .run_catching(move || encoder.matches(&password, &hash))
+            .await
+    }
+
     /// Get the user details service.
     pub fn service(&self) -> &S {
         &self.service
@@ -891,6 +943,20 @@ where
     pub fn encoder(&self) -> &E {
         &self.encoder
     }
+}
+
+/// Whether an error of the store is an answer about the credentials, and not a
+/// failure of the store.
+fn refuses_the_login(error: &UserDetailsError) -> bool {
+    matches!(
+        error,
+        UserDetailsError::NotFound
+            | UserDetailsError::InvalidCredentials
+            | UserDetailsError::AccountLocked
+            | UserDetailsError::AccountDisabled
+            | UserDetailsError::AccountExpired
+            | UserDetailsError::CredentialsExpired
+    )
 }
 
 /// What the audit log says of a store that gave an error instead of a user:
@@ -1838,6 +1904,53 @@ mod tests {
         assert_eq!(checks[0].0, *authenticator.dummy_hash);
     }
 
+    /// Store that refuses an account, or fails on it.
+    #[derive(Clone)]
+    pub(super) struct Refusing(pub(super) fn() -> UserDetailsError);
+
+    #[async_trait]
+    impl UserDetailsService for Refusing {
+        async fn load_user_by_username(&self, _: &str) -> Result<Option<User>, UserDetailsError> {
+            Err((self.0)())
+        }
+    }
+
+    /// Answered at once, such an account would be told from the others.
+    #[tokio::test]
+    async fn account_the_store_refuses_costs_a_password_check() {
+        let errors: [fn() -> UserDetailsError; 8] = [
+            || UserDetailsError::NotFound,
+            || UserDetailsError::InvalidCredentials,
+            || UserDetailsError::AccountLocked,
+            || UserDetailsError::AccountDisabled,
+            || UserDetailsError::AccountExpired,
+            || UserDetailsError::CredentialsExpired,
+            || UserDetailsError::StorageError("one row".into()),
+            || UserDetailsError::Other("one row".into()),
+        ];
+        for error in errors {
+            let encoder = Recording::default();
+            let authenticator = UserDetailsAuthenticator::new(Refusing(error), encoder.clone());
+
+            let result = authenticator.authenticate("alice", "secret").await;
+
+            assert_eq!(result.unwrap_err().to_string(), error().to_string());
+            let checks = encoder.checks();
+            assert_eq!(checks.len(), 1, "{}", error());
+            assert_eq!(checks[0].0, *authenticator.dummy_hash);
+        }
+    }
+
+    /// The error of the store stands when that check does not finish.
+    #[tokio::test]
+    async fn error_of_the_store_outlives_a_check_that_panics() {
+        let store = Refusing(|| UserDetailsError::AccountDisabled);
+        let result = UserDetailsAuthenticator::new(store, Panicking)
+            .authenticate("alice", "secret")
+            .await;
+        assert!(matches!(result, Err(UserDetailsError::AccountDisabled)));
+    }
+
     #[cfg(feature = "argon2")]
     #[tokio::test]
     async fn authenticator_dummy_hash_is_a_real_argon2_hash() {
@@ -2200,6 +2313,7 @@ mod async_authenticator_tests {
     }
 
     mod login_attempts {
+        use super::tests::Refusing;
         use super::*;
         use crate::http::security::login_attempt::testing::Recording as RecordingGuard;
         use std::net::SocketAddr;
@@ -2359,14 +2473,48 @@ mod async_authenticator_tests {
         }
 
         #[tokio::test]
-        async fn store_failure_is_not_reported_to_the_guard() {
-            let guard = Arc::new(RecordingGuard::default());
-            let auth = UserDetailsAuthenticator::new(FailingService, NoOpPasswordEncoder)
+        async fn guard_is_told_of_an_account_the_store_refuses() {
+            let cases: [(fn() -> UserDetailsError, _); 9] = [
+                (|| UserDetailsError::AccountLocked, "failed"),
+                (|| UserDetailsError::AccountDisabled, "failed"),
+                (|| UserDetailsError::AccountExpired, "failed"),
+                (|| UserDetailsError::CredentialsExpired, "failed"),
+                (|| UserDetailsError::NotFound, "failed"),
+                (|| UserDetailsError::InvalidCredentials, "failed"),
+                // Nothing is known of these: an outage must lock nobody.
+                (|| UserDetailsError::AlreadyExists, "abandoned"),
+                (
+                    || UserDetailsError::StorageError("down".into()),
+                    "abandoned",
+                ),
+                (|| UserDetailsError::Other("down".into()), "abandoned"),
+            ];
+            for (error, end) in cases {
+                let who = || alice().unknown_user();
+                let guard = Arc::new(RecordingGuard::default());
+                let auth = UserDetailsAuthenticator::new(Refusing(error), NoOpPasswordEncoder)
+                    .login_attempt_guard(Arc::clone(&guard));
+
+                let failed = auth.authenticate("alice", "secret").await;
+
+                assert_eq!(failed.unwrap_err().to_string(), error().to_string());
+                assert_eq!(guard.calls(), [("permits", who()), (end, who())]);
+            }
+        }
+
+        #[tokio::test]
+        async fn refused_attempt_on_an_account_the_store_refuses_ends_alike() {
+            let guard = Arc::new(RecordingGuard::refusing());
+            let encoder = Counting::default();
+            let store = Refusing(|| UserDetailsError::AccountDisabled);
+            let auth = UserDetailsAuthenticator::new(store, encoder.clone())
                 .login_attempt_guard(Arc::clone(&guard));
 
-            let failed = auth.authenticate("alice", "secret").await;
-            assert!(matches!(failed, Err(UserDetailsError::StorageError(_))));
-            assert!(guard.calls().is_empty(), "nothing is known of the attempt");
+            let refused = auth.authenticate("alice", "secret").await;
+
+            assert!(matches!(refused, Err(UserDetailsError::AccountDisabled)));
+            assert_eq!(encoder.checks.load(Ordering::SeqCst), 1);
+            assert_eq!(guard.names(), ["permits"]);
         }
 
         #[tokio::test]
@@ -2407,7 +2555,7 @@ mod async_authenticator_tests {
         }
 
         #[tokio::test]
-        async fn check_that_does_not_finish_is_not_reported_to_the_guard() {
+        async fn check_that_panics_is_reported_as_a_failure() {
             let guard = Arc::new(RecordingGuard::default());
             let auth = UserDetailsAuthenticator::new(SingleUserService, Panicking)
                 .password_check_limit(PasswordCheckLimit::new(1, 0))
@@ -2417,7 +2565,7 @@ mod async_authenticator_tests {
                 auth.authenticate("alice", "secret").await,
                 Err(UserDetailsError::Other(_))
             ));
-            assert_eq!(guard.names(), ["permits", "abandoned"]);
+            assert_eq!(guard.names(), ["permits", "failed"]);
         }
 
         #[tokio::test]
@@ -2523,6 +2671,98 @@ mod async_authenticator_tests {
 
                 locks.unlock("alice").await;
                 assert!(auth.authenticate("alice", "secret").await.is_ok());
+            }
+
+            /// An account the store refuses waits for the attempts in
+            /// progress like the others: answered sooner, it would be told
+            /// from them.
+            #[tokio::test]
+            async fn every_name_waits_for_the_attempts_in_progress() {
+                async fn waits<S>(store: S)
+                where
+                    S: UserDetailsService + Clone + 'static,
+                {
+                    let locks = locks(2);
+                    let auth = UserDetailsAuthenticator::new(store, NoOpPasswordEncoder)
+                        .login_attempt_guard(locks.clone());
+                    let running = locks.begin_attempt("alice", None).await.unwrap();
+                    let _other = locks.begin_attempt("alice", None).await.unwrap();
+
+                    let login = auth.authenticate("alice", "wrong");
+                    tokio::pin!(login);
+                    let early = tokio::time::timeout(Duration::from_millis(100), &mut login).await;
+                    assert!(early.is_err(), "it did not wait: {early:?}");
+                    drop(running);
+                    assert!(login.await.is_err());
+                }
+
+                waits(SingleUserService).await;
+                waits(Refusing(|| UserDetailsError::NotFound)).await;
+                waits(Refusing(|| UserDetailsError::AccountDisabled)).await;
+                waits(Refusing(|| UserDetailsError::StorageError("row".into()))).await;
+            }
+
+            #[tokio::test]
+            async fn account_the_store_refuses_is_locked_and_an_outage_locks_nobody() {
+                for (error, locked) in [
+                    (
+                        (|| UserDetailsError::AccountDisabled) as fn() -> UserDetailsError,
+                        true,
+                    ),
+                    (|| UserDetailsError::StorageError("down".into()), false),
+                ] {
+                    let locks = locks(2);
+                    let auth = UserDetailsAuthenticator::new(Refusing(error), NoOpPasswordEncoder)
+                        .login_attempt_guard(locks.clone());
+                    for _ in 0..4 {
+                        let refused = auth.authenticate("alice", "secret").await;
+                        assert_eq!(refused.unwrap_err().to_string(), error().to_string());
+                    }
+                    let next = locks.begin_attempt("alice", None).await;
+                    assert_eq!(next.is_err(), locked, "{}", error());
+                }
+            }
+
+            /// The store may take any number of spellings for the account it
+            /// refuses: they are names a client makes up.
+            #[tokio::test]
+            async fn spellings_of_a_refused_account_push_out_no_account() {
+                let locks =
+                    AccountLockManager::new(LockConfig::new().max_attempts(2).max_records(10));
+                for _ in 0..2 {
+                    locks.record_failure("bob").await;
+                }
+                let store = Refusing(|| UserDetailsError::AccountDisabled);
+                let auth = UserDetailsAuthenticator::new(store, NoOpPasswordEncoder)
+                    .login_attempt_guard(locks.clone());
+
+                for i in 0..40 {
+                    let refused = auth.authenticate(&format!("alice{i}"), "wrong").await;
+                    assert!(matches!(refused, Err(UserDetailsError::AccountDisabled)));
+                }
+
+                assert!(locks.is_locked("bob").await);
+                assert_eq!(locks.record_count().await, 1);
+            }
+
+            /// The refusal names the account, the lock does not: the guard
+            /// only has what was typed.
+            #[cfg(feature = "audit")]
+            #[tokio::test]
+            async fn login_on_a_refused_account_is_logged_with_its_reason() {
+                let captured = crate::http::security::audit::testing::Captured::start();
+                let store = Refusing(|| UserDetailsError::AccountDisabled);
+                let auth = UserDetailsAuthenticator::new(store, NoOpPasswordEncoder)
+                    .login_attempt_guard(locks(1));
+
+                assert!(auth.authenticate("alice", "wrong").await.is_err());
+
+                let lock = &captured.of_type("ACCOUNT_LOCKED")[0];
+                assert_eq!(lock.field("user"), "");
+                assert_eq!(lock.field("unknown_user"), "true");
+                let refusal = &captured.of_type("AUTHENTICATION_FAILURE")[0];
+                assert_eq!(refusal.field("reason"), "account_disabled");
+                assert_eq!(refusal.field("user"), "\"alice\"");
             }
 
             /// The passwords beyond the attempts cost a check, against a hash

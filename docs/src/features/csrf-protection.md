@@ -160,7 +160,7 @@ CsrfConfig::new().repository(MyRepository);
 
 ## Error Handling
 
-A request without a valid token gets `403 Forbidden`. If the token cannot be saved to the session, the middleware answers `500 Internal Server Error` rather than serving a page whose form could never be submitted.
+A request without a valid token gets `403 Forbidden`, and nothing is written to its session. If the token cannot be saved to the session, the middleware answers `500 Internal Server Error` rather than serving a page whose form could never be submitted.
 
 ```rust
 use actix_security::http::security::CsrfError;

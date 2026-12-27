@@ -138,35 +138,13 @@ enum FetchOutcome {
     Skipped,
 }
 
-/// Undoes the cooldown start of a fetch that never finished, for instance
-/// because the request awaiting it was dropped when its client went away.
-/// Otherwise a client could block key loading for a whole cooldown by
-/// opening and closing connections.
-struct AttemptGuard<'a> {
-    decoder: &'a JwkSetDecoder,
-    previous: Option<Instant>,
-    started: Instant,
-    armed: bool,
-}
-
-impl Drop for AttemptGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut cache = self.decoder.write_cache();
-            if cache.last_attempt == Some(self.started) {
-                cache.last_attempt = self.previous;
-            }
-        }
-    }
-}
-
 struct Inner {
     config: JwkSetConfig,
     fetcher: Box<dyn JwkSetFetcher>,
     cache: RwLock<KeyCache>,
     // Serialises fetches: concurrent requests that miss the cache wait for
     // the fetch in flight instead of starting their own.
-    refresh: tokio::sync::Mutex<()>,
+    refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Validates bearer tokens with keys read from a JWK Set URI.
@@ -231,7 +209,7 @@ impl JwkSetDecoder {
                 config,
                 fetcher,
                 cache: RwLock::new(KeyCache::default()),
-                refresh: tokio::sync::Mutex::new(()),
+                refresh: Arc::default(),
             }),
         })
     }
@@ -375,14 +353,15 @@ impl JwkSetDecoder {
         seen_generation: u64,
         mode: Fetch,
     ) -> Result<FetchOutcome, ResourceServerError> {
-        let _lock = match mode {
-            Fetch::IfIdle => match self.inner.refresh.try_lock() {
+        let refresh = Arc::clone(&self.inner.refresh);
+        let lock = match mode {
+            Fetch::IfIdle => match refresh.try_lock_owned() {
                 Ok(lock) => lock,
                 Err(_) => return Ok(FetchOutcome::Skipped),
             },
-            Fetch::Wait | Fetch::Now => self.inner.refresh.lock().await,
+            Fetch::Wait | Fetch::Now => refresh.lock_owned().await,
         };
-        let mut attempt = {
+        {
             let mut cache = self.write_cache();
             if cache.generation != seen_generation {
                 return Ok(FetchOutcome::Skipped);
@@ -395,22 +374,30 @@ impl JwkSetDecoder {
             {
                 return Ok(FetchOutcome::Skipped);
             }
-            let previous = cache.last_attempt.replace(now);
-            AttemptGuard {
-                decoder: self,
-                previous,
-                started: now,
-                armed: true,
-            }
-        };
+            cache.last_attempt = Some(now);
+        }
 
+        // Not in the future of the request, which goes when its client does:
+        // a fetch dropped with it would leave no keys, and clients that come
+        // and go would either cause a fetch each or, within the cooldown,
+        // keep the keys from being loaded.
+        let fetch = FetchInProgress {
+            decoder: self.clone(),
+            ended: false,
+            _lock: lock,
+        };
+        tokio::spawn(fetch.run())
+            .await
+            .unwrap_or(Err(ResourceServerError::JwksUnavailable))
+    }
+
+    async fn fetch_and_install(&self) -> Result<FetchOutcome, ResourceServerError> {
         let result = self
             .inner
             .fetcher
             .fetch()
             .await
             .and_then(|body| parse_jwk_set(&body, &self.inner.config.algorithms));
-        attempt.armed = false;
         let mut cache = self.write_cache();
         match result {
             Ok(keys) => {
@@ -449,6 +436,32 @@ impl JwkSetDecoder {
             .cache
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// A fetch that counts as failed when it stops before its end: it panicked, or
+/// the runtime it ran on is gone. The other requests would otherwise take the
+/// keys it did not bring for keys the provider does not have.
+struct FetchInProgress {
+    decoder: JwkSetDecoder,
+    ended: bool,
+    /// Released after `drop` has written the failure.
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl FetchInProgress {
+    async fn run(mut self) -> Result<FetchOutcome, ResourceServerError> {
+        let outcome = self.decoder.fetch_and_install().await;
+        self.ended = true;
+        outcome
+    }
+}
+
+impl Drop for FetchInProgress {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.decoder.write_cache().last_fetch_failed = true;
+        }
     }
 }
 

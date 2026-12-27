@@ -85,6 +85,7 @@ struct FakeFetcher {
     /// Makes each fetch yield once before answering, so concurrent requests
     /// see it in flight.
     slow: Arc<std::sync::atomic::AtomicBool>,
+    panics: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeFetcher {
@@ -111,7 +112,9 @@ impl JwkSetFetcher for FakeFetcher {
         }
         let body = self.body.lock().unwrap().clone();
         let slow = self.slow.load(Ordering::SeqCst);
+        let panics = self.panics.load(Ordering::SeqCst);
         Box::pin(async move {
+            assert!(!panics, "the fetcher panics");
             if slow {
                 YieldOnce(false).await;
             }
@@ -838,19 +841,82 @@ mod key_set {
     }
 
     #[actix_web::test]
-    async fn cancelled_fetch_does_not_start_the_cooldown() {
+    async fn dropped_request_leaves_its_fetch_running() {
         use futures_util::FutureExt as _;
 
         let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
-        fetcher.hang.store(true, Ordering::SeqCst);
+        fetcher.slow.store(true, Ordering::SeqCst);
         let decoder = decoder(config(), &fetcher);
         let token = sign(key_a(), "a", &claims());
         // Polled once, then dropped mid-fetch, as when the client goes away.
         assert!(decoder.decode(&token).now_or_never().is_none());
 
-        fetcher.hang.store(false, Ordering::SeqCst);
         assert!(decoder.decode(&token).await.is_ok());
-        assert_eq!(fetcher.calls(), 2);
+        assert_eq!(fetcher.calls(), 1);
+    }
+
+    /// Clients that come and go do not make a fetch each.
+    #[actix_web::test]
+    async fn dropped_requests_do_not_repeat_the_fetch() {
+        use futures_util::FutureExt as _;
+
+        let fetcher = FakeFetcher::default();
+        fetcher.hang.store(true, Ordering::SeqCst);
+        let decoder = decoder(config(), &fetcher);
+        let token = sign(key_a(), "a", &claims());
+        for _ in 0..5 {
+            assert!(decoder.decode(&token).now_or_never().is_none());
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fetcher.calls(), 1);
+    }
+
+    /// The keys are missing because of the fetch, not because of the token.
+    #[actix_web::test]
+    async fn fetch_that_panics_counts_as_a_failed_one() {
+        let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(key_a(), "a")]));
+        fetcher.panics.store(true, Ordering::SeqCst);
+        let decoder = decoder(config(), &fetcher);
+        let token = sign(key_a(), "a", &claims());
+        for _ in 0..2 {
+            assert_eq!(
+                decoder.decode(&token).await,
+                Err(ResourceServerError::JwksUnavailable)
+            );
+        }
+        assert_eq!(fetcher.calls(), 1);
+    }
+
+    /// The decoder is shared by the workers, and the one that fetches may be
+    /// the first to stop.
+    #[test]
+    fn fetch_whose_runtime_stops_counts_as_a_failed_one() {
+        use futures_util::FutureExt as _;
+
+        let fetcher = FakeFetcher::default();
+        fetcher.hang.store(true, Ordering::SeqCst);
+        let decoder = decoder(config(), &fetcher);
+        let token = sign(key_a(), "a", &claims());
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+
+        let stopping = runtime();
+        stopping.block_on(async {
+            assert!(decoder.decode(&token).now_or_never().is_none());
+            tokio::task::yield_now().await;
+        });
+        assert_eq!(fetcher.calls(), 1);
+        drop(stopping);
+
+        assert_eq!(
+            runtime().block_on(decoder.decode(&token)),
+            Err(ResourceServerError::JwksUnavailable)
+        );
+        assert_eq!(fetcher.calls(), 1);
     }
 
     #[actix_web::test]

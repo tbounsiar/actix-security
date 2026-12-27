@@ -955,7 +955,9 @@ impl fmt::Debug for OidcUser {
 }
 
 /// ID Token claims
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` does not print the nonce.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct IdTokenClaims {
     /// Issuer
     pub iss: String,
@@ -981,6 +983,23 @@ pub struct IdTokenClaims {
     /// Access token hash, when the provider sends one. Checked against the
     /// access token by [`OAuth2Client::exchange_code`].
     pub at_hash: Option<String>,
+}
+
+impl fmt::Debug for IdTokenClaims {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdTokenClaims")
+            .field("iss", &self.iss)
+            .field("sub", &self.sub)
+            .field("aud", &self.aud)
+            .field("exp", &self.exp)
+            .field("iat", &self.iat)
+            .field("auth_time", &self.auth_time)
+            .field("acr", &self.acr)
+            .field("amr", &self.amr)
+            .field("nonce", &self.nonce.as_ref().map(|_| REDACTED))
+            .field("at_hash", &self.at_hash)
+            .finish()
+    }
 }
 
 impl OidcUser {
@@ -1190,10 +1209,11 @@ impl OAuth2Client {
                 ))
             }
         };
-        if MICROSOFT_SHARED_ISSUERS
-            .iter()
-            .any(|shared| issuer.starts_with(shared))
-        {
+        if MICROSOFT_SHARED_ISSUERS.iter().any(|shared| {
+            issuer
+                .get(..shared.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(shared))
+        }) {
             return Err(configuration(
                 "Microsoft needs the issuer of your tenant: \
                  .issuer_uri(\"https://login.microsoftonline.com/<tenant id>/v2.0\"); \
@@ -1959,6 +1979,33 @@ mod tests {
         assert!(debug.contains("google") && debug.contains("/account"));
     }
 
+    #[test]
+    fn id_token_claims_debug_redacts_the_nonce() {
+        let claims = IdTokenClaims {
+            iss: "https://issuer.example".to_string(),
+            sub: "12345".to_string(),
+            aud: vec!["client-id".to_string()],
+            exp: 2,
+            iat: 1,
+            auth_time: None,
+            acr: Some("silver".to_string()),
+            amr: vec!["otp".to_string()],
+            nonce: Some("nonce-value".to_string()),
+            at_hash: Some("hash-value".to_string()),
+        };
+        let user = OidcUser {
+            oauth2_user: OAuth2User::new("12345", "corporate"),
+            id_token_claims: Some(claims.clone()),
+            id_token: None,
+        };
+        for debug in [format!("{claims:?}"), format!("{user:?}")] {
+            assert!(!debug.contains("nonce-value"), "{debug}");
+            for shown in ["issuer.example", "client-id", "silver", "otp", "hash-value"] {
+                assert!(debug.contains(shown), "{debug}");
+            }
+        }
+    }
+
     fn github() -> OAuth2Config {
         OAuth2Config::new("client-id", "secret", "http://localhost/callback")
             .provider(OAuth2Provider::GitHub)
@@ -2199,7 +2246,10 @@ mod tests {
             let issuer = format!("https://login.microsoftonline.com/{tenant}/v2.0");
             config.clone().issuer_uri(issuer)
         });
-        for config in shared.into_iter().chain([config]) {
+        let other_case = config
+            .clone()
+            .issuer_uri("https://Login.MicrosoftOnline.com/Common/v2.0");
+        for config in shared.into_iter().chain([other_case, config]) {
             // A discovery error would mean that a request was sent.
             match OAuth2Client::new(config).await.err() {
                 Some(OAuth2Error::Configuration(message)) => assert!(
@@ -2947,6 +2997,21 @@ mod tests {
             let (_, _, verifier, _) = client.authorization_url();
             let result = client.exchange_code("auth-code", verifier, None).await;
             assert!(matches!(result, Err(OAuth2Error::InvalidNonce(_))));
+        }
+
+        #[actix_web::test]
+        async fn id_token_without_a_nonce_is_refused() {
+            let provider = Provider::start();
+            let client = OAuth2Client::new(provider.config()).await.unwrap();
+            for claims in [value!({}), value!({"nonce": null}), value!({"nonce": ""})] {
+                *provider.claims.lock().unwrap() = claims.clone();
+                let (_, _, verifier, nonce) = client.authorization_url();
+                let result = client
+                    .exchange_code("auth-code", verifier, nonce.as_ref())
+                    .await;
+                let refused = matches!(result, Err(OAuth2Error::TokenValidation(_)));
+                assert!(refused, "{claims}");
+            }
         }
 
         #[cfg(feature = "audit")]

@@ -13,6 +13,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SecurityHeaders::strict()`. The application name, logo, language, texts and
   accent colours can be changed. The application registers the two routes: see
   the book.
+
+## [0.7.1] - 2026-12-27
+
+### Security
+- CSRF: a refused request no longer writes to its session. A form posted from
+  another site, sent without the session cookie, was answered `403` with a new
+  session cookie that replaced the one of the visitor: with cookie sessions,
+  any site could log a visitor out.
+- Account locking: `cleanup` and a full table forget the lockouts of an account
+  two attempt windows after its last lock ends. They counted from the last
+  failure, so a lock longer than that was forgotten when it ended and the next
+  one was the shortest again.
+- `UserDetailsAuthenticator` checks a password when the user store returns an
+  error, a disabled account for example. The answer came sooner than for a
+  wrong password and told such accounts from the others. With a login attempt
+  guard, a login on an account that the store refuses now waits like the others
+  and counts as a failure. A storage error does not count.
+- A login attempt whose password check panics is a failure for the login
+  attempt guard of `MemoryAuthenticator` and `UserDetailsAuthenticator`. It was
+  not counted.
+- `PendingAttempt::fail_unknown_user` ends an attempt on a name that has no
+  account, and keeps the name out of the audit log. A login handler that calls
+  `begin_attempt` could only call `fail`, and the lock of a made-up name was
+  logged with it: it may be a password typed in the wrong field. Call the new
+  method in such a handler. If the name is another spelling of an account that
+  the manager already follows, the name of that account is still logged.
+- Resource server and OIDC logins: a request dropped while the signing keys are
+  being fetched no longer cancels the fetch nor the delay before the next one.
+  Clients that connect and leave could cause a fetch each.
+
+### Added
 - `FormLoginConfig::read_form(..)` reads a login form, taken as
   `Form<LoginFields>`, with the parameter names of the configuration. It
   refuses a username or a password that is missing, empty or sent twice, with
@@ -31,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of `RememberMeConfig`. It was ignored; `remember_me` still works.
 - `LoginForm` accepts a remember-me checkbox sent more than once, as with a
   hidden input next to it: it is on if one of the values is.
+- `AccountLockManager` frees the place of an attempt that `permits` let through
+  after one minute, when `failed`, `succeeded` or `abandoned` is never called.
+  The logins of the account ended up waiting for ever. The limit needs a Tokio
+  runtime with timers, as Actix's is.
+- `is_locked`, `get_lock_status`, `get_account_stats` and `check_login` show a
+  lock made by failures under another spelling of the name at once, not from
+  the next attempt on the account.
+- A shared Microsoft issuer written with capitals gets the error that says what
+  to configure, not a discovery failure.
+- `Debug` of `IdTokenClaims` and `OidcUser` does not print the nonce.
 
 ## [0.7.0] - 2026-12-27
 
@@ -1444,7 +1485,8 @@ async fn get_settings(tenant_id: Path<i64>, user: AuthenticatedUser) -> impl Res
 - Security headers middleware
 - Security context for accessing current user
 
-[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/tbounsiar/actix-security/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/tbounsiar/actix-security/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/tbounsiar/actix-security/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/tbounsiar/actix-security/compare/v0.5.0...v0.6.0

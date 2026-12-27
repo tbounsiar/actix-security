@@ -48,7 +48,7 @@ pub(super) struct OidcProvider {
     limits: RefreshLimits,
     discovered: RwLock<Discovered>,
     // Serialises discoveries: concurrent logins that need one share it.
-    refresh: tokio::sync::Mutex<()>,
+    refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 enum Check<'t> {
@@ -65,27 +65,6 @@ enum Refresh {
     Wait,
     /// Leave it to the discovery in flight, if any.
     IfIdle,
-}
-
-/// Undoes the cooldown start of a discovery that never finished because its
-/// login was dropped. Otherwise a client could keep the keys from being
-/// refreshed by opening and closing connections.
-struct AttemptGuard<'a> {
-    provider: &'a OidcProvider,
-    previous: Instant,
-    started: Instant,
-    armed: bool,
-}
-
-impl Drop for AttemptGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut discovered = self.provider.write();
-            if discovered.last_attempt == self.started {
-                discovered.last_attempt = self.previous;
-            }
-        }
-    }
 }
 
 impl OidcProvider {
@@ -107,7 +86,7 @@ impl OidcProvider {
                 last_attempt_failed: false,
                 generation: 0,
             }),
-            refresh: tokio::sync::Mutex::new(()),
+            refresh: Arc::default(),
         })
     }
 
@@ -120,7 +99,7 @@ impl OidcProvider {
     /// When no known key fits its signature, the provider may have changed
     /// its keys: they are refreshed and the same token is verified again.
     pub(super) async fn verify<'t>(
-        &self,
+        self: &Arc<Self>,
         config: &OAuth2Config,
         http_client: &HttpClient,
         id_token: &'t CoreIdToken,
@@ -190,37 +169,45 @@ impl OidcProvider {
     /// Runs discovery again, with all its checks, unless another login did
     /// since `seen_generation` was read or the cooldown forbids it.
     async fn refresh(
-        &self,
+        self: &Arc<Self>,
         config: &OAuth2Config,
         http_client: &HttpClient,
         seen_generation: u64,
         mode: Refresh,
     ) {
-        let _lock = match mode {
-            Refresh::Wait => self.refresh.lock().await,
-            Refresh::IfIdle => match self.refresh.try_lock() {
+        let refresh = Arc::clone(&self.refresh);
+        let lock = match mode {
+            Refresh::Wait => refresh.lock_owned().await,
+            Refresh::IfIdle => match refresh.try_lock_owned() {
                 Ok(lock) => lock,
                 Err(_) => return,
             },
         };
-        let mut attempt = {
+        {
             let mut discovered = self.write();
             if discovered.generation != seen_generation
                 || discovered.last_attempt.elapsed() < self.limits.cooldown
             {
                 return;
             }
-            let started = Instant::now();
-            AttemptGuard {
-                provider: self,
-                previous: std::mem::replace(&mut discovered.last_attempt, started),
-                started,
-                armed: true,
-            }
-        };
+            discovered.last_attempt = Instant::now();
+        }
 
+        // Not in the future of the login, which goes when its client does: a
+        // discovery dropped with it would bring no keys, and clients that
+        // come and go would either cause a discovery each or, within the
+        // cooldown, keep the keys from being refreshed.
+        let discovery = DiscoveryInProgress {
+            provider: Arc::clone(self),
+            ended: false,
+            _lock: lock,
+        };
+        // The outcome is in `discovered`, a panic included.
+        let _ = tokio::spawn(discovery.run(config.clone(), http_client.clone())).await;
+    }
+
+    async fn discover_again(&self, config: &OAuth2Config, http_client: &HttpClient) {
         let result = OAuth2Client::create_oidc_client(config, &self.issuer, http_client).await;
-        attempt.armed = false;
         let mut discovered = self.write();
         discovered.last_attempt_failed = result.is_err();
         if let Ok(client) = result {
@@ -247,6 +234,31 @@ impl OidcProvider {
         self.discovered
             .write()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A discovery that counts as failed when it stops before its end: it panicked,
+/// or the runtime it ran on is gone. The next logins would otherwise be told
+/// that their ID token is invalid.
+struct DiscoveryInProgress {
+    provider: Arc<OidcProvider>,
+    ended: bool,
+    /// Released after `drop` has written the failure.
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl DiscoveryInProgress {
+    async fn run(mut self, config: OAuth2Config, http_client: HttpClient) {
+        self.provider.discover_again(&config, &http_client).await;
+        self.ended = true;
+    }
+}
+
+impl Drop for DiscoveryInProgress {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.provider.write().last_attempt_failed = true;
+        }
     }
 }
 
@@ -310,6 +322,23 @@ mod tests {
         OversizedKeys,
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Rsa {
+        Sha256,
+        Sha384,
+        Sha512,
+    }
+
+    impl Rsa {
+        fn algorithm(self) -> (&'static str, CoreJwsSigningAlgorithm) {
+            match self {
+                Self::Sha256 => ("RS256", CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256),
+                Self::Sha384 => ("RS384", CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384),
+                Self::Sha512 => ("RS512", CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha512),
+            }
+        }
+    }
+
     struct State {
         /// Index of the key that signs, and of the ones in the JWK Set.
         signer: usize,
@@ -317,6 +346,7 @@ mod tests {
         with_kid: bool,
         /// Signs with the client secret instead.
         hmac: bool,
+        rsa: Rsa,
         at_hash: Option<&'static str>,
         fault: Fault,
         discoveries: usize,
@@ -337,6 +367,7 @@ mod tests {
                 published: vec![0],
                 with_kid: true,
                 hmac: false,
+                rsa: Rsa::Sha256,
                 at_hash: None,
                 fault: Fault::None,
                 discoveries: 0,
@@ -445,7 +476,7 @@ mod tests {
                 "jwks_uri": format!("{issuer}/certs"),
                 "response_types_supported": ["code"],
                 "subject_types_supported": ["public"],
-                "id_token_signing_alg_values_supported": ["RS256", "HS256"],
+                "id_token_signing_alg_values_supported": ["RS256", "RS384", "RS512", "HS256"],
             })
             .to_string(),
         };
@@ -490,7 +521,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut header = json!({"alg": if state.hmac { "HS256" } else { "RS256" }});
+        let (rsa_name, rsa) = state.rsa.algorithm();
+        let mut header = json!({"alg": if state.hmac { "HS256" } else { rsa_name }});
         if state.with_kid {
             header["kid"] = ["first", "second"][state.signer].into();
         }
@@ -506,10 +538,7 @@ mod tests {
         let signature = if state.hmac {
             CoreHmacKey::new("secret").sign(&CoreJwsSigningAlgorithm::HmacSha256, input.as_bytes())
         } else {
-            keys()[state.signer].sign(
-                &CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-                input.as_bytes(),
-            )
+            keys()[state.signer].sign(&rsa, input.as_bytes())
         }
         .unwrap();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
@@ -630,6 +659,33 @@ mod tests {
         assert_eq!(provider.state().discoveries, 1);
     }
 
+    /// The hash function of `at_hash` is the one of the signature.
+    #[actix_web::test]
+    async fn access_token_hash_follows_the_signature_algorithm() {
+        // Left half of the SHA-256, SHA-384 and SHA-512 of `t`.
+        const HASHES: [(Rsa, &str); 3] = [
+            (Rsa::Sha256, "47mKTaMaEn1L3m5DAz9mug"),
+            (Rsa::Sha384, "583O6v9A_PPrBwEbT6y0fmwG-C0kMonK"),
+            (Rsa::Sha512, "mfl9RV1dYrJPOpQqGrw_qIY_wM4gN_UvCb14WyK4ANQ"),
+        ];
+        let provider = Provider::start();
+        let client = provider.client(cooled_down()).await;
+        for (rsa, _) in HASHES {
+            provider.state().rsa = rsa;
+            for (other, at_hash) in HASHES {
+                provider.state().at_hash = Some(at_hash);
+                let result = login(&client).await;
+                if rsa.algorithm() == other.algorithm() {
+                    let claims = result.unwrap().id_token_claims.unwrap();
+                    assert_eq!(claims.at_hash.as_deref(), Some(at_hash));
+                } else {
+                    let refused = matches!(result, Err(OAuth2Error::TokenValidation(_)));
+                    assert!(refused, "{rsa:?} with the hash of {other:?}");
+                }
+            }
+        }
+    }
+
     #[actix_web::test]
     async fn withdrawn_key_is_refused_once_the_keys_are_refreshed() {
         let provider = Provider::start();
@@ -734,7 +790,7 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn dropped_login_does_not_start_the_cooldown() {
+    async fn dropped_login_leaves_its_discovery_running() {
         let provider = Provider::start();
         let cooldown = Duration::from_secs(1);
         let client = provider
@@ -759,7 +815,45 @@ mod tests {
 
         provider.state().fault = Fault::None;
         login(&client).await.unwrap();
-        assert_eq!(provider.state().discoveries, 3);
+        assert_eq!(provider.state().discoveries, 2);
+    }
+
+    /// The client is shared by the workers, and the one that runs discovery
+    /// may be the first to stop.
+    #[test]
+    fn discovery_whose_runtime_stops_counts_as_a_failed_one() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let provider = Provider::start();
+        let stopping = runtime();
+        let mut client = stopping.block_on(provider.client(cooled_down()));
+        provider.rotate();
+        provider.state().fault = Fault::Stalled;
+        stopping.block_on(async {
+            let refreshing = async {
+                while provider.state().discoveries < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = login(&client) => panic!("the login did not wait: {result:?}"),
+                () = refreshing => {}
+            }
+        });
+        drop(stopping);
+
+        provider.state().fault = Fault::None;
+        set_limits(&mut client, RefreshLimits::default());
+        let result = runtime().block_on(login(&client));
+        assert!(
+            matches!(result, Err(OAuth2Error::Discovery(_))),
+            "{result:?}"
+        );
+        assert_eq!(provider.state().discoveries, 2);
     }
 
     #[test]

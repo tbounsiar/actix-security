@@ -44,18 +44,19 @@ What the authenticators do with it:
 - A locked account is answered like a wrong password, after the same password check. Neither the status nor the time taken tells a client that the account is locked, or that it exists.
 - A right password sent while the account is locked is refused. So is one whose check ends after the account was locked.
 - Requests sent in parallel share `max_attempts`, they do not get it each (see [Requests Sent in Parallel](#requests-sent-in-parallel)). The password of a request that finds the account locked is compared with a hash that belongs to nobody, not with the one of the account.
-- A failure for a user the authenticator does not have takes no place among the records of the accounts. The manager follows such names too, at most `max_records` of them on top of the accounts, so that they wait and are refused after as many failures as an account and the time of an answer does not tell which names exist. `is_locked()`, `get_account_stats()` and `record_count()` do not show them.
+- A failure for a user the authenticator does not have takes no place among the records of the accounts. The manager follows such names too, at most `max_records` of them on top of the accounts, so that they wait and are refused after as many failures as an account and the time of an answer does not tell which names exist. `is_locked()`, `get_account_stats()` and `record_count()` do not show them, with one exception: a lock made by failures under several spellings, `BOB` then `Bob`, is shown for all of them even if nobody is called `bob`.
 - Such a name can be another spelling of an account: with `MemoryAuthenticator`, `ALICE` is unknown and `alice` is not. The two share their attempts and their lock, whether `alice` exists or not (see [Which Names Are One Account](#which-names-are-one-account)).
-- A password check that was not made (the `PasswordCheckLimit` refused it, the store failed, the client went away) is neither a failure nor a success.
+- A password check that was not made (the `PasswordCheckLimit` refused it, the client went away) is neither a failure nor a success, and neither is a login on which the store failed. A check that panics is a failure.
+- An account that the store of `UserDetailsAuthenticator` refuses with an error, `AccountDisabled` for example, waits and is counted like the others. Whatever its password, a login on it is a failure: after `max_attempts` of them the account is locked too, and stays so for a while if it is enabled in the meantime. The manager only has the name that was typed, and follows it like a name without account: `is_locked()` does not show that lock before a login on the account once it is enabled, and `unlock()` lifts it.
 - The client address kept with the record is the one `SecurityTransform` resolved with its `trusted_proxies`. A login handler gives it itself, with `authenticate_from` (see [The Address of the Client](#the-address-of-the-client)).
 - A right password clears the failures that came from its own address and leaves the others (see below).
-- With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning. A lock on a name that does not exist is logged with `unknown_user` and without the name. When failures sent under another spelling lock an account that the manager already follows, the event names the account.
+- With the `audit` feature, a failure that locks an account is logged as an `ACCOUNT_LOCKED` warning. A lock on a name that does not exist is logged with `unknown_user` and without the name; a login handler has to say that it does not exist, with `fail_unknown_user()`. When failures sent under another spelling lock an account that the manager already follows, the event names the account.
 
 What to set up:
 
 - Keep the manager in a `static`. `SecurityTransform` calls `authenticator` once per worker thread: a manager created there would be one per worker, and a client would get `max_attempts` from each of them.
 - `UserDetailsAuthenticator` counts by the username of the `User` its store returned. A store that takes several spellings for one account has to build the `User` from the stored name, not from the name it was asked for (see [Which Names Are One Account](#which-names-are-one-account)).
-- Call `cleanup()` from a periodic task. It drops the records that have been quiet for two attempt windows, and with them the lockout history that progressive lockout builds on.
+- Call `cleanup()` from a periodic task. It drops the records that have been quiet for two attempt windows, counted from the last failure or from the end of the last lock, and with them the lockout history that progressive lockout builds on.
 
 What a lock costs:
 
@@ -66,7 +67,7 @@ What a lock costs:
 
 `LdapAuthenticator` takes no guard. A directory decides which spellings name one entry (case, spaces, accents in Active Directory), and a count kept by the name the client sent could be escaped with another spelling. Use the lockout policy of the directory.
 
-`AccountLockManager` implements the `LoginAttemptGuard` trait. Implement it yourself to count in a store shared by several instances, or by client address: its documentation says what an implementation has to guarantee.
+`AccountLockManager` implements the `LoginAttemptGuard` trait. A caller of its methods other than the authenticators has to end each attempt that `permits` let through with `failed`, `succeeded` or `abandoned`: until then the attempt holds its place, for one minute at most, and other logins of the account may wait for it. Implement the trait yourself to count in a store shared by several instances, or by client address: its documentation says what an implementation has to guarantee.
 
 ## Requests Sent in Parallel
 
@@ -78,7 +79,7 @@ An attempt that finds them all taken waits for one to end, and goes on if the ac
 
 The manager follows a name without the spaces around it and in lower case: `Alice`, `alice` and ` ALICE ` share one count and one lock, in every method, `unlock` included. Counted by what was typed, each spelling would get `max_attempts`.
 
-This includes the spellings the store refuses. Failures sent as `ALICE` count for `alice` and can lock it, even if the store takes `alice` only. Counted apart, the two would share their attempts when nobody is called `alice` and not when somebody is, and a client that sends both at once could tell which. An account is no easier to lock for it: whoever can send `ALICE` can send `alice`, and as many failures are needed. The failures sent before the first attempt on the account itself are not shown by `get_failed_attempts()` and the other methods until that attempt.
+This includes the spellings the store refuses. Failures sent as `ALICE` count for `alice` and can lock it, even if the store takes `alice` only. Counted apart, the two would share their attempts when nobody is called `alice` and not when somebody is, and a client that sends both at once could tell which. An account is no easier to lock for it: whoever can send `ALICE` can send `alice`, and as many failures are needed. The failures sent before the first attempt on the account itself are not shown by `get_failed_attempts()` until that attempt. The lock they make is: `is_locked()`, `get_lock_status()`, `get_account_stats()` and `check_login()` show it for `alice` at once.
 
 A name can be tried, and locked, before somebody takes it. Call `unlock()` for an account that was just created: it clears what was sent before.
 
@@ -175,6 +176,9 @@ async fn login(
         return locked();
     };
 
+    // For every login, so that the time taken is the same
+    let known = account_exists(username);
+
     // Attempt authentication
     if authenticate(username, &form.password) {
         // The account may have been locked while the password was being
@@ -184,9 +188,16 @@ async fn login(
         }
         HttpResponse::Ok().body("Logged in")
     } else {
+        // Without account, the name is kept out of the audit log. The status
+        // is the same, and so must be the answer
+        let status = if known {
+            attempt.fail()
+        } else {
+            attempt.fail_unknown_user()
+        };
         // The answer of the refused login above: another one would tell
         // which of the passwords sent together was right
-        if attempt.fail().is_locked() {
+        if status.is_locked() {
             return locked();
         }
         HttpResponse::Unauthorized().body("Invalid username or password")
@@ -194,7 +205,9 @@ async fn login(
 }
 ```
 
-`begin_attempt` returns a `PendingAttempt`. Call `succeed()` or `fail()` on it once the password is checked. Dropping it, by returning early with `?` or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it. With the `audit` feature it logs the success, the failure and the lock: do not log them again.
+`begin_attempt` returns a `PendingAttempt`. Call `succeed()`, `fail()` or, for a name that has no account, `fail_unknown_user()` on it once the password is checked. Dropping it, by returning early with `?` or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it. With the `audit` feature it logs the success, the failure and the lock: do not log them again.
+
+A name without account may be a password typed in the wrong field. After `fail()`, the manager takes the name for an account: the lock and the logins refused afterwards are logged with it. After `fail_unknown_user()` they are logged without it. Look for the account at every login, as above, and not after a wrong password only: the time it takes would tell the two apart.
 
 **Never put `begin_attempt` around an authenticator that has the same manager as its login attempt guard.** The authenticator begins an attempt of its own. When the attempts of the handler hold all those the account has left, which one request does after `max_attempts - 1` failures, the inner attempt waits for the outer one, which waits for the authenticator: the request never ends, and neither does the next login of that account. Use one or the other:
 
@@ -209,7 +222,7 @@ Give the address to `begin_attempt`: a success clears the failures of its own ad
 
 `authenticate` stands for the password check of the application. Check a password for a name that has no account too, against a hash kept for that purpose, and log in only a name that has an account: a name that is answered at once is a name that does not exist. Run the check with `PasswordCheckLimit::shared().run(...)` (see [Every request costs a password check](../authentication/http-basic.md#every-request-costs-a-password-check)). It takes the check off the worker thread and refuses it when too many are running or waiting, where `web::block` alone lets hundreds run at once. A refused check (`PasswordCheckError::Overloaded`) is answered `503`: drop the attempt, it is neither a failure nor a success. The built-in authenticators do all of this.
 
-This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below). Do not show the lock state or `get_remaining_attempts` from a manager that is also the guard of an authenticator: the manager shows nothing for a user that does not exist, so these answers tell which names do.
+This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: `max_records` bounds what they take (see below), apart from the accounts if the attempt ends with `fail_unknown_user()`. Do not show the lock state or `get_remaining_attempts` from a manager that is also the guard of an authenticator: the manager shows nothing for a user that does not exist, so these answers tell which names do.
 
 ## Configuration Options
 
@@ -243,7 +256,7 @@ Failed attempts recorded while an account is locked are ignored: they do not ext
 
 **Permanent locking is a denial-of-service lever.** Anyone who knows a username can trigger temporary locks with wrong passwords, and with a threshold set, enough of them in a row lock the account for good. Leave `permanent_lock_threshold` at `None` unless an administrator can call `unlock()`. `LockConfig::strict()` sets it to `Some(5)`.
 
-When `max_records` is reached, a failure for a new identifier makes room by removing up to a tenth of the records, least recently updated first. Idle records go first: not locked, no failure within the attempt window, and either no lockout so far or no update for two attempt windows. When no record is idle, the ones that still count failures or hold a lock are removed the same way, and those accounts start again from a clean record. A lock set by `permanent_lock_threshold` goes like the others.
+When `max_records` is reached, a failure for a new identifier makes room by removing up to a tenth of the records, least recently updated first. Idle records go first: not locked, no failure within the attempt window, and either no lockout so far or nothing for two attempt windows since the last failure and the end of the last lock. When no record is idle, the ones that still count failures or hold a lock are removed the same way, and those accounts start again from a clean record. A lock set by `permanent_lock_threshold` goes like the others.
 
 Failed logins on about nine tenths of the table therefore make it forget the failures and the locks of every account whose record is older than they are, not of one account: with the default 100,000 records, about 90,000 failed logins on as many identifiers. Two rules keep this out of reach:
 

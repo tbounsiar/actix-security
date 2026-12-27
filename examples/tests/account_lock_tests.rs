@@ -3,7 +3,7 @@
 use actix_security::http::security::account::{
     check_login, AccountLockManager, LockConfig, LockStatus, LoginCheckResult,
 };
-use actix_security::http::security::{MemoryAuthenticator, PasswordEncoder, User};
+use actix_security::http::security::{PasswordEncoder, User};
 use std::time::Duration;
 
 #[path = "../src/account_locking/main.rs"]
@@ -356,10 +356,8 @@ impl PasswordEncoder for Fragile {
 
 #[actix_web::test]
 async fn example_locks_an_account_whose_password_check_breaks_off() {
-    let users = MemoryAuthenticator::with_encoder(Fragile).with_user(User::with_encoded_password(
-        "broken",
-        "unreadable".to_string(),
-    ));
+    let broken = User::with_encoded_password("broken", "unreadable".to_string());
+    let users = example::Users::new(Fragile, vec![broken]);
     let url = support::start(|listener| example::run(listener, users, example::lock_config()));
 
     for n in 1..=4 {
@@ -369,13 +367,10 @@ async fn example_locks_an_account_whose_password_check_breaks_off() {
     }
 }
 
-/// `cleanup` drops a record two windows after its last failure: a longer lock
-/// would be forgotten as soon as it ends, and the next one would be short.
 #[test]
-fn example_remembers_the_last_lock_after_it_ends() {
+fn example_doubles_its_locks_up_to_an_hour() {
     let config = example::lock_config();
     let minutes = |n| config.lockout_duration_for(n).as_secs() / 60;
 
     assert_eq!([1, 2, 3, 4].map(minutes), [15, 30, 60, 60]);
-    assert!(config.max_lockout_duration < config.attempt_window * 2);
 }

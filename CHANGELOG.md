@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after one minute, when `failed`, `succeeded` or `abandoned` is never called.
   The logins of the account ended up waiting for ever. The limit needs a Tokio
   runtime with timers, as Actix's is.
+- `is_locked`, `get_lock_status`, `get_account_stats` and `check_login` show a
+  lock made by failures under another spelling of the name at once, not from
+  the next attempt on the account.
 
 ## [0.7.0] - 2026-12-27
 

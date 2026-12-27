@@ -118,7 +118,11 @@
 //! count toward the bound of the accounts and never push one out: they have a
 //! bound of their own, of the same size. A record that only such names made is
 //! shown by no method, until an attempt on the account itself, or a method
-//! that changes its state, makes it the record of an account.
+//! that changes its state, makes it the record of an account. A lock is the
+//! exception: it is hidden only for the name that made it alone. It holds for
+//! the other spellings too, and one of them may be the account. Failures as
+//! `BOB` and as `Bob` that make one lock therefore show it for both, even if
+//! neither has an account.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -724,6 +728,20 @@ impl Table {
         self.records.get(key).filter(|record| !record.unknown)
     }
 
+    /// The same for the methods that tell whether an account is locked. The
+    /// lock that failures under other spellings made holds for `name`, a
+    /// [`Origin::name`], before any attempt on it. The one that `name` alone
+    /// made is not shown: the store does not have it. One made under several
+    /// spellings is shown for each of them, tried or not, and even when none
+    /// has an account: nothing here tells which one the store has.
+    fn shown_locked(&self, key: &str, name: u64) -> Option<&AttemptRecord> {
+        self.shown(key).or_else(|| {
+            self.records
+                .get(key)
+                .filter(|record| record.lock_status.is_locked() && record.locked_by != Some(name))
+        })
+    }
+
     /// Number of records that count toward `max_records`, among those of the
     /// accounts or those of the unknown names.
     fn counted(&self, unknown: bool) -> usize {
@@ -1089,8 +1107,9 @@ impl AccountLockManager {
     /// Check if an account is locked.
     pub async fn is_locked(&self, identifier: &str) -> bool {
         let key = self.record_key(identifier);
+        let name = self.origin(identifier, None).name;
         let table = self.table();
-        if let Some(record) = table.shown(&key) {
+        if let Some(record) = table.shown_locked(&key, name) {
             record.lock_status.is_locked()
         } else {
             false
@@ -1102,8 +1121,9 @@ impl AccountLockManager {
     /// An expired temporary lock is reported as [`LockStatus::Unlocked`].
     pub async fn get_lock_status(&self, identifier: &str) -> LockStatus {
         let key = self.record_key(identifier);
+        let name = self.origin(identifier, None).name;
         let table = self.table();
-        if let Some(record) = table.shown(&key) {
+        if let Some(record) = table.shown_locked(&key, name) {
             record.lock_status.clone().normalized(Instant::now())
         } else {
             LockStatus::Unlocked
@@ -1453,8 +1473,9 @@ impl AccountLockManager {
     /// Get statistics for an account.
     pub async fn get_account_stats(&self, identifier: &str) -> AccountStats {
         let key = self.record_key(identifier);
+        let name = self.origin(identifier, None).name;
         let table = self.table();
-        if let Some(record) = table.shown(&key) {
+        if let Some(record) = table.shown_locked(&key, name) {
             AccountStats {
                 total_lockouts: record.lock_count,
                 recent_failed_attempts: self.recent_failures(record, Instant::now()),
@@ -1677,8 +1698,9 @@ impl std::fmt::Debug for PendingAttempt {
 /// - A name the store does not have waits and is refused like an account, so
 ///   that the time of an answer does not tell which names exist. Made-up
 ///   usernames take no place among the records of the accounts, and none of
-///   the methods of the manager shows them. At most
-///   [`LockConfig::max_records`] of them are followed too.
+///   the methods of the manager shows them, except for a lock that failures
+///   under several spellings made (see the [module](self) documentation). At
+///   most [`LockConfig::max_records`] of them are followed too.
 /// - Such a name that is another spelling of an account shares its attempts
 ///   and its lock (see the [module](self) documentation): two spellings sent
 ///   together tell nothing either.
@@ -3956,6 +3978,47 @@ mod tests {
                 assert!(!guard.permits(&alice).await);
                 assert_unknown(&manager, 0);
             }
+        }
+
+        /// The account is refused from then on, so the methods say so without
+        /// waiting for an attempt on it.
+        #[tokio::test]
+        async fn lock_made_by_another_spelling_is_shown() {
+            let manager = locks(2);
+            let guard: &dyn LoginAttemptGuard = &manager;
+            let [_, upper] = attempts(true);
+
+            guard.failed(&upper).await;
+            assert!(!manager.is_locked("alice").await);
+            guard.failed(&upper).await;
+
+            assert!(manager.is_locked("alice").await);
+            assert!(manager.get_lock_status("alice").await.is_locked());
+            assert!(!check_login(&manager, "alice").await.is_allowed());
+            let stats = manager.get_account_stats("alice").await;
+            assert!(stats.is_locked);
+            assert_eq!(stats.total_lockouts, 1);
+            assert!(stats.remaining_lock_duration.is_some());
+
+            // The name that was tried has no account, and is not shown.
+            assert!(!manager.is_locked("ALICE").await);
+            assert!(!manager.get_account_stats("ALICE").await.is_locked);
+            assert_eq!(manager.record_count().await, 0);
+            assert_unknown(&manager, 1);
+        }
+
+        /// No single name made the lock, and the manager cannot tell which of
+        /// them, if any, is the one of an account.
+        #[tokio::test]
+        async fn lock_made_under_two_spellings_is_shown_for_both() {
+            let manager = locks(2);
+            for name in ["BOB", "Bob"] {
+                manager.failed(&attempt(name).unknown_user()).await;
+            }
+            for name in ["BOB", "Bob", "bob"] {
+                assert!(manager.is_locked(name).await, "{name}");
+            }
+            assert_unknown(&manager, 1);
         }
 
         /// The other way round: the lock of the account refuses the other

@@ -57,6 +57,8 @@ async fn login(
 
 The stylesheet has to load without a login. `RequestMatcherAuthorizer` lets one URL through, the login URL, and answers any other anonymous request with a redirect to it. Register the stylesheet outside the scope that `SecurityTransform` wraps, and before it. The same goes for the logo.
 
+Behind this authorizer, `login_processing_url` must be the path given to `login_url`, as `/login` is by default for both. An anonymous POST to any other path gets a 302 to `/login` before it reaches your handler, and nobody can log in.
+
 ```rust
 let config = FormLoginConfig::new();
 let page = web::Data::new(LoginPage::new(&config)?.application_name("Riverside Library"));
@@ -86,7 +88,9 @@ App::new()
     .wrap(SecurityHeaders::strict())
 ```
 
-The page itself is behind `CsrfProtection`. Without a `CsrfToken` in the request, `render` answers 500: a form without the token would never be accepted.
+The page itself is behind `CsrfProtection`. Without a `CsrfToken` in the request, `render` answers an empty 500: a form without the token would never be accepted. This also happens when the path of the login page matches `CsrfConfig::ignore_path`, which leaves the token out. With the `audit` feature, the cause is logged as an error, `LOGIN_PAGE_WITHOUT_CSRF_TOKEN`.
+
+The page is sent with `Cache-Control: no-store`, since it holds the CSRF token of one session. `SecurityHeaders::cache_control(..)` replaces that value on every response. `strict()` keeps `no-store`; do not set a value such as `public, max-age=3600` on a scope that contains the page.
 
 If the login page shows up without its style, open `/login.css` in a private window. A redirect to `/login` means that the route is inside the scope, or registered after it.
 
@@ -145,7 +149,7 @@ fn login_page() -> Result<LoginPage, LoginPageError> {
 - `stylesheet_url("/static/login.css")?` changes the link in the page. Register the route at the same URL.
 - Texts are escaped: markup in them is shown as it is.
 - Colours are written `#rrggbb`. Anything else is an error. The contrast is not checked: keep at least 4.5:1 between the text and both accents.
-- The logo, the stylesheet and `login_processing_url` are paths of the same origin, such as `/logo.svg`. Another URL is an error.
+- The logo, the stylesheet and `login_processing_url` are paths of the same origin, such as `/logo.svg`. Another URL is an error. `login_processing_url` also has to match the authorizer: see [Routes](#routes).
 
 Build the page at startup, as above, so that a wrong value stops the application there.
 

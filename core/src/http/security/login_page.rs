@@ -310,6 +310,12 @@ impl LoginPage {
     /// Read the form with [`FormLoginConfig::read_form`], which knows the same
     /// names.
     ///
+    /// Behind `RequestMatcherAuthorizer`, `login_processing_url` must be the
+    /// path given to its `login_url`, as `/login` is by default for both. It
+    /// is the only path open to an anonymous request: a form sent to another
+    /// one is answered with a redirect to the login page, and nobody can log
+    /// in.
+    ///
     /// # Errors
     /// - [`LoginPageError::InvalidUrl`] when `login_processing_url` is not a
     ///   path of this origin: the password would go elsewhere.
@@ -406,12 +412,25 @@ impl LoginPage {
 
     /// Answer a GET of the login page.
     ///
-    /// The route must be behind `CsrfProtection`: without a [`CsrfToken`] in
-    /// the request the answer is a 500, because a form without the token could
-    /// never be accepted. Both answers carry `Cache-Control: no-store`.
+    /// The route must be behind `CsrfProtection`, and its path must not match
+    /// `CsrfConfig::ignore_path`: without a [`CsrfToken`] in the request the
+    /// answer is an empty 500, because a form without the token could never be
+    /// accepted. The `audit` feature logs the cause as an error.
+    ///
+    /// Both answers carry `Cache-Control: no-store`. A middleware that sets
+    /// the header replaces it, as `SecurityHeaders::cache_control` does: do
+    /// not give that one a value that lets a cache store the page, such as
+    /// `public`. The page holds the CSRF token of one session.
     pub fn render(&self, req: &HttpRequest) -> HttpResponse {
         let extensions = req.extensions();
         let Some(token) = extensions.get::<CsrfToken>() else {
+            #[cfg(feature = "audit")]
+            tracing::error!(
+                target: crate::http::security::audit::TARGET,
+                event_type = "LOGIN_PAGE_WITHOUT_CSRF_TOKEN",
+                "The login page has no CSRF token: its route must be behind CsrfProtection \
+                 and must not match CsrfConfig::ignore_path"
+            );
             return HttpResponse::InternalServerError()
                 .insert_header((CACHE_CONTROL, "no-store"))
                 .finish();
@@ -721,44 +740,135 @@ mod tests {
         assert!(html.contains("Keep me signed in on this device</label>"));
     }
 
+    #[cfg(feature = "audit")]
     #[actix_web::test]
-    async fn application_texts_are_escaped() {
+    async fn a_missing_csrf_token_is_logged_without_request_data() {
+        use crate::http::security::audit::testing::Captured;
+
+        let captured = Captured::start();
+        let req = TestRequest::get()
+            .uri("/login?error=from-the-query")
+            .insert_header(("x-test", "from-a-header"))
+            .to_http_request();
+        page().render(&req);
+        assert_eq!(captured.types(), ["LOGIN_PAGE_WITHOUT_CSRF_TOKEN"]);
+        assert_eq!(captured.all()[0].level, tracing::Level::ERROR);
+        captured.assert_without(&["/login", "from-the-query", "from-a-header"]);
+
+        captured.clear();
+        page().render(&request("/login"));
+        assert!(captured.all().is_empty());
+    }
+
+    #[actix_web::test]
+    async fn default_texts_are_in_their_place() {
+        let page =
+            LoginPage::new(&FormLoginConfig::new().remember_me_parameter("remember-me")).unwrap();
+        let html = html(&page, "/login").await;
+        for text in [
+            "<h1>Sign in</h1>",
+            r#"<label for="username">Username</label>"#,
+            r#"<label for="password">Password</label>"#,
+            r#"<label for="remember">Keep me signed in on this device</label>"#,
+            r#"<button type="submit">Sign in</button>"#,
+        ] {
+            assert!(html.contains(text), "{text}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn application_texts_are_escaped_each_in_its_place() {
         const EVIL: &str = r#"'"><script>&"#;
         const ESCAPED: &str = "&#39;&quot;&gt;&lt;script&gt;&amp;";
+        let evil = |name: &str| format!("{name}{EVIL}");
+        let path = |name: &str| format!(r#"/{name}"><script>"#);
+
         let texts = LoginPageTexts::new()
-            .heading(EVIL)
-            .error_title(EVIL)
-            .error_message(EVIL)
-            .logout_title(EVIL)
-            .logout_message(EVIL)
-            .username(EVIL)
-            .password(EVIL)
-            .remember_me(EVIL)
-            .submit(EVIL);
+            .heading(&evil("heading"))
+            .error_title(&evil("error-title"))
+            .error_message(&evil("error-message"))
+            .logout_title(&evil("logout-title"))
+            .logout_message(&evil("logout-message"))
+            .username(&evil("username-label"))
+            .password(&evil("password-label"))
+            .remember_me(&evil("remember-label"))
+            .submit(&evil("submit"));
         let config = FormLoginConfig::new()
-            .login_processing_url(r#"/"><script>"#)
-            .username_parameter(&format!("u{EVIL}"))
-            .password_parameter(&format!("p{EVIL}"))
-            .remember_me_parameter(&format!("r{EVIL}"));
-        let named = LoginPage::new(&config)
+            .login_processing_url(&path("action"))
+            .username_parameter(&evil("username-name"))
+            .password_parameter(&evil("password-name"))
+            .remember_me_parameter(&evil("remember-name"));
+        let unnamed = LoginPage::new(&config)
             .unwrap()
             .texts(texts)
-            .lang(EVIL)
-            .stylesheet_url(r#"/"><script>"#)
+            .lang(&evil("lang"))
+            .stylesheet_url(&path("css"))
             .unwrap()
-            .logo(r#"/"><script>"#, EVIL)
+            .logo(&path("logo"), &evil("logo-name"))
             .unwrap();
-        let with_name = named.clone().application_name(EVIL);
+        let named = unnamed.clone().application_name(&evil("app"));
 
-        for page in [named, with_name] {
-            for uri in ["/login", "/login?error", "/login?logout"] {
+        let everywhere = [
+            r#"<html lang="lang{}">"#,
+            r#"<link rel="stylesheet" href="/css&quot;&gt;&lt;script&gt;">"#,
+            "<h1>heading{}</h1>",
+            r#"<form action="/action&quot;&gt;&lt;script&gt;" method="post">"#,
+            r#"<input type="hidden" name="csrf-name{}" value="csrf-value{}">"#,
+            r#"<label for="username">username-label{}</label>"#,
+            r#"id="username" name="username-name{}""#,
+            r#"<label for="password">password-label{}</label>"#,
+            r#"id="password" name="password-name{}""#,
+            r#"id="remember" name="remember-name{}""#,
+            r#"<label for="remember">remember-label{}</label>"#,
+            r#"<button type="submit">submit{}</button>"#,
+        ];
+        let logo = r#"src="/logo&quot;&gt;&lt;script&gt;" alt="#;
+        let without_name = [format!(r#"{logo}"logo-name{{}}">"#)];
+        let with_name = [
+            format!(r#"{logo}"">"#),
+            r#"<p class="app">app{}</p>"#.to_string(),
+        ];
+        let states: [(&str, &str, &[&str]); 3] = [
+            ("/login", "heading{}", &[]),
+            (
+                "/login?error",
+                "error-title{}",
+                &[
+                    "<p><strong>error-title{}</strong></p>",
+                    "<p>error-message{}</p>",
+                ],
+            ),
+            (
+                "/login?logout",
+                "logout-title{}",
+                &["<p>logout-message{}</p>"],
+            ),
+        ];
+
+        for (page, brand, suffix) in [
+            (&unnamed, &without_name[..], ""),
+            (&named, &with_name[..], " - app{}"),
+        ] {
+            for (uri, title, message) in states {
                 let req = TestRequest::get().uri(uri).to_http_request();
-                req.extensions_mut()
-                    .insert(CsrfToken::with_names(EVIL.to_string(), "X", EVIL));
+                req.extensions_mut().insert(CsrfToken::with_names(
+                    evil("csrf-value"),
+                    "X",
+                    &evil("csrf-name"),
+                ));
                 let html = body(page.render(&req)).await;
                 assert!(!html.contains("<script"), "{html}");
-                assert!(!html.contains(EVIL), "{html}");
-                assert!(html.contains(ESCAPED));
+
+                let title = format!("<title>{title}{suffix}</title>");
+                for expected in everywhere
+                    .into_iter()
+                    .chain(brand.iter().map(String::as_str))
+                    .chain(message.iter().copied())
+                    .chain([title.as_str()])
+                {
+                    let expected = expected.replace("{}", ESCAPED);
+                    assert!(html.contains(&expected), "{expected} in {html}");
+                }
             }
         }
     }
@@ -834,6 +944,25 @@ mod tests {
         assert!(light.contains("--accent: #112233; --accent-hover: #223344; --on-accent: #ffeedd;"));
         assert!(dark.contains("--accent: #8ab8e6; --accent-hover: #a8cbee; --on-accent: #10202f;"));
         assert!(!html(&page, "/login").await.contains("#112233"));
+
+        // Only dark is set: light keeps its own
+        let colors = LoginPageColors::new("#445566", "#556677", "#001122").unwrap();
+        let page = LoginPage::new(&FormLoginConfig::new())
+            .unwrap()
+            .dark_colors(colors.clone());
+        let css = body(page.stylesheet()).await;
+        let added = css.strip_prefix(STYLESHEET).unwrap();
+        let (light, dark) = added.split_once("@media").unwrap();
+        assert!(light.contains(&LoginPageColors::default_light().declarations()));
+        assert!(dark.contains("--accent: #445566; --accent-hover: #556677; --on-accent: #001122;"));
+
+        // Both are set, each in its scheme
+        let page = page.light_colors(LoginPageColors::default_dark());
+        let css = body(page.stylesheet()).await;
+        let added = css.strip_prefix(STYLESHEET).unwrap();
+        let (light, dark) = added.split_once("@media").unwrap();
+        assert!(light.contains(&LoginPageColors::default_dark().declarations()));
+        assert!(dark.contains(&colors.declarations()));
     }
 
     #[actix_web::test]

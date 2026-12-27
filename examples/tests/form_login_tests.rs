@@ -210,14 +210,14 @@ async fn login_app(
     .await
 }
 
-fn session_cookie(resp: &ServiceResponse<EitherBody<BoxBody>>) -> Option<Cookie<'static>> {
+fn session_cookie<B>(resp: &ServiceResponse<B>) -> Option<Cookie<'static>> {
     resp.response()
         .cookies()
         .find(|c| c.name() == "id")
         .map(|c| c.into_owned())
 }
 
-fn location(resp: &ServiceResponse<EitherBody<BoxBody>>) -> String {
+fn location<B>(resp: &ServiceResponse<B>) -> String {
     resp.headers()
         .get(LOCATION)
         .and_then(|v| v.to_str().ok())
@@ -470,9 +470,11 @@ async fn example_page_fits_its_security_policy() {
 mod default_login_page {
     use super::{location, session_cookie};
     use actix_security::http::security::{
-        AccountLockManager, Argon2PasswordEncoder, AuthenticationManager, CsrfConfig,
-        CsrfProtection, FormLoginConfig, FormLoginHandler, LockConfig, LoginFields, LoginPage,
-        MemoryAuthenticator, PasswordEncoder, SessionConfig, SessionCsrfTokenRepository, User,
+        middleware::SecurityTransform, AccountLockManager, Argon2PasswordEncoder,
+        AuthenticationManager, AuthorizationManager, CsrfConfig, CsrfProtection, FormLoginConfig,
+        FormLoginHandler, LockConfig, LoginFields, LoginPage, MemoryAuthenticator, PasswordEncoder,
+        RequestMatcherAuthorizer, SessionAuthenticator, SessionConfig, SessionCsrfTokenRepository,
+        User,
     };
     use actix_session::{storage::CookieSessionStore, SessionMiddleware};
     use actix_web::cookie::Key;
@@ -593,6 +595,71 @@ mod default_login_page {
         let body = "email=user&pass=right".to_string();
         let resp = test::call_service(&app, super::login_request(&cookie, body)).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[actix_web::test]
+    async fn only_the_login_url_takes_the_form_behind_the_authorizer() {
+        fn session_authenticator() -> SessionAuthenticator {
+            SessionAuthenticator::new(SessionConfig::new())
+        }
+        fn authorizer() -> RequestMatcherAuthorizer {
+            AuthorizationManager::request_matcher().login_url("/login")
+        }
+
+        for (processing_url, target, logged_in) in
+            [("/login", "/home", true), ("/do-login", "/login", false)]
+        {
+            let config = FormLoginConfig::new()
+                .login_processing_url(processing_url)
+                .default_success_url("/home");
+            let app = test::init_service(
+                App::new()
+                    .app_data(web::Data::new(users()))
+                    .app_data(web::Data::new(LoginPage::new(&config).unwrap()))
+                    .app_data(web::Data::new(FormLoginHandler::new(
+                        config,
+                        SessionConfig::new(),
+                    )))
+                    .wrap(CsrfProtection::new(CsrfConfig::new()))
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(session_authenticator)
+                            .config_authorizer(authorizer),
+                    )
+                    .wrap(
+                        SessionMiddleware::builder(CookieSessionStore::default(), Key::generate())
+                            .cookie_secure(false)
+                            .build(),
+                    )
+                    .route("/login", web::get().to(login_page))
+                    .route(processing_url, web::post().to(login))
+                    .route("/home", web::get().to(HttpResponse::Ok)),
+            )
+            .await;
+
+            let (cookie, token, html) = load!(app, "/login", "_csrf");
+            assert!(html.contains(&format!(r#"<form action="{processing_url}""#)));
+            let req = test::TestRequest::post()
+                .uri(processing_url)
+                .cookie(cookie.clone())
+                .set_form([
+                    ("_csrf", token.as_str()),
+                    ("username", "user"),
+                    ("password", "right"),
+                ])
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::FOUND);
+            assert_eq!(location(&resp), target);
+
+            let cookie = session_cookie(&resp).unwrap_or(cookie);
+            let req = test::TestRequest::get()
+                .uri("/home")
+                .cookie(cookie)
+                .to_request();
+            let home = test::call_service(&app, req).await;
+            assert_eq!(home.status() == StatusCode::OK, logged_in);
+        }
     }
 
     #[actix_web::test]

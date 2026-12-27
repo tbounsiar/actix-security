@@ -60,15 +60,15 @@
 <a href=#60 id=60 data-nosnippet>60</a>    <span class="kw">fn </span>digest(<span class="self">self</span>, data: <span class="kw-2">&amp;</span>[u8]) -&gt; Vec&lt;u8&gt; {
 <a href=#61 id=61 data-nosnippet>61</a>        <span class="kw">match </span><span class="self">self </span>{
 <a href=#62 id=62 data-nosnippet>62</a>            HashAlgorithm::Sha256 =&gt; Sha256::digest(data).to_vec(),
-<a href=#63 id=63 data-nosnippet>63</a>            <span class="comment">// `sha1` 0.11 implements a later `digest` than `sha2` 0.10, so
-<a href=#64 id=64 data-nosnippet>64</a>            // the `Digest` in scope does not cover it.
-<a href=#65 id=65 data-nosnippet>65</a>            </span>HashAlgorithm::Sha1 =&gt; &lt;Sha1 <span class="kw">as </span>sha1::Digest&gt;::digest(data).to_vec(),
-<a href=#66 id=66 data-nosnippet>66</a>        }
-<a href=#67 id=67 data-nosnippet>67</a>    }
-<a href=#68 id=68 data-nosnippet>68</a>
-<a href=#69 id=69 data-nosnippet>69</a>    <span class="kw">fn </span>pkcs1v15(<span class="self">self</span>) -&gt; Pkcs1v15Sign {
-<a href=#70 id=70 data-nosnippet>70</a>        <span class="kw">match </span><span class="self">self </span>{
-<a href=#71 id=71 data-nosnippet>71</a>            HashAlgorithm::Sha256 =&gt; Pkcs1v15Sign::new::&lt;Sha256&gt;(),
+<a href=#63 id=63 data-nosnippet>63</a>            HashAlgorithm::Sha1 =&gt; Sha1::digest(data).to_vec(),
+<a href=#64 id=64 data-nosnippet>64</a>        }
+<a href=#65 id=65 data-nosnippet>65</a>    }
+<a href=#66 id=66 data-nosnippet>66</a>
+<a href=#67 id=67 data-nosnippet>67</a>    <span class="kw">fn </span>pkcs1v15(<span class="self">self</span>) -&gt; Pkcs1v15Sign {
+<a href=#68 id=68 data-nosnippet>68</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#69 id=69 data-nosnippet>69</a>            <span class="comment">// `rsa` 0.9 implements an earlier `digest` than `sha2` 0.11, so
+<a href=#70 id=70 data-nosnippet>70</a>            // the padding takes the `sha2` that `rsa` itself exports.
+<a href=#71 id=71 data-nosnippet>71</a>            </span>HashAlgorithm::Sha256 =&gt; Pkcs1v15Sign::new::&lt;rsa::sha2::Sha256&gt;(),
 <a href=#72 id=72 data-nosnippet>72</a>            HashAlgorithm::Sha1 =&gt; Pkcs1v15Sign {
 <a href=#73 id=73 data-nosnippet>73</a>                hash_len: <span class="prelude-val">Some</span>(<span class="number">20</span>),
 <a href=#74 id=74 data-nosnippet>74</a>                prefix: Box::new(SHA1_DIGEST_INFO_PREFIX),

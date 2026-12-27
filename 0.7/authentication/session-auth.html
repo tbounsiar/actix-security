@@ -367,6 +367,43 @@ async fn login(
     }
 }</code></pre>
 <p><code>config</code> and <code>users</code> come from the application data, registered as in the <a href="#complete-example">complete example</a>.</p>
+<h3 id="form-field-names"><a class="header" href="#form-field-names">Form Field Names</a></h3>
+<p>With the <code>form-login</code> feature, the <code>LoginForm</code> of the library can replace the one above. <code>web::Form&lt;LoginForm&gt;</code> reads <code>username</code>, <code>password</code> and the remember-me checkbox, named <code>remember-me</code> or <code>remember_me</code>. <code>is_remember_me()</code> is true for the values <code>on</code>, which a browser sends for a checkbox without a <code>value</code>, <code>true</code> and <code>1</code>.</p>
+<p>To give the fields other names, set them on <code>FormLoginConfig</code>, take the form as <code>LoginFields</code> and read it with the configuration:</p>
+<pre><code class="language-rust">use actix_security::http::security::{
+    FormLoginConfig, FormLoginHandler, LoginFields, MemoryAuthenticator, PasswordCheckError,
+    SessionConfig,
+};
+use actix_web::{web, HttpRequest, HttpResponse};
+
+fn form_login() -&gt; FormLoginHandler {
+    FormLoginHandler::new(
+        FormLoginConfig::new()
+            .username_parameter("email")
+            .password_parameter("pass")
+            .remember_me_parameter("keep-me"),
+        SessionConfig::new(),
+    )
+}
+
+async fn login(
+    req: HttpRequest,
+    fields: web::Form&lt;LoginFields&gt;,
+    handler: web::Data&lt;FormLoginHandler&gt;,
+    users: web::Data&lt;MemoryAuthenticator&gt;,
+) -&gt; actix_web::Result&lt;HttpResponse&gt; {
+    let form = handler.config().read_form(fields.into_inner())?;
+
+    Ok(match users.authenticate(&amp;form.username, &amp;form.password).await {
+        Ok(Some(user)) =&gt; handler.on_authentication_success(&amp;req, &amp;user, None),
+        Err(PasswordCheckError::Overloaded) =&gt; HttpResponse::ServiceUnavailable()
+            .insert_header(("Retry-After", "1"))
+            .finish(),
+        Ok(None) | Err(_) =&gt; handler.on_authentication_failure(),
+    })
+}</code></pre>
+<p><code>web::Form&lt;LoginForm&gt;</code> does not know the configuration and always reads the default names. Once <code>remember_me_parameter</code> is set, <code>read_form</code> reads that name only. If <code>RememberMeConfig::parameter_name</code> is changed, give the same name to both.</p>
+<p>Both ways answer 400 to a form without a username or a password, or with one of them sent twice. <code>read_form</code> also refuses an empty one; <code>web::Form&lt;LoginForm&gt;</code> accepts it, and the authenticator gets the empty string. The checkbox may be sent more than once, for instance with a hidden input that sends <code>false</code> next to it: it is on if one of its values is. <code>read_form</code> answers 500 when the configuration gives one name to two fields. The error never contains a submitted value.</p>
 <h3 id="logout-handler"><a class="header" href="#logout-handler">Logout Handler</a></h3>
 <p><code>logout</code> purges the session: the state is deleted and a removal cookie is sent. Removing only the user keys would leave the session id valid.</p>
 <pre><code class="language-rust">#[post("/logout")]

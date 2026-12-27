@@ -2033,6 +2033,43 @@ async fn login(
     }
 }</code></pre>
 <p><code>config</code> and <code>users</code> come from the application data, registered as in the <a href="authentication/session-auth.html#complete-example">complete example</a>.</p>
+<h3 id="form-field-names"><a class="header" href="#form-field-names">Form Field Names</a></h3>
+<p>With the <code>form-login</code> feature, the <code>LoginForm</code> of the library can replace the one above. <code>web::Form&lt;LoginForm&gt;</code> reads <code>username</code>, <code>password</code> and the remember-me checkbox, named <code>remember-me</code> or <code>remember_me</code>. <code>is_remember_me()</code> is true for the values <code>on</code>, which a browser sends for a checkbox without a <code>value</code>, <code>true</code> and <code>1</code>.</p>
+<p>To give the fields other names, set them on <code>FormLoginConfig</code>, take the form as <code>LoginFields</code> and read it with the configuration:</p>
+<pre><code class="language-rust">use actix_security::http::security::{
+    FormLoginConfig, FormLoginHandler, LoginFields, MemoryAuthenticator, PasswordCheckError,
+    SessionConfig,
+};
+use actix_web::{web, HttpRequest, HttpResponse};
+
+fn form_login() -&gt; FormLoginHandler {
+    FormLoginHandler::new(
+        FormLoginConfig::new()
+            .username_parameter("email")
+            .password_parameter("pass")
+            .remember_me_parameter("keep-me"),
+        SessionConfig::new(),
+    )
+}
+
+async fn login(
+    req: HttpRequest,
+    fields: web::Form&lt;LoginFields&gt;,
+    handler: web::Data&lt;FormLoginHandler&gt;,
+    users: web::Data&lt;MemoryAuthenticator&gt;,
+) -&gt; actix_web::Result&lt;HttpResponse&gt; {
+    let form = handler.config().read_form(fields.into_inner())?;
+
+    Ok(match users.authenticate(&amp;form.username, &amp;form.password).await {
+        Ok(Some(user)) =&gt; handler.on_authentication_success(&amp;req, &amp;user, None),
+        Err(PasswordCheckError::Overloaded) =&gt; HttpResponse::ServiceUnavailable()
+            .insert_header(("Retry-After", "1"))
+            .finish(),
+        Ok(None) | Err(_) =&gt; handler.on_authentication_failure(),
+    })
+}</code></pre>
+<p><code>web::Form&lt;LoginForm&gt;</code> does not know the configuration and always reads the default names. Once <code>remember_me_parameter</code> is set, <code>read_form</code> reads that name only. If <code>RememberMeConfig::parameter_name</code> is changed, give the same name to both.</p>
+<p>Both ways answer 400 to a form without a username or a password, or with one of them sent twice. <code>read_form</code> also refuses an empty one; <code>web::Form&lt;LoginForm&gt;</code> accepts it, and the authenticator gets the empty string. The checkbox may be sent more than once, for instance with a hidden input that sends <code>false</code> next to it: it is on if one of its values is. <code>read_form</code> answers 500 when the configuration gives one name to two fields. The error never contains a submitted value.</p>
 <h3 id="logout-handler"><a class="header" href="#logout-handler">Logout Handler</a></h3>
 <p><code>logout</code> purges the session: the state is deleted and a removal cookie is sent. Removing only the user keys would leave the session id valid.</p>
 <pre><code class="language-rust">#[post("/logout")]
@@ -6791,7 +6828,7 @@ impl CsrfTokenRepository for MyRepository {
 
 CsrfConfig::new().repository(MyRepository);</code></pre>
 <h2 id="error-handling-1"><a class="header" href="#error-handling-1">Error Handling</a></h2>
-<p>A request without a valid token gets <code>403 Forbidden</code>. If the token cannot be saved to the session, the middleware answers <code>500 Internal Server Error</code> rather than serving a page whose form could never be submitted.</p>
+<p>A request without a valid token gets <code>403 Forbidden</code>, and nothing is written to its session. If the token cannot be saved to the session, the middleware answers <code>500 Internal Server Error</code> rather than serving a page whose form could never be submitted.</p>
 <pre><code class="language-rust">use actix_security::http::security::CsrfError;
 
 // CsrfError variants:
@@ -6918,6 +6955,8 @@ RateLimitConfig::strict_login()
 
 // Lenient for API (1000/minute)
 RateLimitConfig::lenient_api()</code></pre>
+<h2 id="example"><a class="header" href="#example">Example</a></h2>
+<p><a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/rate_limiting"><code>examples/src/rate_limiting</code></a> is a complete program with one limiter outside <code>SecurityTransform</code>, by address, and one inside it, by user.</p>
 <h2 id="spring-security-comparison-24"><a class="header" href="#spring-security-comparison-24">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td>Custom filter or Bucket4j</td><td><code>RateLimiter</code> middleware</td></tr>
@@ -6958,18 +6997,19 @@ fn authenticator() -&gt; MemoryAuthenticator {
 <li>A locked account is answered like a wrong password, after the same password check. Neither the status nor the time taken tells a client that the account is locked, or that it exists.</li>
 <li>A right password sent while the account is locked is refused. So is one whose check ends after the account was locked.</li>
 <li>Requests sent in parallel share <code>max_attempts</code>, they do not get it each (see <a href="features/account-locking.html#requests-sent-in-parallel">Requests Sent in Parallel</a>). The password of a request that finds the account locked is compared with a hash that belongs to nobody, not with the one of the account.</li>
-<li>A failure for a user the authenticator does not have takes no place among the records of the accounts. The manager follows such names too, at most <code>max_records</code> of them on top of the accounts, so that they wait and are refused after as many failures as an account and the time of an answer does not tell which names exist. <code>is_locked()</code>, <code>get_account_stats()</code> and <code>record_count()</code> do not show them.</li>
+<li>A failure for a user the authenticator does not have takes no place among the records of the accounts. The manager follows such names too, at most <code>max_records</code> of them on top of the accounts, so that they wait and are refused after as many failures as an account and the time of an answer does not tell which names exist. <code>is_locked()</code>, <code>get_account_stats()</code> and <code>record_count()</code> do not show them, with one exception: a lock made by failures under several spellings, <code>BOB</code> then <code>Bob</code>, is shown for all of them even if nobody is called <code>bob</code>.</li>
 <li>Such a name can be another spelling of an account: with <code>MemoryAuthenticator</code>, <code>ALICE</code> is unknown and <code>alice</code> is not. The two share their attempts and their lock, whether <code>alice</code> exists or not (see <a href="features/account-locking.html#which-names-are-one-account">Which Names Are One Account</a>).</li>
-<li>A password check that was not made (the <code>PasswordCheckLimit</code> refused it, the store failed, the client went away) is neither a failure nor a success.</li>
+<li>A password check that was not made (the <code>PasswordCheckLimit</code> refused it, the client went away) is neither a failure nor a success, and neither is a login on which the store failed. A check that panics is a failure.</li>
+<li>An account that the store of <code>UserDetailsAuthenticator</code> refuses with an error, <code>AccountDisabled</code> for example, waits and is counted like the others. Whatever its password, a login on it is a failure: after <code>max_attempts</code> of them the account is locked too, and stays so for a while if it is enabled in the meantime. The manager only has the name that was typed, and follows it like a name without account: <code>is_locked()</code> does not show that lock before a login on the account once it is enabled, and <code>unlock()</code> lifts it.</li>
 <li>The client address kept with the record is the one <code>SecurityTransform</code> resolved with its <code>trusted_proxies</code>. A login handler gives it itself, with <code>authenticate_from</code> (see <a href="features/account-locking.html#the-address-of-the-client">The Address of the Client</a>).</li>
 <li>A right password clears the failures that came from its own address and leaves the others (see below).</li>
-<li>With the <code>audit</code> feature, a failure that locks an account is logged as an <code>ACCOUNT_LOCKED</code> warning. A lock on a name that does not exist is logged with <code>unknown_user</code> and without the name. When failures sent under another spelling lock an account that the manager already follows, the event names the account.</li>
+<li>With the <code>audit</code> feature, a failure that locks an account is logged as an <code>ACCOUNT_LOCKED</code> warning. A lock on a name that does not exist is logged with <code>unknown_user</code> and without the name; a login handler has to say that it does not exist, with <code>fail_unknown_user()</code>. When failures sent under another spelling lock an account that the manager already follows, the event names the account.</li>
 </ul>
 <p>What to set up:</p>
 <ul>
 <li>Keep the manager in a <code>static</code>. <code>SecurityTransform</code> calls <code>authenticator</code> once per worker thread: a manager created there would be one per worker, and a client would get <code>max_attempts</code> from each of them.</li>
 <li><code>UserDetailsAuthenticator</code> counts by the username of the <code>User</code> its store returned. A store that takes several spellings for one account has to build the <code>User</code> from the stored name, not from the name it was asked for (see <a href="features/account-locking.html#which-names-are-one-account">Which Names Are One Account</a>).</li>
-<li>Call <code>cleanup()</code> from a periodic task. It drops the records that have been quiet for two attempt windows, and with them the lockout history that progressive lockout builds on.</li>
+<li>Call <code>cleanup()</code> from a periodic task. It drops the records that have been quiet for two attempt windows, counted from the last failure or from the end of the last lock, and with them the lockout history that progressive lockout builds on.</li>
 </ul>
 <p>What a lock costs:</p>
 <ul>
@@ -6979,13 +7019,13 @@ fn authenticator() -&gt; MemoryAuthenticator {
 <li>A lock does nothing against a client that tries one password on many accounts. Put a <a href="features/./rate-limiting.html">rate limiter</a> in front of the application.</li>
 </ul>
 <p><code>LdapAuthenticator</code> takes no guard. A directory decides which spellings name one entry (case, spaces, accents in Active Directory), and a count kept by the name the client sent could be escaped with another spelling. Use the lockout policy of the directory.</p>
-<p><code>AccountLockManager</code> implements the <code>LoginAttemptGuard</code> trait. Implement it yourself to count in a store shared by several instances, or by client address: its documentation says what an implementation has to guarantee.</p>
+<p><code>AccountLockManager</code> implements the <code>LoginAttemptGuard</code> trait. A caller of its methods other than the authenticators has to end each attempt that <code>permits</code> let through with <code>failed</code>, <code>succeeded</code> or <code>abandoned</code>: until then the attempt holds its place, for one minute at most, and other logins of the account may wait for it. Implement the trait yourself to count in a store shared by several instances, or by client address: its documentation says what an implementation has to guarantee.</p>
 <h2 id="requests-sent-in-parallel"><a class="header" href="#requests-sent-in-parallel">Requests Sent in Parallel</a></h2>
 <p>A password check takes tens of milliseconds, and a client can send the next password before the answer to the first. An attempt therefore counts from the moment it begins: it takes one of the <code>max_attempts</code> of its account before the password is checked, and gives it back when the password is right or the request is dropped. With <code>max_attempts(5)</code>, fifty wrong passwords sent at once get five of them compared with the hash of the account.</p>
 <p>An attempt that finds them all taken waits for one to end, and goes on if the account is not locked by then. It is not refused: the owner may be the one who sends many requests at once, a page that loads twenty resources with HTTP Basic for example, and anyone could turn the owner away by keeping a few requests in flight. These requests are served <code>max_attempts</code> at a time, less the failures already recorded. Raise <code>max_attempts</code>, or log in once and keep a session, if that is too slow.</p>
 <h2 id="which-names-are-one-account"><a class="header" href="#which-names-are-one-account">Which Names Are One Account</a></h2>
 <p>The manager follows a name without the spaces around it and in lower case: <code>Alice</code>, <code>alice</code> and <code>ALICE</code> share one count and one lock, in every method, <code>unlock</code> included. Counted by what was typed, each spelling would get <code>max_attempts</code>.</p>
-<p>This includes the spellings the store refuses. Failures sent as <code>ALICE</code> count for <code>alice</code> and can lock it, even if the store takes <code>alice</code> only. Counted apart, the two would share their attempts when nobody is called <code>alice</code> and not when somebody is, and a client that sends both at once could tell which. An account is no easier to lock for it: whoever can send <code>ALICE</code> can send <code>alice</code>, and as many failures are needed. The failures sent before the first attempt on the account itself are not shown by <code>get_failed_attempts()</code> and the other methods until that attempt.</p>
+<p>This includes the spellings the store refuses. Failures sent as <code>ALICE</code> count for <code>alice</code> and can lock it, even if the store takes <code>alice</code> only. Counted apart, the two would share their attempts when nobody is called <code>alice</code> and not when somebody is, and a client that sends both at once could tell which. An account is no easier to lock for it: whoever can send <code>ALICE</code> can send <code>alice</code>, and as many failures are needed. The failures sent before the first attempt on the account itself are not shown by <code>get_failed_attempts()</code> until that attempt. The lock they make is: <code>is_locked()</code>, <code>get_lock_status()</code>, <code>get_account_stats()</code> and <code>check_login()</code> show it for <code>alice</code> at once.</p>
 <p>A name can be tried, and locked, before somebody takes it. Call <code>unlock()</code> for an account that was just created: it clears what was sent before.</p>
 <p>A user store may take more than case and spaces for one account. The default collation of MySQL 8 ignores accents, the one of SQL Server ignores the width of letters. <code>UserDetailsAuthenticator</code> follows the name the store returned, so <code>elodie</code> and <code>élodie</code> have one count if one account answers to both, and a login handler can load the user first to do the same. That is not enough: a name the store does not have can only be followed as it was typed. The two spellings then share their attempts when the account exists and not when it does not, which tells that it does. Give the manager a function that merges what the store merges:</p>
 <pre><code class="language-rust">use actix_security::http::security::{normalize_identifier, LockConfig};
@@ -7060,6 +7100,9 @@ async fn login(
         return locked();
     };
 
+    // For every login, so that the time taken is the same
+    let known = account_exists(username);
+
     // Attempt authentication
     if authenticate(username, &amp;form.password) {
         // The account may have been locked while the password was being
@@ -7069,15 +7112,23 @@ async fn login(
         }
         HttpResponse::Ok().body("Logged in")
     } else {
+        // Without account, the name is kept out of the audit log. The status
+        // is the same, and so must be the answer
+        let status = if known {
+            attempt.fail()
+        } else {
+            attempt.fail_unknown_user()
+        };
         // The answer of the refused login above: another one would tell
         // which of the passwords sent together was right
-        if attempt.fail().is_locked() {
+        if status.is_locked() {
             return locked();
         }
         HttpResponse::Unauthorized().body("Invalid username or password")
     }
 }</code></pre>
-<p><code>begin_attempt</code> returns a <code>PendingAttempt</code>. Call <code>succeed()</code> or <code>fail()</code> on it once the password is checked. Dropping it, by returning early with <code>?</code> or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it. With the <code>audit</code> feature it logs the success, the failure and the lock: do not log them again.</p>
+<p><code>begin_attempt</code> returns a <code>PendingAttempt</code>. Call <code>succeed()</code>, <code>fail()</code> or, for a name that has no account, <code>fail_unknown_user()</code> on it once the password is checked. Dropping it, by returning early with <code>?</code> or because the client went away, gives the attempt back and records nothing. Hold it for the time of the check only: other logins of the account may be waiting for it. With the <code>audit</code> feature it logs the success, the failure and the lock: do not log them again.</p>
+<p>A name without account may be a password typed in the wrong field. After <code>fail()</code>, the manager takes the name for an account: the lock and the logins refused afterwards are logged with it. After <code>fail_unknown_user()</code> they are logged without it. Look for the account at every login, as above, and not after a wrong password only: the time it takes would tell the two apart.</p>
 <p><strong>Never put <code>begin_attempt</code> around an authenticator that has the same manager as its login attempt guard.</strong> The authenticator begins an attempt of its own. When the attempts of the handler hold all those the account has left, which one request does after <code>max_attempts - 1</code> failures, the inner attempt waits for the outer one, which waits for the authenticator: the request never ends, and neither does the next login of that account. Use one or the other:</p>
 <ul>
 <li>the authenticator checks the password: give it the manager with <code>login_attempt_guard</code>, and call <code>authenticate_from</code> alone, as in <a href="features/account-locking.html#the-address-of-the-client">The Address of the Client</a>. It begins and ends the attempt;</li>
@@ -7087,7 +7138,7 @@ async fn login(
 <p>Give a locked account one answer, whichever branch finds the lock: before the check, after a wrong password and after a right one. Passwords sent together are checked in parallel. If the right one is refused with another answer than the wrong ones that found the account locked, the client knows which password to send again once the lock has ended.</p>
 <p>Give the address to <code>begin_attempt</code>: a success clears the failures of its own address only (see <a href="features/account-locking.html#the-address-of-the-client">The Address of the Client</a>).</p>
 <p><code>authenticate</code> stands for the password check of the application. Check a password for a name that has no account too, against a hash kept for that purpose, and log in only a name that has an account: a name that is answered at once is a name that does not exist. Run the check with <code>PasswordCheckLimit::shared().run(...)</code> (see <a href="features/../authentication/http-basic.html#every-request-costs-a-password-check">Every request costs a password check</a>). It takes the check off the worker thread and refuses it when too many are running or waiting, where <code>web::block</code> alone lets hundreds run at once. A refused check (<code>PasswordCheckError::Overloaded</code>) is answered <code>503</code>: drop the attempt, it is neither a failure nor a success. The built-in authenticators do all of this.</p>
-<p>This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: <code>max_records</code> bounds what they take (see below). Do not show the lock state or <code>get_remaining_attempts</code> from a manager that is also the guard of an authenticator: the manager shows nothing for a user that does not exist, so these answers tell which names do.</p>
+<p>This handler tells the client that the account is locked, where the built-in authenticators answer a locked account like a wrong password. It also counts the failures of names that belong to no account: <code>max_records</code> bounds what they take (see below), apart from the accounts if the attempt ends with <code>fail_unknown_user()</code>. Do not show the lock state or <code>get_remaining_attempts</code> from a manager that is also the guard of an authenticator: the manager shows nothing for a user that does not exist, so these answers tell which names do.</p>
 <h2 id="configuration-options-4"><a class="header" href="#configuration-options-4">Configuration Options</a></h2>
 <pre><code class="language-rust">LockConfig::new()
     // Maximum failed attempts before lock, and how many can be in progress
@@ -7114,7 +7165,7 @@ async fn login(
     .identifier_normalizer(normalize_identifier)</code></pre>
 <p>Failed attempts recorded while an account is locked are ignored: they do not extend the lock, count towards the next one or add IP addresses to the record. A new lockout can only start once the previous one has expired, and each lockout clears the attempt counter.</p>
 <p><strong>Permanent locking is a denial-of-service lever.</strong> Anyone who knows a username can trigger temporary locks with wrong passwords, and with a threshold set, enough of them in a row lock the account for good. Leave <code>permanent_lock_threshold</code> at <code>None</code> unless an administrator can call <code>unlock()</code>. <code>LockConfig::strict()</code> sets it to <code>Some(5)</code>.</p>
-<p>When <code>max_records</code> is reached, a failure for a new identifier makes room by removing up to a tenth of the records, least recently updated first. Idle records go first: not locked, no failure within the attempt window, and either no lockout so far or no update for two attempt windows. When no record is idle, the ones that still count failures or hold a lock are removed the same way, and those accounts start again from a clean record. A lock set by <code>permanent_lock_threshold</code> goes like the others.</p>
+<p>When <code>max_records</code> is reached, a failure for a new identifier makes room by removing up to a tenth of the records, least recently updated first. Idle records go first: not locked, no failure within the attempt window, and either no lockout so far or nothing for two attempt windows since the last failure and the end of the last lock. When no record is idle, the ones that still count failures or hold a lock are removed the same way, and those accounts start again from a clean record. A lock set by <code>permanent_lock_threshold</code> goes like the others.</p>
 <p>Failed logins on about nine tenths of the table therefore make it forget the failures and the locks of every account whose record is older than they are, not of one account: with the default 100,000 records, about 90,000 failed logins on as many identifiers. Two rules keep this out of reach:</p>
 <ul>
 <li>record failures only for identifiers that belong to an account, as the built-in authenticators do. Made-up usernames then take no place among the accounts, and there is at most one record per account;</li>
@@ -7186,6 +7237,8 @@ match result {
 if let Some(text) = result.client_message() {
     return HttpResponse::Forbidden().body(text);
 }</code></pre>
+<h2 id="example-1"><a class="header" href="#example-1">Example</a></h2>
+<p><a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/account_locking"><code>examples/src/account_locking</code></a> is a complete program with the login handler above. <a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/security_complete"><code>examples/src/security_complete</code></a> gives the manager to the authenticator instead.</p>
 <h2 id="spring-security-comparison-25"><a class="header" href="#spring-security-comparison-25">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>LockedException</code></td><td><code>LockStatus::TemporarilyLocked</code></td></tr>
@@ -7426,7 +7479,7 @@ let logger = global_logger();</code></pre>
 <h3 id="fields"><a class="header" href="#fields">Fields</a></h3>
 <div class="table-wrapper"><table><thead><tr><th>Field</th><th>Content</th></tr></thead><tbody>
 <tr><td><code>user</code></td><td>Name of an account, see below</td></tr>
-<tr><td><code>unknown_user</code></td><td><code>true</code> when the user store has no account of the name that was sent</td></tr>
+<tr><td><code>unknown_user</code></td><td><code>true</code> when the user store has no account of the name that was sent. On <code>ACCOUNT_LOCKED</code>, also when the store refused the account with an error: the <code>AUTHENTICATION_FAILURE</code> of the same login has its name</td></tr>
 <tr><td><code>ip</code></td><td>Socket peer. Behind a reverse proxy it is the proxy</td></tr>
 <tr><td><code>client_ip</code></td><td>The address <code>hasIpAddress</code> checks: read from <code>X-Forwarded-For</code> only when the peer is listed in <code>SecurityTransform::trusted_proxies</code> (or <code>RateLimiter::trusted_proxies</code>), else the peer. <code>-</code> when unknown</td></tr>
 <tr><td><code>path</code>, <code>method</code></td><td>Of the request, without the query string</td></tr>
@@ -7529,7 +7582,7 @@ actix-security = { version = "0.7", features = ["remember-me"] }
 <h2 id="basic-usage-7"><a class="header" href="#basic-usage-7">Basic Usage</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::{RememberMeServices, RememberMeConfig};
 use actix_session::{SessionMiddleware, storage::CookieSessionStore};
-use actix_web::{App, HttpServer, cookie::Key};
+use actix_web::{web, App, HttpServer, cookie::Key};
 
 #[actix_web::main]
 async fn main() -&gt; std::io::Result&lt;()&gt; {
@@ -7548,8 +7601,8 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
                 CookieSessionStore::default(),
                 secret_key.clone(),
             ))
-            // Configure with SecurityTransform
-            // ...
+            .app_data(web::Data::new(remember_me.clone()))
+            // SecurityTransform and the routes: see below
     })
     .bind("127.0.0.1:8080")?
     .run()
@@ -7567,86 +7620,103 @@ RememberMeConfig::new(&amp;remember_me_key)
     // Cookie path (default: "/")
     .cookie_path("/")
 
-    // Secure cookie (HTTPS only)
+    // Cookie domain (default: none, the host that set the cookie)
+    .cookie_domain("example.com")
+
+    // Secure cookie, HTTPS only (default: true)
     .cookie_secure(true)
 
-    // HttpOnly cookie (not accessible via JavaScript)
+    // HttpOnly cookie, not accessible via JavaScript (default: true)
     .cookie_http_only(true)
 
-    // SameSite policy
+    // SameSite policy (default: Lax)
     .cookie_same_site(SameSite::Lax)</code></pre>
+<p><code>SameSite</code> is <code>actix_web::cookie::SameSite</code>.</p>
+<p><code>parameter_name(..)</code> and <code>always_remember(..)</code> are kept for the application to read: <code>RememberMeServices</code> sees neither the form nor the checkbox, and <code>login_success</code> always returns a cookie.</p>
 <h2 id="login-with-remember-me"><a class="header" href="#login-with-remember-me">Login with Remember-Me</a></h2>
-<p>When processing login, check if the user wants to be remembered:</p>
-<pre><code class="language-rust">use actix_security::http::security::RememberMeServices;
-use actix_web::{web, HttpResponse, HttpRequest};
+<p><code>LoginForm</code> comes with the <code>form-login</code> feature. <code>is_remember_me()</code> tells whether the box was checked; the login handler then adds the cookie of <code>login_success</code>:</p>
+<pre><code class="language-rust">use actix_security::http::security::{
+    LoginForm, MemoryAuthenticator, PasswordCheckError, RememberMeServices, SessionAuthenticator,
+    SessionConfig,
+};
+use actix_session::Session;
+use actix_web::{web, HttpResponse};
 
 async fn login(
+    session: Session,
     form: web::Form&lt;LoginForm&gt;,
+    users: web::Data&lt;MemoryAuthenticator&gt;,
+    config: web::Data&lt;SessionConfig&gt;,
     remember_me: web::Data&lt;RememberMeServices&gt;,
-    req: HttpRequest,
 ) -&gt; HttpResponse {
-    // Authenticate user
-    if let Some(user) = authenticate(&amp;form.username, &amp;form.password) {
-        // Create session
-        create_session(&amp;user);
-
-        // If remember-me checkbox was checked
-        if form.remember_me {
-            // Generate and set remember-me cookie
-            let cookie = remember_me.create_token(&amp;user);
-
-            HttpResponse::Found()
-                .cookie(cookie)
-                .insert_header(("Location", "/dashboard"))
-                .finish()
-        } else {
-            HttpResponse::Found()
-                .insert_header(("Location", "/dashboard"))
+    let user = match users.authenticate(&amp;form.username, &amp;form.password).await {
+        Ok(Some(user)) =&gt; user,
+        // Too many password checks at once: this one was not made
+        Err(PasswordCheckError::Overloaded) =&gt; {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
                 .finish()
         }
+        // Wrong credentials, or a check that did not finish
+        Ok(None) | Err(_) =&gt; return HttpResponse::Unauthorized().body("Invalid credentials"),
+    };
+
+    if SessionAuthenticator::login(&amp;session, &amp;user, &amp;config).is_err() {
+        return HttpResponse::InternalServerError().finish();
+    }
+
+    // Without the choice, remove a cookie left by an earlier login: it would
+    // bring its own user back at the end of this session
+    let cookie = if form.is_remember_me() {
+        remember_me.login_success(&amp;user)
     } else {
-        HttpResponse::Unauthorized().body("Invalid credentials")
-    }
-}
+        remember_me.logout()
+    };
 
-#[derive(serde::Deserialize)]
-struct LoginForm {
-    username: String,
-    password: String,
-    #[serde(default)]
-    remember_me: bool,
+    HttpResponse::Found()
+        .cookie(cookie)
+        .insert_header(("Location", "/dashboard"))
+        .finish()
 }</code></pre>
+<p><code>users</code> and <code>config</code> come from the application data, as in <a href="features/../authentication/session-auth.html#complete-example">Session Authentication</a>. Behind <code>CsrfProtection</code>, also call <code>regenerate_token(&amp;req)</code> after the login (see <a href="features/./csrf-protection.html">CSRF Protection</a>). For other field names, see <a href="features/../authentication/session-auth.html#form-field-names">Form Field Names</a>.</p>
 <h2 id="auto-login-from-remember-me-token"><a class="header" href="#auto-login-from-remember-me-token">Auto-Login from Remember-Me Token</a></h2>
-<p>Check for remember-me token on requests:</p>
-<pre><code class="language-rust">use actix_security::http::security::RememberMeServices;
+<p>An <code>Authenticator</code> reads the user from the session or, without one, from the cookie. <code>find_user</code> stands for the lookup in your user store:</p>
+<pre><code class="language-rust">use actix_security::http::security::{
+    Authenticator, RememberMeServices, SessionAuthenticator, SessionConfig, User,
+};
+use actix_session::SessionExt;
+use actix_web::{dev::ServiceRequest, web};
 
-async fn check_remember_me(
-    remember_me: web::Data&lt;RememberMeServices&gt;,
-    session: Session,
-    req: HttpRequest,
-) -&gt; Option&lt;User&gt; {
-    // Check if already logged in
-    if let Some(user) = session.get::&lt;User&gt;("user").ok().flatten() {
-        return Some(user);
+struct RememberMeAuthenticator;
+
+impl Authenticator for RememberMeAuthenticator {
+    fn get_user(&amp;self, req: &amp;ServiceRequest) -&gt; Option&lt;User&gt; {
+        let config = req.app_data::&lt;web::Data&lt;SessionConfig&gt;&gt;()?;
+        let session = req.get_session();
+        if let Some(user) = SessionAuthenticator::get_session_user(&amp;session, config) {
+            return Some(user);
+        }
+
+        // The closure loads the current user, with the stored password hash:
+        // the token is checked against it. Return None for a disabled account.
+        let remember_me = req.app_data::&lt;web::Data&lt;RememberMeServices&gt;&gt;()?;
+        let cookie = req.cookie(remember_me.cookie_name())?;
+        let user = remember_me.auto_login(cookie.value(), |username| find_user(username))?;
+
+        SessionAuthenticator::login(&amp;session, &amp;user, config).ok()?;
+        Some(user)
     }
-
-    // Try to authenticate from remember-me cookie. The lookup closure loads
-    // the current user so the token is checked against the current password
-    // hash: a password change invalidates outstanding tokens.
-    let cookie = req.cookie(remember_me.cookie_name())?;
-    if let Some(user) = remember_me.auto_login(cookie.value(), |username| find_user(username)) {
-        // Create new session
-        session.insert("user", &amp;user).ok();
-        return Some(user);
-    }
-
-    None
 }</code></pre>
+<p>Give it to <code>SecurityTransform::config_authenticator</code>, with the session middleware outside the transform.</p>
 <p>Users returned by <code>auto_login</code> are marked as remember-me logins
 (<code>User::is_remember_me()</code>). <code>SessionUser</code> keeps the mark when the user is
 stored in the session. Use <code>isFullyAuthenticated()</code> to ask for a fresh login
 before sensitive operations:</p>
-<pre><code class="language-rust">#[pre_authorize("isFullyAuthenticated()")]
+<pre><code class="language-rust">use actix_security::http::security::AuthenticatedUser;
+use actix_security::pre_authorize;
+use actix_web::{post, HttpResponse, Responder};
+
+#[pre_authorize("isFullyAuthenticated()")]
 #[post("/account/password")]
 async fn change_password(user: AuthenticatedUser) -&gt; impl Responder {
     HttpResponse::Ok()
@@ -7655,13 +7725,18 @@ async fn change_password(user: AuthenticatedUser) -&gt; impl Responder {
 authenticator that restores remember-me logins without <code>auto_login</code> should
 call <code>User::with_remember_me(true)</code> itself.</p>
 <h2 id="logout-with-remember-me"><a class="header" href="#logout-with-remember-me">Logout with Remember-Me</a></h2>
-<p>Clear the remember-me cookie on logout:</p>
-<pre><code class="language-rust">async fn logout(
+<p>Remove the remember-me cookie on logout, or it opens a new session at the next request:</p>
+<pre><code class="language-rust">use actix_security::http::security::{RememberMeServices, SessionAuthenticator, SessionConfig};
+use actix_session::Session;
+use actix_web::{web, HttpResponse};
+
+async fn logout(
     remember_me: web::Data&lt;RememberMeServices&gt;,
+    config: web::Data&lt;SessionConfig&gt;,
     session: Session,
 ) -&gt; HttpResponse {
-    // Clear session
-    session.purge();
+    // End the session
+    SessionAuthenticator::logout(&amp;session, &amp;config);
 
     // Clear remember-me cookie
     let removal_cookie = remember_me.logout();
@@ -7690,49 +7765,41 @@ expiration and the user's stored password hash</li>
 <p>The secret key must be at least 32 bytes, generated from a CSPRNG and loaded
 from the environment (<code>RememberMeConfig::new</code> panics on a shorter key).
 Signatures are compared in constant time.</p>
+<p>The token is signed, not encrypted: whoever has the cookie can read the username.</p>
 <h2 id="html-form-example"><a class="header" href="#html-form-example">HTML Form Example</a></h2>
 <pre><code class="language-html">&lt;form method="POST" action="/login"&gt;
     &lt;input type="text" name="username" placeholder="Username"&gt;
     &lt;input type="password" name="password" placeholder="Password"&gt;
 
     &lt;label&gt;
-        &lt;input type="checkbox" name="remember_me" value="true"&gt;
+        &lt;input type="checkbox" name="remember-me"&gt;
         Remember me for 14 days
     &lt;/label&gt;
 
     &lt;button type="submit"&gt;Login&lt;/button&gt;
 &lt;/form&gt;
 </code></pre>
-<h2 id="token-repository-1"><a class="header" href="#token-repository-1">Token Repository</a></h2>
-<p>For persistent token storage (more secure):</p>
-<pre><code class="language-rust">use actix_security::http::security::{
-    PersistentRememberMeServices,
-    PersistentTokenRepository,
-};
-
-// Implement your own token repository
-struct DatabaseTokenRepository { /* ... */ }
-
-impl PersistentTokenRepository for DatabaseTokenRepository {
-    fn create_token(&amp;self, username: &amp;str) -&gt; RememberMeToken;
-    fn get_token(&amp;self, series: &amp;str) -&gt; Option&lt;RememberMeToken&gt;;
-    fn update_token(&amp;self, series: &amp;str, token_value: &amp;str, last_used: DateTime);
-    fn remove_user_tokens(&amp;self, username: &amp;str);
-}
-
-let remember_me = PersistentRememberMeServices::new(
-    DatabaseTokenRepository::new(db_pool),
-    "secret-key",
-);</code></pre>
+<p>Behind <code>CsrfProtection</code>, the form also carries the <a href="features/./csrf-protection.html">CSRF token</a>.</p>
+<h2 id="revoking-a-cookie"><a class="header" href="#revoking-a-cookie">Revoking a Cookie</a></h2>
+<p>The library keeps no record of the cookies it issues. A token is accepted until one of these happens:</p>
+<ul>
+<li>it expires, after <code>token_validity_days</code>;</li>
+<li>the stored password hash of the user changes. This ends all the remember-me cookies of that user, on every device;</li>
+<li>the lookup given to <code>auto_login</code> returns no user, because the account was deleted or your lookup refuses it;</li>
+<li>the signing key changes. This ends the cookies of all users.</li>
+</ul>
+<p>A logout removes the cookie from the browser that logs out. A copy of the cookie made before still works. The library cannot end one cookie among those of a user, list them, or detect that one was stolen, and it does not renew a token when it is used. There is no counterpart of Spring's <code>PersistentTokenBasedRememberMeServices</code>: an application that needs this has to store its own tokens and check them in its <code>Authenticator</code>, instead of using <code>RememberMeServices</code>.</p>
+<h2 id="example-2"><a class="header" href="#example-2">Example</a></h2>
+<p><a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/remember_me"><code>examples/src/remember_me</code></a> is a complete program: login, session opened from the cookie, page that needs the password, logout.</p>
 <h2 id="spring-security-comparison-27"><a class="header" href="#spring-security-comparison-27">Spring Security Comparison</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
 <tr><td><code>RememberMeServices</code></td><td><code>RememberMeServices</code></td></tr>
 <tr><td><code>RememberMeConfigurer</code></td><td><code>RememberMeConfig</code></td></tr>
-<tr><td><code>TokenBasedRememberMeServices</code></td><td><code>RememberMeServices</code> (default)</td></tr>
-<tr><td><code>PersistentTokenBasedRememberMeServices</code></td><td><code>PersistentRememberMeServices</code></td></tr>
-<tr><td><code>PersistentTokenRepository</code></td><td><code>PersistentTokenRepository</code> trait</td></tr>
-<tr><td><code>.rememberMe().key()</code></td><td><code>.key()</code></td></tr>
-<tr><td><code>.tokenValiditySeconds()</code></td><td><code>.validity_seconds()</code></td></tr>
+<tr><td><code>TokenBasedRememberMeServices</code></td><td><code>RememberMeServices</code></td></tr>
+<tr><td><code>PersistentTokenBasedRememberMeServices</code></td><td>None, see <a href="features/remember-me.html#revoking-a-cookie">Revoking a Cookie</a></td></tr>
+<tr><td><code>.rememberMe().key()</code></td><td><code>RememberMeConfig::new(key)</code></td></tr>
+<tr><td><code>.tokenValiditySeconds()</code></td><td><code>.token_validity_seconds()</code></td></tr>
+<tr><td><code>.rememberMeParameter()</code></td><td><code>FormLoginConfig::remember_me_parameter()</code></td></tr>
 <tr><td><code>RememberMeAuthenticationToken</code></td><td><code>User::is_remember_me()</code></td></tr>
 <tr><td><code>isFullyAuthenticated()</code> / <code>isRememberMe()</code></td><td><code>isFullyAuthenticated()</code> / <code>isRememberMe()</code></td></tr>
 </tbody></table>
@@ -7740,16 +7807,15 @@ let remember_me = PersistentRememberMeServices::new(
 <h2 id="security-considerations-2"><a class="header" href="#security-considerations-2">Security Considerations</a></h2>
 <ol>
 <li><strong>Strong Secret Key</strong>: Use a cryptographically random key, at least 32 bytes</li>
-<li><strong>Secure Cookies</strong>: Enable <code>secure(true)</code> in production (HTTPS only)</li>
-<li><strong>HttpOnly</strong>: Always use <code>http_only(true)</code> to prevent XSS attacks</li>
-<li><strong>Token Rotation</strong>: Consider using persistent tokens with rotation for better security</li>
+<li><strong>Secure Cookies</strong>: Keep <code>cookie_secure(true)</code>, the default, in production (HTTPS only)</li>
+<li><strong>HttpOnly</strong>: Keep <code>cookie_http_only(true)</code>, the default: scripts of the page cannot read the cookie</li>
 <li><strong>Limited Scope</strong>: Remember-me should not grant access to sensitive operations</li>
-<li><strong>Session Binding</strong>: Optionally bind remember-me tokens to additional factors (IP, user-agent)</li>
+<li><strong>Stolen Cookie</strong>: The token is not bound to a device or an address. A copy logs in until the token ends (see <a href="features/remember-me.html#revoking-a-cookie">Revoking a Cookie</a>)</li>
 </ol>
 <h2 id="best-practices-6"><a class="header" href="#best-practices-6">Best Practices</a></h2>
 <ul>
 <li>Don't use remember-me for sensitive operations (payments, password changes)</li>
-<li>Provide users a way to invalidate all remember-me tokens (logout everywhere)</li>
+<li>Tell users that changing the password ends their remember-me cookies on every device</li>
 <li>Monitor for suspicious remember-me usage patterns</li>
 <li>Consider shorter validity periods for higher security requirements</li>
 </ul>
@@ -8537,7 +8603,7 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 <p>If the provider marks access tokens with <code>"typ": "at+jwt"</code> (RFC 9068), set <code>required_typ("at+jwt")</code>: everything else is then refused, a token without <code>typ</code> included. It is not the default because many providers write <code>JWT</code> in every token, so that <code>typ</code> does not tell an ID token from an access token; the audience does. For a provider with a <code>typ</code> of its own, give that value to <code>required_typ</code>.</p>
 <h2 id="key-rotation-1"><a class="header" href="#key-rotation-1">Key Rotation</a></h2>
 <p>Keys are fetched on the first request, or earlier with <code>decoder.refresh().await</code>, and cached for <code>cache_ttl</code>. A token whose <code>kid</code> is not in the cache triggers a new fetch, so a key the provider just introduced is accepted at once. A key the provider removed stops working at the next fetch.</p>
-<p>Fetches are spaced by at least <code>refresh_cooldown</code>, so clients sending made-up key ids cannot make the server flood the provider. Concurrent requests that need a fetch share it. If a fetch fails, the cached keys stay in use until they are <code>max_stale</code> old (one hour by default); after that every token is rejected until a fetch succeeds, so a key the provider withdrew cannot stay accepted just because fetches keep failing. With the <code>audit</code> feature, a <code>JWKS_REFRESH_FAILED</code> warning is logged, and a request rejected because no key could be loaded logs <code>AUTHENTICATION_BACKEND_ERROR</code>.</p>
+<p>Fetches are spaced by at least <code>refresh_cooldown</code>, so clients sending made-up key ids cannot make the server flood the provider. Concurrent requests that need a fetch share it, and a fetch goes on when the client that caused it leaves. If a fetch fails, the cached keys stay in use until they are <code>max_stale</code> old (one hour by default); after that every token is rejected until a fetch succeeds, so a key the provider withdrew cannot stay accepted just because fetches keep failing. With the <code>audit</code> feature, a <code>JWKS_REFRESH_FAILED</code> warning is logged, and a request rejected because no key could be loaded logs <code>AUTHENTICATION_BACKEND_ERROR</code>.</p>
 <h2 id="configuration-options-7"><a class="header" href="#configuration-options-7">Configuration Options</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Method</th><th>Default</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>JwkSetConfig::new(uri)</code></td><td></td><td>JWK Set URI; must be HTTPS</td></tr>
@@ -8617,7 +8683,7 @@ INTROSPECTOR.set(introspector).unwrap();</code></pre>
 </tbody></table>
 </div>
 <p>Without a cache, a token revoked at the provider is refused on the next request. With <code>cache_ttl</code>, it stays accepted until its entry expires, so keep the TTL short. The cache is keyed by a SHA-256 of the token, so tokens are not kept in memory; inactive answers are not cached. Redirects are not followed, and <code>Debug</code> output hides the client secret.</p>
-<h2 id="example"><a class="header" href="#example">Example</a></h2>
+<h2 id="example-3"><a class="header" href="#example-3">Example</a></h2>
 <p>The <code>resource_server</code> example runs against the demo Keycloak in <code>examples/keycloak/</code>:</p>
 <pre><code class="language-bash">docker compose -f examples/keycloak/compose.yaml up -d --wait
 cargo run -p actix-security-examples --bin resource_server
@@ -10508,8 +10574,8 @@ if password_ok {
     return invalid_credentials();
 }
 // Only a login that stands gets here: create the session.</code></pre>
-<p>The built-in authenticators do it already when the manager is their <code>login_attempt_guard</code>. Do not call <code>begin_attempt</code> around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own <code>LoginAttemptGuard</code> has to give back in <code>abandoned</code> what <code>permits</code> reserves.</p>
-<p><code>AccountLockManager::permits</code> was a question, and now takes one of the attempts of the account. If you call it yourself, through the <code>LoginAttemptGuard</code> trait, follow every <code>true</code> with exactly one of <code>failed</code>, <code>succeeded</code> or <code>abandoned</code>, on an early return as well. Attempts that are not given back add up, and the logins of that account end up waiting for ever. <code>begin_attempt</code> gives its attempt back when it is dropped, and <code>is_locked</code> only asks.</p>
+<p>For a name that has no account, call <code>attempt.fail_unknown_user()</code> instead of <code>fail()</code> (0.7.1 and later): the audit log then does not have the name. The built-in authenticators do all of this already when the manager is their <code>login_attempt_guard</code>. Do not call <code>begin_attempt</code> around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own <code>LoginAttemptGuard</code> has to give back in <code>abandoned</code> what <code>permits</code> reserves.</p>
+<p><code>AccountLockManager::permits</code> was a question, and now takes one of the attempts of the account. If you call it yourself, through the <code>LoginAttemptGuard</code> trait, follow every <code>true</code> with exactly one of <code>failed</code>, <code>succeeded</code> or <code>abandoned</code>, on an early return as well. An attempt that is not given back holds its place, and the logins of that account may wait for it: for one minute since 0.7.1, on a runtime with timers as Actix's is, and for ever before. <code>begin_attempt</code> gives its attempt back when it is dropped, and <code>is_locked</code> only asks.</p>
 <p><code>Alice</code> and <code>alice</code> share one lock, even if your store knows only one of them. A successful login clears the failures recorded under the same spelling only. If your store merges more than case and surrounding spaces, such as accents, give <code>identifier_normalizer</code> a function that merges the same names: otherwise parallel requests can tell which accounts exist. Use <code>LockConfig::new().identifier_normalizer(str::to_string)</code> only with a store that compares names exactly. After creating an account, call <code>locks.unlock(name).await</code> to clear what was sent under that name before. A <code>LockConfig { .. }</code> literal needs <code>..LockConfig::default()</code>.</p>
 <h3 id="audit-logs"><a class="header" href="#audit-logs">Audit logs</a></h3>
 <ul>

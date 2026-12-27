@@ -413,7 +413,7 @@ let logger = global_logger();</code></pre>
 <h3 id="fields"><a class="header" href="#fields">Fields</a></h3>
 <div class="table-wrapper"><table><thead><tr><th>Field</th><th>Content</th></tr></thead><tbody>
 <tr><td><code>user</code></td><td>Name of an account, see below</td></tr>
-<tr><td><code>unknown_user</code></td><td><code>true</code> when the user store has no account of the name that was sent</td></tr>
+<tr><td><code>unknown_user</code></td><td><code>true</code> when the user store has no account of the name that was sent. On <code>ACCOUNT_LOCKED</code>, also when the store refused the account with an error: the <code>AUTHENTICATION_FAILURE</code> of the same login has its name</td></tr>
 <tr><td><code>ip</code></td><td>Socket peer. Behind a reverse proxy it is the proxy</td></tr>
 <tr><td><code>client_ip</code></td><td>The address <code>hasIpAddress</code> checks: read from <code>X-Forwarded-For</code> only when the peer is listed in <code>SecurityTransform::trusted_proxies</code> (or <code>RateLimiter::trusted_proxies</code>), else the peer. <code>-</code> when unknown</td></tr>
 <tr><td><code>path</code>, <code>method</code></td><td>Of the request, without the query string</td></tr>

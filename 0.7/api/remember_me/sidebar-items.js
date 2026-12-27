@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["authenticator","find_user","main","password_authenticator","random_key","remember_me_config","run"],"static":["SESSION_CONFIG","USERS"],"struct":["LoginRequest","RememberMeAuthenticator","account","dashboard","login","logout"]};

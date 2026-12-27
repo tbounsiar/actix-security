@@ -278,9 +278,8 @@ impl Argon2PasswordEncoder {
         if repeats(hash.params.iter().map(|(name, _)| name)) {
             return None;
         }
-        // Checked on the raw values, before `argon2::Params` sees them: its
-        // constructor multiplies the lanes without an overflow check, which
-        // panics in debug builds on hostile values.
+        // Checked on the raw values, before `argon2::Params` sees them, so
+        // that hostile values never reach its arithmetic.
         let value = |name: &str, default: u32| match hash.params.get(name) {
             Some(value) => value.decimal().ok(),
             None => Some(default),

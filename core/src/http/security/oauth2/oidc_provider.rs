@@ -322,6 +322,23 @@ mod tests {
         OversizedKeys,
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Rsa {
+        Sha256,
+        Sha384,
+        Sha512,
+    }
+
+    impl Rsa {
+        fn algorithm(self) -> (&'static str, CoreJwsSigningAlgorithm) {
+            match self {
+                Self::Sha256 => ("RS256", CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256),
+                Self::Sha384 => ("RS384", CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384),
+                Self::Sha512 => ("RS512", CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha512),
+            }
+        }
+    }
+
     struct State {
         /// Index of the key that signs, and of the ones in the JWK Set.
         signer: usize,
@@ -329,6 +346,7 @@ mod tests {
         with_kid: bool,
         /// Signs with the client secret instead.
         hmac: bool,
+        rsa: Rsa,
         at_hash: Option<&'static str>,
         fault: Fault,
         discoveries: usize,
@@ -349,6 +367,7 @@ mod tests {
                 published: vec![0],
                 with_kid: true,
                 hmac: false,
+                rsa: Rsa::Sha256,
                 at_hash: None,
                 fault: Fault::None,
                 discoveries: 0,
@@ -457,7 +476,7 @@ mod tests {
                 "jwks_uri": format!("{issuer}/certs"),
                 "response_types_supported": ["code"],
                 "subject_types_supported": ["public"],
-                "id_token_signing_alg_values_supported": ["RS256", "HS256"],
+                "id_token_signing_alg_values_supported": ["RS256", "RS384", "RS512", "HS256"],
             })
             .to_string(),
         };
@@ -502,7 +521,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut header = json!({"alg": if state.hmac { "HS256" } else { "RS256" }});
+        let (rsa_name, rsa) = state.rsa.algorithm();
+        let mut header = json!({"alg": if state.hmac { "HS256" } else { rsa_name }});
         if state.with_kid {
             header["kid"] = ["first", "second"][state.signer].into();
         }
@@ -518,10 +538,7 @@ mod tests {
         let signature = if state.hmac {
             CoreHmacKey::new("secret").sign(&CoreJwsSigningAlgorithm::HmacSha256, input.as_bytes())
         } else {
-            keys()[state.signer].sign(
-                &CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-                input.as_bytes(),
-            )
+            keys()[state.signer].sign(&rsa, input.as_bytes())
         }
         .unwrap();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
@@ -640,6 +657,33 @@ mod tests {
             }
         }
         assert_eq!(provider.state().discoveries, 1);
+    }
+
+    /// The hash function of `at_hash` is the one of the signature.
+    #[actix_web::test]
+    async fn access_token_hash_follows_the_signature_algorithm() {
+        // Left half of the SHA-256, SHA-384 and SHA-512 of `t`.
+        const HASHES: [(Rsa, &str); 3] = [
+            (Rsa::Sha256, "47mKTaMaEn1L3m5DAz9mug"),
+            (Rsa::Sha384, "583O6v9A_PPrBwEbT6y0fmwG-C0kMonK"),
+            (Rsa::Sha512, "mfl9RV1dYrJPOpQqGrw_qIY_wM4gN_UvCb14WyK4ANQ"),
+        ];
+        let provider = Provider::start();
+        let client = provider.client(cooled_down()).await;
+        for (rsa, _) in HASHES {
+            provider.state().rsa = rsa;
+            for (other, at_hash) in HASHES {
+                provider.state().at_hash = Some(at_hash);
+                let result = login(&client).await;
+                if rsa.algorithm() == other.algorithm() {
+                    let claims = result.unwrap().id_token_claims.unwrap();
+                    assert_eq!(claims.at_hash.as_deref(), Some(at_hash));
+                } else {
+                    let refused = matches!(result, Err(OAuth2Error::TokenValidation(_)));
+                    assert!(refused, "{rsa:?} with the hash of {other:?}");
+                }
+            }
+        }
     }
 
     #[actix_web::test]

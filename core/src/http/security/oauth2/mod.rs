@@ -2999,6 +2999,21 @@ mod tests {
             assert!(matches!(result, Err(OAuth2Error::InvalidNonce(_))));
         }
 
+        #[actix_web::test]
+        async fn id_token_without_a_nonce_is_refused() {
+            let provider = Provider::start();
+            let client = OAuth2Client::new(provider.config()).await.unwrap();
+            for claims in [value!({}), value!({"nonce": null}), value!({"nonce": ""})] {
+                *provider.claims.lock().unwrap() = claims.clone();
+                let (_, _, verifier, nonce) = client.authorization_url();
+                let result = client
+                    .exchange_code("auth-code", verifier, nonce.as_ref())
+                    .await;
+                let refused = matches!(result, Err(OAuth2Error::TokenValidation(_)));
+                assert!(refused, "{claims}");
+            }
+        }
+
         #[cfg(feature = "audit")]
         #[actix_web::test]
         async fn callbacks_are_reported_without_code_nor_token() {

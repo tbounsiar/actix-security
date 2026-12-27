@@ -533,9 +533,9 @@ impl StoredBcrypt {
 #[cfg(feature = "bcrypt")]
 fn bcrypt_sha256_input(raw_password: &str, salt: &str) -> String {
     use base64::prelude::{Engine, BASE64_STANDARD};
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
 
-    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(salt.as_bytes())
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(salt.as_bytes())
         .expect("HMAC takes a key of any length");
     mac.update(raw_password.as_bytes());
     BASE64_STANDARD.encode(mac.finalize().into_bytes())

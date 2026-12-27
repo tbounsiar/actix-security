@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `argon2` 0.6. Hashes stored by earlier versions still verify, and the limits
   on stored parameters are the same.
+- `hmac` 0.13 and `sha2` 0.11. Remember-me cookies signed by 0.7.0 and
+  `$bcrypt-sha256$` hashes are still accepted.
 
 ## [0.7.0] - 2026-12-27
 

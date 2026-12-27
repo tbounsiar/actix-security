@@ -55,7 +55,7 @@ What to set up:
 
 - Keep the manager in a `static`. `SecurityTransform` calls `authenticator` once per worker thread: a manager created there would be one per worker, and a client would get `max_attempts` from each of them.
 - `UserDetailsAuthenticator` counts by the username of the `User` its store returned. A store that takes several spellings for one account has to build the `User` from the stored name, not from the name it was asked for (see [Which Names Are One Account](#which-names-are-one-account)).
-- Call `cleanup()` from a periodic task. It drops the records that have been quiet for two attempt windows, and with them the lockout history that progressive lockout builds on.
+- Call `cleanup()` from a periodic task. It drops the records that have been quiet for two attempt windows, counted from the last failure or from the end of the last lock, and with them the lockout history that progressive lockout builds on.
 
 What a lock costs:
 
@@ -243,7 +243,7 @@ Failed attempts recorded while an account is locked are ignored: they do not ext
 
 **Permanent locking is a denial-of-service lever.** Anyone who knows a username can trigger temporary locks with wrong passwords, and with a threshold set, enough of them in a row lock the account for good. Leave `permanent_lock_threshold` at `None` unless an administrator can call `unlock()`. `LockConfig::strict()` sets it to `Some(5)`.
 
-When `max_records` is reached, a failure for a new identifier makes room by removing up to a tenth of the records, least recently updated first. Idle records go first: not locked, no failure within the attempt window, and either no lockout so far or no update for two attempt windows. When no record is idle, the ones that still count failures or hold a lock are removed the same way, and those accounts start again from a clean record. A lock set by `permanent_lock_threshold` goes like the others.
+When `max_records` is reached, a failure for a new identifier makes room by removing up to a tenth of the records, least recently updated first. Idle records go first: not locked, no failure within the attempt window, and either no lockout so far or nothing for two attempt windows since the last failure and the end of the last lock. When no record is idle, the ones that still count failures or hold a lock are removed the same way, and those accounts start again from a clean record. A lock set by `permanent_lock_threshold` goes like the others.
 
 Failed logins on about nine tenths of the table therefore make it forget the failures and the locks of every account whose record is older than they are, not of one account: with the default 100,000 records, about 90,000 failed logins on as many identifiers. Two rules keep this out of reach:
 

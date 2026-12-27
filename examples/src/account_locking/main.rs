@@ -70,8 +70,7 @@ pub fn lock_config() -> LockConfig {
         .progressive_lockout(true)
         .max_lockout_duration(Duration::from_secs(60 * 60))
         // `cleanup` forgets an account, and how long its last lock was, two
-        // windows after its last failure. Keep the longest lock well under
-        // that, or the next one would be the shortest again.
+        // windows after its last failure or the end of that lock.
         .attempt_window(Duration::from_secs(60 * 60))
 }
 

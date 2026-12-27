@@ -522,6 +522,18 @@ impl AttemptRecord {
         }
     }
 
+    /// How long nothing has happened to the account. Its lock is something:
+    /// counted from the last failure, a lock longer than the time a record is
+    /// kept would be forgotten when it ends, and the next one would be the
+    /// shortest again.
+    fn idle_for(&self, now: Instant) -> Duration {
+        let since = match self.lock_status {
+            LockStatus::TemporarilyLocked { until, .. } => until.max(self.last_seen),
+            _ => self.last_seen,
+        };
+        now.duration_since(since)
+    }
+
     fn remember_ip(&mut self, ip: &str) {
         let ip = bounded(ip, MAX_IP_LEN);
         if let Some(pos) = self.ip_addresses.iter().position(|known| known == ip) {
@@ -1337,15 +1349,22 @@ impl AccountLockManager {
     }
 
     /// Clean up expired records.
+    ///
+    /// Drops those of the accounts that are not locked and to which nothing
+    /// has happened for two attempt windows, counted from the last failure or
+    /// from the end of the last lock, whichever comes last.
     pub async fn cleanup(&self) {
+        self.forget_idle(Instant::now());
+    }
+
+    fn forget_idle(&self, now: Instant) {
         let cleanup_threshold = self.config.attempt_window.saturating_mul(2);
 
         let mut table = self.table();
-        let now = Instant::now();
         // A pinned record is locked, so none goes.
         table.records.retain(|_, record| {
-            record.lock_status.is_locked()
-                || now.duration_since(record.last_seen) < cleanup_threshold
+            record.lock_status.clone().normalized(now).is_locked()
+                || record.idle_for(now) < cleanup_threshold
         });
         table.unknown = table.records.values().filter(|r| r.unknown).count();
     }
@@ -1366,7 +1385,7 @@ impl AccountLockManager {
         {
             return false;
         }
-        record.lock_count == 0 || now.duration_since(record.last_seen) >= window.saturating_mul(2)
+        record.lock_count == 0 || record.idle_for(now) >= window.saturating_mul(2)
     }
 
     /// Makes room for one more record among those of the accounts or those of
@@ -2249,6 +2268,32 @@ mod tests {
         assert_eq!(manager.get_account_stats("victim").await.total_lockouts, 0);
         assert_eq!(manager.get_failed_attempts("newcomer").await, 1);
         assert_eq!(manager.record_count().await, 2);
+    }
+
+    /// Forgotten as soon as it ends, a lock longer than two windows would be
+    /// followed by the shortest one again.
+    #[tokio::test]
+    async fn lock_history_is_kept_for_two_windows_after_the_lock() {
+        let window = Duration::from_secs(60);
+        let lockout = 4 * window;
+        let manager = AccountLockManager::new(
+            LockConfig::new()
+                .max_attempts(1)
+                .lockout_duration(lockout)
+                .attempt_window(window),
+        );
+        manager.record_failure("alice").await;
+        let locked_at = Instant::now();
+        let (still_known, forgotten) = (lockout + window, lockout + 2 * window);
+
+        let record = manager.table().records["alice"].clone();
+        assert!(!manager.is_evictable(&record, locked_at + still_known));
+        assert!(manager.is_evictable(&record, locked_at + forgotten));
+
+        manager.forget_idle(locked_at + still_known);
+        assert_eq!(manager.record_count().await, 1);
+        manager.forget_idle(locked_at + forgotten);
+        assert_eq!(manager.record_count().await, 0);
     }
 
     #[tokio::test]

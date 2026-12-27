@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another site, sent without the session cookie, was answered `403` with a new
   session cookie that replaced the one of the visitor: with cookie sessions,
   any site could log a visitor out.
+- Account locking: `cleanup` and a full table forget the lockouts of an account
+  two attempt windows after its last lock ends. They counted from the last
+  failure, so a lock longer than that was forgotten when it ended and the next
+  one was the shortest again.
 
 ### Added
 - `FormLoginConfig::read_form(..)` reads a login form, taken as

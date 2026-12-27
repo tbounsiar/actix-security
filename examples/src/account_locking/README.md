@@ -139,7 +139,7 @@ Never do both with the same manager: the authenticator waits for the attempt tha
 - Anyone who knows a username can lock its account with three wrong passwords. Choose the thresholds with that in mind, and give an administrator a way to call `AccountLockManager::unlock`.
 - Put a [rate limiter](../rate_limiting/README.md) in front of `/login`. A lock does nothing against one password tried on many accounts, and the names that have no account take a place in the table of the manager.
 - Behind a reverse proxy, `client_address` returns the address of the proxy. Call `resolve_client_address(&req, &proxies)` with your proxies, or the login of a user clears the failures sent by everyone else.
-- `cleanup` forgets an account two `attempt_window`s after its last failure, unless it is locked. Keep `max_lockout_duration` well under that, as here: otherwise a long lock can be forgotten as soon as it ends, and the next one is short again.
+- `cleanup` forgets an account, and how long its last lock was, two `attempt_window`s after its last failure or the end of its last lock. The next lock is then the shortest again.
 - The locks live in the process. A restart clears them, and several instances do not share them.
 
 [Account Locking](../../../docs/src/features/account-locking.md) in the guide explains each of these points.

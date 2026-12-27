@@ -24,7 +24,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ## Features
 
 - **Rate Limiting**: 5 logins per minute for each client address
-- **Account Locking**: 3 failed attempts = 15 minute lock, twice as long each time, at most 24 hours
+- **Account Locking**: 3 failed attempts = 15 minute lock, twice as long each time, at most 24 hours. Two hours without a failure after a lock ends, the next one is 15 minutes again
 - **Audit Logging**: The events that the library reports, on the console
 - **Form Login**: HTML form, one answer for every refused login
 - **CSRF Protection**: `POST /login` and `POST /logout` need the token of the form

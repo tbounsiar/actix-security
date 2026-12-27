@@ -274,22 +274,27 @@ App::new()
 <h2 id="custom-password-encoder"><a class="header" href="#custom-password-encoder">Custom Password Encoder</a></h2>
 <p>Implement custom password hashing.</p>
 <h3 id="implement-the-trait-1"><a class="header" href="#implement-the-trait-1">Implement the Trait</a></h3>
-<pre><code class="language-rust">use actix_security::http::security::PasswordEncoder;
+<pre><code class="language-rust">use actix_security::http::security::{Argon2PasswordEncoder, PasswordEncoder};
 
+/// Argon2, with a key that is not in the database
 #[derive(Clone)]
-pub struct BcryptEncoder {
-    cost: u32,
+pub struct PepperedEncoder {
+    inner: Argon2PasswordEncoder,
+    pepper: [u8; 32],
 }
 
-impl PasswordEncoder for BcryptEncoder {
+impl PasswordEncoder for PepperedEncoder {
     fn encode(&amp;self, raw_password: &amp;str) -&gt; String {
-        bcrypt::hash(raw_password, self.cost).unwrap()
+        self.inner.encode(&amp;hmac_sha256_hex(&amp;self.pepper, raw_password))
     }
 
     fn matches(&amp;self, raw_password: &amp;str, encoded_password: &amp;str) -&gt; bool {
-        bcrypt::verify(raw_password, encoded_password).unwrap_or(false)
+        self.inner
+            .matches(&amp;hmac_sha256_hex(&amp;self.pepper, raw_password), encoded_password)
     }
 }</code></pre>
+<p><code>encode</code> gets what a user typed: take the whole password, whatever its length.
+bcrypt reads 72 bytes and ignores the rest, for example.</p>
 <h3 id="use-with-delegatingpasswordencoder"><a class="header" href="#use-with-delegatingpasswordencoder">Use with DelegatingPasswordEncoder</a></h3>
 <p><code>DelegatingPasswordEncoder</code> only dispatches to the built-in encoders (<code>argon2</code>, <code>bcrypt</code>, <code>pbkdf2</code>, <code>scrypt</code>); it cannot register a custom one. Use your encoder directly wherever a <code>PasswordEncoder</code> is expected, or wrap it in your own type that reads the <code>{id}</code> prefix and delegates.</p>
 <h2 id="custom-expression-functions"><a class="header" href="#custom-expression-functions">Custom Expression Functions</a></h2>

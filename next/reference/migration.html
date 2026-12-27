@@ -181,6 +181,132 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="migration-guide"><a class="header" href="#migration-guide">Migration Guide</a></h1>
+<h2 id="upgrading-from-06-to-07"><a class="header" href="#upgrading-from-06-to-07">Upgrading from 0.6 to 0.7</a></h2>
+<p>0.7 finishes the work on the security audit. Several fixes change a default or a signature. <code>CHANGELOG.md</code> has the full list; this section covers what can break a 0.6 application or change how it behaves.</p>
+<pre><code class="language-toml">[dependencies]
+actix-security = "0.7"
+</code></pre>
+<h3 id="securitytransform"><a class="header" href="#securitytransform">SecurityTransform</a></h3>
+<p>An authorizer is required: without one the application no longer starts. If your handlers are protected by macros or extractors, say so:</p>
+<pre><code class="language-rust">// before
+SecurityTransform::&lt;_, RequestMatcherAuthorizer&gt;::new().config_authenticator(authenticator)
+// after
+SecurityTransform::new().config_authenticator(authenticator).method_security_only()</code></pre>
+<p>A handler with neither a security macro nor an <code>AuthenticatedUser</code> parameter is then public, as before. A nested <code>SecurityTransform</code> needs its own call. Where the type is written out, use <code>SecurityTransform&lt;MyAuthenticator, MethodSecurityOnly&gt;</code>.</p>
+<h3 id="url-rules-and-expressions"><a class="header" href="#url-rules-and-expressions">URL rules and expressions</a></h3>
+<p>URL patterns name decoded characters. Write <code>/files/a\+b</code> instead of <code>/files/a%2Bb</code>, and <code>/my docs/.*</code> instead of <code>/my%20docs/.*</code>: <code>add_matcher</code> panics on the encoded form.</p>
+<p>Built-in expression functions check their number of arguments. Write <code>hasAnyRole('A', 'B')</code>, not <code>hasRole('A', 'B')</code>. Read again each expression that stops compiling: the extra arguments were ignored, so the rule did not do what it said. A custom <code>ExpressionRoot</code> that answers a built-in name with another number of arguments has to rename its function. An exhaustive <code>match</code> on <code>ParseError</code> needs an arm for <code>InvalidArguments</code>.</p>
+<h3 id="types-with-other-fields"><a class="header" href="#types-with-other-fields">Types with other fields</a></h3>
+<p><code>SamlConfig</code>, <code>SamlAssertion</code>, <code>SamlAuthResult</code>, <code>OAuth2Config</code>, <code>OAuth2User</code>, <code>IdTokenClaims</code> and <code>LdapConfig</code> have other public fields. Build the configurations with their constructors instead of a full struct literal. An exhaustive <code>match</code> on <code>SamlError</code> needs an arm for <code>RelayStateTooLong</code>.</p>
+<h3 id="passwords"><a class="header" href="#passwords">Passwords</a></h3>
+<ul>
+<li>bcrypt read the first 72 bytes of a password only. A user whose password is longer and was hashed with bcrypt cannot log in until they reset it. The new hashes of such passwords take 83 characters, 91 with the <code>{bcrypt}</code> prefix of <code>DelegatingPasswordEncoder</code>: check the width of the column.</li>
+<li>Hashes made with lower costs still verify. Encode the password again at login when <code>upgrade_encoding</code> returns <code>true</code>.</li>
+<li>A stored hash above the new maximum never matches again, and its user has to reset the password: bcrypt above cost 16, Argon2 above 256 MiB of memory, 64 lanes, or 1 GiB of memory times iterations. The first configuration of RFC 9106 (2 GiB) is above it. Look for such hashes before the upgrade.</li>
+<li><code>BCryptPasswordEncoder::with_cost</code> panics outside 10 to 16. <code>Pbkdf2PasswordEncoder::with_iterations</code> returns an error under 600,000, and <code>SCryptPasswordEncoder::with_params</code> for less than what OWASP recommends: the defaults of 0.6, 310,000 iterations and <code>(16, 8, 1)</code>, are refused. In tests, use <code>insecure_for_tests()</code>.</li>
+<li>scrypt takes 128 MiB for each check with its new default, instead of 64.</li>
+<li>A variant of <code>DefaultEncoder</code> exists only with the feature of its encoder.</li>
+<li><code>{noop}</code> passwords need <code>DelegatingPasswordEncoder::new().allow_plain_text_passwords()</code>.</li>
+<li>Without a password hash feature, replace <code>MemoryAuthenticator::new()</code> with <code>MemoryAuthenticator::with_encoder(encoder)</code>, or enable a hash.</li>
+</ul>
+<h3 id="account-locking"><a class="header" href="#account-locking">Account locking</a></h3>
+<p><code>check_login</code> followed by <code>record_failure_with_ip</code> or <code>record_success_unless_locked</code> still compiles, but does not bound the attempts sent in parallel. In a login handler, begin the attempt before the check:</p>
+<pre><code class="language-rust">let Ok(attempt) = locks.begin_attempt(name, ip).await else {
+    return locked();
+};
+if password_ok {
+    if !attempt.succeed() {
+        return locked();
+    }
+} else if attempt.fail().is_locked() {
+    return locked();
+} else {
+    return invalid_credentials();
+}
+// Only a login that stands gets here: create the session.</code></pre>
+<p>The built-in authenticators do it already when the manager is their <code>login_attempt_guard</code>. Do not call <code>begin_attempt</code> around one of those: the inner attempt can wait for the outer one, and the login never ends. Your own <code>LoginAttemptGuard</code> has to give back in <code>abandoned</code> what <code>permits</code> reserves.</p>
+<p><code>AccountLockManager::permits</code> was a question, and now takes one of the attempts of the account. If you call it yourself, through the <code>LoginAttemptGuard</code> trait, follow every <code>true</code> with exactly one of <code>failed</code>, <code>succeeded</code> or <code>abandoned</code>, on an early return as well. Attempts that are not given back add up, and the logins of that account end up waiting for ever. <code>begin_attempt</code> gives its attempt back when it is dropped, and <code>is_locked</code> only asks.</p>
+<p><code>Alice</code> and <code>alice</code> share one lock, even if your store knows only one of them. A successful login clears the failures recorded under the same spelling only. If your store merges more than case and surrounding spaces, such as accents, give <code>identifier_normalizer</code> a function that merges the same names: otherwise parallel requests can tell which accounts exist. Use <code>LockConfig::new().identifier_normalizer(str::to_string)</code> only with a store that compares names exactly. After creating an account, call <code>locks.unlock(name).await</code> to clear what was sent under that name before. A <code>LockConfig { .. }</code> literal needs <code>..LockConfig::default()</code>.</p>
+<h3 id="audit-logs"><a class="header" href="#audit-logs">Audit logs</a></h3>
+<ul>
+<li>Refused credentials are <code>AUTHENTICATION_FAILURE</code> warnings. Alert on that event instead of <code>AUTHENTICATION_ANONYMOUS</code>, and filter with <code>actix_security::audit=warn</code> to drop normal traffic.</li>
+<li>The logger given to <code>init_global_logger</code> now receives what the crate reports. Remove your own <code>audit_log(..)</code>, <code>log_login_success(..)</code> and <code>log_login_failure(..)</code> calls for logins, refusals, locks and logouts, or they are logged twice. The failure ones, copied from the <code>security_complete</code> example, also write what the visitor typed as a name.</li>
+<li>A <code>SecurityEventHandler</code> on the global logger runs during the request: hand the event to a bounded channel rather than writing to a remote service there.</li>
+<li>Add a <code>_ =&gt;</code> arm to a <code>match</code> on <code>SecurityEventType</code> or <code>SecurityEventSeverity</code>, and build events with <code>SecurityEvent::new(..)</code>.</li>
+</ul>
+<p>The events are listed in <a href="../features/audit-logging.html">Audit Logging</a>.</p>
+<h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
+<p>The <code>session</code> feature uses actix-session 0.12. Set <code>actix-session = "0.12"</code> in your <code>Cargo.toml</code>: with 0.10, <code>Session</code> is another type and the crate finds no session. Existing sessions are read. A session store of your own has to follow the new <code>SessionStore</code> types.</p>
+<h3 id="security-headers"><a class="header" href="#security-headers">Security headers</a></h3>
+<p><code>SecurityHeaders::strict()</code> has a stricter policy. Set your own with <code>content_security_policy(..)</code>, which replaces the whole policy, if your pages:</p>
+<ul>
+<li>use <code>&lt;base&gt;</code>, as Angular does: <code>base-uri 'self'</code>;</li>
+<li>are shown in a frame: change <code>frame-ancestors</code>. <code>frame_options(SameOrigin)</code> is not enough, browsers ignore <code>X-Frame-Options</code> when the directive is present;</li>
+<li>send a form to another origin, or in Chromium to a handler that redirects to one, such as an identity provider: add that origin to <code>form-action</code>.</li>
+</ul>
+<p>A value that cannot be sent as a header stops the application. Remove line breaks from policies, or call <code>validate()</code> first to handle the error.</p>
+<h3 id="resource-server"><a class="header" href="#resource-server">Resource server</a></h3>
+<p>The issuer and the audience are mandatory:</p>
+<pre><code class="language-rust">// 0.6
+JwkSetConfig::new(uri)
+// 0.7
+JwkSetConfig::new(uri).issuer("https://idp.example.com").audience("my-api")
+// the provider puts no aud in its access tokens
+JwkSetConfig::new(uri).issuer("https://idp.example.com").allow_any_audience()</code></pre>
+<p>If your provider writes a <code>typ</code> of its own in access tokens, pass it to <code>required_typ("...")</code>.</p>
+<h3 id="api-keys"><a class="header" href="#api-keys">API keys</a></h3>
+<p>Delete <code>.realm(..)</code> on <code>ApiKeyConfig</code>: it had no effect.</p>
+<p>The username of a request made with a key is the owner of the key, not its name:</p>
+<pre><code class="language-rust">// 0.6: username "orders"
+ApiKey::new(key).name("orders")
+// 0.7: username "orders-service"
+ApiKey::new(key).name("orders").owner("orders-service")</code></pre>
+<p>Without an owner the username is the id. It is random and changes at each restart and in each worker, unless you set <code>.id(..)</code>. Set the owner from the account that creates the key, not from what the user typed. Look at whatever used the old name: rules on the username, rate limits per user, audit searches, stored data.</p>
+<h3 id="code-copied-from-the-examples"><a class="header" href="#code-copied-from-the-examples">Code copied from the examples</a></h3>
+<p>If your login code comes from <code>security_complete</code>, <code>session_auth</code>, <code>form_login</code>, <code>jwt_auth</code>, <code>websocket_auth</code>, <code>oauth2_google</code> or <code>oidc_keycloak</code>, compare it with the new version: log in through <code>SessionAuthenticator::login</code> or <code>FormLoginHandler</code>, check passwords with an authenticator of the library, protect the login and logout forms with <code>CsrfProtection</code>, replace a signing secret copied from the source, and do not show the visitor the state of the lock.</p>
+<h3 id="jwt"><a class="header" href="#jwt">JWT</a></h3>
+<ul>
+<li>If you use <code>jsonwebtoken</code> directly, move to version 12, where <code>from_secret</code> returns a <code>Result</code>.</li>
+<li>Add a wildcard arm to a <code>match</code> on <code>Algorithm</code>.</li>
+<li>Replace RSA keys of less than 2048 bits.</li>
+<li>To sign with <code>aws_lc_rs</code>, call <code>jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default()</code> at the start of <code>main</code>.</li>
+</ul>
+<h3 id="oauth2-and-oidc"><a class="header" href="#oauth2-and-oidc">OAuth2 and OIDC</a></h3>
+<ul>
+<li>The username names the provider: <code>google|12345</code> instead of <code>12345</code>. Rename the accounts stored under the old name, or call <code>.use_bare_subject_as_username(true)</code> when there is a single provider. <code>login</code> no longer stands in for a missing <code>sub</code>, <code>id</code> or <code>user_id</code>.</li>
+<li><code>user.provider</code> becomes <code>user.registration_id</code>, and <code>OAuth2Provider::Custom</code> needs <code>.registration_id("acme")</code>.</li>
+<li>Delete <code>.jwk_set_uri(..)</code>. A client with an <code>issuer_uri</code> is built with <code>OAuth2Client::new(..).await</code>, and the nonce has to be passed to <code>exchange_code</code>.</li>
+<li><code>.authorization_param("max_age", "300")</code> becomes <code>.max_authentication_age(Duration::from_secs(300))</code>.</li>
+<li>A provider in <code>http://</code>, such as a local Keycloak, needs <code>.dangerous_allow_http()</code>.</li>
+<li><code>.username_attribute(..)</code> was stored and never read. It takes effect now: remove it if you do not mean to rename your users. A value the user can change, such as <code>preferred_username</code>, does not identify an account, and <code>email</code> is refused.</li>
+<li>The parameters given to <code>.authorization_param(..)</code> are sent now. The names the crate sets itself, such as <code>state</code> or <code>redirect_uri</code>, are refused.</li>
+<li><code>OAuth2User::username()</code> returns a <code>String</code>.</li>
+<li>Microsoft needs <code>.issuer_uri("https://login.microsoftonline.com/&lt;tenant id&gt;/v2.0")</code>, with the id of the tenant.</li>
+<li>The discovery document of the provider has to stay reachable while the application runs: the signing keys are read again, and the former ones serve for one hour at most. <code>exchange_code</code> can return <code>OAuth2Error::Discovery</code>.</li>
+<li>Users stored in sessions log in again.</li>
+</ul>
+<h3 id="saml"><a class="header" href="#saml">SAML</a></h3>
+<ul>
+<li>Add <code>.idp_entity_id("&lt;entityID of the IdP metadata&gt;")</code>. The Okta, Azure AD and ADFS presets set it, Google Workspace does not.</li>
+<li>Delete the calls to <code>sign_authn_request</code>, <code>sp_private_key</code>, <code>sp_certificate</code>, <code>sso_binding</code> and <code>session_timeout</code>: they did nothing.</li>
+<li><code>start_login</code>, <code>store_pending_request</code> and <code>initiate_login</code> return a <code>Result</code>.</li>
+<li>If you set <code>authn_context_class</code>, add <code>.accept_authn_context_class(..)</code> for each other class your IdP reports. A request with a class of its own, <code>request.authn_context = Some(class)</code>, needs exactly that one.</li>
+<li>The <code>NameID</code> must have the format of <code>name_id_format</code>. The Okta, Azure AD and Google Workspace presets ask for <code>EmailAddress</code>: set it in the application at the IdP, or add <code>.accept_name_id_format(NameIdFormat::Unspecified)</code>. A login refused because the format is missing or unspecified returns a <code>SamlError</code> that says so; in the audit log its reason is <code>invalid_assertion</code>.</li>
+<li>With <code>force_authn(true)</code>, the IdP has to send <code>AuthnInstant</code>. Check that it writes the time of the authentication there: Keycloak 26.4 writes the time of the response, so the check proves nothing with it.</li>
+<li><code>assertion.audiences</code> becomes <code>assertion.audience_restrictions</code>, one list for each element, and each has to name you.</li>
+<li><code>.map_attribute(..)</code> accepts the field <code>email</code> only; <code>SamlAuthenticator::new</code> returns an error for any other, which had no effect.</li>
+<li>Role values keep the case of their non-ASCII letters: <code>é</code> is no longer <code>É</code>.</li>
+</ul>
+<h3 id="ldap"><a class="header" href="#ldap">LDAP</a></h3>
+<ul>
+<li><code>ldap://host:389</code> becomes <code>ldaps://host</code>, or needs <code>.use_starttls(true)</code>, or <code>.dangerous_allow_cleartext()</code> for tests.</li>
+<li><code>LdapAuthenticator::new</code> returns a <code>Result</code>.</li>
+<li>A client implements <code>configure(&amp;mut self, config: Arc&lt;LdapConfig&gt;)</code> and returns the <code>username_attribute</code> with the entry.</li>
+<li>Roles come from the groups under <code>group_search_base</code> only. Set <code>base_dn</code> and <code>group_search_base</code> so that they cover your groups, or name each one with <code>.group_role_mapping("cn=admins,ou=apps,dc=example,dc=com", "ROLE_ADMINS")</code>. Active Directory groups are often outside the default <code>ou=groups</code>.</li>
+<li>Role names keep the case of their non-ASCII letters, as with SAML.</li>
+<li>Accounts stored under another spelling of the username have to be renamed.</li>
+<li>Tests that use <code>MockLdapClient</code> enable the <code>test-util</code> feature in <code>[dev-dependencies]</code>.</li>
+</ul>
 <h2 id="upgrading-from-060-to-061"><a class="header" href="#upgrading-from-060-to-061">Upgrading from 0.6.0 to 0.6.1</a></h2>
 <p>0.6.1 is a security release without breaking API changes. It requires actix-web 4.15. These configurations worked with 0.6.0 and are refused now:</p>
 <ul>
@@ -204,7 +330,7 @@ actix-security = "0.6"
 <p><code>add_matcher</code> panics at startup on a pattern that contains <code>**</code>, or a <code>*</code> right after a <code>/</code>. Patterns are regular expressions: <code>/admin/**</code> matched <code>/admin</code> and <code>/admin/</code> only, so the rule protected no handler below it. Write <code>/admin/.*</code>.</p>
 <p>With an <code>any_request</code> rule, a path that has its own rule is no longer held to the catch-all as well.</p>
 <p>A custom <code>Authorizer</code> has to read the path with <code>request_path(req)</code>, the decoded path that the router dispatches on. <code>req.path()</code> is the path as the client encoded it: a rule written on it lets <code>/%61dmin/secret</code> through to the <code>/admin/secret</code> handler.</p>
-<h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
+<h3 id="sessions-1"><a class="header" href="#sessions-1">Sessions</a></h3>
 <p>Sessions end after 30 minutes without a request and 12 hours after the login. <code>SessionConfig::idle_timeout</code> and <code>max_lifetime</code> change the limits; <code>SessionConfig::new().no_idle_timeout().no_max_lifetime()</code> restores the earlier behaviour.</p>
 <ul>
 <li>A session created by 0.5 carries no times and is no longer authenticated: users log in again once.</li>
@@ -221,20 +347,20 @@ actix-security = "0.6"
 <p>Password checks go through <code>PasswordCheckLimit</code>. When the limit is reached, the request is answered <code>503 Service Unavailable</code> with <code>Retry-After: 1</code>, right credentials included, and <code>UserDetailsAuthenticator::authenticate</code> returns <code>UserDetailsError::Overloaded</code>. A client has to retry later: the answer does not mean that the credentials are wrong.</p>
 <p><code>UserDetailsError</code> is <code>#[non_exhaustive]</code>: a <code>match</code> on it needs a wildcard arm. <code>InMemoryUserDetailsService::change_password</code> has to be awaited inside an Actix or Tokio runtime. It returns <code>UserDetailsError::Overloaded</code> when the limit is reached, and <code>InvalidCredentials</code> when the stored password changed while it worked.</p>
 <p>Account locking is still off unless you turn it on: give an <code>AccountLockManager</code> to the authenticator with <code>login_attempt_guard</code> (see <a href="../features/account-locking.html">Account Locking</a>). <code>AccountLockManager</code> now removes its oldest records when its table is full, records that hold a lock included, those of <code>permanent_lock_threshold</code> too, and <code>record_failure</code> no longer answers with a lock that stood for "not tracked". A lock set with <code>lock_permanently</code> is never removed to make room: its record does not count toward <code>max_records</code>, and <code>record_count</code> includes it.</p>
-<h3 id="jwt"><a class="header" href="#jwt">JWT</a></h3>
+<h3 id="jwt-1"><a class="header" href="#jwt-1">JWT</a></h3>
 <p>A token without the <code>iss</code> or <code>aud</code> claim is rejected when <code>JwtConfig::issuer</code> or <code>JwtConfig::audience</code> is set. Tokens issued by the crate carry both: <code>generate_token_with_claims</code> now adds the configured ones to claims that have none. A token signed elsewhere with the same key has to carry them too.</p>
 <p>A refresh no longer extends the session: the refresh token returned by an exchange expires when the one issued at login would have, so users log in again one refresh token lifetime after the login. Call <code>JwtTokenService::max_session_lifetime</code> to let refreshes extend the session up to a given age. A refresh token issued by 0.5 counts from its own issue time. Near the end of a session, <code>TokenPair::expires_in</code> and <code>refresh_expires_in</code> are shorter than the configured lifetimes: a client has to go by them, not by a constant.</p>
 <p><code>JwtTokenService::refresh_tokens</code> is deprecated: it copies the roles out of the refresh token. Load the user again and call <code>refresh_tokens_for(&amp;refresh_token, &amp;user)</code>.</p>
 <p><code>validate_refresh_token</code> returns <code>JwtError::Expired</code> for a refresh token past its expiry (<code>JwtError::Decoding</code> before), and for one whose session has ended. With a <code>RefreshTokenStore</code>, a refresh token presented past its expiry ends its session in the store. <code>JwtError</code> has four new variants and is <code>#[non_exhaustive]</code>: a <code>match</code> on it needs a wildcard arm. <code>JwtTokenService</code> no longer implements <code>UnwindSafe</code> and <code>RefUnwindSafe</code>: wrap it in <code>AssertUnwindSafe</code> where <code>catch_unwind</code> asks for them.</p>
 <h3 id="oauth2"><a class="header" href="#oauth2">OAuth2</a></h3>
 <p><code>OAuth2Config::provider</code> no longer turns PKCE off for GitHub and Facebook, and <code>OAuth2Client::exchange_code</code> fails without the verifier when PKCE is enabled. Pass the verifier returned by <code>authorization_url</code>, or call <code>.use_pkce(false)</code> for a provider that rejects the <code>code_challenge</code> parameter.</p>
-<h3 id="saml"><a class="header" href="#saml">SAML</a></h3>
+<h3 id="saml-1"><a class="header" href="#saml-1">SAML</a></h3>
 <p><code>SamlAuthenticator::process_response</code> and <code>initiate_login</code> are deprecated. <code>process_response</code> accepts the response to any pending request, whichever browser started it. Call <code>start_login</code>, keep the request ID it returns for the browser, and give it to <code>process_response_for</code> (see <a href="../features/saml.html">SAML</a>).</p>
 <p>A response larger than <code>SamlConfig::max_response_size</code> (256 KiB by default, in base64) is rejected. So is one with an element that has more than 64 attributes or more than 64 namespace declarations in scope, with a namespace URI longer than 512 bytes or a prefix longer than 64, or whose signed element is more than 16 times the size of the response once canonicalized. <code>SamlResponse::from_base64</code> and <code>from_xml</code> refuse input over 256 KiB. <code>SamlConfig</code> and <code>SamlAuthResult</code> each have a new public field: code that builds them with a struct literal has to set it. The <code>saml</code> feature requires <code>roxmltree</code> 0.21.3.</p>
 <h3 id="channel-security-and-websocket"><a class="header" href="#channel-security-and-websocket">Channel security and WebSocket</a></h3>
 <p><code>ChannelSecurityConfig::allow_http</code> serves the matched paths on whichever channel the request arrived on. It redirected HTTPS requests to <code>http://</code>; <code>require_http</code> keeps that behaviour.</p>
 <p><code>WebSocketUser::extract</code> and <code>try_extract</code> are deprecated: they return the user without checking the <code>Origin</code> header. Use <code>WebSocketUser::extract_with_origin</code>, with <code>OriginValidator::allow_any()</code> where every origin is meant to be accepted.</p>
-<h3 id="api-keys"><a class="header" href="#api-keys">API keys</a></h3>
+<h3 id="api-keys-1"><a class="header" href="#api-keys-1">API keys</a></h3>
 <p>A blank key never authenticates. A repository that looks keys up by digest has to return the key it was given, not <code>ApiKey::new("")</code>.</p>
 <h2 id="upgrading-from-04-to-05"><a class="header" href="#upgrading-from-04-to-05">Upgrading from 0.4 to 0.5</a></h2>
 <p>0.5 adds role hierarchies, <code>hasPermission</code>, <code>hasIpAddress</code>, <code>isFullyAuthenticated</code>, <code>isRememberMe</code>, principal access in expressions, <code>#[post_authorize]</code>, and the PBKDF2 and scrypt encoders. Most applications only need the version bump. <code>CHANGELOG.md</code> has the full list.</p>
@@ -258,7 +384,7 @@ actix-security = "0.4"
 <p><code>UserDetailsAuthenticator</code>, <code>LdapAuthenticator</code> and the new <code>AsyncApiKeyAuthenticator</code> can be given to <code>SecurityTransform</code> directly (the first two read HTTP Basic credentials and need the <code>http-basic</code> feature). If you called them from a synchronous <code>Authenticator</code> by blocking on a nested runtime, drop that wrapper. To combine one of them with another authenticator, such as a session, use <code>DelegatingAuthenticator</code>.</p>
 <h3 id="userdetailsauthenticator"><a class="header" href="#userdetailsauthenticator">UserDetailsAuthenticator</a></h3>
 <p><code>UserDetailsAuthenticator::authenticate</code> runs the password check on Actix's blocking thread pool. The encoder must now be <code>'static</code>, and the future must be awaited inside an Actix or Tokio runtime. Code that drove it with another executor, such as <code>futures::executor::block_on</code> in a test, must use <code>#[actix_web::test]</code> or <code>#[tokio::test]</code> instead.</p>
-<h3 id="audit-logs"><a class="header" href="#audit-logs">Audit logs</a></h3>
+<h3 id="audit-logs-1"><a class="header" href="#audit-logs-1">Audit logs</a></h3>
 <p>The <code>AUTHENTICATION_ANONYMOUS</code> event message reads "no valid credentials" instead of "no credentials provided", since it is also logged when credentials are rejected. Update log filters or alerts that match the old text.</p>
 <h2 id="upgrading-from-02-to-03"><a class="header" href="#upgrading-from-02-to-03">Upgrading from 0.2 to 0.3</a></h2>
 <p>0.3 fixes the findings of a security audit. Most fixes are internal, but some change defaults or signatures. <code>CHANGELOG.md</code> has the full list; this section covers what can break a 0.2 application.</p>
@@ -282,7 +408,7 @@ actix-security = "0.3"
 <p><code>RememberMeConfig::get_key()</code> is removed.</p>
 <h3 id="csrf-and-form-login"><a class="header" href="#csrf-and-form-login">CSRF and form login</a></h3>
 <p><code>CsrfConfig::protected_methods</code> is replaced by <code>safe_methods</code>, the list of methods that skip the check. <code>CsrfTokenRepository::{save_token, load_token}</code>, <code>FormLoginHandler::on_authentication_success</code> and <code>FormLoginService::attempt_authentication*</code> take <code>&amp;HttpRequest</code>.</p>
-<h3 id="jwt-1"><a class="header" href="#jwt-1">JWT</a></h3>
+<h3 id="jwt-2"><a class="header" href="#jwt-2">JWT</a></h3>
 <p><code>validate_token</code> uses the configured algorithm, so RS256 setups work without <code>validate_token_rsa</code>, which is deprecated. Refresh tokens are rejected where an access token is expected (<code>JwtError::WrongTokenType</code>); use <code>validate_refresh_token</code> on your refresh endpoint. The <code>token_type</code> claim is required, so every token issued by 0.2 is rejected: users have to log in again. <code>disable_exp_validation</code> is deprecated in favour of <code>dangerous_disable_exp_validation</code>.</p>
 <h3 id="oauth2-and-saml"><a class="header" href="#oauth2-and-saml">OAuth2 and SAML</a></h3>
 <p><code>OAuth2Client::new</code> returns an error when OIDC discovery fails, and <code>exchange_code</code> requires the nonce on the OIDC path.</p>
@@ -308,7 +434,7 @@ actix-security = "0.3"
 </code></pre>
 <p><strong>After (Cargo.toml):</strong></p>
 <pre><code class="language-toml">[dependencies]
-actix-security = "0.6"
+actix-security = "0.7"
 </code></pre>
 <h3 id="step-2-update-annotations"><a class="header" href="#step-2-update-annotations">Step 2: Update Annotations</a></h3>
 <p><strong>Before (Java):</strong></p>

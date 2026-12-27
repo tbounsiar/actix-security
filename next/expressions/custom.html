@@ -375,6 +375,7 @@ pub trait ExpressionRoot: Send + Sync {
     ) -&gt; Option&lt;bool&gt;;
 }</code></pre>
 <p>A custom root replaces the default one. <code>hasRole</code>, <code>hasAuthority</code> and the other functions that <code>DefaultExpressionRoot</code> answers become unknown functions unless your root calls it for the names it does not define. <code>hasIpAddress</code> and <code>hasPermission</code> are not among them: the evaluator handles both itself, whatever the root.</p>
+<p>The arguments of your own functions reach the root as written, whatever their number. The names of the built-in functions keep their number of arguments, even in a root that answers them itself: <code>hasRole('A', 'B')</code> does not parse. Give a function that takes other arguments another name.</p>
 <h2 id="creating-a-custom-expressionroot"><a class="header" href="#creating-a-custom-expressionroot">Creating a Custom ExpressionRoot</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::expression::{DefaultExpressionRoot, ExpressionRoot};
 use actix_security::http::security::User;
@@ -449,7 +450,7 @@ let custom_root = CustomExpressionRoot {
 // Create evaluator with custom root
 let evaluator = ExpressionEvaluator::with_root(custom_root);</code></pre>
 <h2 id="using-custom-functions"><a class="header" href="#using-custom-functions">Using Custom Functions</a></h2>
-<p>Share the evaluator through the application data and call it where the decision is made. <code>evaluate_str</code> returns an error for an expression that does not parse and for a function the root does not know: read it as a refusal.</p>
+<p>Share the evaluator through the application data and call it where the decision is made. <code>evaluate_str</code> returns an error for an expression that does not parse and for a function the root does not know: read it as a refusal. For expressions that come from a configuration, call <code>SecurityExpression::parse</code> on each at startup: a syntax error or a built-in function with a wrong number of arguments is found there, not on a request.</p>
 <pre><code class="language-rust">use actix_security::http::security::expression::ExpressionEvaluator;
 
 // Combine with built-in functions
@@ -590,9 +591,10 @@ let billing = evaluator.evaluate_str("hasOrgPermission('acme-corp', 'billing:man
     Some(self.check_premium(user.get_username()))
 }</code></pre>
 <h3 id="3-validate-arguments"><a class="header" href="#3-validate-arguments">3. Validate Arguments</a></h3>
-<p>Check for required arguments:</p>
+<p>Accept the number of arguments the function takes and no other. An extra argument that is ignored turns into a wrong grant under <code>not</code>:</p>
 <pre><code class="language-rust">"hasFeature" =&gt; {
-    let feature = args.get(0)?;  // Returns None if missing
+    // `None`, an error, for any other number of arguments
+    let [feature] = args else { return None };
     Some(self.check_feature(feature))
 }</code></pre>
 <h3 id="4-keep-functions-simple"><a class="header" href="#4-keep-functions-simple">4. Keep Functions Simple</a></h3>

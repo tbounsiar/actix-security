@@ -303,6 +303,34 @@ let authorizer = AuthorizationManager::request_matcher()
 #[pre_authorize(authority = "posts:write")]
 #[post("/api/posts")]  // URL requires authentication, method requires authority
 async fn create_post(user: AuthenticatedUser) -&gt; impl Responder { /* ... */ }</code></pre>
+<h2 id="without-url-rules"><a class="header" href="#without-url-rules">Without URL Rules</a></h2>
+<p><code>SecurityTransform</code> panics at startup when it has no authorizer. An application that protects each of its handlers instead of its URLs calls <code>method_security_only()</code>:</p>
+<pre><code class="language-rust">use actix_security::http::security::middleware::SecurityTransform;
+
+App::new()
+    .wrap(
+        SecurityTransform::new()
+            .config_authenticator(authenticator)
+            .method_security_only()
+    )
+    .service(list_users)</code></pre>
+<p>The middleware authenticates the request and refuses none for its path. What each handler then does with an anonymous request depends on its signature:</p>
+<div class="table-wrapper"><table><thead><tr><th>Handler</th><th>Anonymous request</th></tr></thead><tbody>
+<tr><td>Security macro such as <code>#[secured]</code> or <code>#[pre_authorize]</code></td><td><code>401</code></td></tr>
+<tr><td><code>AuthenticatedUser</code> parameter</td><td><code>401</code></td></tr>
+<tr><td>Neither</td><td><strong>Served</strong></td></tr>
+</tbody></table>
+</div>
+<p>A handler added later without a macro or an <code>AuthenticatedUser</code> parameter is public, and nothing reports it. The <code>401</code> carries no <code>WWW-Authenticate</code> header, so a browser does not ask for a password. To refuse anonymous requests on every path but the login URL and leave the rest to the macros, keep an authorizer without rules: <code>AuthorizationManager::request_matcher().http_basic()</code>.</p>
+<p>Each <code>SecurityTransform</code> needs its own answer, nested ones included. One that only authenticates again on an inner scope uses <code>method_security_only()</code>: the rules of the outer middleware have already been applied.</p>
+<p>Where the type has to be written out, the authorizer is <code>MethodSecurityOnly</code>:</p>
+<pre><code class="language-rust">use actix_security::http::security::middleware::{MethodSecurityOnly, SecurityTransform};
+
+fn security() -&gt; SecurityTransform&lt;MemoryAuthenticator, MethodSecurityOnly&gt; {
+    SecurityTransform::new()
+        .config_authenticator(authenticator)
+        .method_security_only()
+}</code></pre>
 <h2 id="error-handling"><a class="header" href="#error-handling">Error Handling</a></h2>
 <p>When access is denied, the macro returns <code>403 Forbidden</code>:</p>
 <pre><code class="language-rust">#[secured("ADMIN")]

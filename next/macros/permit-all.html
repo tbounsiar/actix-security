@@ -217,7 +217,7 @@ async fn info(user: Option&lt;AuthenticatedUser&gt;) -&gt; impl Responder {
         None =&gt; HttpResponse::Ok().body("Hello, guest!"),
     }
 }</code></pre>
-<p>The handler sees both cases only behind a <code>SecurityTransform</code> whose authorizer lets anonymous requests through, as a <a href="../authorization/custom.html">custom authorizer</a> can. Behind <code>RequestMatcherAuthorizer</code> an anonymous request does not reach it, and outside the middleware the user is always <code>None</code> (see <a href="#making-the-route-public">Making the Route Public</a>).</p>
+<p>The handler sees both cases only behind a <code>SecurityTransform</code> that lets anonymous requests through: one built with <a href="../authorization/method-security.html#without-url-rules"><code>method_security_only()</code></a>, or with a <a href="../authorization/custom.html">custom authorizer</a> that does. Behind <code>RequestMatcherAuthorizer</code> an anonymous request does not reach it, and outside the middleware the user is always <code>None</code> (see <a href="#making-the-route-public">Making the Route Public</a>).</p>
 <h2 id="common-use-cases"><a class="header" href="#common-use-cases">Common Use Cases</a></h2>
 <h3 id="health-checks"><a class="header" href="#health-checks">Health Checks</a></h3>
 <pre><code class="language-rust">#[permit_all]

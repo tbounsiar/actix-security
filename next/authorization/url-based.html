@@ -261,7 +261,10 @@ path, after percent-decoding. The library anchors it as <code>^(?:pattern)$</cod
 the router decodes it, so encoding a path cannot escape a rule;</li>
 <li>an invalid pattern panics when the authorizer is built, never silently
 disappears. So does a pattern with an Ant-style wildcard
-(<a href="#coming-from-ant-patterns">Coming From Ant Patterns</a>).</li>
+(<a href="#coming-from-ant-patterns">Coming From Ant Patterns</a>);</li>
+<li>a pattern names the decoded character, <code>/my docs/.*</code> and not
+<code>/my%20docs/.*</code>. A percent-encoded character in a pattern panics too: the
+rule would miss the requests it was written for.</li>
 </ul>
 <p>Paths that the router and the rules could read differently are rejected with
 <code>400 Bad Request</code> before authentication: encoded slashes (<code>%2F</code>), encoded dots
@@ -301,7 +304,9 @@ allow both spellings.</p>
 it matches, while the <code>web::Path</code> extractor decodes it, so a handler gets the
 same name for <code>/files/a+b</code> and <code>/files/a%2Bb</code>. A request sent with <code>%2B</code> has to
 satisfy the rule for the path as sent and the pattern that matches it with <code>+</code>.
-Write <code>\+</code> in the pattern: <code>/files/a\+b</code> protects both spellings.</p>
+Write <code>\+</code> in the pattern: <code>/files/a\+b</code> protects both spellings. <code>add_matcher</code>
+panics on a pattern that contains <code>%2B</code> itself, which would not cover a request
+sent with <code>+</code>.</p>
 <h2 id="unauthenticated-requests"><a class="header" href="#unauthenticated-requests">Unauthenticated Requests</a></h2>
 <p>By default an unauthenticated request is redirected to the login URL.
 <code>http_basic()</code> answers <code>401</code> with <code>WWW-Authenticate: Basic</code> instead, and

@@ -193,7 +193,7 @@
 <h2 id="feature-flag"><a class="header" href="#feature-flag">Feature Flag</a></h2>
 <p>Enable JWT support in your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.6", features = ["jwt"] }
+actix-security = { version = "0.7", features = ["jwt"] }
 </code></pre>
 <h2 id="quick-start"><a class="header" href="#quick-start">Quick Start</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::jwt::{JwtAuthenticator, JwtConfig};
@@ -258,13 +258,28 @@ let signer = JwtConfig::new(&amp;private_key_pem).algorithm(Algorithm::RS256);</
 <code>JwtTokenService::new</code> panic on a PEM key used with HS256, HS384 or HS512, and
 on a secret used with any other algorithm. A public key used as an HMAC secret
 would let anyone who has it sign tokens. HS256 is the default of
-<code>JwtConfig::new</code>, so a PEM key passed to it needs a call to <code>algorithm</code>.</p>
+<code>JwtConfig::new</code>, so a PEM key passed to it needs a call to <code>algorithm</code>. An RSA
+key of less than 2048 bits panics as well.</p>
 <h3 id="expiration-validation"><a class="header" href="#expiration-validation">Expiration validation</a></h3>
 <p><code>exp</code> is required and <code>nbf</code> is enforced when present. The
 <code>dangerous_disable_exp_validation()</code> switch turns off <code>exp</code> checking: every
 access token ever signed with the secret then stays valid forever, and a
 refresh token until its session ends, so keep it for offline debugging only.
 The former name <code>disable_exp_validation()</code> is deprecated.</p>
+<h3 id="cryptographic-backend"><a class="header" href="#cryptographic-backend">Cryptographic backend</a></h3>
+<p>Tokens are signed and verified by <a href="https://docs.rs/jsonwebtoken"><code>jsonwebtoken</code></a>
+12 with its <code>rust_crypto</code> backend, written in Rust. There is nothing to
+install.</p>
+<p>If another crate of your build enables the <code>aws_lc_rs</code> backend of
+<code>jsonwebtoken</code>, both are compiled in and <code>jsonwebtoken</code> no longer chooses by
+itself. This crate then installs <code>rust_crypto</code> for the whole process, the first
+time it signs or verifies a token. To use <code>aws_lc_rs</code> instead, install it at the
+start of <code>main</code>:</p>
+<pre><code class="language-rust">jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
+    .install_default()
+    .expect("no provider installed yet");</code></pre>
+<p><code>Algorithm</code> is re-exported from <code>actix_security::http::security::jwt</code>, so you
+need <code>jsonwebtoken</code> in your own <code>Cargo.toml</code> only for its other types.</p>
 <h2 id="token-generation"><a class="header" href="#token-generation">Token Generation</a></h2>
 <h3 id="generate-token-for-user"><a class="header" href="#generate-token-for-user">Generate Token for User</a></h3>
 <pre><code class="language-rust">use actix_security::http::security::jwt::{JwtAuthenticator, JwtConfig};

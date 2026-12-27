@@ -185,9 +185,11 @@
 <h2 id="enabling-audit-logging"><a class="header" href="#enabling-audit-logging">Enabling Audit Logging</a></h2>
 <p>Add the <code>audit</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.6", features = ["audit"] }
+actix-security = { version = "0.7", features = ["audit"] }
 </code></pre>
+<p>With the feature on, the components of the crate report their events by themselves: see <a href="#built-in-events">Built-in Events</a>. They go to the <code>tracing</code> subscriber. Without one, they go to the logger of the <code>log</code> crate, such as <code>env_logger</code>. A <a href="#global-logger">global logger</a> receives them as well.</p>
 <h2 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h2>
+<p>The types below are for the events of your own code.</p>
 <pre><code class="language-rust">use actix_security::http::security::{
     AuditLogger, SecurityEvent, SecurityEventType, StdoutHandler
 };
@@ -221,13 +223,16 @@ SecurityEventType::BruteForceDetected
 
 // Custom events
 SecurityEventType::Custom("password_changed".to_string())</code></pre>
+<p>The list is not complete, and may grow: a <code>match</code> on the type or on the severity needs a wildcard arm.</p>
 <h2 id="event-severity"><a class="header" href="#event-severity">Event Severity</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::SecurityEventSeverity;
 
+SecurityEventSeverity::Debug     // Normal traffic, one event or more per request
 SecurityEventSeverity::Info      // Normal operations
 SecurityEventSeverity::Warning   // Potential issues
 SecurityEventSeverity::Error     // Failed operations
 SecurityEventSeverity::Critical  // Security incidents</code></pre>
+<p>An <code>AuditLogger</code> drops the events below <code>Info</code>. <code>AuditLogger::new().min_severity(SecurityEventSeverity::Debug)</code> lets them through, and <code>min_severity(SecurityEventSeverity::Error)</code> keeps the refusals only.</p>
 <h2 id="creating-events"><a class="header" href="#creating-events">Creating Events</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::SecurityEvent;
 
@@ -270,8 +275,10 @@ let logger = AuditLogger::new()
 // Events are emitted to target "actix_security::audit"
 logger.log_login_success("admin", "192.168.1.1");
 // Output: INFO actix_security::audit: Security event event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1"</code></pre>
+<p>It is for the events your code logs. It skips the built-in ones, which are in the <code>tracing</code> output already.</p>
 <p>This handler automatically maps event severity to tracing levels:</p>
 <ul>
+<li><code>Debug</code> → <code>tracing::debug!</code></li>
 <li><code>Info</code> → <code>tracing::info!</code></li>
 <li><code>Warning</code> → <code>tracing::warn!</code></li>
 <li><code>Error</code>/<code>Critical</code> → <code>tracing::error!</code></li>
@@ -306,8 +313,14 @@ impl SecurityEventHandler for DatabaseHandler {
 
 let logger = AuditLogger::new()
     .add_handler(DatabaseHandler::new());</code></pre>
+<p><code>handle</code> is called where the event happens. For a built-in event that is the thread that serves the request, before its response is sent:</p>
+<ul>
+<li>Return quickly. Send a clone of the event through a bounded channel to a task that writes it, and drop or count the event when the channel is full: a client decides how many events there are.</li>
+<li>Do the same work for every event of a type. A handler that takes longer for a name that exists makes the time of a failed login tell which names do.</li>
+<li>A panic on a built-in event is caught. The request goes on, the other handlers get the event, and an <code>AUDIT_HANDLER_PANICKED</code> error is emitted through <code>tracing</code> with the type of the event in <code>lost_event</code>. With <code>panic = "abort"</code> it ends the process, and a panic during <code>AuditLogger::log()</code> is not caught.</li>
+</ul>
 <h2 id="global-logger"><a class="header" href="#global-logger">Global Logger</a></h2>
-<p>Set up a global logger accessible from anywhere:</p>
+<p>The global logger receives the <a href="#built-in-events">built-in events</a>, as <code>SecurityEvent</code> values, and those you log with <code>audit_log()</code>:</p>
 <pre><code class="language-rust">use actix_security::http::security::{init_global_logger, audit_log, global_logger};
 
 // Initialize once at startup, before the first audit_log() / global_logger() call
@@ -315,53 +328,114 @@ init_global_logger(AuditLogger::new().add_handler(StdoutHandler::new()))
     .expect("global audit logger already initialized");
 
 // Use anywhere
-audit_log(SecurityEvent::new(SecurityEventType::AccessGranted)
-    .username("admin")
-    .path("/api/users"));
+audit_log(SecurityEvent::new(SecurityEventType::Custom("password_changed".to_string()))
+    .username("admin"));
 
 // Or get the logger instance
-global_logger().log_login_success("admin", "127.0.0.1");</code></pre>
+let logger = global_logger();</code></pre>
+<p>Do not log a login, a refusal or a lock that the crate reports itself: the global logger would have it twice.</p>
 <p><code>audit_log()</code> and <code>global_logger()</code> lazily install a logger without handlers when none was set. A later <code>init_global_logger()</code> then returns <code>Err(AuditError::AlreadyInitialized)</code> and the new logger is discarded, so call it first.</p>
 <h2 id="log-line-format"><a class="header" href="#log-line-format">Log Line Format</a></h2>
 <p><code>SecurityEvent::to_log_line()</code> (used by <code>StdoutHandler</code>) writes one line per event: <code>[ERROR] [AUTHENTICATION_FAILURE] user=admin ip=192.168.1.1 error="Invalid password"</code>. Values come from untrusted input, so anything that is not a plain token (spaces, <code>=</code>, quotes, control characters) is quoted and escaped: a username containing a line break is rendered as <code>user="admin\n..."</code> and can not forge a second log line. The Unicode line separators (U+2028, U+2029) and the characters that change the direction of the text are escaped too. The name of a <code>Custom</code> event follows the same rule when it holds one of these characters, a quote, a backslash, <code>=</code> or a square bracket: <code>[INFO] ["CUSTOM_BACKUP\nDONE"]</code>. <code>TracingHandler</code> formats the same fields with <code>Debug</code>, which escapes them too.</p>
 <h2 id="json-output"><a class="header" href="#json-output">JSON Output</a></h2>
-<p>Events can be serialized to JSON when serde is available (via <code>jwt</code>, <code>session</code>, or <code>oauth2</code> features):</p>
+<p><code>SecurityEvent</code> implements <code>serde::Serialize</code> when serde is available (via <code>jwt</code>, <code>session</code>, or <code>oauth2</code> features), and <code>to_json()</code> returns the text. For the event of <a href="#creating-events">Creating Events</a>:</p>
 <pre><code class="language-json">{
-  "event_type": "AuthenticationFailure",
-  "severity": "Warning",
-  "timestamp": "2024-01-15T10:30:00Z",
+  "id": "60ef97ef69a00-9f1c2b7d",
+  "timestamp": 1705314600000,
+  "event_type": "AUTHENTICATION_FAILURE",
+  "severity": "WARNING",
   "username": "admin",
   "ip_address": "192.168.1.1",
-  "error": "Invalid credentials",
+  "user_agent": null,
+  "path": "/admin/dashboard",
+  "method": null,
   "details": {
     "attempt_number": "3"
-  }
+  },
+  "error": "Invalid credentials"
 }
 </code></pre>
-<h2 id="automatic-tracing-in-middleware"><a class="header" href="#automatic-tracing-in-middleware">Automatic Tracing in Middleware</a></h2>
-<p>When the <code>audit</code> feature is enabled, the security middleware automatically emits tracing events for:</p>
-<h3 id="authentication-events"><a class="header" href="#authentication-events">Authentication Events</a></h3>
-<ul>
-<li><code>AUTHENTICATION_SUCCESS</code> - User authenticated successfully</li>
-<li><code>AUTHENTICATION_ANONYMOUS</code> - Anonymous request (debug level)</li>
-<li><code>AUTHENTICATION_UNAVAILABLE</code> - An authenticator reported that the server was too busy to check the credentials of the request, which is answered <code>503</code> (debug level)</li>
-<li><code>PASSWORD_CHECK_REFUSED</code> - <code>PasswordCheckLimit</code> refused a password check because too many are running or waiting. Logged by the limit for the first refusal of each minute; <code>refused_total</code> is the count at that moment, so the size of a burst shows on the next line or through <code>PasswordCheckLimit::refused()</code> (warn level)</li>
-<li><code>ACCOUNT_LOCKED</code> - <code>AccountLockManager</code>, given to an authenticator as its login attempt guard, locked an account after repeated failed logins; <code>permanent</code> is true for a lock that only <code>unlock()</code> lifts (warn level)</li>
-<li><code>ACCOUNT_LOCK_RECORDS_DROPPED</code> - a full <code>AccountLockManager</code> table removed <code>dropped</code> records that still counted failures or held a lock, to follow a new identifier: <code>max_records</code> is too low, or failed logins are arriving on a large number of identifiers (warn level)</li>
-<li><code>AUTHENTICATION_BACKEND_ERROR</code> - <code>MemoryAuthenticator</code>, <code>UserDetailsAuthenticator</code>, <code>LdapAuthenticator</code> or <code>BearerTokenAuthenticator</code> met a failure while checking credentials (storage or directory error, password check that did not finish, JWK Set or introspection endpoint unavailable); the request continues as anonymous (warn level)</li>
-<li><code>JWKS_REFRESH_FAILED</code> - <code>JwkSetDecoder</code> could not fetch or parse the JWK Set; cached keys stay in use (warn level)</li>
-</ul>
-<h3 id="authorization-events"><a class="header" href="#authorization-events">Authorization Events</a></h3>
-<ul>
-<li><code>ACCESS_GRANTED</code> - User has required permissions (debug level)</li>
-<li><code>ACCESS_DENIED</code> - User lacks required permissions (warning level)</li>
-<li><code>AUTHENTICATION_REQUIRED</code> - Redirecting to login or returning 401</li>
-</ul>
-<p>The <code>ip</code> field is the socket peer address. Forwarded headers are ignored, so behind a reverse proxy it is the proxy's address. Authentication events also carry <code>client_ip</code>: the address <code>hasIpAddress</code> checks, read from <code>X-Forwarded-For</code> only when the peer is listed in <code>SecurityTransform::trusted_proxies</code>, and <code>-</code> when unknown.</p>
+<p><code>timestamp</code> is in milliseconds since the Unix epoch. A field that is not set is <code>null</code>. Without any of these features, <code>to_json()</code> returns the line of <code>to_log_line()</code>.</p>
+<h2 id="built-in-events"><a class="header" href="#built-in-events">Built-in Events</a></h2>
+<p>With the <code>audit</code> feature, the component that takes a decision reports it: one <code>tracing</code> event with the target <code>actix_security::audit</code>, and one <code>SecurityEvent</code> for the global logger if you set one. The type of the event is in the field <code>event_type</code>. Responses do not change: a client still gets the same answer for a wrong password, a locked account and a name that does not exist.</p>
+<p>The severity is the one of the structured event. <code>Debug</code> events reach the global logger only with <code>min_severity(SecurityEventSeverity::Debug)</code>.</p>
+<h3 id="authentication"><a class="header" href="#authentication">Authentication</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Event</th><th>Level</th><th>Severity</th><th>When</th></tr></thead><tbody>
+<tr><td><code>AUTHENTICATION_SUCCESS</code></td><td>info</td><td>Info</td><td>A request was authenticated by the middleware, or a login succeeded: <code>authenticate()</code> of an authenticator, <code>FormLoginService</code>, <code>RememberMeServices::auto_login()</code>, a SAML response, an OAuth2 callback, <code>PendingAttempt::succeed()</code></td></tr>
+<tr><td><code>AUTHENTICATION_FAILURE</code></td><td>warn</td><td>Error</td><td>Credentials were presented and refused. <code>credential</code> and <code>reason</code> tell which and why</td></tr>
+<tr><td><code>AUTHENTICATION_ANONYMOUS</code></td><td>debug</td><td>Debug</td><td>A request without credentials. <code>authorization_header</code> is <code>true</code> when it has an <code>Authorization</code> header that no authenticator reported on: another scheme, or an authenticator of yours that refuses in silence</td></tr>
+<tr><td><code>AUTHENTICATION_REQUIRED</code></td><td>debug</td><td>Debug</td><td>An anonymous request to something that needs a user: answered 401, or redirected to the login page</td></tr>
+<tr><td><code>AUTHENTICATION_UNAVAILABLE</code></td><td>debug</td><td>Debug</td><td>The server was too busy to check the credentials, <code>reason=overloaded</code>: answered 503</td></tr>
+<tr><td><code>PASSWORD_CHECK_REFUSED</code></td><td>warn</td><td>Warning</td><td><code>PasswordCheckLimit</code> refused a check, for the first refusal of each minute. <code>refused_total</code> is the count at that moment, with the limits in <code>concurrent</code> and <code>waiting</code></td></tr>
+<tr><td><code>AUTHENTICATION_BACKEND_ERROR</code></td><td>warn</td><td>Error</td><td>Credentials could not be checked: user store, directory, JWK Set, introspection endpoint, refresh token store or OAuth2 discovery failed, or a password check did not finish. <code>error</code> has the text of the error. The request goes on as anonymous</td></tr>
+<tr><td><code>JWKS_REFRESH_FAILED</code></td><td>warn</td><td>Warning</td><td><code>JwkSetDecoder</code> could not fetch or parse the JWK Set in <code>jwk_set_uri</code>, or <code>OAuth2Client</code> could not read the signing keys of the provider <code>issuer</code> again. Cached keys stay in use for a limited time</td></tr>
+<tr><td><code>ACCOUNT_LOCKED</code></td><td>warn</td><td>Error</td><td>A failed login locked an account of <code>AccountLockManager</code>. <code>permanent</code> is <code>true</code> for a lock that only <code>unlock()</code> lifts</td></tr>
+<tr><td><code>ACCOUNT_LOCK_RECORDS_DROPPED</code></td><td>warn</td><td>Warning</td><td>A full <code>AccountLockManager</code> table removed <code>dropped</code> records that still counted failures or held a lock: <code>max_records</code> is too low, or failed logins arrive on many identifiers</td></tr>
+</tbody></table>
+</div>
+<p>The reasons of <code>AUTHENTICATION_FAILURE</code>:</p>
+<div class="table-wrapper"><table><thead><tr><th><code>credential</code></th><th><code>reason</code></th></tr></thead><tbody>
+<tr><td><code>password</code></td><td><code>bad_credentials</code>, <code>account_locked</code>, <code>malformed_credentials</code> (a <code>Basic</code> header that cannot be read), and from the errors of a <code>UserDetailsService</code>: <code>account_disabled</code>, <code>account_expired</code>, <code>credentials_expired</code></td></tr>
+<tr><td><code>bearer_token</code></td><td><code>expired_token</code>, <code>wrong_token_type</code> (a refresh token sent as an access token), <code>unknown_key</code>, <code>no_principal</code> (no claim names the user), <code>malformed_credentials</code>, <code>invalid_token</code> for the rest</td></tr>
+<tr><td><code>refresh_token</code></td><td><code>expired_token</code>, <code>wrong_token_type</code>, <code>reused_token</code>, <code>revoked_token</code>, <code>subject_mismatch</code>, <code>invalid_token</code></td></tr>
+<tr><td><code>api_key</code></td><td><code>invalid_api_key</code>, <code>expired_api_key</code>, <code>disabled_api_key</code></td></tr>
+<tr><td><code>remember_me</code></td><td><code>expired_token</code>, <code>malformed_credentials</code>, <code>invalid_token</code></td></tr>
+<tr><td><code>session</code></td><td><code>session_limit</code> (the user has as many sessions as allowed)</td></tr>
+<tr><td><code>saml_response</code></td><td><code>invalid_signature</code>, <code>invalid_assertion</code>, <code>time_condition_not_met</code>, <code>wrong_audience</code>, <code>missing_attribute</code>, <code>refused_by_idp</code>, <code>decryption_failed</code>, <code>misconfigured</code>, <code>invalid_response</code></td></tr>
+<tr><td><code>oauth2_callback</code></td><td><code>invalid_state</code>, <code>code_exchange_failed</code>, <code>invalid_id_token</code>, <code>invalid_nonce</code>, <code>userinfo_failed</code></td></tr>
+</tbody></table>
+</div>
+<p><code>AccountLockManager::begin_attempt()</code> is for a handler that checks the password itself, and its <code>PendingAttempt</code> reports how the check ended. Around an authenticator of the crate, which reports too, each login would show twice, and could <a href="./account-locking.html#in-a-login-handler">wait for itself</a>: give the manager to the authenticator with <code>login_attempt_guard()</code> instead.</p>
+<p>With several authenticators, a token that one refuses and another accepts is not a failure. A token that all of them refuse is one event. A refused password is always reported, even if the request also has a valid session.</p>
+<p><code>JwtAuthenticator::validate_token()</code>, <code>JwkSetDecoder::decode()</code>, <code>OpaqueTokenIntrospector::introspect()</code> and <code>ApiKeyAuthenticator::validate_key()</code> return their error and report nothing when you call them yourself.</p>
+<p><code>expired_token</code> can also be a forged remember-me cookie: its date is read before its signature. An expired JWT had a valid signature.</p>
+<h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Event</th><th>Level</th><th>Severity</th><th>When</th></tr></thead><tbody>
+<tr><td><code>SESSION_CREATED</code></td><td>info</td><td>Info</td><td><code>SessionAuthenticator::login()</code> stored a user in the session</td></tr>
+<tr><td><code>SESSION_EXPIRED</code></td><td>info</td><td>Warning</td><td>A session was refused and ended. <code>reason</code> is <code>idle_timeout</code>, <code>max_lifetime</code>, <code>not_in_registry</code> (replaced by a newer login, or ended through the registry), <code>no_timestamps</code>, <code>timestamps_in_the_future</code> or <code>unusable_clock</code></td></tr>
+<tr><td><code>LOGOUT</code></td><td>info</td><td>Info</td><td><code>SessionAuthenticator::logout()</code> ended the session of a user</td></tr>
+</tbody></table>
+</div>
+<p>A session cookie that the session middleware cannot read gives an empty session, thus an anonymous request. <code>clear_session()</code> reports nothing.</p>
+<h3 id="authorization-and-requests"><a class="header" href="#authorization-and-requests">Authorization and requests</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Event</th><th>Level</th><th>Severity</th><th>When</th></tr></thead><tbody>
+<tr><td><code>ACCESS_GRANTED</code></td><td>debug</td><td>Debug</td><td>A URL rule let a user through</td></tr>
+<tr><td><code>ACCESS_DENIED</code></td><td>warn</td><td>Error</td><td>The user lacks a role or an authority. <code>reason</code> is <code>url_rule</code>, <code>method_security</code> or <code>websocket</code></td></tr>
+<tr><td><code>PERMISSION_EVALUATION_ERROR</code></td><td>warn</td><td>Error</td><td>A <code>PermissionEvaluator</code> could not decide, or none is configured. <code>error</code> has its message</td></tr>
+<tr><td><code>FIREWALL_REJECTED</code></td><td>warn</td><td>Error</td><td>The path was refused before any rule: <code>forbidden_encoded_sequence</code>, <code>path_not_normalized</code> or <code>control_character</code></td></tr>
+<tr><td><code>CSRF_TOKEN_MISSING</code></td><td>warn</td><td>Error</td><td>A request that needs a CSRF token had none</td></tr>
+<tr><td><code>CSRF_VALIDATION_FAILED</code></td><td>warn</td><td>Error</td><td>The CSRF token was not the one of the session</td></tr>
+<tr><td><code>RATE_LIMIT_EXCEEDED</code></td><td>info</td><td>Error</td><td><code>RateLimiter</code> refused a request. <code>retry_after</code> is in seconds. The key is not written: a custom one may be a secret</td></tr>
+<tr><td><code>WEBSOCKET_ORIGIN_REJECTED</code></td><td>warn</td><td>Error</td><td><code>OriginValidator</code> refused a handshake: <code>origin_not_allowed</code>, with the header in <code>origin</code>, or <code>origin_missing</code></td></tr>
+</tbody></table>
+</div>
+<p><code>ACCESS_DENIED</code> and <code>AUTHENTICATION_REQUIRED</code> with <code>reason=method_security</code> come from the error of the security macros and of <code>AuthenticatedUser</code>. The middleware reads it from the response: a handler that turns this error into a response of its own is not seen. Refusals of <code>#[pre_authorize]</code> that happen outside a request behind <code>SecurityTransform</code> are not seen either.</p>
+<h3 id="fields"><a class="header" href="#fields">Fields</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Field</th><th>Content</th></tr></thead><tbody>
+<tr><td><code>user</code></td><td>Name of an account, see below</td></tr>
+<tr><td><code>unknown_user</code></td><td><code>true</code> when the user store has no account of the name that was sent</td></tr>
+<tr><td><code>ip</code></td><td>Socket peer. Behind a reverse proxy it is the proxy</td></tr>
+<tr><td><code>client_ip</code></td><td>The address <code>hasIpAddress</code> checks: read from <code>X-Forwarded-For</code> only when the peer is listed in <code>SecurityTransform::trusted_proxies</code> (or <code>RateLimiter::trusted_proxies</code>), else the peer. <code>-</code> when unknown</td></tr>
+<tr><td><code>path</code>, <code>method</code></td><td>Of the request, without the query string</td></tr>
+<tr><td><code>reason</code>, <code>credential</code>, <code>error</code></td><td>See above</td></tr>
+</tbody></table>
+</div>
+<p>A field that has nothing to say is absent. <code>ip</code>, <code>path</code> and <code>method</code> are absent from the events of a component that is called without the request, such as <code>authenticate()</code> in a login handler. <code>client_ip</code> is there if the caller gave the address (<code>authenticate_from()</code>, <code>record_failure_with_ip()</code>).</p>
+<p>In the <code>SecurityEvent</code>, <code>client_ip</code> is <code>ip_address</code>, and the fields without a place of their own, such as <code>reason</code> and <code>credential</code>, are in <code>details</code>.</p>
+<p>Passwords, tokens, keys, session identifiers, authorization codes and SAML documents are never written. A refused name may be a password typed in the wrong field, so <code>user</code> is written on a failure only when the user store knows the account. It is absent when nobody can tell: a directory that refuses a bind, a <code>CredentialAuthenticator</code>, a store that is down. <code>AccountLockManager</code> called by a handler writes the identifier it was given once it is locked. As the guard of an authenticator, it names the account it follows when another spelling of the name locks it. The <code>error</code> text comes from the store, the directory client or the permission evaluator: keep secrets out of it.</p>
+<p>What a client sends (names, paths, origins) is cut to 256 or 512 bytes, quoted and escaped.</p>
 <p>Example output with <code>tracing-subscriber</code>:</p>
-<pre><code>INFO actix_security::audit: User authenticated successfully event_type="AUTHENTICATION_SUCCESS" user="admin" ip="192.168.1.1" client_ip="192.168.1.1" path="/api/users" method="GET"
-WARN actix_security::audit: Access denied: insufficient permissions event_type="ACCESS_DENIED" user="user1" path="/admin" required_roles=["ADMIN"]
+<pre><code>WARN actix_security::audit: Authentication failed: credentials refused event_type="AUTHENTICATION_FAILURE" user="admin" ip=192.168.1.1 client_ip=192.168.1.1 path="/api/users" method=GET reason=bad_credentials credential=password
+WARN actix_security::audit: Access denied: insufficient permissions event_type="ACCESS_DENIED" user="user1" ip=192.168.1.1 client_ip=192.168.1.1 path="/admin" method=GET reason=url_rule required_roles=["ADMIN"] required_authorities=[] rule=...
 </code></pre>
+<h3 id="noise"><a class="header" href="#noise">Noise</a></h3>
+<p>One client can produce as many events as it can send requests, and the crate does not limit them. Two events are made to stay readable in a flood: <code>RATE_LIMIT_EXCEEDED</code> is at the info level, and <code>PASSWORD_CHECK_REFUSED</code> replaces one warning per refused login by one per minute.</p>
+<ul>
+<li><code>actix_security::audit=warn</code> drops successful logins, sessions, normal traffic and refused requests of a rate limiter.</li>
+<li><code>actix_security::audit=info</code> adds them, without the events of every request.</li>
+<li>For the global logger, <code>min_severity()</code> does the same by severity. There <code>RATE_LIMIT_EXCEEDED</code> is an <code>Error</code>: filter on <code>event_type</code> in the handler to drop it.</li>
+</ul>
+<p>With HTTP Basic, a JWT or a session, each request is authenticated: <code>AUTHENTICATION_SUCCESS</code> then comes with every request, at the info level. To see logins only, filter on the event type.</p>
 <h3 id="filtering-by-target"><a class="header" href="#filtering-by-target">Filtering by Target</a></h3>
 <p>Use tracing's target filtering to control output:</p>
 <pre><code class="language-rust">use tracing_subscriber::EnvFilter;
@@ -376,35 +450,40 @@ tracing_subscriber::fmt()
 <h2 id="integration-with-log-aggregation"><a class="header" href="#integration-with-log-aggregation">Integration with Log Aggregation</a></h2>
 <h3 id="sending-to-external-services"><a class="header" href="#sending-to-external-services">Sending to External Services</a></h3>
 <p>Implement <code>SecurityEventHandler</code> for external log services:</p>
-<pre><code class="language-rust">use actix_security::http::security::{SecurityEventHandler, SecurityEvent};
+<pre><code class="language-rust">use actix_security::http::security::{SecurityEvent, SecurityEventHandler};
+use tokio::sync::mpsc;
 
 struct ElasticsearchHandler {
-    client: elasticsearch::Elasticsearch,
+    // Bounded. A task of yours receives the documents and sends them
+    documents: mpsc::Sender&lt;serde_json::Value&gt;,
 }
 
 impl SecurityEventHandler for ElasticsearchHandler {
     fn handle(&amp;self, event: &amp;SecurityEvent) {
-        // Convert to JSON and send to Elasticsearch
-        let doc = serde_json::json!({
+        let document = serde_json::json!({
+            // Milliseconds since the Unix epoch
             "@timestamp": event.timestamp,
-            "event_type": format!("{:?}", event.event_type),
-            "severity": format!("{:?}", event.severity),
+            "event_type": event.event_type.to_string(),
+            "severity": event.severity.to_string(),
             "user": event.username,
             "ip": event.ip_address,
-            "resource": event.resource,
+            "path": event.path,
+            "error": event.error,
             "details": event.details,
         });
 
-        // Send async (you'd use a channel in practice)
-        let _ = self.client.index(/* ... */);
+        // Does not wait: this runs on the thread that serves the request
+        if self.documents.try_send(document).is_err() {
+            // The channel is full or closed: count the event as lost
+        }
     }
 }</code></pre>
 <h3 id="multiple-handlers"><a class="header" href="#multiple-handlers">Multiple Handlers</a></h3>
 <p>Combine handlers for different purposes:</p>
 <pre><code class="language-rust">let logger = AuditLogger::new()
-    .add_handler(TracingHandler::new())      // Local logging
-    .add_handler(ElasticsearchHandler::new()) // Centralized logs
-    .add_handler(AlertHandler::new());        // Alerts for critical events</code></pre>
+    .add_handler(TracingHandler::new())              // Local logging
+    .add_handler(ElasticsearchHandler { documents }) // Centralized logs
+    .add_handler(AlertHandler::new());               // Alerts for critical events</code></pre>
 <h3 id="structured-logging-with-json"><a class="header" href="#structured-logging-with-json">Structured Logging with JSON</a></h3>
 <p>For log aggregation systems (ELK, Splunk, Datadog), use JSON output:</p>
 <pre><code class="language-rust">use tracing_subscriber::fmt::format::FmtSpan;

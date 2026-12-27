@@ -192,6 +192,7 @@ pub trait Authenticator {
 }</code></pre>
 <p>Users and password hashes kept in a database need both. Implement <code>UserDetailsService</code> and let <code>UserDetailsAuthenticator</code> check the password, or implement <code>AsyncAuthenticator</code> yourself: see <a href="#async-authenticators">Async Authenticators</a>.</p>
 <h2 id="example-jwt-authentication"><a class="header" href="#example-jwt-authentication">Example: JWT Authentication</a></h2>
+<p>This uses the <code>jsonwebtoken</code> crate directly, with one of its two backends enabled: <code>jsonwebtoken = { version = "12", features = ["rust_crypto"] }</code>.</p>
 <pre><code class="language-rust">use actix_security::http::security::{Authenticator, User};
 use actix_web::dev::ServiceRequest;
 use jsonwebtoken::{decode, DecodingKey, Validation};
@@ -218,7 +219,7 @@ impl Authenticator for JwtAuthenticator {
         // Decode and validate JWT
         let token_data = decode::&lt;Claims&gt;(
             token,
-            &amp;DecodingKey::from_secret(self.secret.as_bytes()),
+            &amp;DecodingKey::from_secret(self.secret.as_bytes()).ok()?,
             &amp;Validation::default(),
         ).ok()?;
 
@@ -381,7 +382,7 @@ SecurityTransform::new()
 </div>
 <h3 id="database-users-with-userdetailsservice"><a class="header" href="#database-users-with-userdetailsservice">Database Users with UserDetailsService</a></h3>
 <p>Implement <code>UserDetailsService</code> for your store and give a <code>UserDetailsAuthenticator</code> to <code>SecurityTransform</code>. It reads the <code>Authorization: Basic</code> header, loads the user and checks the password with the encoder. An unknown user costs the same password check as a known one, and a storage error leaves the request anonymous. The password check runs on Actix's blocking thread pool, so a flood of made-up Basic credentials does not stall the worker threads, and through a <code>PasswordCheckLimit</code>, so it does not start hundreds of checks either: past the limit the request is answered <code>503</code> (see <a href="./http-basic.html#every-request-costs-a-password-check">Every request costs a password check</a>), and while the limit is full the store is not asked for the user. The limit covers the checks, not the lookups: give the store a connection pool with a timeout. Called from a login handler, <code>authenticate</code> returns <code>UserDetailsError::Overloaded</code> when the check was refused: answer 503, the credentials may be right.</p>
-<p>Nothing counts the wrong passwords sent for an account unless the authenticator is given a guard with <code>login_attempt_guard</code>, such as an <code>AccountLockManager</code> (see <a href="../features/account-locking.html#with-the-built-in-authenticators">Account Locking</a>). The guard counts by the username of the <code>User</code> the store returned: build it from the stored name, not from the argument of <code>load_user_by_username</code>, or two spellings that the store takes for one account are counted apart. A login handler calls <code>authenticate_from</code> with the <a href="../features/account-locking.html#the-address-of-the-client">address of the client</a>: <code>authenticate</code> gives the guard none.</p>
+<p>Nothing counts the wrong passwords sent for an account unless the authenticator is given a guard with <code>login_attempt_guard</code>, such as an <code>AccountLockManager</code> (see <a href="../features/account-locking.html#with-the-built-in-authenticators">Account Locking</a>). The guard counts by the username of the <code>User</code> the store returned: build it from the stored name, not from the argument of <code>load_user_by_username</code>. That name is the principal: the failed logins, the sessions of the registry and the cached users are kept by it, and a user built from the typed name gets one of each per spelling. A login handler calls <code>authenticate_from</code> with the <a href="../features/account-locking.html#the-address-of-the-client">address of the client</a>: <code>authenticate</code> gives the guard none.</p>
 <pre><code class="language-rust">use actix_security::http::security::{
     Argon2PasswordEncoder, User, UserDetailsAuthenticator, UserDetailsError, UserDetailsService,
 };
@@ -395,7 +396,8 @@ struct PgUserDetailsService {
 #[async_trait]
 impl UserDetailsService for PgUserDetailsService {
     async fn load_user_by_username(&amp;self, username: &amp;str) -&gt; Result&lt;Option&lt;User&gt;, UserDetailsError&gt; {
-        // Query the user row and build a `User` with its encoded password and roles.
+        // Query the user row and build a `User` with its stored username, its
+        // encoded password and its roles.
         // Map driver errors to UserDetailsError::StorageError.
     }
 }
@@ -408,6 +410,7 @@ SecurityTransform::new()
     .config_authenticator(authenticator)
     .config_authorizer(|| AuthorizationManager::request_matcher().http_basic())</code></pre>
 <p><code>config_authenticator</code> takes a plain <code>fn</code>, called once per worker when the middleware is built, so <code>pool()</code> has to return a shared pool (for example from a <code>std::sync::OnceLock</code>). <code>UserDetailsAuthenticator::new</code> hashes one random password to build the dummy hash used for unknown users; that cost is paid once per worker, not per request.</p>
+<p><code>CachingUserDetailsService::new(service)</code> keeps the loaded users for five minutes, or the time given with <code>ttl</code>. It caches a user under the username the store returned. <code>change_password</code>, <code>update_user</code> and <code>delete_user</code> called on it drop that entry, whichever spelling they are given. After a write made elsewhere, call <code>invalidate(username)</code>; it asks the store which user the name stands for, and drops the whole cache when the store does not know the name any more.</p>
 <h3 id="combining-authenticators"><a class="header" href="#combining-authenticators">Combining Authenticators</a></h3>
 <p><code>SecurityTransform</code> takes one authenticator. To accept several kinds of credentials, for example a session for the browser and HTTP Basic checked against the database for scripts, wrap them in a <code>DelegatingAuthenticator</code>. It accepts sync <code>Authenticator</code>s and async ones alike. The example below needs the <code>session</code>, <code>user-details</code> and <code>http-basic</code> features.</p>
 <pre><code class="language-rust">use actix_security::http::security::{

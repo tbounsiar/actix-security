@@ -305,14 +305,21 @@ async fn disabled(_user: AuthenticatedUser) -&gt; impl Responder {
 <pre><code class="language-rust">// ✓ Valid - compiles successfully
 #[pre_authorize("hasRole('ADMIN') AND hasAuthority('users:write')")]
 
-// ✗ Invalid - compile error: unexpected token
+// ✓ Valid - `&amp;&amp;`, `||` and `!` are the same operators
 #[pre_authorize("hasRole('ADMIN') &amp;&amp; hasAuthority('users:write')")]
 
 // ✗ Invalid - compile error: unmatched parenthesis
 #[pre_authorize("hasRole('ADMIN'")]
 
-// ✗ Invalid - compile error: unknown function
-#[pre_authorize("hasPermission('admin')")]</code></pre>
+// ✗ Invalid - compile error: 'hasRole' takes exactly one role
+#[pre_authorize("NOT hasRole('BANNED', 'SUSPENDED')")]
+
+// ✗ Invalid - compile error: hasPermission takes a target and a permission
+#[pre_authorize("hasPermission('admin')")]
+
+// ✗ Invalid - compile error: no function `is_admin` in scope
+#[pre_authorize("is_admin()")]</code></pre>
+<p>Each built-in function takes a fixed number of arguments, see the <a href="../expressions/builtin.html#function-reference-table">Function Reference Table</a>.</p>
 <h2 id="error-response"><a class="header" href="#error-response">Error Response</a></h2>
 <p>When access is denied:</p>
 <pre><code>HTTP/1.1 403 Forbidden

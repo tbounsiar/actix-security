@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["base64_url_decode","extract_roles_from_token","main"],"struct":["AppConfig","AppState","CallbackQuery","SessionUser","TokenResponse","UserInfoResponse","callback","index","login","logout"]};
+window.SIDEBAR_ITEMS = {"constant":["EMAIL","PENDING_LOGIN"],"fn":["authenticator","escape_html","is_local","main","routes","see_other","settings_from_env"],"static":["SESSION_CONFIG"],"struct":["CallbackQuery","Keycloak","PendingLogin","Settings","admin","callback","index","login","logout"]};

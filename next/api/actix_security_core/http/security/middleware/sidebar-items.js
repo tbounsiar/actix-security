@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["SecurityService","SecurityTransform"]};
+window.SIDEBAR_ITEMS = {"struct":["MethodSecurityOnly","SecurityService","SecurityTransform"]};

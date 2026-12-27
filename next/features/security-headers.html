@@ -183,17 +183,18 @@
                         <h1 id="security-headers"><a class="header" href="#security-headers">Security Headers</a></h1>
 <p>Protect your application with HTTP security headers middleware.</p>
 <h2 id="overview"><a class="header" href="#overview">Overview</a></h2>
-<p><code>SecurityHeaders</code> middleware adds important security headers to all responses:</p>
-<ul>
-<li><strong>X-Content-Type-Options</strong> - Prevents MIME sniffing</li>
-<li><strong>X-Frame-Options</strong> - Protects against clickjacking</li>
-<li><strong>X-XSS-Protection</strong> - Legacy XSS protection</li>
-<li><strong>Content-Security-Policy</strong> - Controls resource loading</li>
-<li><strong>Strict-Transport-Security</strong> - Enforces HTTPS</li>
-<li><strong>Referrer-Policy</strong> - Controls referrer information</li>
-<li><strong>Permissions-Policy</strong> - Controls browser features</li>
-<li><strong>Cache-Control</strong> - Controls caching behavior</li>
-</ul>
+<p><code>SecurityHeaders</code> middleware adds security headers to all responses. Which ones depends on where the configuration starts:</p>
+<div class="table-wrapper"><table><thead><tr><th>Header</th><th>Role</th><th><code>default()</code>, <code>new()</code></th><th><code>strict()</code></th></tr></thead><tbody>
+<tr><td>X-Content-Type-Options</td><td>Prevents MIME sniffing</td><td><code>nosniff</code></td><td><code>nosniff</code></td></tr>
+<tr><td>X-Frame-Options</td><td>Protects against clickjacking</td><td><code>DENY</code></td><td><code>DENY</code></td></tr>
+<tr><td>X-XSS-Protection</td><td>Turns off the XSS filter of old browsers</td><td><code>0</code></td><td><code>0</code></td></tr>
+<tr><td>Referrer-Policy</td><td>Controls referrer information</td><td><code>strict-origin-when-cross-origin</code></td><td><code>no-referrer</code></td></tr>
+<tr><td>Content-Security-Policy</td><td>Controls resource loading</td><td>not sent</td><td>see <a href="#strict-configuration">below</a></td></tr>
+<tr><td>Strict-Transport-Security</td><td>Enforces HTTPS</td><td>not sent</td><td>one year, subdomains included</td></tr>
+<tr><td>Permissions-Policy</td><td>Controls browser features</td><td>not sent</td><td>no geolocation, microphone, camera</td></tr>
+<tr><td>Cache-Control</td><td>Controls caching behavior</td><td>not sent</td><td><code>no-cache, no-store, must-revalidate</code></td></tr>
+</tbody></table>
+</div>
 <h2 id="quick-start"><a class="header" href="#quick-start">Quick Start</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::SecurityHeaders;
 
@@ -208,18 +209,33 @@ X-Frame-Options: DENY
 X-XSS-Protection: 0
 Referrer-Policy: strict-origin-when-cross-origin
 </code></pre>
+<p>It sends neither <code>Strict-Transport-Security</code> nor <code>Content-Security-Policy</code>. The first commits the host to HTTPS for the time it states, the second depends on what your pages load. Set both yourself, or start from <code>strict()</code>.</p>
 <h2 id="strict-configuration"><a class="header" href="#strict-configuration">Strict Configuration</a></h2>
 <pre><code class="language-rust">SecurityHeaders::strict()</code></pre>
-<p>Maximum security with all headers:</p>
+<p>Adds these headers:</p>
 <pre><code>X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 X-XSS-Protection: 0
-Content-Security-Policy: default-src 'self'
+Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
 Strict-Transport-Security: max-age=31536000; includeSubDomains
 Referrer-Policy: no-referrer
 Permissions-Policy: geolocation=(), microphone=(), camera=()
 Cache-Control: no-cache, no-store, must-revalidate
 </code></pre>
+<p>The policy is meant for an application whose pages load everything from their own origin. It refuses:</p>
+<ul>
+<li>inline scripts and inline styles (<code>&lt;script&gt;</code> and <code>&lt;style&gt;</code> blocks, <code>style="..."</code> attributes);</li>
+<li>anything loaded from another origin, and plugins (<code>object-src 'none'</code>);</li>
+<li>the <code>&lt;base&gt;</code> element (<code>base-uri 'none'</code>), which Angular applications use: <code>base-uri 'self'</code> allows it;</li>
+<li>being framed by any page (<code>frame-ancestors 'none'</code>). Browsers ignore <code>X-Frame-Options</code> when this directive is there, so <code>strict().frame_options(FrameOptions::SameOrigin)</code> does not allow framing: change the policy too;</li>
+<li>a form sent to another origin (<code>form-action 'self'</code>). Chromium also applies it to the redirects that follow, so a login form answered by a redirect to an external identity provider is blocked: add the origin of the provider.</li>
+</ul>
+<p><code>content_security_policy</code> replaces the whole policy, it does not add to it. Start from the strict one and change the directive your pages need:</p>
+<pre><code class="language-rust">SecurityHeaders::strict()
+    .content_security_policy(
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; \
+         base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    )</code></pre>
 <h2 id="custom-configuration"><a class="header" href="#custom-configuration">Custom Configuration</a></h2>
 <h3 id="x-frame-options"><a class="header" href="#x-frame-options">X-Frame-Options</a></h3>
 <p>Protect against clickjacking:</p>
@@ -253,6 +269,7 @@ SecurityHeaders::new()
          font-src 'self' fonts.gstatic.com; \
          connect-src 'self' api.example.com"
     )</code></pre>
+<p><code>base-uri</code>, <code>form-action</code> and <code>frame-ancestors</code> do not fall back to <code>default-src</code>. A policy that does not name them restricts nothing there.</p>
 <h3 id="strict-transport-security-hsts"><a class="header" href="#strict-transport-security-hsts">Strict-Transport-Security (HSTS)</a></h3>
 <p>Enforce HTTPS:</p>
 <pre><code class="language-rust">// Enable with 1 year max-age
@@ -305,10 +322,13 @@ SecurityHeaders::new()
 SecurityHeaders::new()
     .cache_control("private, max-age=3600")</code></pre>
 <h3 id="invalid-values"><a class="header" href="#invalid-values">Invalid Values</a></h3>
-<p>A header value cannot hold a line break or another control character. The middleware does not send such a header and prints a warning on standard error when the application starts. To stop there instead, check the configuration first:</p>
+<p>A header value cannot hold a line break or another control character. With such a value the application panics when it starts, and the message names the header. To report the error yourself, for a policy read from a configuration file for example, check it first:</p>
 <pre><code class="language-rust">let headers = SecurityHeaders::new()
     .content_security_policy(policy_from_configuration);
-headers.validate().expect("security headers");</code></pre>
+if let Err(error) = headers.validate() {
+    eprintln!("configuration: {error}");
+    std::process::exit(1);
+}</code></pre>
 <p><code>validate</code> checks the form of the values, not what the policies say.</p>
 <h2 id="complete-example"><a class="header" href="#complete-example">Complete Example</a></h2>
 <pre><code class="language-rust">use actix_web::{get, App, HttpServer, HttpResponse, Responder};

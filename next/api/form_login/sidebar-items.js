@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["csrf_token","main"],"struct":["AppState","LoginForm","index","login_error","login_page","login_submit","logout"]};
+window.SIDEBAR_ITEMS = {"fn":["authorizer","csrf_token","escape_html","main","run","session_authenticator","users"],"static":["SESSION_CONFIG"],"struct":["index","login_page","login_submit","logout","style"]};

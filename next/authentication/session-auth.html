@@ -192,8 +192,8 @@
 <h2 id="feature-flag"><a class="header" href="#feature-flag">Feature Flag</a></h2>
 <p>Enable session support in your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.6", features = ["session"] }
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-security = { version = "0.7", features = ["session"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 </code></pre>
 <h2 id="quick-start"><a class="header" href="#quick-start">Quick Start</a></h2>
 <pre><code class="language-rust">use std::sync::LazyLock;
@@ -302,7 +302,7 @@ let config = SessionConfig::new().concurrent_sessions(
 <p>Use the same <code>SessionConfig</code> (and so the same registry) for the <code>SessionAuthenticator</code> and for the handlers that call <code>login</code> and <code>logout</code>. <code>SecurityTransform::config_authenticator</code> takes a plain <code>fn</code>, so keep the registry in a static (<code>once_cell::sync::Lazy</code> or <code>std::sync::LazyLock</code>).</p>
 <p>How it works:</p>
 <ul>
-<li><code>login</code> generates a random session identifier (32 bytes from the OS-seeded CSPRNG), registers it under the username and stores it in the session (key <code>security_session_id</code>, see <code>session_id_key</code>). Counting the user's sessions and registering the new one happen under one lock, so two logins at the same moment cannot both get past a limit of one.</li>
+<li><code>login</code> generates a random session identifier (32 bytes from the OS-seeded CSPRNG), registers it under the username of the <code>User</code> and stores it in the session (key <code>security_session_id</code>, see <code>session_id_key</code>). Counting the user's sessions and registering the new one happen under one lock, so two logins at the same moment cannot both get past a limit of one.</li>
 <li>On each request <code>SessionAuthenticator</code> looks the identifier up. A session that was expired, removed or never registered is emptied and the request continues as anonymous: the authorizer answers 401 with a challenge, or redirects to its login URL, as for any unauthenticated request. The browser receives the cookie of a new, empty session, so a login form posted with the old cookie logs in normally.</li>
 <li>The token of <code>CsrfProtection</code> is stored in the session and goes with it. A form that still shows the old token gets 403 if the session was emptied before the token was checked; loading the form again gives a valid one.</li>
 <li><code>get_session_user</code> and <code>is_authenticated</code> make the same check. A handler that reads the session itself, without <code>SecurityTransform</code>, gets no user from a session the registry has ended.</li>
@@ -318,6 +318,13 @@ let config = SessionConfig::new().concurrent_sessions(
 </div>
 <p>Sessions expired to make room for a new login are removed at once, so repeated logins by one user never hold more than <code>maximum_sessions</code> entries.</p>
 <p>The registry also serves administration: <code>get_all_principals</code>, <code>get_all_sessions(user, include_expired)</code> and <code>expire_session(id)</code> let you list a user's sessions and end one; its next request is rejected.</p>
+<p>A user is registered under the username of the <code>User</code> given to <code>login</code>, and the registry compares names exactly. Give <code>login</code> the <code>User</code> the authenticator returned, not one built from the login form: <code>Alice</code> and <code>alice</code> would each get <code>maximum_sessions</code> if the user store takes them for one account. After a password change, or to shut a user out, end the sessions of the name the store returns:</p>
+<pre><code class="language-rust">let user = users.load_user_by_username(&amp;typed_name).await?;
+if let Some(user) = user {
+    for session in registry.get_all_sessions(user.get_username(), false) {
+        registry.expire_session(session.session_id());
+    }
+}</code></pre>
 <p>With <code>max_sessions_prevents_login(true)</code>, a user who closes the browser without logging out cannot log in again until the old session times out in the registry or is expired. A login form submitted twice at once can do the same: the refused request's cookie may reach the browser last and replace the accepted one, leaving the slot taken by a session the browser no longer holds. Disable the submit button after the first click.</p>
 <p><code>SessionInformation</code> hides the session identifier from its <code>Debug</code> output; do not log <code>session_id()</code> yourself, it is a credential.</p>
 <h2 id="loginlogout"><a class="header" href="#loginlogout">Login/Logout</a></h2>
@@ -536,7 +543,7 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
 SessionMiddleware::new(CookieSessionStore::default(), secret_key)</code></pre>
 <h3 id="redis-session"><a class="header" href="#redis-session">Redis Session</a></h3>
 <pre><code class="language-toml">[dependencies]
-actix-session = { version = "0.10", features = ["redis-session"] }
+actix-session = { version = "0.12", features = ["redis-session"] }
 </code></pre>
 <pre><code class="language-rust">use actix_session::storage::RedisSessionStore;
 

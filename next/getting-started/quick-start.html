@@ -191,7 +191,7 @@
 <p>Add the following to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
 actix-web = "4"
-actix-security = { version = "0.6", features = ["argon2", "http-basic"] }
+actix-security = { version = "0.7", features = ["argon2", "http-basic"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 </code></pre>
 <h2 id="step-2-create-a-simple-secured-application"><a class="header" href="#step-2-create-a-simple-secured-application">Step 2: Create a Simple Secured Application</a></h2>
@@ -267,6 +267,7 @@ async fn main() -&gt; std::io::Result&lt;()&gt; {
     .await
 }</code></pre>
 <p>With this authorizer, every route behind <code>SecurityTransform</code> requires an authenticated user: a request without credentials is answered <code>401</code> before it reaches a handler. The one exception is the login URL of the authorizer, <code>/login</code> by default. To keep a route public, see <a href="../authorization/url-based.html#public-routes">Public routes</a>.</p>
+<p><code>config_authorizer</code> is not optional: without it the application panics when it starts. To protect handlers with macros only, see <a href="../authorization/method-security.html#without-url-rules">Without URL Rules</a>.</p>
 <h2 id="step-3-test-your-application"><a class="header" href="#step-3-test-your-application">Step 3: Test Your Application</a></h2>
 <pre><code class="language-bash"># Run the server
 cargo run

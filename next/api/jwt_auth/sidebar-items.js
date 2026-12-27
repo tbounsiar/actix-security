@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["main","refresh_failed","refresh_token_refused"],"struct":["AppState","LoginRequest","TokenResponse","index","login","logout","me","refresh"]};
+window.SIDEBAR_ITEMS = {"fn":["authorizer","jwt_authenticator","main","refresh_failed","refresh_token_refused","run","signing_secret","users"],"static":["JWT_CONFIG"],"struct":["LoginRequest","TokenResponse","index","login","logout","me","refresh"],"type":["Users"]};

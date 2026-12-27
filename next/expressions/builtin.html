@@ -387,6 +387,7 @@ async fn disabled(_user: AuthenticatedUser) -&gt; impl Responder {
 <tr><td><code>hasPermission(id, type, perm)</code></td><td><code>#param</code> or string, 2 strings</td><td>bool</td><td>Evaluator grants <code>perm</code> on the object <code>type</code> / <code>id</code></td></tr>
 </tbody></table>
 </div>
+<p>A call with another number of arguments is refused, never evaluated without the extra ones: <code>not hasRole('BANNED', 'SUSPENDED')</code> would otherwise let a suspended user in. In <code>#[pre_authorize]</code> and <code>#[post_authorize]</code> it is a compile error. With <code>ExpressionEvaluator</code>, <code>SecurityExpression::parse</code> and <code>evaluate_str</code> return <code>ParseError::InvalidArguments</code>. For several roles, write <code>not hasAnyRole('BANNED', 'SUSPENDED')</code>.</p>
 <h2 id="combining-functions"><a class="header" href="#combining-functions">Combining Functions</a></h2>
 <h3 id="with-and"><a class="header" href="#with-and">With AND</a></h3>
 <p>Both conditions must be true:</p>

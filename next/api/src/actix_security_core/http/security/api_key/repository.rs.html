@@ -20,8 +20,8 @@
 <a href=#20 id=20 data-nosnippet>20</a>/// presented key against a stored value must be constant time
 <a href=#21 id=21 data-nosnippet>21</a>/// ([`constant_time_eq_str`]); a hashed lookup by exact digest match in the
 <a href=#22 id=22 data-nosnippet>22</a>/// database is fine, since the digest is not secret. Give each stored key an
-<a href=#23 id=23 data-nosnippet>23</a>/// opaque [`id`](ApiKey::id) so the principal name reported to the
-<a href=#24 id=24 data-nosnippet>24</a>/// application never contains the key.
+<a href=#23 id=23 data-nosnippet>23</a>/// opaque [`id`](ApiKey::id) and an [`owner`](ApiKey::owner): one of them is
+<a href=#24 id=24 data-nosnippet>24</a>/// the principal name reported to the application.
 <a href=#25 id=25 data-nosnippet>25</a>///
 <a href=#26 id=26 data-nosnippet>26</a>/// # Example
 <a href=#27 id=27 data-nosnippet>27</a>///
@@ -85,11 +85,11 @@
 <a href=#85 id=85 data-nosnippet>85</a>/// impl AsyncApiKeyRepository for PgApiKeyRepository {
 <a href=#86 id=86 data-nosnippet>86</a>///     async fn find_by_key(&amp;self, key: &amp;str) -&gt; Option&lt;ApiKey&gt; {
 <a href=#87 id=87 data-nosnippet>87</a>///         let digest = hex::encode(Sha256::digest(key.as_bytes()));
-<a href=#88 id=88 data-nosnippet>88</a>///         let row = sqlx::query!("SELECT id, name, roles FROM api_keys WHERE key_sha256 = $1", digest)
+<a href=#88 id=88 data-nosnippet>88</a>///         let row = sqlx::query!("SELECT id, owner, roles FROM api_keys WHERE key_sha256 = $1", digest)
 <a href=#89 id=89 data-nosnippet>89</a>///             .fetch_optional(&amp;self.pool)
 <a href=#90 id=90 data-nosnippet>90</a>///             .await
 <a href=#91 id=91 data-nosnippet>91</a>///             .ok()??;
-<a href=#92 id=92 data-nosnippet>92</a>///         Some(ApiKey::new(key).id(row.id).name(row.name).roles(row.roles))
+<a href=#92 id=92 data-nosnippet>92</a>///         Some(ApiKey::new(key).id(row.id).owner(row.owner).roles(row.roles))
 <a href=#93 id=93 data-nosnippet>93</a>///     }
 <a href=#94 id=94 data-nosnippet>94</a>/// }
 <a href=#95 id=95 data-nosnippet>95</a>/// ```

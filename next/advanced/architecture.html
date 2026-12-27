@@ -199,6 +199,7 @@
 <ul>
 <li>Creates <code>SecurityService</code> for each worker</li>
 <li>Provides factory functions for authenticator and authorizer</li>
+<li>Panics at startup when neither <code>config_authorizer</code> nor <code>method_security_only</code> was called</li>
 </ul>
 <h3 id="securityservice"><a class="header" href="#securityservice">SecurityService</a></h3>
 <p>Wraps your service and applies security checks.</p>
@@ -258,6 +259,7 @@ where
 <p><strong>Implementations:</strong></p>
 <ul>
 <li><code>RequestMatcherAuthorizer</code> - URL pattern-based authorization</li>
+<li><code>MethodSecurityOnly</code> - Refuses nothing, set by <code>SecurityTransform::method_security_only()</code></li>
 </ul>
 <h2 id="request-flow"><a class="header" href="#request-flow">Request Flow</a></h2>
 <pre><code>1. Request arrives

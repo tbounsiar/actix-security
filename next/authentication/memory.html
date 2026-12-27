@@ -207,6 +207,7 @@ let authenticator = AuthenticationManager::in_memory_authentication()
         User::with_encoded_password("user", encoder.encode("password"))
             .roles(&amp;["USER".into()])
     );</code></pre>
+<p><code>in_memory_authentication()</code> starts with a <code>DelegatingPasswordEncoder</code>, and <code>password_encoder</code> replaces it. <code>MemoryAuthenticator::with_encoder(encoder)</code> takes the encoder at once; it is the only constructor when no password hash feature is enabled (see <a href="../getting-started/installation.html#minimal-installation">Minimal Installation</a>). A password is never stored or compared as plain text unless the encoder is one that does so.</p>
 <h2 id="creating-users"><a class="header" href="#creating-users">Creating Users</a></h2>
 <h3 id="with-roles-only"><a class="header" href="#with-roles-only">With Roles Only</a></h3>
 <pre><code class="language-rust">User::with_encoded_password("username", encoder.encode("password"))

@@ -185,8 +185,8 @@
 <h2 id="enabling-csrf-protection"><a class="header" href="#enabling-csrf-protection">Enabling CSRF Protection</a></h2>
 <p>Add the <code>csrf</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.6", features = ["csrf"] }
-actix-session = { version = "0.10", features = ["cookie-session"] }
+actix-security = { version = "0.7", features = ["csrf"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
 </code></pre>
 <h2 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::{CsrfProtection, CsrfConfig};
@@ -288,7 +288,7 @@ async fn login(req: HttpRequest /* ... */) -&gt; HttpResponse {
     }
     HttpResponse::Found().insert_header(("Location", "/")).finish()
 }</code></pre>
-<p><code>regenerate_token</code> returns <code>Ok(None)</code> when no <code>CsrfProtection</code> middleware wraps the request.</p>
+<p>It also replaces the token on a path exempted with <code>ignore_path</code>, such as a callback an identity provider posts to. It returns <code>Ok(None)</code>, and replaces nothing, when no <code>CsrfProtection</code> middleware wraps the request.</p>
 <h2 id="token-repository"><a class="header" href="#token-repository">Token Repository</a></h2>
 <p>By default, tokens are stored in the session. Implement <code>CsrfTokenRepository</code> to store them elsewhere:</p>
 <pre><code class="language-rust">use actix_security::http::security::{CsrfError, CsrfToken, CsrfTokenRepository};

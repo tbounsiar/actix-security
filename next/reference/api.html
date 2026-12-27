@@ -346,8 +346,8 @@ an <code>Access</code> with nothing set denies everyone.</p>
     .hsts(true, 31536000)
     .referrer_policy(ReferrerPolicy::NoReferrer)
 
-SecurityHeaders::default()  // Safe defaults
-SecurityHeaders::strict()   // Maximum security</code></pre>
+SecurityHeaders::default()  // no HSTS, no Content-Security-Policy
+SecurityHeaders::strict()   // every header, strict policy</code></pre>
 <h3 id="password-encoding"><a class="header" href="#password-encoding">Password Encoding</a></h3>
 <pre><code class="language-rust">let encoder = Argon2PasswordEncoder::new();
 let encoded = encoder.encode("password");
@@ -368,19 +368,19 @@ SecurityContext::is_authenticated()     // bool</code></pre>
 </tbody></table>
 </div>
 <pre><code class="language-toml"># Default features (argon2, http-basic)
-actix-security = "0.6"
+actix-security = "0.7"
 
 # Minimal
-actix-security = { version = "0.6", default-features = false }
+actix-security = { version = "0.7", default-features = false }
 
 # With JWT
-actix-security = { version = "0.6", features = ["jwt"] }
+actix-security = { version = "0.7", features = ["jwt"] }
 
 # With Session
-actix-security = { version = "0.6", features = ["session"] }
+actix-security = { version = "0.7", features = ["session"] }
 
 # All features
-actix-security = { version = "0.6", features = ["full"] }
+actix-security = { version = "0.7", features = ["full"] }
 </code></pre>
 
                     </main>

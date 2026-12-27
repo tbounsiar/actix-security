@@ -312,7 +312,7 @@ A session cookie that the session middleware cannot read gives an empty session,
 | Field | Content |
 |-------|---------|
 | `user` | Name of an account, see below |
-| `unknown_user` | `true` when the user store has no account of the name that was sent |
+| `unknown_user` | `true` when the user store has no account of the name that was sent. On `ACCOUNT_LOCKED`, also when the store refused the account with an error: the `AUTHENTICATION_FAILURE` of the same login has its name |
 | `ip` | Socket peer. Behind a reverse proxy it is the proxy |
 | `client_ip` | The address `hasIpAddress` checks: read from `X-Forwarded-For` only when the peer is listed in `SecurityTransform::trusted_proxies` (or `RateLimiter::trusted_proxies`), else the peer. `-` when unknown |
 | `path`, `method` | Of the request, without the query string |

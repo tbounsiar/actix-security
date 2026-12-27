@@ -162,7 +162,8 @@ impl LoginAttempt {
         self.created
     }
 
-    /// Marks the attempt as one for a user the store does not have.
+    /// Marks the attempt as one for a user the store does not have, or for
+    /// which it returned an error: its name is only what the client sent.
     ///
     /// No account stands behind such an attempt. `AccountLockManager` limits
     /// it like any other and gives it no place among the accounts, so that
@@ -194,7 +195,8 @@ impl LoginAttempt {
         self.remote_address
     }
 
-    /// Whether the user store was asked and has no such user.
+    /// Whether the user store was asked and returned no such user: it has
+    /// none, or it answered with an error, for a disabled account for example.
     pub fn is_unknown_user(&self) -> bool {
         self.unknown_user
     }

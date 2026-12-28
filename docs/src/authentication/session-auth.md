@@ -275,6 +275,8 @@ async fn login(
 
 Both ways answer 400 to a form without a username or a password, or with one of them sent twice. `read_form` also refuses an empty one; `web::Form<LoginForm>` accepts it, and the authenticator gets the empty string. The checkbox may be sent more than once, for instance with a hidden input that sends `false` next to it: it is on if one of its values is. `read_form` answers 500 when the configuration gives one name to two fields. The error never contains a submitted value.
 
+The library can also write the page of this form: see [Default Login Page](./login-page.md).
+
 ### Logout Handler
 
 `logout` purges the session: the state is deleted and a removal cookie is sent. Removing only the user keys would leave the session id valid.

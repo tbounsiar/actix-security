@@ -97,7 +97,7 @@ pub mod prelude {
 
     #[cfg(feature = "form-login")]
     pub use actix_security_core::http::security::{
-        FormLoginConfig, FormLoginHandler, FormLoginService,
+        FormLoginConfig, FormLoginHandler, FormLoginService, LoginPage,
     };
 
     #[cfg(feature = "csrf")]

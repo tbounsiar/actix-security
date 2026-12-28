@@ -364,6 +364,7 @@ Coming from Spring Security? See our [Migration Guide](./docs/src/reference/migr
 | URL security (`requestMatchers`) | `RequestMatcherAuthorizer` | Supported, with regex patterns instead of Ant patterns |
 | HTTP Basic | `http-basic` feature | Supported |
 | Form Login | `form-login` feature | Supported |
+| Default login page | `LoginPage` (`form-login` feature) | Supported |
 | Session Management | `session` feature | Supported, including `maximumSessions` with a pluggable `SessionRegistry` |
 | Remember-Me | `remember-me` feature | Supported |
 | CSRF Protection | `csrf` feature | Supported |

@@ -161,5 +161,6 @@ Request → SecurityTransform → AsyncAuthenticator.authenticate_request().awai
 - [HTTP Basic](./http-basic.md) - HTTP Basic authentication
 - [JWT Authentication](./jwt.md) - Stateless token-based authentication for APIs
 - [Session Authentication](./session-auth.md) - Server-side session management
+- [Default Login Page](./login-page.md) - A login page ready to serve, for form login
 - [OAuth2 / OIDC](./oauth2.md) - Social login and enterprise SSO
 - [Custom Authenticators](./custom.md) - Build your own

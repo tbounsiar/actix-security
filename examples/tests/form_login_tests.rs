@@ -210,14 +210,14 @@ async fn login_app(
     .await
 }
 
-fn session_cookie(resp: &ServiceResponse<EitherBody<BoxBody>>) -> Option<Cookie<'static>> {
+fn session_cookie<B>(resp: &ServiceResponse<B>) -> Option<Cookie<'static>> {
     resp.response()
         .cookies()
         .find(|c| c.name() == "id")
         .map(|c| c.into_owned())
 }
 
-fn location(resp: &ServiceResponse<EitherBody<BoxBody>>) -> String {
+fn location<B>(resp: &ServiceResponse<B>) -> String {
     resp.headers()
         .get(LOCATION)
         .and_then(|v| v.to_str().ok())
@@ -417,7 +417,7 @@ async fn example_gives_one_answer_to_a_wrong_password_and_an_unknown_user() {
     }
     let page = support::get(&client, format!("{url}/login?error")).await;
     let html = page.text().await.unwrap();
-    assert!(html.contains("Invalid username or password"));
+    assert!(html.contains("Check your username and password."));
 }
 
 #[actix_web::test]
@@ -435,7 +435,9 @@ async fn example_logs_in_and_out() {
         .send()
         .await
         .unwrap();
-    assert_eq!(support::location(&response), "/login");
+    assert_eq!(support::location(&response), "/login?logout");
+    let page = support::get(&client, format!("{url}/login?logout")).await;
+    assert!(page.text().await.unwrap().contains("You have signed out."));
     let response = support::get(&client, format!("{url}/")).await;
     assert_eq!(support::location(&response), "/login");
 }
@@ -451,6 +453,249 @@ async fn example_page_fits_its_security_policy() {
     let html = page.text().await.unwrap();
     assert!(!html.contains("<style") && !html.contains(" style="));
 
-    let style = support::get(&client, format!("{url}/style.css")).await;
-    assert_eq!(style.status(), 200);
+    assert!(html.contains(r#"<link rel="stylesheet" href="/login.css">"#));
+
+    // Asked for without a session, as a browser does on the first visit
+    for path in ["/login.css", "/style.css"] {
+        let style = support::get(&support::browser(), format!("{url}{path}")).await;
+        assert_eq!(style.status(), 200, "{path}");
+        assert_eq!(style.headers()["content-type"], "text/css; charset=utf-8");
+    }
+}
+
+// =============================================================================
+// The default login page
+// =============================================================================
+
+mod default_login_page {
+    use super::{location, session_cookie};
+    use actix_security::http::security::{
+        middleware::SecurityTransform, AccountLockManager, Argon2PasswordEncoder,
+        AuthenticationManager, AuthorizationManager, CsrfConfig, CsrfProtection, FormLoginConfig,
+        FormLoginHandler, LockConfig, LoginFields, LoginPage, MemoryAuthenticator, PasswordEncoder,
+        RequestMatcherAuthorizer, SessionAuthenticator, SessionConfig, SessionCsrfTokenRepository,
+        User,
+    };
+    use actix_session::{storage::CookieSessionStore, SessionMiddleware};
+    use actix_web::cookie::Key;
+    use actix_web::http::StatusCode;
+    use actix_web::{test, web, App, HttpRequest, HttpResponse};
+
+    async fn login_page(req: HttpRequest, page: web::Data<LoginPage>) -> HttpResponse {
+        page.render(&req)
+    }
+
+    async fn login(
+        req: HttpRequest,
+        fields: web::Form<LoginFields>,
+        users: web::Data<MemoryAuthenticator>,
+        handler: web::Data<FormLoginHandler>,
+    ) -> actix_web::Result<HttpResponse> {
+        let form = handler.config().read_form(fields.into_inner())?;
+        Ok(
+            match users.authenticate(&form.username, &form.password).await {
+                Ok(Some(user)) => {
+                    let mut response = handler.on_authentication_success(&req, &user, None);
+                    if form.is_remember_me() {
+                        response
+                            .headers_mut()
+                            .insert("x-remember-me".parse().unwrap(), "checked".parse().unwrap());
+                    }
+                    response
+                }
+                Ok(None) | Err(_) => handler.on_authentication_failure(),
+            },
+        )
+    }
+
+    macro_rules! app {
+        ($config:expr, $csrf:expr, $users:expr) => {{
+            let config: FormLoginConfig = $config;
+            test::init_service(
+                App::new()
+                    .app_data(web::Data::new($users))
+                    .app_data(web::Data::new(LoginPage::new(&config).unwrap()))
+                    .app_data(web::Data::new(FormLoginHandler::new(
+                        config,
+                        SessionConfig::new(),
+                    )))
+                    .wrap(CsrfProtection::new($csrf))
+                    .wrap(
+                        SessionMiddleware::builder(CookieSessionStore::default(), Key::generate())
+                            .cookie_secure(false)
+                            .build(),
+                    )
+                    .route("/login", web::get().to(login_page))
+                    .route("/login", web::post().to(login)),
+            )
+            .await
+        }};
+    }
+
+    /// Loads the page at a URI and gives its cookie, its token and its HTML
+    /// with the token taken out.
+    macro_rules! load {
+        ($app:expr, $uri:expr, $csrf_name:expr) => {{
+            let resp =
+                test::call_service(&$app, test::TestRequest::get().uri($uri).to_request()).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cookie = session_cookie(&resp).expect("session cookie");
+            let html = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
+            let start = format!(r#"name="{}" value=""#, $csrf_name);
+            let token = html
+                .split_once(&start)
+                .and_then(|(_, rest)| rest.split('"').next())
+                .expect("token")
+                .to_string();
+            let html = html.replace(&token, "");
+            (cookie, token, html)
+        }};
+    }
+
+    fn users() -> MemoryAuthenticator {
+        let encoder = Argon2PasswordEncoder::insecure_for_tests();
+        AuthenticationManager::in_memory_authentication()
+            .password_encoder(encoder.clone())
+            .with_user(User::with_encoded_password("user", encoder.encode("right")))
+            .with_user(User::with_encoded_password(
+                "locked",
+                encoder.encode("right"),
+            ))
+    }
+
+    #[actix_web::test]
+    async fn the_form_of_the_page_logs_in_with_renamed_parameters() {
+        let app = app!(
+            FormLoginConfig::new()
+                .username_parameter("email")
+                .password_parameter("pass")
+                .remember_me_parameter("keep")
+                .default_success_url("/home"),
+            // The repository names the field of the token, the configuration
+            // the one that is read
+            CsrfConfig::new()
+                .parameter_name("my_csrf")
+                .repository(SessionCsrfTokenRepository::new().parameter_name("my_csrf")),
+            users()
+        );
+        for (checkbox, checked) in [("&keep=true", true), ("", false)] {
+            let (cookie, token, html) = load!(app, "/login", "my_csrf");
+            for name in ["email", "pass", "keep"] {
+                assert!(html.contains(&format!(r#"name="{name}""#)), "{html}");
+            }
+            let body = format!("my_csrf={token}&email=user&pass=right{checkbox}");
+            let resp = test::call_service(&app, super::login_request(&cookie, body)).await;
+            assert_eq!(resp.status(), StatusCode::FOUND);
+            assert_eq!(location(&resp), "/home");
+            assert_eq!(resp.headers().contains_key("x-remember-me"), checked);
+        }
+
+        // The right password without the token is refused
+        let (cookie, _, _) = load!(app, "/login", "my_csrf");
+        let body = "email=user&pass=right".to_string();
+        let resp = test::call_service(&app, super::login_request(&cookie, body)).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[actix_web::test]
+    async fn only_the_login_url_takes_the_form_behind_the_authorizer() {
+        fn session_authenticator() -> SessionAuthenticator {
+            SessionAuthenticator::new(SessionConfig::new())
+        }
+        fn authorizer() -> RequestMatcherAuthorizer {
+            AuthorizationManager::request_matcher().login_url("/login")
+        }
+
+        for (processing_url, target, logged_in) in
+            [("/login", "/home", true), ("/do-login", "/login", false)]
+        {
+            let config = FormLoginConfig::new()
+                .login_processing_url(processing_url)
+                .default_success_url("/home");
+            let app = test::init_service(
+                App::new()
+                    .app_data(web::Data::new(users()))
+                    .app_data(web::Data::new(LoginPage::new(&config).unwrap()))
+                    .app_data(web::Data::new(FormLoginHandler::new(
+                        config,
+                        SessionConfig::new(),
+                    )))
+                    .wrap(CsrfProtection::new(CsrfConfig::new()))
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(session_authenticator)
+                            .config_authorizer(authorizer),
+                    )
+                    .wrap(
+                        SessionMiddleware::builder(CookieSessionStore::default(), Key::generate())
+                            .cookie_secure(false)
+                            .build(),
+                    )
+                    .route("/login", web::get().to(login_page))
+                    .route(processing_url, web::post().to(login))
+                    .route("/home", web::get().to(HttpResponse::Ok)),
+            )
+            .await;
+
+            let (cookie, token, html) = load!(app, "/login", "_csrf");
+            assert!(html.contains(&format!(r#"<form action="{processing_url}""#)));
+            let req = test::TestRequest::post()
+                .uri(processing_url)
+                .cookie(cookie.clone())
+                .set_form([
+                    ("_csrf", token.as_str()),
+                    ("username", "user"),
+                    ("password", "right"),
+                ])
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::FOUND);
+            assert_eq!(location(&resp), target);
+
+            let cookie = session_cookie(&resp).unwrap_or(cookie);
+            let req = test::TestRequest::get()
+                .uri("/home")
+                .cookie(cookie)
+                .to_request();
+            let home = test::call_service(&app, req).await;
+            assert_eq!(home.status() == StatusCode::OK, logged_in);
+        }
+    }
+
+    #[actix_web::test]
+    async fn refusals_cannot_be_told_apart() {
+        let locks = AccountLockManager::new(LockConfig::new().max_attempts(2));
+        let app = app!(
+            FormLoginConfig::new(),
+            CsrfConfig::new(),
+            users().login_attempt_guard(locks.clone())
+        );
+        locks.lock_permanently("locked", "test").await;
+
+        let mut answers = Vec::new();
+        for (username, password) in [
+            ("nobody", "wrong"),
+            ("user", "wrong"),
+            ("locked", "wrong"),
+            ("locked", "right"),
+        ] {
+            let (cookie, token, _) = load!(app, "/login", "_csrf");
+            let body = format!("_csrf={token}&username={username}&password={password}");
+            let resp = test::call_service(&app, super::login_request(&cookie, body)).await;
+            let status = resp.status();
+            let location = location(&resp);
+            let (_, _, html) = load!(app, &location, "_csrf");
+            answers.push((status, location, html));
+        }
+        assert_eq!(answers[0].0, StatusCode::FOUND);
+        assert_eq!(answers[0].1, "/login?error");
+        assert!(answers[0].2.contains("Sign-in failed"));
+        assert!(answers.iter().all(|answer| answer == &answers[0]));
+
+        // The account that is not locked still logs in
+        let (cookie, token, _) = load!(app, "/login", "_csrf");
+        let body = format!("_csrf={token}&username=user&password=right");
+        let resp = test::call_service(&app, super::login_request(&cookie, body)).await;
+        assert_eq!(location(&resp), "/");
+    }
 }

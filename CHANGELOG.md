@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `LoginPage`, a default login page for form login: one HTML page and one
+  stylesheet, light and dark, without a script, that work under
+  `SecurityHeaders::strict()`. The application name, logo, language, texts and
+  accent colours can be changed. The application registers the two routes: see
+  the book.
+
 ## [0.7.1] - 2026-12-27
 
 ### Security

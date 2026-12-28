@@ -89,10 +89,10 @@ curl -i http://127.0.0.1:8080/api/me
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/me
 
 # bob is not admin (403 Forbidden)
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/admin
+curl -i -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/admin
 
 # Tampered token (401 Unauthorized)
-curl -H "Authorization: Bearer ${TOKEN%?}x" http://127.0.0.1:8080/api/me
+curl -i -H "Authorization: Bearer ${TOKEN%?}x" http://127.0.0.1:8080/api/me
 ```
 
 Repeat with `username=alice` to get `200 OK` on `/api/admin`.
@@ -107,12 +107,12 @@ TOKEN=$(echo "$RESPONSE" | jq -r .access_token)
 REFRESH=$(echo "$RESPONSE" | jq -r .refresh_token)
 
 # Refresh token used as an access token (401 Unauthorized)
-curl -H "Authorization: Bearer $REFRESH" http://127.0.0.1:8080/api/me
+curl -i -H "Authorization: Bearer $REFRESH" http://127.0.0.1:8080/api/me
 
 # Log the session out, then retry the access token (401 Unauthorized)
 curl -d client_id=actix-cli -d "refresh_token=$REFRESH" \
   http://localhost:8180/realms/actix-demo/protocol/openid-connect/logout
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/me
+curl -i -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/me
 ```
 
 The password grant keeps the demo to plain `curl`. Real clients get their tokens through the authorization code flow (see the `oidc_keycloak` example) or client credentials.

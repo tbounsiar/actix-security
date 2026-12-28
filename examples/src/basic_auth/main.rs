@@ -106,6 +106,8 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
+    let server = run(TcpListener::bind("127.0.0.1:8080")?)?;
+
     println!("=== HTTP Basic Authentication Example ===");
     println!("Server running at http://localhost:8080");
     println!();
@@ -119,5 +121,5 @@ async fn main() -> std::io::Result<()> {
     println!("  curl -u user:user http://localhost:8080/admin  # 403");
     println!();
 
-    run(TcpListener::bind("127.0.0.1:8080")?)?.await
+    server.await
 }

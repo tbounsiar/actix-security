@@ -301,6 +301,13 @@ cargo run -p actix-security-examples --bin <example_name>
 | [`rate_limiting`](./examples/src/rate_limiting/) | Rate limits by client address and by user | `rate-limit`, `http-basic`, `argon2` |
 | [`account_locking`](./examples/src/account_locking/) | Account lock after repeated wrong passwords | `account-lock`, `argon2` |
 | [`remember_me`](./examples/src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `csrf`, `argon2` |
+| [`api_key_auth`](./examples/src/api_key_auth/) | API keys sent in a header | `api-key` |
+| [`audit_logging`](./examples/src/audit_logging/) | Audit events written to a log of their own | `audit`, `http-basic`, `argon2` |
+| [`custom_expressions`](./examples/src/custom_expressions/) | `#[pre_authorize]` with your own functions and the parameters of the handler | `macros`, `http-basic`, `argon2` |
+| [`ldap_auth`](./examples/src/ldap_auth/) | LDAP authentication, with a mock directory | `ldap` |
+| [`oauth2_google`](./examples/src/oauth2_google/) | Login with Google | `oauth2`, `session`, `csrf` |
+| [`saml_auth`](./examples/src/saml_auth/) | SAML 2.0 single sign-on | `saml`, `session`, `csrf` |
+| [`websocket_auth`](./examples/src/websocket_auth/) | WebSocket handshake with a JWT and an origin check | `websocket`, `jwt`, `argon2` |
 | [`security_complete`](./examples/src/security_complete/) | The main protections combined | `form-login`, `csrf`, `rate-limit`, `account-lock`, `audit` |
 
 ## Feature Flags

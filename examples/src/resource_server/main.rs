@@ -35,6 +35,7 @@
 //! ```
 
 use std::env;
+use std::net::TcpListener;
 use std::sync::OnceLock;
 
 use actix_security::http::security::middleware::SecurityTransform;
@@ -151,6 +152,8 @@ async fn main() -> std::io::Result<()> {
         .set(bearer.roles_claim("realm_access.roles"))
         .expect("authenticator set once");
 
+    let listener = TcpListener::bind("127.0.0.1:8080")?;
+
     println!("Resource server on http://127.0.0.1:8080");
     println!("  GET /health     - public");
     println!("  GET /api/me     - any valid token");
@@ -168,7 +171,7 @@ async fn main() -> std::io::Result<()> {
                 .service(admin),
         )
     })
-    .bind("127.0.0.1:8080")?
+    .listen(listener)?
     .run()
     .await
 }

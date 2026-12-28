@@ -293,6 +293,12 @@ pub fn run(listener: TcpListener, remember_me: RememberMeConfig) -> std::io::Res
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
+    // Demo only: with a new key at each start, a restart forgets everyone.
+    // In production, load at least 32 random bytes from a secret store: the
+    // same key at each start and on each instance.
+    let remember_me = remember_me_config(&random_key());
+    let server = run(TcpListener::bind("127.0.0.1:8080")?, remember_me)?;
+
     println!("=== Remember-Me Example ===");
     println!("Server running at http://localhost:8080");
     println!();
@@ -309,10 +315,5 @@ async fn main() -> std::io::Result<()> {
     println!("  curl -b remembered.txt http://localhost:8080/dashboard");
     println!();
 
-    // Demo only: with a new key at each start, a restart forgets everyone.
-    // In production, load at least 32 random bytes from a secret store: the
-    // same key at each start and on each instance.
-    let remember_me = remember_me_config(&random_key());
-
-    run(TcpListener::bind("127.0.0.1:8080")?, remember_me)?.await
+    server.await
 }

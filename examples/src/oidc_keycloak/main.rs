@@ -43,6 +43,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
+use std::net::TcpListener;
 use std::sync::LazyLock;
 
 /// Session key of the login in progress.
@@ -397,13 +398,15 @@ async fn main() -> std::io::Result<()> {
     // restart. In production, load it from your secret store.
     let session_key = Key::generate();
 
+    let listener = TcpListener::bind("127.0.0.1:8081")?;
+
     println!("=== OIDC Keycloak Example ===");
     println!("Issuer: {}", settings.issuer);
     println!("Client ID: {}", settings.client_id);
     println!("Open http://localhost:8081 in your browser.");
 
     HttpServer::new(move || App::new().configure(|cfg| routes(cfg, &keycloak, &session_key)))
-        .bind("127.0.0.1:8081")?
+        .listen(listener)?
         .run()
         .await
 }

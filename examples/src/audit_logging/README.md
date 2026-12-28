@@ -57,19 +57,19 @@ The audit events are written to the console, one per line:
 curl http://127.0.0.1:8080/public
 
 # No credentials (a Debug event: under the minimum severity, not written)
-curl http://127.0.0.1:8080/api/data
+curl -i http://127.0.0.1:8080/api/data
 
 # Successful authentication
 curl -u admin:admin http://127.0.0.1:8080/api/data
 
 # Wrong password
-curl -u admin:wrong http://127.0.0.1:8080/api/data
+curl -i -u admin:wrong http://127.0.0.1:8080/api/data
 
 # Unknown account
-curl -u nobody:wrong http://127.0.0.1:8080/api/data
+curl -i -u nobody:wrong http://127.0.0.1:8080/api/data
 
 # Access denied
-curl -u user:user http://127.0.0.1:8080/admin
+curl -i -u user:user http://127.0.0.1:8080/admin
 
 # The event of the application
 curl -u admin:admin http://127.0.0.1:8080/api/export

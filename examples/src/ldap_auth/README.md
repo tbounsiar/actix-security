@@ -67,10 +67,10 @@ curl -u jane.smith:secret http://127.0.0.1:8080/profile
 curl -u admin:admin123 http://127.0.0.1:8080/admin
 
 # Non-admin accessing admin (403 Forbidden)
-curl -u john.doe:password http://127.0.0.1:8080/admin
+curl -i -u john.doe:password http://127.0.0.1:8080/admin
 
 # Invalid credentials (401 Unauthorized)
-curl -u invalid:wrong http://127.0.0.1:8080/
+curl -i -u invalid:wrong http://127.0.0.1:8080/
 ```
 
 ## Code Overview

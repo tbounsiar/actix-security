@@ -348,6 +348,8 @@ async fn main() -> std::io::Result<()> {
         )
         .init();
 
+    let server = run(TcpListener::bind("127.0.0.1:8082")?, trusted_proxies())?;
+
     println!("=== Security Complete Example ===");
     println!("Server running at http://localhost:8082");
     println!();
@@ -364,5 +366,5 @@ async fn main() -> std::io::Result<()> {
     println!("  user / user");
     println!();
 
-    run(TcpListener::bind("127.0.0.1:8082")?, trusted_proxies())?.await
+    server.await
 }

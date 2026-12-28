@@ -246,6 +246,8 @@ async fn main() -> std::io::Result<()> {
     // A real application writes to a file, a database or a log collector
     init_audit(std::io::stdout());
 
+    let server = run(TcpListener::bind("127.0.0.1:8080")?)?;
+
     println!("=== Audit Logging Example ===");
     println!("Server running at http://127.0.0.1:8080");
     println!();
@@ -263,5 +265,5 @@ async fn main() -> std::io::Result<()> {
     println!("  curl -u admin:admin http://127.0.0.1:8080/api/export # Event of the application");
     println!();
 
-    run(TcpListener::bind("127.0.0.1:8080")?)?.await
+    server.await
 }

@@ -36,6 +36,30 @@ examples/
 │   ├── remember_me/           # Login that outlives the session
 │   │   ├── main.rs
 │   │   └── README.md
+│   ├── api_key_auth/           # API keys for services
+│   │   ├── main.rs
+│   │   └── README.md
+│   ├── audit_logging/          # Audit events in a log of their own
+│   │   ├── main.rs
+│   │   └── README.md
+│   ├── custom_expressions/     # #[pre_authorize] with your own functions
+│   │   ├── main.rs
+│   │   └── README.md
+│   ├── ldap_auth/              # LDAP, with a mock directory
+│   │   ├── main.rs
+│   │   └── README.md
+│   ├── oauth2_google/          # Login with Google
+│   │   ├── main.rs
+│   │   └── README.md
+│   ├── resource_server/        # API that accepts Keycloak tokens
+│   │   ├── main.rs
+│   │   └── README.md
+│   ├── saml_auth/              # SAML 2.0 single sign-on
+│   │   ├── main.rs
+│   │   └── README.md
+│   ├── websocket_auth/         # WebSocket handshake with a JWT
+│   │   ├── main.rs
+│   │   └── README.md
 │   └── security_complete/      # The main protections combined
 │       ├── main.rs
 │       └── README.md
@@ -74,6 +98,14 @@ cargo run --bin oidc_keycloak
 cargo run --bin rate_limiting
 cargo run --bin account_locking
 cargo run --bin remember_me
+cargo run --bin api_key_auth
+cargo run --bin audit_logging
+cargo run --bin custom_expressions
+cargo run --bin ldap_auth
+cargo run --bin oauth2_google
+cargo run --bin resource_server
+cargo run --bin saml_auth
+cargo run --bin websocket_auth
 cargo run --bin security_complete
 ```
 
@@ -93,6 +125,15 @@ cargo test -p actix-security-examples --test rate_limit_tests
 cargo test -p actix-security-examples --test account_lock_tests
 cargo test -p actix-security-examples --test remember_me_tests
 cargo test -p actix-security-examples --test audit_tests
+cargo test -p actix-security-examples --test api_key_tests
+cargo test -p actix-security-examples --test csrf_tests
+cargo test -p actix-security-examples --test custom_expressions_tests
+cargo test -p actix-security-examples --test ldap_tests
+cargo test -p actix-security-examples --test oauth2_tests
+cargo test -p actix-security-examples --test oidc_login_tests
+cargo test -p actix-security-examples --test resource_server_tests
+cargo test -p actix-security-examples --test saml_tests
+cargo test -p actix-security-examples --test websocket_tests
 cargo test -p actix-security-examples --test security_complete_tests
 
 # Run with verbose output
@@ -112,6 +153,14 @@ cargo test -p actix-security-examples -- --nocapture
 | [`rate_limiting`](src/rate_limiting/) | Rate limits by client address and by user | `rate-limit`, `http-basic`, `argon2` | 8080 |
 | [`account_locking`](src/account_locking/) | Account lock after repeated wrong passwords | `account-lock`, `argon2` | 8080 |
 | [`remember_me`](src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `csrf`, `argon2` | 8080 |
+| [`api_key_auth`](src/api_key_auth/) | API keys sent in a header | `api-key` | 8080 |
+| [`audit_logging`](src/audit_logging/) | Audit events written to a log of their own | `audit`, `http-basic`, `argon2` | 8080 |
+| [`custom_expressions`](src/custom_expressions/) | `#[pre_authorize]` with your own functions and the parameters of the handler | `macros`, `http-basic`, `argon2` | 8080 |
+| [`ldap_auth`](src/ldap_auth/) | LDAP authentication, with a mock directory | `ldap` | 8080 |
+| [`oauth2_google`](src/oauth2_google/) | Login with Google | `oauth2`, `session`, `csrf` | 8080 |
+| [`resource_server`](src/resource_server/) | API accepting Keycloak access tokens (JWK Set or introspection) | `resource-server` | 8080 |
+| [`saml_auth`](src/saml_auth/) | SAML 2.0 single sign-on | `saml`, `session`, `csrf` | 8080 |
+| [`websocket_auth`](src/websocket_auth/) | WebSocket handshake with a JWT and an origin check | `websocket`, `jwt`, `argon2` | 8080 |
 | [`security_complete`](src/security_complete/) | The main protections combined | `form-login`, `csrf`, `rate-limit`, `account-lock`, `audit` | 8082 |
 
 ## Example Details
@@ -126,7 +175,7 @@ cargo run --bin basic_auth
 # Test
 curl -u admin:admin http://localhost:8080/
 curl -u admin:admin http://localhost:8080/admin
-curl -u user:user http://localhost:8080/admin  # 403 Forbidden
+curl -i -u user:user http://localhost:8080/admin  # 403 Forbidden
 ```
 
 See [basic_auth/README.md](src/basic_auth/README.md) for full details.
@@ -283,6 +332,8 @@ curl -i http://localhost:8082/login -d "username=admin&password=admin"
 The README has a shell function that logs in with the token, to try the lock and the rate limit from the command line.
 
 See [security_complete/README.md](src/security_complete/README.md) for full details.
+
+The other examples are described in their own README.
 
 ## Test Credentials
 

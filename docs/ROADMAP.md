@@ -1,6 +1,6 @@
 # Actix Security - Roadmap
 
-Where the project stands against Spring Security, and what comes next. The last release is 0.7.1, which adds fixes to those that 0.6.0, 0.6.1 and 0.7.0 made after the internal security audit. Coming from 0.6, some of them change a default or a signature: see the 0.6 to 0.7 migration guide.
+Where the project stands against Spring Security, and what comes next. The last release is 0.8.0, which adds a default login page and moves to `rsa` 0.10. The fixes made after the internal security audit are in 0.6.0, 0.6.1, 0.7.0 and 0.7.1. Coming from 0.6, some of them change a default or a signature: see the 0.6 to 0.7 migration guide.
 
 ## Implemented
 

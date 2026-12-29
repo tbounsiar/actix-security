@@ -8,7 +8,7 @@ Add the `csrf` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.7", features = ["csrf"] }
+actix-security = { version = "0.8", features = ["csrf"] }
 actix-session = { version = "0.12", features = ["cookie-session"] }
 ```
 

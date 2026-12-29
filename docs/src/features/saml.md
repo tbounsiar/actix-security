@@ -10,7 +10,7 @@ Add the `saml` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.7", features = ["saml"] }
+actix-security = { version = "0.8", features = ["saml"] }
 ```
 
 The [route example](#saml-routes) below also uses `is_safe_redirect`, which comes with the `form-login` feature.

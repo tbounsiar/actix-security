@@ -184,7 +184,7 @@
 <h2 id="cargo-dependencies"><a class="header" href="#cargo-dependencies">Cargo Dependencies</a></h2>
 <p>Add the following to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = "0.7"
+actix-security = "0.8"
 </code></pre>
 <h2 id="feature-flags"><a class="header" href="#feature-flags">Feature Flags</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Feature</th><th>Default</th><th>Description</th></tr></thead><tbody>
@@ -203,7 +203,7 @@ actix-security = "0.7"
 <h3 id="minimal-installation"><a class="header" href="#minimal-installation">Minimal Installation</a></h3>
 <p>For a minimal installation without optional features:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", default-features = false }
+actix-security = { version = "0.8", default-features = false }
 </code></pre>
 <p>This leaves out every password hash. <code>MemoryAuthenticator::new()</code>,
 <code>AuthenticationManager::in_memory_authentication()</code> and
@@ -211,7 +211,7 @@ actix-security = { version = "0.7", default-features = false }
 passwords. Enable one hash to get them back, and new passwords are encoded with
 it:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", default-features = false, features = ["bcrypt", "http-basic"] }
+actix-security = { version = "0.8", default-features = false, features = ["bcrypt", "http-basic"] }
 </code></pre>
 <p>With several, the first of Argon2, BCrypt, scrypt and PBKDF2 is the default. To
 verify passwords with an encoder of your own, build the authenticator with
@@ -219,10 +219,11 @@ verify passwords with an encoder of your own, build the authenticator with
 <h3 id="full-installation"><a class="header" href="#full-installation">Full Installation</a></h3>
 <p>For all features:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["full"] }
+actix-security = { version = "0.8", features = ["full"] }
 </code></pre>
 <h2 id="compatibility"><a class="header" href="#compatibility">Compatibility</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Actix Security</th><th>Actix Web</th><th>Rust</th></tr></thead><tbody>
+<tr><td>0.8.x</td><td>4.15+</td><td>1.89+</td></tr>
 <tr><td>0.7.x</td><td>4.15+</td><td>1.89+</td></tr>
 <tr><td>0.6.1</td><td>4.15+</td><td>1.89+</td></tr>
 <tr><td>0.3.x to 0.6.0</td><td>4.x</td><td>1.89+</td></tr>

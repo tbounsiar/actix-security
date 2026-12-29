@@ -181,6 +181,16 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="migration-guide"><a class="header" href="#migration-guide">Migration Guide</a></h1>
+<h2 id="upgrading-from-07-to-08"><a class="header" href="#upgrading-from-07-to-08">Upgrading from 0.7 to 0.8</a></h2>
+<pre><code class="language-toml">[dependencies]
+actix-security = "0.8"
+</code></pre>
+<p>No signature and no default changes. Two things to check:</p>
+<ul>
+<li>With <code>oauth2</code>, a provider that signs with an RSA key of less than 1024 bits is refused.</li>
+<li><code>saml</code> and <code>oauth2</code> no longer bring <code>rsa</code> 0.9. If you ignore RUSTSEC-2023-0071 in your own audit configuration because of them, check with <code>cargo tree -i rsa</code> that nothing else needs the exception, and remove it.</li>
+</ul>
+<p>0.8 also adds a <a href="../authentication/login-page.html">default login page</a> for form login. An application that has its own page keeps it.</p>
 <h2 id="upgrading-from-06-to-07"><a class="header" href="#upgrading-from-06-to-07">Upgrading from 0.6 to 0.7</a></h2>
 <p>0.7 finishes the work on the security audit. Several fixes change a default or a signature. <code>CHANGELOG.md</code> has the full list; this section covers what can break a 0.6 application or change how it behaves.</p>
 <pre><code class="language-toml">[dependencies]
@@ -434,7 +444,7 @@ actix-security = "0.3"
 </code></pre>
 <p><strong>After (Cargo.toml):</strong></p>
 <pre><code class="language-toml">[dependencies]
-actix-security = "0.7"
+actix-security = "0.8"
 </code></pre>
 <h3 id="step-2-update-annotations"><a class="header" href="#step-2-update-annotations">Step 2: Update Annotations</a></h3>
 <p><strong>Before (Java):</strong></p>

@@ -318,7 +318,7 @@ curl -i -u admin:admin http://127.0.0.1:8080/admin         # 200
 <p>Add the following to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
 actix-web = "4"
-actix-security = { version = "0.7", features = ["argon2", "http-basic"] }
+actix-security = { version = "0.8", features = ["argon2", "http-basic"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 </code></pre>
 <h2 id="step-2-create-a-simple-secured-application"><a class="header" href="#step-2-create-a-simple-secured-application">Step 2: Create a Simple Secured Application</a></h2>
@@ -427,7 +427,7 @@ curl -u admin:admin http://127.0.0.1:8080/admin
 <h2 id="cargo-dependencies"><a class="header" href="#cargo-dependencies">Cargo Dependencies</a></h2>
 <p>Add the following to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = "0.7"
+actix-security = "0.8"
 </code></pre>
 <h2 id="feature-flags"><a class="header" href="#feature-flags">Feature Flags</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Feature</th><th>Default</th><th>Description</th></tr></thead><tbody>
@@ -446,7 +446,7 @@ actix-security = "0.7"
 <h3 id="minimal-installation"><a class="header" href="#minimal-installation">Minimal Installation</a></h3>
 <p>For a minimal installation without optional features:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", default-features = false }
+actix-security = { version = "0.8", default-features = false }
 </code></pre>
 <p>This leaves out every password hash. <code>MemoryAuthenticator::new()</code>,
 <code>AuthenticationManager::in_memory_authentication()</code> and
@@ -454,7 +454,7 @@ actix-security = { version = "0.7", default-features = false }
 passwords. Enable one hash to get them back, and new passwords are encoded with
 it:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", default-features = false, features = ["bcrypt", "http-basic"] }
+actix-security = { version = "0.8", default-features = false, features = ["bcrypt", "http-basic"] }
 </code></pre>
 <p>With several, the first of Argon2, BCrypt, scrypt and PBKDF2 is the default. To
 verify passwords with an encoder of your own, build the authenticator with
@@ -462,10 +462,11 @@ verify passwords with an encoder of your own, build the authenticator with
 <h3 id="full-installation"><a class="header" href="#full-installation">Full Installation</a></h3>
 <p>For all features:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["full"] }
+actix-security = { version = "0.8", features = ["full"] }
 </code></pre>
 <h2 id="compatibility"><a class="header" href="#compatibility">Compatibility</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Actix Security</th><th>Actix Web</th><th>Rust</th></tr></thead><tbody>
+<tr><td>0.8.x</td><td>4.15+</td><td>1.89+</td></tr>
 <tr><td>0.7.x</td><td>4.15+</td><td>1.89+</td></tr>
 <tr><td>0.6.1</td><td>4.15+</td><td>1.89+</td></tr>
 <tr><td>0.3.x to 0.6.0</td><td>4.x</td><td>1.89+</td></tr>
@@ -540,7 +541,7 @@ edition = "2021"
 
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.7", features = ["argon2", "http-basic"] }
+actix-security = { version = "0.8", features = ["argon2", "http-basic"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 </code></pre>
 <h2 id="step-1-define-your-users"><a class="header" href="#step-1-define-your-users">Step 1: Define Your Users</a></h2>
@@ -1455,7 +1456,7 @@ public class SecurityConfig {
 <h2 id="feature-flag"><a class="header" href="#feature-flag">Feature Flag</a></h2>
 <p>HTTP Basic authentication requires the <code>http-basic</code> feature flag:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["http-basic"] }
+actix-security = { version = "0.8", features = ["http-basic"] }
 </code></pre>
 <p>This feature is enabled by default.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="jwt-authentication"><a class="header" href="#jwt-authentication">JWT Authentication</a></h1>
@@ -1471,7 +1472,7 @@ actix-security = { version = "0.7", features = ["http-basic"] }
 <h2 id="feature-flag-1"><a class="header" href="#feature-flag-1">Feature Flag</a></h2>
 <p>Enable JWT support in your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["jwt"] }
+actix-security = { version = "0.8", features = ["jwt"] }
 </code></pre>
 <h2 id="quick-start-1"><a class="header" href="#quick-start-1">Quick Start</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::jwt::{JwtAuthenticator, JwtConfig};
@@ -1859,7 +1860,7 @@ SecurityTransform::new()
 <h2 id="feature-flag-2"><a class="header" href="#feature-flag-2">Feature Flag</a></h2>
 <p>Enable session support in your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["session"] }
+actix-security = { version = "0.8", features = ["session"] }
 actix-session = { version = "0.12", features = ["cookie-session"] }
 </code></pre>
 <h2 id="quick-start-2"><a class="header" href="#quick-start-2">Quick Start</a></h2>
@@ -2437,7 +2438,7 @@ fn login_page() -&gt; Result&lt;LoginPage, LoginPageError&gt; {
 <h2 id="feature-flag-4"><a class="header" href="#feature-flag-4">Feature Flag</a></h2>
 <p>Enable OAuth2 support in your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["oauth2"] }
+actix-security = { version = "0.8", features = ["oauth2"] }
 </code></pre>
 <h2 id="quick-start-3"><a class="header" href="#quick-start-3">Quick Start</a></h2>
 <h3 id="google-oauth2"><a class="header" href="#google-oauth2">Google OAuth2</a></h3>
@@ -6847,7 +6848,7 @@ async fn process(user: AuthenticatedUser) -&gt; impl Responder {
 <h2 id="enabling-csrf-protection"><a class="header" href="#enabling-csrf-protection">Enabling CSRF Protection</a></h2>
 <p>Add the <code>csrf</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["csrf"] }
+actix-security = { version = "0.8", features = ["csrf"] }
 actix-session = { version = "0.12", features = ["cookie-session"] }
 </code></pre>
 <h2 id="basic-usage-4"><a class="header" href="#basic-usage-4">Basic Usage</a></h2>
@@ -6994,7 +6995,7 @@ CsrfError::StorageError(_)   // Session storage issue</code></pre>
 <h2 id="enabling-rate-limiting"><a class="header" href="#enabling-rate-limiting">Enabling Rate Limiting</a></h2>
 <p>Add the <code>rate-limit</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["rate-limit"] }
+actix-security = { version = "0.8", features = ["rate-limit"] }
 </code></pre>
 <h2 id="basic-usage-5"><a class="header" href="#basic-usage-5">Basic Usage</a></h2>
 <pre><code class="language-rust">use actix_security::http::security::{RateLimiter, RateLimitConfig};
@@ -7105,7 +7106,7 @@ RateLimitConfig::lenient_api()</code></pre>
 <h2 id="enabling-account-locking"><a class="header" href="#enabling-account-locking">Enabling Account Locking</a></h2>
 <p>Add the <code>account-lock</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["account-lock"] }
+actix-security = { version = "0.8", features = ["account-lock"] }
 </code></pre>
 <h2 id="with-the-built-in-authenticators"><a class="header" href="#with-the-built-in-authenticators">With the Built-in Authenticators</a></h2>
 <p><code>MemoryAuthenticator</code> and <code>UserDetailsAuthenticator</code> take the manager as a login attempt guard. They ask it before each password check, tell it about a wrong password, ask it again before they accept a right one, and tell it when a request ends without an answer. This covers HTTP Basic, where the password is checked inside <code>SecurityTransform</code>, and <code>authenticate</code> called from a login handler.</p>
@@ -7389,7 +7390,7 @@ if let Some(text) = result.client_message() {
 <h2 id="enabling-audit-logging"><a class="header" href="#enabling-audit-logging">Enabling Audit Logging</a></h2>
 <p>Add the <code>audit</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["audit"] }
+actix-security = { version = "0.8", features = ["audit"] }
 </code></pre>
 <p>With the feature on, the components of the crate report their events by themselves: see <a href="features/audit-logging.html#built-in-events">Built-in Events</a>. They go to the <code>tracing</code> subscriber. Without one, they go to the logger of the <code>log</code> crate, such as <code>env_logger</code>. A <a href="features/audit-logging.html#global-logger">global logger</a> receives them as well.</p>
 <h2 id="basic-usage-6"><a class="header" href="#basic-usage-6">Basic Usage</a></h2>
@@ -7714,7 +7715,7 @@ tracing_subscriber::fmt()
 <h2 id="enabling-remember-me"><a class="header" href="#enabling-remember-me">Enabling Remember-Me</a></h2>
 <p>Add the <code>remember-me</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["remember-me"] }
+actix-security = { version = "0.8", features = ["remember-me"] }
 </code></pre>
 <p>Note: The <code>remember-me</code> feature automatically enables the <code>session</code> feature.</p>
 <h2 id="basic-usage-7"><a class="header" href="#basic-usage-7">Basic Usage</a></h2>
@@ -8095,7 +8096,7 @@ App::new()
 </code></pre>
 <h2 id="enable-feature"><a class="header" href="#enable-feature">Enable Feature</a></h2>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["websocket", "jwt"] }
+actix-security = { version = "0.8", features = ["websocket", "jwt"] }
 actix-ws = "0.3"
 </code></pre>
 <h2 id="cross-site-websocket-hijacking-cswsh-prevention"><a class="header" href="#cross-site-websocket-hijacking-cswsh-prevention">Cross-Site WebSocket Hijacking (CSWSH) Prevention</a></h2>
@@ -8343,7 +8344,7 @@ websocat "ws://localhost:8080/ws" \
 <h2 id="feature-flag-5"><a class="header" href="#feature-flag-5">Feature Flag</a></h2>
 <p>Enable API Key authentication by adding the <code>api-key</code> feature:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["api-key"] }
+actix-security = { version = "0.8", features = ["api-key"] }
 </code></pre>
 <h2 id="key-locations"><a class="header" href="#key-locations">Key Locations</a></h2>
 <p>API keys can be extracted from multiple locations:</p>
@@ -8665,7 +8666,7 @@ curl "http://127.0.0.1:8080/api/data?api_key=sk_live_abc123"
 <p>Use it when tokens are issued by someone else. When your application signs its own tokens with a key it holds, use <a href="features/../authentication/jwt.html">JWT Authentication</a> instead.</p>
 <h2 id="feature-flag-6"><a class="header" href="#feature-flag-6">Feature Flag</a></h2>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["resource-server"] }
+actix-security = { version = "0.8", features = ["resource-server"] }
 </code></pre>
 <p>The feature enables <code>jwt</code>.</p>
 <h2 id="setup-2"><a class="header" href="#setup-2">Setup</a></h2>
@@ -8849,7 +8850,7 @@ cargo run -p actix-security-examples --bin resource_server
 <h2 id="enabling-ldap-authentication"><a class="header" href="#enabling-ldap-authentication">Enabling LDAP Authentication</a></h2>
 <p>Add the <code>ldap</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["ldap"] }
+actix-security = { version = "0.8", features = ["ldap"] }
 </code></pre>
 <p>The crate ships no LDAP client. Your application implements the <code>LdapOperations</code> trait over the client it uses, such as <code>ldap3</code>: see <a href="features/ldap.html#writing-the-client">Writing the Client</a>.</p>
 <h2 id="basic-usage-9"><a class="header" href="#basic-usage-9">Basic Usage</a></h2>
@@ -9039,7 +9040,7 @@ config.group_role_attribute = "cn".to_string();    // Default: "cn"</code></pre>
 <h2 id="testing-with-mockldapclient"><a class="header" href="#testing-with-mockldapclient">Testing with MockLdapClient</a></h2>
 <p><code>MockLdapClient</code> answers from a list of users in memory. It is behind the <code>test-util</code> feature, which <code>full</code> does not include, so that it cannot end up in a production build by accident. Turn it on for your tests:</p>
 <pre><code class="language-toml">[dev-dependencies]
-actix-security = { version = "0.7", features = ["ldap", "test-util"] }
+actix-security = { version = "0.8", features = ["ldap", "test-util"] }
 </code></pre>
 <pre><code class="language-rust">use actix_security::http::security::MockLdapClient;
 use std::collections::HashMap;
@@ -9096,7 +9097,7 @@ match result {
 <h2 id="enabling-saml-authentication"><a class="header" href="#enabling-saml-authentication">Enabling SAML Authentication</a></h2>
 <p>Add the <code>saml</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["saml"] }
+actix-security = { version = "0.8", features = ["saml"] }
 </code></pre>
 <p>The <a href="features/saml.html#saml-routes">route example</a> below also uses <code>is_safe_redirect</code>, which comes with the <code>form-login</code> feature.</p>
 <h2 id="basic-usage-10"><a class="header" href="#basic-usage-10">Basic Usage</a></h2>
@@ -10451,19 +10452,19 @@ SecurityContext::is_authenticated()     // bool</code></pre>
 </tbody></table>
 </div>
 <pre><code class="language-toml"># Default features (argon2, http-basic)
-actix-security = "0.7"
+actix-security = "0.8"
 
 # Minimal
-actix-security = { version = "0.7", default-features = false }
+actix-security = { version = "0.8", default-features = false }
 
 # With JWT
-actix-security = { version = "0.7", features = ["jwt"] }
+actix-security = { version = "0.8", features = ["jwt"] }
 
 # With Session
-actix-security = { version = "0.7", features = ["session"] }
+actix-security = { version = "0.8", features = ["session"] }
 
 # All features
-actix-security = { version = "0.7", features = ["full"] }
+actix-security = { version = "0.8", features = ["full"] }
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="spring-security-comparison-36"><a class="header" href="#spring-security-comparison-36">Spring Security Comparison</a></h1>
 <p>A comprehensive mapping between Spring Security and Actix Security concepts.</p>
@@ -10669,6 +10670,16 @@ Update security configuration to builder pattern</li>
 Add <code>AuthenticatedUser</code> parameter to secured handlers</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="migration-guide"><a class="header" href="#migration-guide">Migration Guide</a></h1>
+<h2 id="upgrading-from-07-to-08"><a class="header" href="#upgrading-from-07-to-08">Upgrading from 0.7 to 0.8</a></h2>
+<pre><code class="language-toml">[dependencies]
+actix-security = "0.8"
+</code></pre>
+<p>No signature and no default changes. Two things to check:</p>
+<ul>
+<li>With <code>oauth2</code>, a provider that signs with an RSA key of less than 1024 bits is refused.</li>
+<li><code>saml</code> and <code>oauth2</code> no longer bring <code>rsa</code> 0.9. If you ignore RUSTSEC-2023-0071 in your own audit configuration because of them, check with <code>cargo tree -i rsa</code> that nothing else needs the exception, and remove it.</li>
+</ul>
+<p>0.8 also adds a <a href="reference/../authentication/login-page.html">default login page</a> for form login. An application that has its own page keeps it.</p>
 <h2 id="upgrading-from-06-to-07"><a class="header" href="#upgrading-from-06-to-07">Upgrading from 0.6 to 0.7</a></h2>
 <p>0.7 finishes the work on the security audit. Several fixes change a default or a signature. <code>CHANGELOG.md</code> has the full list; this section covers what can break a 0.6 application or change how it behaves.</p>
 <pre><code class="language-toml">[dependencies]
@@ -10922,7 +10933,7 @@ actix-security = "0.3"
 </code></pre>
 <p><strong>After (Cargo.toml):</strong></p>
 <pre><code class="language-toml">[dependencies]
-actix-security = "0.7"
+actix-security = "0.8"
 </code></pre>
 <h3 id="step-2-update-annotations"><a class="header" href="#step-2-update-annotations">Step 2: Update Annotations</a></h3>
 <p><strong>Before (Java):</strong></p>

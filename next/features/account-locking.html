@@ -185,7 +185,7 @@
 <h2 id="enabling-account-locking"><a class="header" href="#enabling-account-locking">Enabling Account Locking</a></h2>
 <p>Add the <code>account-lock</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.7", features = ["account-lock"] }
+actix-security = { version = "0.8", features = ["account-lock"] }
 </code></pre>
 <h2 id="with-the-built-in-authenticators"><a class="header" href="#with-the-built-in-authenticators">With the Built-in Authenticators</a></h2>
 <p><code>MemoryAuthenticator</code> and <code>UserDetailsAuthenticator</code> take the manager as a login attempt guard. They ask it before each password check, tell it about a wrong password, ask it again before they accept a right one, and tell it when a request ends without an answer. This covers HTTP Basic, where the password is checked inside <code>SecurityTransform</code>, and <code>authenticate</code> called from a login handler.</p>

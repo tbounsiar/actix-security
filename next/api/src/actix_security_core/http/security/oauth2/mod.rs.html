@@ -2865,7 +2865,7 @@
 <a href=#2865 id=2865 data-nosnippet>2865</a>        <span class="kw">fn </span>signing_key() -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>CoreRsaPrivateSigningKey {
 <a href=#2866 id=2866 data-nosnippet>2866</a>            <span class="kw">static </span>KEY: OnceLock&lt;CoreRsaPrivateSigningKey&gt; = OnceLock::new();
 <a href=#2867 id=2867 data-nosnippet>2867</a>            KEY.get_or_init(|| {
-<a href=#2868 id=2868 data-nosnippet>2868</a>                <span class="kw">let </span>key = rsa::RsaPrivateKey::new(<span class="kw-2">&amp;mut </span>rand::thread_rng(), <span class="number">2048</span>).unwrap();
+<a href=#2868 id=2868 data-nosnippet>2868</a>                <span class="kw">let </span>key = rsa::PrivateKey::new(<span class="kw-2">&amp;mut </span>getrandom::SysRng, <span class="number">2048</span>).unwrap();
 <a href=#2869 id=2869 data-nosnippet>2869</a>                <span class="kw">let </span>pem = key.to_pkcs1_pem(Default::default()).unwrap();
 <a href=#2870 id=2870 data-nosnippet>2870</a>                CoreRsaPrivateSigningKey::from_pem(<span class="kw-2">&amp;</span>pem, <span class="prelude-val">None</span>).unwrap()
 <a href=#2871 id=2871 data-nosnippet>2871</a>            })

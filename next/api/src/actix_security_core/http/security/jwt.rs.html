@@ -2794,7 +2794,7 @@
 <a href=#2794 id=2794 data-nosnippet>2794</a>        <span class="kw">use super</span>::<span class="kw-2">*</span>;
 <a href=#2795 id=2795 data-nosnippet>2795</a>        <span class="kw">use </span>rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
 <a href=#2796 id=2796 data-nosnippet>2796</a>        <span class="kw">use </span>rsa::pkcs8::{EncodePublicKey, LineEnding};
-<a href=#2797 id=2797 data-nosnippet>2797</a>        <span class="kw">use </span>rsa::RsaPrivateKey;
+<a href=#2797 id=2797 data-nosnippet>2797</a>        <span class="kw">use </span>rsa::PrivateKey;
 <a href=#2798 id=2798 data-nosnippet>2798</a>        <span class="kw">use </span>std::panic::{catch_unwind, AssertUnwindSafe};
 <a href=#2799 id=2799 data-nosnippet>2799</a>        <span class="kw">use </span>std::sync::OnceLock;
 <a href=#2800 id=2800 data-nosnippet>2800</a>
@@ -2812,9 +2812,9 @@
 <a href=#2812 id=2812 data-nosnippet>2812</a>            Algorithm::EdDSA,
 <a href=#2813 id=2813 data-nosnippet>2813</a>        ];
 <a href=#2814 id=2814 data-nosnippet>2814</a>
-<a href=#2815 id=2815 data-nosnippet>2815</a>        <span class="kw">fn </span>rsa_key() -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>RsaPrivateKey {
-<a href=#2816 id=2816 data-nosnippet>2816</a>            <span class="kw">static </span>KEY: OnceLock&lt;RsaPrivateKey&gt; = OnceLock::new();
-<a href=#2817 id=2817 data-nosnippet>2817</a>            KEY.get_or_init(|| RsaPrivateKey::new(<span class="kw-2">&amp;mut </span>rand::thread_rng(), <span class="number">2048</span>).unwrap())
+<a href=#2815 id=2815 data-nosnippet>2815</a>        <span class="kw">fn </span>rsa_key() -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>PrivateKey {
+<a href=#2816 id=2816 data-nosnippet>2816</a>            <span class="kw">static </span>KEY: OnceLock&lt;PrivateKey&gt; = OnceLock::new();
+<a href=#2817 id=2817 data-nosnippet>2817</a>            KEY.get_or_init(|| PrivateKey::new(<span class="kw-2">&amp;mut </span>getrandom::SysRng, <span class="number">2048</span>).unwrap())
 <a href=#2818 id=2818 data-nosnippet>2818</a>        }
 <a href=#2819 id=2819 data-nosnippet>2819</a>
 <a href=#2820 id=2820 data-nosnippet>2820</a>        <span class="kw">fn </span>private_pem() -&gt; String {
@@ -2899,7 +2899,7 @@
 <a href=#2899 id=2899 data-nosnippet>2899</a>
 <a href=#2900 id=2900 data-nosnippet>2900</a>        <span class="attr">#[test]
 <a href=#2901 id=2901 data-nosnippet>2901</a>        </span><span class="kw">fn </span>short_rsa_key_is_refused() {
-<a href=#2902 id=2902 data-nosnippet>2902</a>            <span class="kw">let </span>key = RsaPrivateKey::new(<span class="kw-2">&amp;mut </span>rand::thread_rng(), <span class="number">1024</span>).unwrap();
+<a href=#2902 id=2902 data-nosnippet>2902</a>            <span class="kw">let </span>key = PrivateKey::new(<span class="kw-2">&amp;mut </span>getrandom::SysRng, <span class="number">1024</span>).unwrap();
 <a href=#2903 id=2903 data-nosnippet>2903</a>            <span class="kw">let </span>private = key.to_pkcs1_pem(LineEnding::LF).unwrap().to_string();
 <a href=#2904 id=2904 data-nosnippet>2904</a>            <span class="kw">let </span>public = key
 <a href=#2905 id=2905 data-nosnippet>2905</a>                .to_public_key()

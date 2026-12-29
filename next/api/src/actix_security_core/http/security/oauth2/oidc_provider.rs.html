@@ -304,7 +304,7 @@
 <a href=#304 id=304 data-nosnippet>304</a>        <span class="kw">static </span>KEYS: OnceLock&lt;[CoreRsaPrivateSigningKey; <span class="number">2</span>]&gt; = OnceLock::new();
 <a href=#305 id=305 data-nosnippet>305</a>        KEYS.get_or_init(|| {
 <a href=#306 id=306 data-nosnippet>306</a>            [<span class="string">"first"</span>, <span class="string">"second"</span>].map(|kid| {
-<a href=#307 id=307 data-nosnippet>307</a>                <span class="kw">let </span>key = rsa::RsaPrivateKey::new(<span class="kw-2">&amp;mut </span>rand::thread_rng(), <span class="number">2048</span>).unwrap();
+<a href=#307 id=307 data-nosnippet>307</a>                <span class="kw">let </span>key = rsa::PrivateKey::new(<span class="kw-2">&amp;mut </span>getrandom::SysRng, <span class="number">2048</span>).unwrap();
 <a href=#308 id=308 data-nosnippet>308</a>                <span class="kw">let </span>pem = key.to_pkcs1_pem(Default::default()).unwrap();
 <a href=#309 id=309 data-nosnippet>309</a>                <span class="kw">let </span>kid = JsonWebKeyId::new(kid.to_string());
 <a href=#310 id=310 data-nosnippet>310</a>                CoreRsaPrivateSigningKey::from_pem(<span class="kw-2">&amp;</span>pem, <span class="prelude-val">Some</span>(kid)).unwrap()

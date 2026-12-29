@@ -140,14 +140,16 @@ A check that breaks off counts as a failure because it may do so for one account
 
 ### Two Events for Each Login
 
-The attempt and the authenticator both write to the audit log, so each login is there twice:
+With the `audit` feature, the attempt and the authenticator both write to the audit log. A login whose password was checked is there twice:
 
 ```text
 AUTHENTICATION_FAILURE user="user" client_ip=- reason=bad_credentials
 AUTHENTICATION_FAILURE client_ip=127.0.0.1 reason=bad_credentials
 ```
 
-`authenticate` does not know the address, and `begin_attempt` writes it. To count the failures, count the events with an address. With the guard described below there is one event, with the name and the address.
+`authenticate` does not know the address, and `begin_attempt` writes it. To count the wrong passwords, count the `AUTHENTICATION_FAILURE` events that have an address and the reason `bad_credentials`. A login refused by the lock before the check has one event, with the reason `account_locked`.
+
+With the guard described below, each login has one event. It has the address if the handler calls `authenticate_from`.
 
 ### Handler or Guard
 

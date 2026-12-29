@@ -156,10 +156,10 @@ cargo test -p actix-security-examples -- --nocapture
 | [`api_key_auth`](src/api_key_auth/) | API keys sent in a header | `api-key` | 8080 |
 | [`audit_logging`](src/audit_logging/) | Audit events written to a log of their own | `audit`, `http-basic`, `argon2` | 8080 |
 | [`custom_expressions`](src/custom_expressions/) | `#[pre_authorize]` with your own functions and the parameters of the handler | `macros`, `http-basic`, `argon2` | 8080 |
-| [`ldap_auth`](src/ldap_auth/) | LDAP authentication, with a mock directory | `ldap` | 8080 |
+| [`ldap_auth`](src/ldap_auth/) | LDAP authentication, with a mock directory | `ldap`, `test-util` | 8080 |
 | [`oauth2_google`](src/oauth2_google/) | Login with Google | `oauth2`, `session`, `csrf` | 8080 |
 | [`resource_server`](src/resource_server/) | API accepting Keycloak access tokens (JWK Set or introspection) | `resource-server` | 8080 |
-| [`saml_auth`](src/saml_auth/) | SAML 2.0 single sign-on | `saml`, `session`, `csrf` | 8080 |
+| [`saml_auth`](src/saml_auth/) | SAML 2.0 single sign-on | `saml`, `session`, `form-login`, `csrf` | 8080 |
 | [`websocket_auth`](src/websocket_auth/) | WebSocket handshake with a JWT and an origin check | `websocket`, `jwt`, `argon2` | 8080 |
 | [`security_complete`](src/security_complete/) | The main protections combined | `form-login`, `csrf`, `rate-limit`, `account-lock`, `audit` | 8082 |
 

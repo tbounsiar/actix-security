@@ -1,5 +1,19 @@
 # Migration Guide
 
+## Upgrading from 0.7 to 0.8
+
+```toml
+[dependencies]
+actix-security = "0.8"
+```
+
+No signature and no default changes. Two things to check:
+
+- With `oauth2`, a provider that signs with an RSA key of less than 1024 bits is refused.
+- `saml` and `oauth2` no longer bring `rsa` 0.9. If you ignore RUSTSEC-2023-0071 in your own audit configuration because of them, check with `cargo tree -i rsa` that nothing else needs the exception, and remove it.
+
+0.8 also adds a [default login page](../authentication/login-page.md) for form login. An application that has its own page keeps it.
+
 ## Upgrading from 0.6 to 0.7
 
 0.7 finishes the work on the security audit. Several fixes change a default or a signature. `CHANGELOG.md` has the full list; this section covers what can break a 0.6 application or change how it behaves.
@@ -392,7 +406,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = "0.7"
+actix-security = "0.8"
 ```
 
 ### Step 2: Update Annotations

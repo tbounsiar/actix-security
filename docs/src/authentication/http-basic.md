@@ -237,7 +237,7 @@ HTTP Basic authentication requires the `http-basic` feature flag:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.7", features = ["http-basic"] }
+actix-security = { version = "0.8", features = ["http-basic"] }
 ```
 
 This feature is enabled by default.

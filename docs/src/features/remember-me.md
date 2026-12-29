@@ -8,7 +8,7 @@ Add the `remember-me` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.7", features = ["remember-me"] }
+actix-security = { version = "0.8", features = ["remember-me"] }
 ```
 
 Note: The `remember-me` feature automatically enables the `session` feature.

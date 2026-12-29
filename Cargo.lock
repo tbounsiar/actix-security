@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "actix-security"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "actix-security-codegen",
  "actix-security-core",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "actix-security-codegen"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "actix-security-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "actix-service",
  "actix-session",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "actix-security-examples"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "actix-http",
  "actix-rt",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "actix-security-test"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "actix-http",
  "actix-security",

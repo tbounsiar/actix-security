@@ -8,7 +8,7 @@ Add the `ldap` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.7", features = ["ldap"] }
+actix-security = { version = "0.8", features = ["ldap"] }
 ```
 
 The crate ships no LDAP client. Your application implements the `LdapOperations` trait over the client it uses, such as `ldap3`: see [Writing the Client](#writing-the-client).
@@ -254,7 +254,7 @@ Groups in the units below the base count, so whoever may create a group named `a
 
 ```toml
 [dev-dependencies]
-actix-security = { version = "0.7", features = ["ldap", "test-util"] }
+actix-security = { version = "0.8", features = ["ldap", "test-util"] }
 ```
 
 ```rust

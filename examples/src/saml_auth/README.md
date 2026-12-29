@@ -12,7 +12,7 @@ Add these dependencies to your `Cargo.toml`:
 [dependencies]
 actix-web = "4"
 actix-session = { version = "0.12", features = ["cookie-session"] }
-actix-security = { version = "0.7", features = ["saml", "session", "form-login", "csrf"] } # form-login: is_safe_redirect
+actix-security = { version = "0.8", features = ["saml", "session", "form-login", "csrf"] } # form-login: is_safe_redirect
 serde = { version = "1", features = ["derive"] }
 env_logger = "0.11"
 log = "0.4"

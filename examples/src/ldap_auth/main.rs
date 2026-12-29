@@ -34,6 +34,7 @@ use actix_security::http::security::{
 };
 use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
 use std::collections::HashMap;
+use std::net::TcpListener;
 
 /// Home page - requires authentication
 #[get("/")]
@@ -174,6 +175,8 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
+    let listener = TcpListener::bind("127.0.0.1:8080")?;
+
     println!("=== LDAP Authentication Example ===");
     println!("Server running at http://127.0.0.1:8080");
     println!();
@@ -195,7 +198,7 @@ async fn main() -> std::io::Result<()> {
 
     HttpServer::new(|| App::new().configure(routes))
         // Not for production: Basic credentials need HTTPS.
-        .bind("127.0.0.1:8080")?
+        .listen(listener)?
         .run()
         .await
 }

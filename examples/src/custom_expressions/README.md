@@ -37,7 +37,7 @@ The server will start at `http://localhost:8080`.
 | admin | admin | ADMIN, USER | users:read, users:write | Everything |
 | user | user | USER | users:read | Tenant 1 |
 | premium | premium | USER | users:read, premium:access | Search at any price |
-| guest | guest | GUEST | - | Public resources, search and orders under the limits |
+| guest | guest | GUEST | - | Resources named `public-...`, search and orders under the limits |
 
 ## Endpoints and Access Rules
 
@@ -45,7 +45,7 @@ The server will start at `http://localhost:8080`.
 |----------|------|-------------|
 | `/tenants/{tenant_id}` | `is_tenant_admin(#tenant_id)` | Tenant access |
 | `/tenants/{tenant_id}/settings` | `hasRole('ADMIN') OR is_tenant_admin(#tenant_id)` | Tenant settings |
-| `/resources/{resource_id}` | `can_access_resource(#resource_id)` | Resource access |
+| `/resources/{resource_id}` | `can_access_resource(#resource_id)` | Any resource for an admin, those whose id starts with `public-` for the others |
 | `/products/search?min_price=N` | `can_search_premium(#query)` | Search filtering |
 | `POST /orders` | `can_create_order(#body)` | Order creation |
 | `POST /orders/bulk` | `hasRole('ADMIN') OR can_create_order(#body)` | Order creation |
@@ -63,6 +63,17 @@ curl -u admin:admin http://localhost:8080/tenants/123
 # User can only access tenant 1
 curl -u user:user http://localhost:8080/tenants/1       # OK
 curl -u user:user http://localhost:8080/tenants/2       # 403 Forbidden
+```
+
+### Resource Access
+
+```bash
+# Everyone can read a resource whose id starts with public-
+curl -u guest:guest http://localhost:8080/resources/public-1    # OK
+
+# The others are for the admin
+curl -i -u guest:guest http://localhost:8080/resources/1        # 403 Forbidden
+curl -u admin:admin http://localhost:8080/resources/1           # OK
 ```
 
 ### Combined Expressions

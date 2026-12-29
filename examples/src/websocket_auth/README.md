@@ -64,7 +64,7 @@ The server will start at `http://localhost:8080`.
 # Install websocat
 cargo install websocat
 
-# Get JWT token
+# Get JWT token (needs jq)
 TOKEN=$(curl -s -X POST http://localhost:8080/login \
   -H "Content-Type: application/json" \
   -d '{"username":"admin","password":"admin"}' | jq -r '.token')
@@ -81,10 +81,11 @@ websocat "ws://localhost:8080/ws/public" \
 
 ### Using a Browser
 
-1. Open http://localhost:8080/test
-2. Click "Login" to get a JWT token
-3. Click "Connect to /ws/public" (browsers can't set custom headers)
-4. Send messages and observe the responses
+Open http://localhost:8080/test. Click "Connect to /ws/public" and send messages.
+
+A page cannot set the `Authorization` header of a WebSocket, so it only reaches the public endpoint, as `anonymous`: "Send Admin Command" is refused, whoever logs in on the page. "Login" gives a token, with the `websocat` command that connects to `/ws` with it. Sent there with the token of `admin`, `admin-command` is accepted.
+
+An application whose pages need `/ws` authenticates the handshake with its session cookie, which the browser sends by itself. The origin check is then what keeps the other sites out. Do not put the token in the URL: it ends up in the logs.
 
 ## Security Features
 

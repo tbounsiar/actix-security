@@ -138,6 +138,17 @@ A check that breaks off counts as a failure because it may do so for one account
 
 `authenticate` runs the check off the worker threads and takes the same time for an unknown name.
 
+### Two Events for Each Login
+
+The attempt and the authenticator both write to the audit log, so each login is there twice:
+
+```text
+AUTHENTICATION_FAILURE user="user" client_ip=- reason=bad_credentials
+AUTHENTICATION_FAILURE client_ip=127.0.0.1 reason=bad_credentials
+```
+
+`authenticate` does not know the address, and `begin_attempt` writes it. To count the failures, count the events with an address. With the guard described below there is one event, with the name and the address.
+
 ### Handler or Guard
 
 `MemoryAuthenticator` and `UserDetailsAuthenticator` can count the attempts themselves, with `login_attempt_guard(locks)`. It is less code, and a locked account is answered like a wrong password. [security_complete](../security_complete/README.md) does that. Call `begin_attempt` yourself when the client has to be told about the lock.

@@ -243,7 +243,8 @@ async fn index() -> impl Responder {
             "POST /login": "Get JWT token",
             "GET /ws": "Secure WebSocket (auth + origin)",
             "GET /ws/config": "WebSocketSecurityConfig example",
-            "GET /ws/public": "Public WebSocket (origin check only)"
+            "GET /ws/public": "Public WebSocket (origin check only)",
+            "GET /test": "Browser test page"
         },
         "usage": {
             "1": "Get token: POST /login with {username, password}",
@@ -262,6 +263,7 @@ async fn test_page() -> impl Responder {
     <title>WebSocket Auth Test</title>
     <style>
         body { font-family: sans-serif; padding: 20px; max-width: 800px; margin: 0 auto; }
+        pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f0f0f0; padding: 10px; }
         #log { background: #f0f0f0; padding: 10px; height: 300px; overflow-y: scroll; font-family: monospace; }
         input, button { margin: 5px; padding: 8px; }
         button { cursor: pointer; background: #007bff; color: white; border: none; border-radius: 4px; }
@@ -274,26 +276,18 @@ async fn test_page() -> impl Responder {
     <h1>WebSocket Authentication Test</h1>
 
     <div class="section">
-        <h2>1. Get Token</h2>
-        <input id="username" placeholder="username" value="admin">
-        <input id="password" type="password" placeholder="password" value="admin">
-        <button onclick="login()">Login</button>
-        <div>Token: <code id="token">-</code></div>
-    </div>
-
-    <div class="section">
-        <h2>2. Connect WebSocket</h2>
-        <p><em>Note: Browsers don't support custom headers for WebSocket.</em></p>
-        <p>Use the public endpoint or test with websocat:</p>
+        <h2>1. Connect as anonymous</h2>
+        <p>A page cannot set the <code>Authorization</code> header of a WebSocket: it only reaches the public endpoint.</p>
         <button onclick="connectPublic()">Connect to /ws/public</button>
         <button onclick="disconnect()">Disconnect</button>
     </div>
 
     <div class="section">
-        <h2>3. Send Message</h2>
+        <h2>2. Send Message</h2>
         <input id="message" placeholder="message" style="width: 300px;">
         <button onclick="send()">Send</button>
         <button onclick="sendAdminCmd()">Send Admin Command</button>
+        <p>The admin command is refused here: the connection has no user.</p>
     </div>
 
     <div class="section">
@@ -302,26 +296,17 @@ async fn test_page() -> impl Responder {
     </div>
 
     <div class="section">
-        <h2>Test with websocat</h2>
-        <pre>
-# Install websocat
-cargo install websocat
-
-# Get token
-TOKEN=$(curl -s -X POST http://localhost:8080/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"admin"}' | jq -r '.token')
-
-# Connect with auth
-websocat "ws://localhost:8080/ws" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Origin: http://localhost:8080"
-        </pre>
+        <h2>3. Connect with a token</h2>
+        <input id="username" placeholder="username" value="admin">
+        <input id="password" type="password" placeholder="password" value="admin">
+        <button onclick="login()">Login</button>
+        <p>Then run this command, and send <code>admin-command</code>:</p>
+        <pre id="command">Log in to get the command</pre>
+        <p>It needs websocat: <code>cargo install websocat</code></p>
     </div>
 
     <script>
         let ws = null;
-        let token = null;
 
         function log(msg) {
             const el = document.getElementById('log');
@@ -344,8 +329,10 @@ websocat "ws://localhost:8080/ws" \
                 const data = await res.json();
 
                 if (data.token) {
-                    token = data.token;
-                    document.getElementById('token').innerText = token.substring(0, 30) + '...';
+                    document.getElementById('command').textContent =
+                        'websocat "ws://localhost:8080/ws" \\\n' +
+                        `  -H "Authorization: Bearer ${data.token}" \\\n` +
+                        '  -H "Origin: http://localhost:8080"';
                     log('Login successful!');
                 } else {
                     log('Login failed: ' + JSON.stringify(data));
@@ -447,6 +434,8 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
+    let server = run(TcpListener::bind("127.0.0.1:8080")?)?;
+
     println!("=== WebSocket Authentication Example ===");
     println!("Server running at http://localhost:8080");
     println!();
@@ -469,5 +458,5 @@ async fn main() -> std::io::Result<()> {
     );
     println!();
 
-    run(TcpListener::bind("127.0.0.1:8080")?)?.await
+    server.await
 }

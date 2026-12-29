@@ -72,10 +72,10 @@ curl -i http://127.0.0.1:8080/api/data
 curl -H "X-API-Key: sk_live_admin_key" http://127.0.0.1:8080/api/admin
 
 # Regular key accessing admin (403 Forbidden)
-curl -H "X-API-Key: sk_live_abc123" http://127.0.0.1:8080/api/admin
+curl -i -H "X-API-Key: sk_live_abc123" http://127.0.0.1:8080/api/admin
 
 # Disabled key (401 Unauthorized)
-curl -H "X-API-Key: sk_disabled_key" http://127.0.0.1:8080/api/data
+curl -i -H "X-API-Key: sk_disabled_key" http://127.0.0.1:8080/api/data
 ```
 
 ## Code Overview

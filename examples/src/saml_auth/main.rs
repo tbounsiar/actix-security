@@ -45,6 +45,7 @@ use actix_web::http::header::LOCATION;
 use actix_web::{get, post, web, App, HttpRequest, HttpResponse, HttpServer};
 use serde::Deserialize;
 use std::env;
+use std::net::TcpListener;
 use std::sync::LazyLock;
 
 /// Shared by the authenticator and the handlers.
@@ -332,6 +333,8 @@ async fn main() -> std::io::Result<()> {
     // restart. In production, load it from your secret store.
     let session_key = Key::generate();
 
+    let listener = TcpListener::bind("127.0.0.1:8080")?;
+
     println!("=== SAML 2.0 Authentication Example ===");
     println!("Entity ID (SP): {}", saml.config().entity_id);
     println!("IdP SSO URL: {}", saml.config().idp_sso_url);
@@ -340,7 +343,7 @@ async fn main() -> std::io::Result<()> {
     println!("cookie that ties a response to the browser that asked for it is set for that host.");
 
     HttpServer::new(move || App::new().configure(|cfg| routes(cfg, &saml, &session_key)))
-        .bind("127.0.0.1:8080")?
+        .listen(listener)?
         .run()
         .await
 }

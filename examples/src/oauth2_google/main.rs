@@ -36,6 +36,7 @@ use actix_web::http::header::LOCATION;
 use actix_web::{cookie::Key, get, post, web, App, HttpResponse, HttpServer};
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::net::TcpListener;
 use std::sync::LazyLock;
 
 /// Session key of the login in progress.
@@ -272,12 +273,14 @@ async fn main() -> std::io::Result<()> {
     // restart. In production, load it from your secret store.
     let session_key = Key::generate();
 
+    let listener = TcpListener::bind("127.0.0.1:8080")?;
+
     println!("=== Google Login Example ===");
     println!("Redirect URI: {}", client.config().redirect_uri);
     println!("Open http://localhost:8080 in your browser.");
 
     HttpServer::new(move || App::new().configure(|cfg| routes(cfg, &client, &session_key)))
-        .bind("127.0.0.1:8080")?
+        .listen(listener)?
         .run()
         .await
 }

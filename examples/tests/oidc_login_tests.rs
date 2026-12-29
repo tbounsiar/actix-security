@@ -29,7 +29,7 @@ use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
 use rsa::sha2::{Digest, Sha256};
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde_json::{json, Value};
 
 const CLIENT_ID: &str = "actix-app";
@@ -50,17 +50,17 @@ struct Grant {
 
 static GRANTS: Mutex<Option<HashMap<String, Grant>>> = Mutex::new(None);
 
-fn provider_key() -> &'static RsaPrivateKey {
-    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap())
+fn provider_key() -> &'static PrivateKey {
+    static KEY: OnceLock<PrivateKey> = OnceLock::new();
+    KEY.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
 }
 
-fn foreign_key() -> &'static RsaPrivateKey {
-    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap())
+fn foreign_key() -> &'static PrivateKey {
+    static KEY: OnceLock<PrivateKey> = OnceLock::new();
+    KEY.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
 }
 
-fn sign(key: &RsaPrivateKey, claims: &Value) -> String {
+fn sign(key: &PrivateKey, claims: &Value) -> String {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some("demo".to_string());
     let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
@@ -123,8 +123,8 @@ async fn certs() -> HttpResponse {
             "kid": "demo",
             "use": "sig",
             "alg": "RS256",
-            "n": URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()),
-            "e": URL_SAFE_NO_PAD.encode(key.e().to_bytes_be()),
+            "n": URL_SAFE_NO_PAD.encode(key.n_bytes()),
+            "e": URL_SAFE_NO_PAD.encode(key.e_bytes()),
         }]
     }))
 }
@@ -152,7 +152,7 @@ async fn token(form: web::Form<HashMap<String, String>>) -> HttpResponse {
 /// A user signing in at the provider.
 struct SignIn {
     nonce: Option<&'static str>,
-    access_key: &'static RsaPrivateKey,
+    access_key: &'static PrivateKey,
     access_claims: Value,
 }
 

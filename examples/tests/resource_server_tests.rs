@@ -23,7 +23,7 @@ use base64::Engine as _;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde_json::{json, Value};
 
 const ISSUER: &str = "https://idp.example.com/realms/demo";
@@ -31,22 +31,18 @@ const AUDIENCE: &str = "actix-api";
 const CLIENT_ID: &str = "actix-app";
 const CLIENT_SECRET: &str = "demo-secret";
 
-static PROVIDER_KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-static OTHER_KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+static PROVIDER_KEY: OnceLock<PrivateKey> = OnceLock::new();
+static OTHER_KEY: OnceLock<PrivateKey> = OnceLock::new();
 static PROVIDER: OnceLock<String> = OnceLock::new();
 static DECODER: OnceLock<JwkSetDecoder> = OnceLock::new();
 static INTROSPECTOR: OnceLock<OpaqueTokenIntrospector> = OnceLock::new();
 
-fn provider_key() -> &'static RsaPrivateKey {
-    PROVIDER_KEY.get_or_init(|| RsaPrivateKey::new(&mut rand_core(), 2048).unwrap())
+fn provider_key() -> &'static PrivateKey {
+    PROVIDER_KEY.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
 }
 
-fn other_key() -> &'static RsaPrivateKey {
-    OTHER_KEY.get_or_init(|| RsaPrivateKey::new(&mut rand_core(), 2048).unwrap())
-}
-
-fn rand_core() -> rsa::rand_core::OsRng {
-    rsa::rand_core::OsRng
+fn other_key() -> &'static PrivateKey {
+    OTHER_KEY.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
 }
 
 #[get("/api/me")]
@@ -104,8 +100,8 @@ fn spawn_provider() -> String {
             "kid": "demo",
             "use": "sig",
             "alg": "RS256",
-            "n": URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()),
-            "e": URL_SAFE_NO_PAD.encode(key.e().to_bytes_be()),
+            "n": URL_SAFE_NO_PAD.encode(key.n_bytes()),
+            "e": URL_SAFE_NO_PAD.encode(key.e_bytes()),
         }]
     })
     .to_string();
@@ -192,7 +188,7 @@ fn claims(sub: &str, roles: &[&str]) -> Value {
     })
 }
 
-fn token(key: &RsaPrivateKey, claims: &Value) -> String {
+fn token(key: &PrivateKey, claims: &Value) -> String {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some("demo".into());
     let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();

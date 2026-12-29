@@ -304,7 +304,7 @@ mod tests {
         static KEYS: OnceLock<[CoreRsaPrivateSigningKey; 2]> = OnceLock::new();
         KEYS.get_or_init(|| {
             ["first", "second"].map(|kid| {
-                let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+                let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
                 let pem = key.to_pkcs1_pem(Default::default()).unwrap();
                 let kid = JsonWebKeyId::new(kid.to_string());
                 CoreRsaPrivateSigningKey::from_pem(&pem, Some(kid)).unwrap()

@@ -2794,7 +2794,7 @@ mod tests {
         use super::*;
         use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
         use rsa::pkcs8::{EncodePublicKey, LineEnding};
-        use rsa::RsaPrivateKey;
+        use rsa::PrivateKey;
         use std::panic::{catch_unwind, AssertUnwindSafe};
         use std::sync::OnceLock;
 
@@ -2812,9 +2812,9 @@ mod tests {
             Algorithm::EdDSA,
         ];
 
-        fn rsa_key() -> &'static RsaPrivateKey {
-            static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-            KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+        fn rsa_key() -> &'static PrivateKey {
+            static KEY: OnceLock<PrivateKey> = OnceLock::new();
+            KEY.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
         }
 
         fn private_pem() -> String {
@@ -2899,7 +2899,7 @@ mod tests {
 
         #[test]
         fn short_rsa_key_is_refused() {
-            let key = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+            let key = PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
             let private = key.to_pkcs1_pem(LineEnding::LF).unwrap().to_string();
             let public = key
                 .to_public_key()

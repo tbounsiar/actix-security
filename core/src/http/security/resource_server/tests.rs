@@ -7,7 +7,7 @@ use futures_util::future::BoxFuture;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde_json::{json, Value};
 
 use super::jwks::JwkSetFetcher;
@@ -16,26 +16,26 @@ use super::*;
 const ISSUER: &str = "https://idp.example.com";
 const AUDIENCE: &str = "orders-api";
 
-static KEY_A: OnceLock<RsaPrivateKey> = OnceLock::new();
-static KEY_B: OnceLock<RsaPrivateKey> = OnceLock::new();
+static KEY_A: OnceLock<PrivateKey> = OnceLock::new();
+static KEY_B: OnceLock<PrivateKey> = OnceLock::new();
 const URI: &str = "https://idp.example.com/jwks";
 
-fn key_a() -> &'static RsaPrivateKey {
-    KEY_A.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+fn key_a() -> &'static PrivateKey {
+    KEY_A.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
 }
 
-fn key_b() -> &'static RsaPrivateKey {
-    KEY_B.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+fn key_b() -> &'static PrivateKey {
+    KEY_B.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
 }
 
-fn jwk(key: &RsaPrivateKey, kid: &str) -> Value {
+fn jwk(key: &PrivateKey, kid: &str) -> Value {
     json!({
         "kty": "RSA",
         "kid": kid,
         "use": "sig",
         "alg": "RS256",
-        "n": URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()),
-        "e": URL_SAFE_NO_PAD.encode(key.e().to_bytes_be()),
+        "n": URL_SAFE_NO_PAD.encode(key.n_bytes()),
+        "e": URL_SAFE_NO_PAD.encode(key.e_bytes()),
     })
 }
 
@@ -60,7 +60,7 @@ fn claims() -> Value {
     })
 }
 
-fn sign_with(key: &RsaPrivateKey, alg: Algorithm, kid: Option<&str>, claims: &Value) -> String {
+fn sign_with(key: &PrivateKey, alg: Algorithm, kid: Option<&str>, claims: &Value) -> String {
     let mut header = Header::new(alg);
     header.kid = kid.map(str::to_owned);
     let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
@@ -72,7 +72,7 @@ fn sign_with(key: &RsaPrivateKey, alg: Algorithm, kid: Option<&str>, claims: &Va
     .unwrap()
 }
 
-fn sign(key: &RsaPrivateKey, kid: &str, claims: &Value) -> String {
+fn sign(key: &PrivateKey, kid: &str, claims: &Value) -> String {
     sign_with(key, Algorithm::RS256, Some(kid), claims)
 }
 
@@ -376,8 +376,8 @@ mod decoding {
         let fetcher = FakeFetcher::serving(jwk_set(vec![json!({
             "kty": "RSA",
             "kid": "a",
-            "n": URL_SAFE_NO_PAD.encode(key_a().n().to_bytes_be()),
-            "e": URL_SAFE_NO_PAD.encode(key_a().e().to_bytes_be()),
+            "n": URL_SAFE_NO_PAD.encode(key_a().n_bytes()),
+            "e": URL_SAFE_NO_PAD.encode(key_a().e_bytes()),
         })]));
         let decoder = decoder(config(), &fetcher);
         let token = sign_with(key_a(), Algorithm::RS384, Some("a"), &claims());
@@ -395,7 +395,7 @@ mod decoding {
         let decoder = decoder(config(), &fetcher);
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some("a".into());
-        let public_der = key_a().n().to_bytes_be();
+        let public_der = key_a().n_bytes();
         let token = encode(
             &header,
             &claims(),
@@ -633,7 +633,7 @@ mod key_set {
 
     #[actix_web::test]
     async fn short_rsa_keys_are_ignored() {
-        let short = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let short = PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
         let fetcher = FakeFetcher::serving(jwk_set(vec![jwk(&short, "short"), jwk(key_a(), "a")]));
         let decoder = decoder(config(), &fetcher);
         assert_eq!(

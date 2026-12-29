@@ -20,13 +20,14 @@ use actix_security::http::security::{
     PasswordCheckError, PasswordEncoder, RequestMatcherAuthorizer, SecurityHeaders,
     SessionAuthenticator, SessionConfig, SessionFixationStrategy, User,
 };
+use actix_security_examples::page::{page, style};
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{
     cookie::Key,
     dev::Server,
     get,
     http::header::{HeaderValue, RETRY_AFTER},
-    post, web, App, HttpMessage, HttpRequest, HttpResponse, HttpServer, Responder,
+    post, web, App, HttpMessage, HttpRequest, HttpServer, Responder,
 };
 use std::net::TcpListener;
 use std::sync::LazyLock;
@@ -88,41 +89,24 @@ fn escape_html(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// The style sheet of the home page has its own URL:
-/// `SecurityHeaders::strict()` refuses inline styles.
-#[get("/style.css")]
-async fn style() -> impl Responder {
-    HttpResponse::Ok()
-        .content_type("text/css; charset=utf-8")
-        .body(include_str!("style.css"))
-}
-
 /// Home page - requires authentication
 #[get("/")]
 async fn index(req: HttpRequest, user: AuthenticatedUser) -> impl Responder {
-    let html = format!(
-        r#"<!DOCTYPE html>
-<html>
-<head>
-    <title>Home</title>
-    <link rel="stylesheet" href="/style.css">
-</head>
-<body>
-    <h1>Welcome, {}!</h1>
+    page(
+        "Form Login Example",
+        "Home",
+        &format!(
+            r#"<p>Welcome, {}!</p>
     <p>Roles: {}</p>
     <form action="/logout" method="post">
         <input type="hidden" name="_csrf" value="{}">
         <button type="submit">Logout</button>
-    </form>
-</body>
-</html>"#,
-        escape_html(user.get_username()),
-        escape_html(&user.get_roles().join(", ")),
-        csrf_token(&req)
-    );
-    HttpResponse::Ok()
-        .content_type("text/html; charset=utf-8")
-        .body(html)
+    </form>"#,
+            escape_html(user.get_username()),
+            escape_html(&user.get_roles().join(", ")),
+            csrf_token(&req)
+        ),
+    )
 }
 
 /// Login page (GET), the default one of the library. A failed login comes back

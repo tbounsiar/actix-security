@@ -39,6 +39,7 @@ use actix_security::http::security::{
     OptionalUser, SamlAuthenticator, SamlConfig, SessionAuthenticator, SessionConfig,
     SessionFixationStrategy,
 };
+use actix_security_examples::page::{page, style};
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::cookie::{time::Duration, Cookie, Key, SameSite};
 use actix_web::http::header::LOCATION;
@@ -58,39 +59,34 @@ static SESSION_CONFIG: LazyLock<SessionConfig> =
 /// Home page
 #[get("/")]
 async fn index(user: OptionalUser, csrf: web::ReqData<CsrfToken>) -> HttpResponse {
-    let content = match user.into_inner() {
-        Some(user) => format!(
-            r#"<p>NameID: <code>{}</code></p>
+    let (heading, content) = match user.into_inner() {
+        Some(user) => (
+            "Home",
+            format!(
+                r#"<p>NameID: <code>{}</code></p>
     <p>Roles: {}</p>
     <form method="post" action="/saml/logout">
         <input type="hidden" name="_csrf" value="{}">
         <button type="submit">Logout</button>
     </form>"#,
-            escape_html(user.get_username()),
-            escape_html(&user.get_roles().join(", ")),
-            csrf.value(),
+                escape_html(user.get_username()),
+                escape_html(&user.get_roles().join(", ")),
+                csrf.value(),
+            ),
         ),
-        None => format!(
-            r#"<form method="post" action="/saml/login">
+        None => (
+            "Sign in",
+            format!(
+                r#"<form method="post" action="/saml/login">
         <input type="hidden" name="_csrf" value="{}">
         <button type="submit">Login with SAML</button>
     </form>"#,
-            csrf.value(),
+                csrf.value(),
+            ),
         ),
     };
 
-    HttpResponse::Ok()
-        .content_type("text/html; charset=utf-8")
-        .body(format!(
-            r#"<!DOCTYPE html>
-<html>
-<head><title>SAML Auth Example</title></head>
-<body>
-    <h1>SAML 2.0 Authentication Example</h1>
-    {content}
-</body>
-</html>"#
-        ))
+    page("SAML 2.0 Authentication Example", heading, &content)
 }
 
 /// SP Metadata endpoint
@@ -237,6 +233,8 @@ pub fn routes(
         .cookie_secure(is_https(saml.config()))
         .build();
 
+    // Public: outside the scope below, and before it
+    cfg.service(style);
     cfg.app_data(saml.clone()).service(
         web::scope("")
             // The last middleware registered runs first: the session has to

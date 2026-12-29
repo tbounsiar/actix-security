@@ -1,0 +1,110 @@
+/* Pages of the examples. The colours, the frame, the fields and the button
+   are those of the default login page of the library. */
+:root {
+  color-scheme: light dark;
+  --page: #f4f5f7;
+  --surface: #ffffff;
+  --text: #1c2126;
+  --line: #d3d8de;
+  --field-line: #7a8490;
+  --accent: #1f5a94;
+  --accent-hover: #174672;
+  --on-accent: #ffffff;
+  --error: #b42318;
+  --error-surface: #fdf0f0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #14171a;
+    --surface: #1d2125;
+    --text: #e8eaed;
+    --line: #363c43;
+    --field-line: #7c8691;
+    --accent: #8ab8e6;
+    --accent-hover: #a8cbee;
+    --on-accent: #10202f;
+    --error: #f0837c;
+    --error-surface: #351d1d;
+  }
+}
+*, ::before, ::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--surface);
+  color: var(--text);
+  font: 1rem/1.5 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+main { max-width: 25rem; margin: 0 auto; padding: 1.5rem 1rem; }
+.app { margin: 0 0 .25rem; font-weight: 600; }
+h1 { margin: 0 0 1.5rem; font-size: 1.5rem; line-height: 1.25; font-weight: 600; }
+h2 { margin: 0 0 .75rem; font-size: 1.125rem; line-height: 1.25; font-weight: 600; }
+p { margin: 0 0 1rem; }
+a { color: var(--accent); }
+a:hover { color: var(--accent-hover); }
+code, pre { font-family: ui-monospace, monospace; font-size: .875rem; }
+.message {
+  margin: 0 0 1.5rem;
+  padding: .75rem 1rem;
+  border-inline-start: 4px solid var(--error);
+  background: var(--error-surface);
+}
+.message p { margin: 0; }
+.field { margin: 0 0 1rem; }
+.field label { display: block; margin: 0 0 .25rem; font-weight: 600; }
+.field input {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: .5rem .75rem;
+  border: 1px solid var(--field-line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+button {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  margin: 1.5rem 0 0;
+  padding: .5rem 1rem;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+button:hover, button:active { background: var(--accent-hover); }
+:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+main > :last-child { margin-bottom: 0; }
+.hint { margin: 1.5rem 0 0; }
+
+/* Test page of websocket_auth: several sections, so a wider frame */
+main:has(section) { max-width: 45rem; }
+section { margin: 1.5rem 0 0; padding: 1.5rem 0 0; border-top: 1px solid var(--line); }
+section > :last-child { margin-bottom: 0; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; margin: 0 0 1rem; }
+.actions button { width: auto; margin: 0; }
+.log, pre {
+  margin: 0 0 1rem;
+  padding: .75rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--page);
+}
+pre { white-space: pre-wrap; }
+.log { height: 18rem; overflow-y: auto; font-family: ui-monospace, monospace; font-size: .875rem; }
+
+@media (min-width: 40rem) {
+  body { background: var(--page); }
+  main {
+    margin: 4rem auto;
+    padding: 2rem;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface);
+  }
+}

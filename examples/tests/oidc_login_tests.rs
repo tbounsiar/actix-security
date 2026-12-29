@@ -254,6 +254,8 @@ macro_rules! assert_anonymous {
     ($browser:expr) => {{
         let home = $browser.get("/").await.body;
         assert!(home.contains(r#"action="/auth/login""#), "{home}");
+        assert!(home.contains(r#"href="/style.css""#), "{home}");
+        assert_eq!($browser.get("/style.css").await.status, StatusCode::OK);
         assert!(!home.contains(SUBJECT), "{home}");
     }};
 }

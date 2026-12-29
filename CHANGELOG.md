@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ErrorPages::render` gives the same pages from a handler. The book has a page
   on it, and the `form_login` example shows it.
 
+### Changed
+- The HTML pages of the examples share one stylesheet and one structure, those
+  of the default login page: light and dark, readable on a phone, with a label
+  on every field. The `form_login` and `security_complete` examples no longer
+  have a stylesheet of their own.
+
 ## [0.8.0] - 2026-12-29
 
 ### Security

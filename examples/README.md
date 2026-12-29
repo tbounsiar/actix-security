@@ -9,6 +9,8 @@ examples/
 ├── keycloak/                   # Keycloak compose + realm imported on startup
 ├── src/
 │   ├── lib.rs                  # Shared test utilities
+│   ├── page.rs                 # HTML frame of the example pages
+│   ├── style.css               # Their style sheet
 │   ├── basic_auth/             # HTTP Basic authentication
 │   │   ├── main.rs
 │   │   └── README.md

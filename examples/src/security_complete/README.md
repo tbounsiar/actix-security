@@ -162,7 +162,7 @@ curl -s -o /dev/null -D - http://localhost:8082/login
 # Cache-Control: no-cache, no-store, must-revalidate
 ```
 
-The policy refuses inline styles, so the CSS of the pages is served from `/style.css`.
+The policy refuses inline styles, so the CSS of the pages is served from `/style.css`. The file is `examples/src/style.css`, common to the examples with HTML pages.
 
 ## Code Overview
 

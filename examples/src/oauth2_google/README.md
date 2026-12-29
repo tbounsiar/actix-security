@@ -53,6 +53,7 @@ The server will start at `http://localhost:8080`.
 | `/auth/login` | POST | Start a login: redirect to Google. Needs the CSRF token |
 | `/auth/callback` | GET | Check the state, exchange the code, open the session |
 | `/logout` | POST | Close the session. Needs the CSRF token |
+| `/style.css` | GET | Style sheet of the examples, public |
 
 The callback answers `400` when this browser has no login in progress or the state is not the one of that login, and `401` when Google refused the login or the code or the ID token is not valid. The reason goes to the log, not to the browser.
 

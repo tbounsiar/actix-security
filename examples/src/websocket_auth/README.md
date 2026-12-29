@@ -47,6 +47,7 @@ The server will start at `http://localhost:8080`.
 | `/ws/config` | WebSocket | The same checks with `WebSocketSecurityConfig` |
 | `/ws/public` | WebSocket | Public WebSocket (origin check only) |
 | `/test` | GET | Browser test page |
+| `/style.css` | GET | Style sheet of the examples, public |
 
 ## Test Users
 

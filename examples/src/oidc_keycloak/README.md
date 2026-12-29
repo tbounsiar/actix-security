@@ -73,6 +73,7 @@ The example stops with a message when the secret is missing or when Keycloak can
 | `/auth/login` | POST | Start a login: redirect to Keycloak. Needs the CSRF token |
 | `/auth/callback` | GET | Check the state, exchange the code, open the session |
 | `/logout` | POST | Close the session and redirect to the Keycloak logout. Needs the CSRF token |
+| `/style.css` | GET | Style sheet of the examples, public |
 
 The callback answers `400` when this browser has no login in progress or the state is not the one of that login, and `401` when Keycloak refused the login or the code or a token is not valid. The reason goes to the log, not to the browser.
 

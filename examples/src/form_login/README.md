@@ -47,7 +47,7 @@ The server will start at `http://localhost:8080`.
 | `/logout` | POST | Invalidate the session (`_csrf` field required) |
 | `/login.css` | GET | Style sheet of the login page, public |
 | `/error.css` | GET | Style sheet of the error pages, public |
-| `/style.css` | GET | Style sheet of the home page, public |
+| `/style.css` | GET | Style sheet of the home page, public. It is `examples/src/style.css`, common to the examples |
 
 ## Test Users
 

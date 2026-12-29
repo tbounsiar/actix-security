@@ -22,10 +22,12 @@ use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::pkcs1v15::Pkcs1v15Sign;
 use rsa::pkcs8::DecodePublicKey;
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use x509_cert::der::oid::ObjectIdentifier;
 use x509_cert::der::{Decode, Encode};
+use x509_cert::spki::SubjectPublicKeyInfoRef;
 use x509_cert::Certificate;
 
 use super::c14n::{self, Method};
@@ -34,7 +36,10 @@ use super::SamlError;
 use crate::http::security::constant_time::constant_time_eq;
 
 /// Smallest RSA modulus accepted for signature verification.
-const MIN_RSA_BITS: usize = 2048;
+const MIN_RSA_BITS: u32 = 2048;
+
+/// `rsaEncryption`, the algorithm of a key that may sign with PKCS#1 v1.5.
+const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 
 const ALG_RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 const ALG_RSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#rsa-sha1";
@@ -66,9 +71,7 @@ impl HashAlgorithm {
 
     fn pkcs1v15(self) -> Pkcs1v15Sign {
         match self {
-            // `rsa` 0.9 implements an earlier `digest` than `sha2` 0.11, so
-            // the padding takes the `sha2` that `rsa` itself exports.
-            HashAlgorithm::Sha256 => Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+            HashAlgorithm::Sha256 => Pkcs1v15Sign::new::<Sha256>(),
             HashAlgorithm::Sha1 => Pkcs1v15Sign {
                 hash_len: Some(20),
                 prefix: Box::new(SHA1_DIGEST_INFO_PREFIX),
@@ -80,7 +83,7 @@ impl HashAlgorithm {
 /// The IdP's RSA public key, taken from its certificate.
 #[derive(Debug, Clone)]
 pub(super) struct IdpVerifyingKey {
-    key: RsaPublicKey,
+    key: PublicKey,
 }
 
 impl IdpVerifyingKey {
@@ -111,13 +114,13 @@ impl IdpVerifyingKey {
                             "idp_certificate has an unreadable public key".into(),
                         )
                     })?;
-                RsaPublicKey::from_public_key_der(&spki).map_err(|_| {
+                public_key_from_spki(&spki).ok_or_else(|| {
                     SamlError::Configuration("idp_certificate does not hold an RSA key".into())
                 })?
             }
-            Err(_) => RsaPublicKey::from_public_key_der(&der)
-                .or_else(|_| RsaPublicKey::from_pkcs1_der(&der))
-                .map_err(|_| {
+            Err(_) => public_key_from_spki(&der)
+                .or_else(|| PublicKey::from_pkcs1_der(&der).ok())
+                .ok_or_else(|| {
                     SamlError::Configuration(
                         "idp_certificate is neither an X.509 certificate nor an RSA public key"
                             .into(),
@@ -125,7 +128,7 @@ impl IdpVerifyingKey {
                 })?,
         };
 
-        if key.n().bits() < MIN_RSA_BITS {
+        if key.n().bit_width() < MIN_RSA_BITS {
             return Err(SamlError::Configuration(format!(
                 "idp_certificate RSA key is shorter than {} bits",
                 MIN_RSA_BITS
@@ -139,6 +142,17 @@ impl IdpVerifyingKey {
             .verify(algorithm.pkcs1v15(), &algorithm.digest(data), signature)
             .is_ok()
     }
+}
+
+/// The RSA key of a DER `SubjectPublicKeyInfo`.
+fn public_key_from_spki(der: &[u8]) -> Option<PublicKey> {
+    // `rsa` also decodes keys marked `id-RSASSA-PSS`. Their owner restricts
+    // them to PSS, and the signatures verified here are PKCS#1 v1.5.
+    let spki = SubjectPublicKeyInfoRef::try_from(der).ok()?;
+    if spki.algorithm.oid != RSA_ENCRYPTION {
+        return None;
+    }
+    PublicKey::from_public_key_der(der).ok()
 }
 
 /// Verifies that `signature`, a direct child of `signed`, is a valid
@@ -286,7 +300,7 @@ fn decode_base64_text(node: Node<'_, '_>) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub(super) mod test_signer {
     use super::*;
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
 
     /// How the test signer shapes the signature.
     pub(crate) struct SignOptions<'a> {
@@ -323,7 +337,7 @@ pub(super) mod test_signer {
         xml: &str,
         marker: &str,
         element_id: &str,
-        key: &RsaPrivateKey,
+        key: &PrivateKey,
         options: &SignOptions<'_>,
     ) -> String {
         assert_eq!(xml.matches(marker).count(), 1, "marker must appear once");

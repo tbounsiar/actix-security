@@ -25,7 +25,7 @@ use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
 use rsa::sha2::{Digest, Sha256};
 use rsa::signature::{SignatureEncoding, Signer};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 
 const IDP: &str = "https://idp.example.com";
 const ENTITY_ID: &str = "http://localhost:8080/saml/metadata";
@@ -33,9 +33,9 @@ const ACS_URL: &str = "http://localhost:8080/saml/acs";
 const REQUEST_COOKIE: &str = "saml-request";
 const USER: &str = "alice@example.org";
 
-fn idp_key() -> &'static RsaPrivateKey {
-    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap())
+fn idp_key() -> &'static PrivateKey {
+    static KEY: OnceLock<PrivateKey> = OnceLock::new();
+    KEY.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
 }
 
 /// A response with a signed assertion for `alice`, as the IdP posts it.

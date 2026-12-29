@@ -2865,7 +2865,7 @@ mod tests {
         fn signing_key() -> &'static CoreRsaPrivateSigningKey {
             static KEY: OnceLock<CoreRsaPrivateSigningKey> = OnceLock::new();
             KEY.get_or_init(|| {
-                let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+                let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
                 let pem = key.to_pkcs1_pem(Default::default()).unwrap();
                 CoreRsaPrivateSigningKey::from_pem(&pem, None).unwrap()
             })

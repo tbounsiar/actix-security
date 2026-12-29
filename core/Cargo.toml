@@ -104,7 +104,7 @@ actix-session = { version = "0.12", optional = true }
 
 # OAuth2/OIDC Authentication (optional)
 oauth2 = { version = "5", optional = true }
-openidconnect = { version = "4", optional = true }
+openidconnect = { version = "4.1.1", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 url = { version = "2", optional = true }
 
@@ -120,7 +120,7 @@ subtle = "2"
 hmac = { version = "0.13", optional = true }
 sha2 = { version = "0.11", optional = true }
 roxmltree = { version = "0.21.3", optional = true }
-rsa = { version = "0.9", features = ["sha2"], optional = true }
+rsa = { version = "0.10", features = ["pkcs1v15"], optional = true }
 x509-cert = { version = "0.2", optional = true }
 sha1 = { version = "0.11", optional = true }
 flate2 = { version = "1", optional = true }
@@ -129,6 +129,7 @@ log = { version = "0.4", optional = true }
 [dev-dependencies]
 actix-session = { version = "0.12", features = ["cookie-session"] }
 base64 = "0.23"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 log = "0.4"
-rsa = "0.9"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 tokio = { version = "1", features = ["macros", "rt"] }

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `rsa` 0.9 is no longer a dependency: it is open to a timing attack on
+  private keys (RUSTSEC-2023-0071). `saml` moves to `rsa` 0.10, and `oauth2`
+  requires `openidconnect` 4.1.1, which does the same. Neither feature was
+  exposed: they only verify signatures. Both now accept provider keys of up
+  to 8192 bits, instead of 4096, and `oauth2` refuses keys of less than 1024
+  bits.
+
 ### Added
 - `LoginPage`, a default login page for form login: one HTML page and one
   stylesheet, light and dark, without a script, that work under

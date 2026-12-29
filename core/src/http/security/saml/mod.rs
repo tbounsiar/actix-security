@@ -2484,7 +2484,7 @@ mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use rsa::pkcs8::EncodePublicKey;
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use std::sync::OnceLock;
 
     const SP: &str = "https://sp.example.com";
@@ -2494,21 +2494,21 @@ mod tests {
     const ASSERTION_MARKER: &str = "<!--assertion-signature-->";
     const RESPONSE_MARKER: &str = "<!--response-signature-->";
 
-    static IDP_KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    static ATTACKER_KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+    static IDP_KEY: OnceLock<PrivateKey> = OnceLock::new();
+    static ATTACKER_KEY: OnceLock<PrivateKey> = OnceLock::new();
 
     /// The test IdP's signing key, generated once per test binary.
-    fn idp_key() -> &'static RsaPrivateKey {
-        IDP_KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+    fn idp_key() -> &'static PrivateKey {
+        IDP_KEY.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
     }
 
     /// A key the SP does not trust.
-    fn attacker_key() -> &'static RsaPrivateKey {
-        ATTACKER_KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+    fn attacker_key() -> &'static PrivateKey {
+        ATTACKER_KEY.get_or_init(|| PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap())
     }
 
     /// SPKI PEM of a key's public half.
-    fn public_key_pem(key: &RsaPrivateKey) -> String {
+    fn public_key_pem(key: &PrivateKey) -> String {
         key.to_public_key()
             .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
             .unwrap()
@@ -2517,7 +2517,7 @@ mod tests {
     /// DER X.509 certificate (base64) for `key` with a placeholder
     /// self-signature; the verifier never checks the certificate's own
     /// signature, only the key it carries.
-    fn certificate_base64(key: &RsaPrivateKey) -> String {
+    fn certificate_base64(key: &PrivateKey) -> String {
         use x509_cert::der::asn1::{BitString, UtcTime};
         use x509_cert::der::oid::ObjectIdentifier;
         use x509_cert::der::{Decode, Encode};
@@ -2614,7 +2614,7 @@ mod tests {
         authn_instant: Option<String>,
         sign_assertion: bool,
         sign_response: bool,
-        signing_key: &'static RsaPrivateKey,
+        signing_key: &'static PrivateKey,
         sign_options: SignOptions<'static>,
     }
 
@@ -2924,7 +2924,7 @@ mod tests {
             Err(SamlError::Configuration(_))
         ));
 
-        let short_key = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let short_key = PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
         let too_short = valid
             .clone()
             .want_assertions_signed(true)
@@ -2957,6 +2957,32 @@ mod tests {
 
         let attacker = signed_config().idp_certificate(certificate_base64(attacker_key()));
         assert_signature_failure(process(attacker, ResponseBuilder::signed));
+    }
+
+    /// A key marked for RSA-PSS must not verify PKCS#1 v1.5 signatures.
+    #[test]
+    fn test_pss_only_key_is_refused() {
+        use rsa::pkcs8::DecodePublicKey;
+        use x509_cert::der::oid::ObjectIdentifier;
+        use x509_cert::der::{Decode, Encode};
+        use x509_cert::Certificate;
+
+        let der = STANDARD.decode(certificate_base64(idp_key())).unwrap();
+        let mut certificate = Certificate::from_der(&der).unwrap();
+        let spki = &mut certificate.tbs_certificate.subject_public_key_info;
+        spki.algorithm.oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+        spki.algorithm.parameters = None;
+        let spki = spki.to_der().unwrap();
+        // The key is refused for its algorithm, not because it is malformed.
+        assert!(rsa::PublicKey::from_public_key_der(&spki).is_ok());
+
+        for der in [spki, certificate.to_der().unwrap()] {
+            let config = signed_config().idp_certificate(STANDARD.encode(der));
+            assert!(matches!(
+                config.validate(),
+                Err(SamlError::Configuration(_))
+            ));
+        }
     }
 
     #[test]

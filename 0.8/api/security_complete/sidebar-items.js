@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["authorizer","csrf_token","escape_html","login","main","page","run","session_authenticator","trusted_proxies","users"],"static":["SESSION_CONFIG"],"struct":["admin","health","index","login_page","logout","style"]};

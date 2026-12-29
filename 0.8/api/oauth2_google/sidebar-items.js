@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["EMAIL","PENDING_LOGIN"],"fn":["authenticator","config_from_env","escape_html","google_config","main","required","routes","see_other"],"static":["SESSION_CONFIG"],"struct":["CallbackQuery","PendingLogin","callback","index","login","logout"]};

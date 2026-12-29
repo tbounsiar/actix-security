@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RoleHierarchyError"],"struct":["RoleHierarchy","RoleHierarchyBuilder","RoleHierarchyRoleBuilder"]};

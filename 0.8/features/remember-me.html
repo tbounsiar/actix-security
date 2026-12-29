@@ -1,0 +1,492 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Remember-Me - Actix Security</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="Spring Security-inspired authentication and authorization for Actix Web">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="../highlight.css">
+        <link rel="stylesheet" href="../tomorrow-night.css">
+        <link rel="stylesheet" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/pagetoc.css">
+
+    </head>
+    <body class="sidebar-visible no-js">
+    <div id="body-container">
+        <!-- Provide site root to javascript -->
+        <script>
+            var path_to_root = "../";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "ayu" : "light";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                var theme = localStorage.getItem('mdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            var theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('light')
+            html.classList.add(theme);
+            var body = document.querySelector('body');
+            body.classList.remove('no-js')
+            body.classList.add('js');
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            var body = document.querySelector('body');
+            var sidebar = null;
+            var sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            body.classList.remove('sidebar-visible');
+            body.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item affix "><a href="../introduction.html">Introduction</a></li><li class="chapter-item affix "><li class="part-title">Getting Started</li><li class="chapter-item "><a href="../getting-started/quick-start.html"><strong aria-hidden="true">1.</strong> Quick Start</a></li><li class="chapter-item "><a href="../getting-started/installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item "><a href="../getting-started/first-app.html"><strong aria-hidden="true">3.</strong> Your First Secured App</a></li><li class="chapter-item affix "><li class="part-title">Core Concepts</li><li class="chapter-item "><a href="../authentication/index.html"><strong aria-hidden="true">4.</strong> Authentication</a><a class="toggle"><div>❱</div></a></li><li><ol class="section"><li class="chapter-item "><a href="../authentication/memory.html"><strong aria-hidden="true">4.1.</strong> In-Memory Authentication</a></li><li class="chapter-item "><a href="../authentication/password-encoding.html"><strong aria-hidden="true">4.2.</strong> Password Encoding</a></li><li class="chapter-item "><a href="../authentication/http-basic.html"><strong aria-hidden="true">4.3.</strong> HTTP Basic</a></li><li class="chapter-item "><a href="../authentication/jwt.html"><strong aria-hidden="true">4.4.</strong> JWT Authentication</a></li><li class="chapter-item "><a href="../authentication/session-auth.html"><strong aria-hidden="true">4.5.</strong> Session Authentication</a></li><li class="chapter-item "><a href="../authentication/login-page.html"><strong aria-hidden="true">4.6.</strong> Default Login Page</a></li><li class="chapter-item "><a href="../authentication/oauth2.html"><strong aria-hidden="true">4.7.</strong> OAuth2 / OIDC</a></li><li class="chapter-item "><a href="../authentication/custom.html"><strong aria-hidden="true">4.8.</strong> Custom Authenticators</a></li></ol></li><li class="chapter-item "><a href="../authorization/index.html"><strong aria-hidden="true">5.</strong> Authorization</a><a class="toggle"><div>❱</div></a></li><li><ol class="section"><li class="chapter-item "><a href="../authorization/url-based.html"><strong aria-hidden="true">5.1.</strong> URL-Based Authorization</a></li><li class="chapter-item "><a href="../authorization/method-security.html"><strong aria-hidden="true">5.2.</strong> Method Security</a></li><li class="chapter-item "><a href="../authorization/roles-authorities.html"><strong aria-hidden="true">5.3.</strong> Roles vs Authorities</a></li><li class="chapter-item "><a href="../authorization/role-hierarchy.html"><strong aria-hidden="true">5.4.</strong> Role Hierarchy</a></li><li class="chapter-item "><a href="../authorization/permissions.html"><strong aria-hidden="true">5.5.</strong> Domain Object Permissions</a></li><li class="chapter-item "><a href="../authorization/custom.html"><strong aria-hidden="true">5.6.</strong> Custom Authorizers</a></li></ol></li><li class="chapter-item "><li class="part-title">Macros & Annotations</li><li class="chapter-item "><a href="../macros/index.html"><strong aria-hidden="true">6.</strong> Overview</a></li><li class="chapter-item "><a href="../macros/secured.html"><strong aria-hidden="true">7.</strong> @secured</a></li><li class="chapter-item "><a href="../macros/pre-authorize.html"><strong aria-hidden="true">8.</strong> @pre_authorize</a></li><li class="chapter-item "><a href="../macros/post-authorize.html"><strong aria-hidden="true">9.</strong> @post_authorize</a></li><li class="chapter-item "><a href="../macros/permit-all.html"><strong aria-hidden="true">10.</strong> @permit_all</a></li><li class="chapter-item "><a href="../macros/deny-all.html"><strong aria-hidden="true">11.</strong> @deny_all</a></li><li class="chapter-item "><a href="../macros/roles-allowed.html"><strong aria-hidden="true">12.</strong> @roles_allowed</a></li><li class="chapter-item affix "><li class="part-title">Security Expressions</li><li class="chapter-item "><a href="../expressions/index.html"><strong aria-hidden="true">13.</strong> Expression Language</a></li><li class="chapter-item "><a href="../expressions/builtin.html"><strong aria-hidden="true">14.</strong> Built-in Functions</a></li><li class="chapter-item "><a href="../expressions/custom.html"><strong aria-hidden="true">15.</strong> Custom Expressions</a></li><li class="chapter-item affix "><li class="part-title">Additional Features</li><li class="chapter-item "><a href="../features/security-headers.html"><strong aria-hidden="true">16.</strong> Security Headers</a></li><li class="chapter-item "><a href="../features/security-context.html"><strong aria-hidden="true">17.</strong> Security Context</a></li><li class="chapter-item "><a href="../features/csrf-protection.html"><strong aria-hidden="true">18.</strong> CSRF Protection</a></li><li class="chapter-item "><a href="../features/rate-limiting.html"><strong aria-hidden="true">19.</strong> Rate Limiting</a></li><li class="chapter-item "><a href="../features/account-locking.html"><strong aria-hidden="true">20.</strong> Account Locking</a></li><li class="chapter-item "><a href="../features/audit-logging.html"><strong aria-hidden="true">21.</strong> Audit Logging</a></li><li class="chapter-item expanded "><a href="../features/remember-me.html" class="active"><strong aria-hidden="true">22.</strong> Remember-Me</a></li><li class="chapter-item "><a href="../features/channel-security.html"><strong aria-hidden="true">23.</strong> Channel Security</a></li><li class="chapter-item "><a href="../features/websocket.html"><strong aria-hidden="true">24.</strong> WebSocket Security</a></li><li class="chapter-item "><a href="../features/api-key.html"><strong aria-hidden="true">25.</strong> API Key Authentication</a></li><li class="chapter-item "><a href="../features/resource-server.html"><strong aria-hidden="true">26.</strong> OAuth2 Resource Server</a></li><li class="chapter-item "><a href="../features/ldap.html"><strong aria-hidden="true">27.</strong> LDAP Authentication</a></li><li class="chapter-item "><a href="../features/saml.html"><strong aria-hidden="true">28.</strong> SAML 2.0 Authentication</a></li><li class="chapter-item affix "><li class="part-title">Advanced Topics</li><li class="chapter-item "><a href="../advanced/architecture.html"><strong aria-hidden="true">29.</strong> Architecture</a></li><li class="chapter-item "><a href="../advanced/extending.html"><strong aria-hidden="true">30.</strong> Extending the Framework</a></li><li class="chapter-item "><a href="../advanced/testing.html"><strong aria-hidden="true">31.</strong> Testing</a></li><li class="chapter-item "><a href="../advanced/limits.html"><strong aria-hidden="true">32.</strong> Limits and Responsibilities</a></li><li class="chapter-item affix "><li class="part-title">Reference</li><li class="chapter-item "><a href="../reference/api.html"><strong aria-hidden="true">33.</strong> API Documentation</a></li><li class="chapter-item "><a href="../reference/spring-comparison.html"><strong aria-hidden="true">34.</strong> Spring Security Comparison</a></li><li class="chapter-item "><a href="../reference/migration.html"><strong aria-hidden="true">35.</strong> Migration Guide</a></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <!-- Track and set sidebar scroll position -->
+        <script>
+            var sidebarScrollbox = document.querySelector('#sidebar .sidebar-scrollbox');
+            sidebarScrollbox.addEventListener('click', function(e) {
+                if (e.target.tagName === 'A') {
+                    sessionStorage.setItem('sidebar-scroll', sidebarScrollbox.scrollTop);
+                }
+            }, { passive: true });
+            var sidebarScrollTop = sessionStorage.getItem('sidebar-scroll');
+            sessionStorage.removeItem('sidebar-scroll');
+            if (sidebarScrollTop) {
+                // preserve sidebar scroll position when navigating via links within sidebar
+                sidebarScrollbox.scrollTop = sidebarScrollTop;
+            } else {
+                // scroll sidebar to current active section when navigating via "next/previous chapter" buttons
+                var activeSection = document.querySelector('#sidebar .active');
+                if (activeSection) {
+                    activeSection.scrollIntoView({ block: 'center' });
+                }
+            }
+        </script>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Actix Security</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/tbounsiar/actix-security" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/tbounsiar/actix-security/edit/main/docs/src/features/remember-me.md" title="Suggest an edit" aria-label="Suggest an edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="remember-me-authentication"><a class="header" href="#remember-me-authentication">Remember-Me Authentication</a></h1>
+<p>Remember-me authentication allows users to stay logged in across browser sessions using a persistent token stored in a cookie.</p>
+<h2 id="enabling-remember-me"><a class="header" href="#enabling-remember-me">Enabling Remember-Me</a></h2>
+<p>Add the <code>remember-me</code> feature to your <code>Cargo.toml</code>:</p>
+<pre><code class="language-toml">[dependencies]
+actix-security = { version = "0.8", features = ["remember-me"] }
+</code></pre>
+<p>Note: The <code>remember-me</code> feature automatically enables the <code>session</code> feature.</p>
+<h2 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h2>
+<pre><code class="language-rust">use actix_security::http::security::{RememberMeServices, RememberMeConfig};
+use actix_session::{SessionMiddleware, storage::CookieSessionStore};
+use actix_web::{web, App, HttpServer, cookie::Key};
+
+#[actix_web::main]
+async fn main() -&gt; std::io::Result&lt;()&gt; {
+    let secret_key = Key::generate();
+
+    let remember_me = RememberMeServices::new(
+        // At least 32 random bytes, never committed to source control
+        RememberMeConfig::new(&amp;std::env::var("REMEMBER_ME_KEY").expect("REMEMBER_ME_KEY"))
+            .token_validity_days(14)
+            .cookie_name("remember-me")
+    );
+
+    HttpServer::new(move || {
+        App::new()
+            .wrap(SessionMiddleware::new(
+                CookieSessionStore::default(),
+                secret_key.clone(),
+            ))
+            .app_data(web::Data::new(remember_me.clone()))
+            // SecurityTransform and the routes: see below
+    })
+    .bind("127.0.0.1:8080")?
+    .run()
+    .await
+}</code></pre>
+<h2 id="configuration-options"><a class="header" href="#configuration-options">Configuration Options</a></h2>
+<pre><code class="language-rust">// The key (at least 32 bytes) is the HMAC-SHA256 signing key
+RememberMeConfig::new(&amp;remember_me_key)
+    // Token validity period (default: 14 days)
+    .token_validity_days(14)
+
+    // Cookie name (default: "remember-me")
+    .cookie_name("remember-me")
+
+    // Cookie path (default: "/")
+    .cookie_path("/")
+
+    // Cookie domain (default: none, the host that set the cookie)
+    .cookie_domain("example.com")
+
+    // Secure cookie, HTTPS only (default: true)
+    .cookie_secure(true)
+
+    // HttpOnly cookie, not accessible via JavaScript (default: true)
+    .cookie_http_only(true)
+
+    // SameSite policy (default: Lax)
+    .cookie_same_site(SameSite::Lax)</code></pre>
+<p><code>SameSite</code> is <code>actix_web::cookie::SameSite</code>.</p>
+<p><code>parameter_name(..)</code> and <code>always_remember(..)</code> are kept for the application to read: <code>RememberMeServices</code> sees neither the form nor the checkbox, and <code>login_success</code> always returns a cookie.</p>
+<h2 id="login-with-remember-me"><a class="header" href="#login-with-remember-me">Login with Remember-Me</a></h2>
+<p><code>LoginForm</code> comes with the <code>form-login</code> feature. <code>is_remember_me()</code> tells whether the box was checked; the login handler then adds the cookie of <code>login_success</code>:</p>
+<pre><code class="language-rust">use actix_security::http::security::{
+    LoginForm, MemoryAuthenticator, PasswordCheckError, RememberMeServices, SessionAuthenticator,
+    SessionConfig,
+};
+use actix_session::Session;
+use actix_web::{web, HttpResponse};
+
+async fn login(
+    session: Session,
+    form: web::Form&lt;LoginForm&gt;,
+    users: web::Data&lt;MemoryAuthenticator&gt;,
+    config: web::Data&lt;SessionConfig&gt;,
+    remember_me: web::Data&lt;RememberMeServices&gt;,
+) -&gt; HttpResponse {
+    let user = match users.authenticate(&amp;form.username, &amp;form.password).await {
+        Ok(Some(user)) =&gt; user,
+        // Too many password checks at once: this one was not made
+        Err(PasswordCheckError::Overloaded) =&gt; {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
+                .finish()
+        }
+        // Wrong credentials, or a check that did not finish
+        Ok(None) | Err(_) =&gt; return HttpResponse::Unauthorized().body("Invalid credentials"),
+    };
+
+    if SessionAuthenticator::login(&amp;session, &amp;user, &amp;config).is_err() {
+        return HttpResponse::InternalServerError().finish();
+    }
+
+    // Without the choice, remove a cookie left by an earlier login: it would
+    // bring its own user back at the end of this session
+    let cookie = if form.is_remember_me() {
+        remember_me.login_success(&amp;user)
+    } else {
+        remember_me.logout()
+    };
+
+    HttpResponse::Found()
+        .cookie(cookie)
+        .insert_header(("Location", "/dashboard"))
+        .finish()
+}</code></pre>
+<p><code>users</code> and <code>config</code> come from the application data, as in <a href="../authentication/session-auth.html#complete-example">Session Authentication</a>. Behind <code>CsrfProtection</code>, also call <code>regenerate_token(&amp;req)</code> after the login (see <a href="./csrf-protection.html">CSRF Protection</a>). For other field names, see <a href="../authentication/session-auth.html#form-field-names">Form Field Names</a>.</p>
+<h2 id="auto-login-from-remember-me-token"><a class="header" href="#auto-login-from-remember-me-token">Auto-Login from Remember-Me Token</a></h2>
+<p>An <code>Authenticator</code> reads the user from the session or, without one, from the cookie. <code>find_user</code> stands for the lookup in your user store:</p>
+<pre><code class="language-rust">use actix_security::http::security::{
+    Authenticator, RememberMeServices, SessionAuthenticator, SessionConfig, User,
+};
+use actix_session::SessionExt;
+use actix_web::{dev::ServiceRequest, web};
+
+struct RememberMeAuthenticator;
+
+impl Authenticator for RememberMeAuthenticator {
+    fn get_user(&amp;self, req: &amp;ServiceRequest) -&gt; Option&lt;User&gt; {
+        let config = req.app_data::&lt;web::Data&lt;SessionConfig&gt;&gt;()?;
+        let session = req.get_session();
+        if let Some(user) = SessionAuthenticator::get_session_user(&amp;session, config) {
+            return Some(user);
+        }
+
+        // The closure loads the current user, with the stored password hash:
+        // the token is checked against it. Return None for a disabled account.
+        let remember_me = req.app_data::&lt;web::Data&lt;RememberMeServices&gt;&gt;()?;
+        let cookie = req.cookie(remember_me.cookie_name())?;
+        let user = remember_me.auto_login(cookie.value(), |username| find_user(username))?;
+
+        SessionAuthenticator::login(&amp;session, &amp;user, config).ok()?;
+        Some(user)
+    }
+}</code></pre>
+<p>Give it to <code>SecurityTransform::config_authenticator</code>, with the session middleware outside the transform.</p>
+<p>Users returned by <code>auto_login</code> are marked as remember-me logins
+(<code>User::is_remember_me()</code>). <code>SessionUser</code> keeps the mark when the user is
+stored in the session. Use <code>isFullyAuthenticated()</code> to ask for a fresh login
+before sensitive operations:</p>
+<pre><code class="language-rust">use actix_security::http::security::AuthenticatedUser;
+use actix_security::pre_authorize;
+use actix_web::{post, HttpResponse, Responder};
+
+#[pre_authorize("isFullyAuthenticated()")]
+#[post("/account/password")]
+async fn change_password(user: AuthenticatedUser) -&gt; impl Responder {
+    HttpResponse::Ok()
+}</code></pre>
+<p>A remember-me user gets 403 here; send them to the login form. An
+authenticator that restores remember-me logins without <code>auto_login</code> should
+call <code>User::with_remember_me(true)</code> itself.</p>
+<h2 id="logout-with-remember-me"><a class="header" href="#logout-with-remember-me">Logout with Remember-Me</a></h2>
+<p>Remove the remember-me cookie on logout, or it opens a new session at the next request:</p>
+<pre><code class="language-rust">use actix_security::http::security::{RememberMeServices, SessionAuthenticator, SessionConfig};
+use actix_session::Session;
+use actix_web::{web, HttpResponse};
+
+async fn logout(
+    remember_me: web::Data&lt;RememberMeServices&gt;,
+    config: web::Data&lt;SessionConfig&gt;,
+    session: Session,
+) -&gt; HttpResponse {
+    // End the session
+    SessionAuthenticator::logout(&amp;session, &amp;config);
+
+    // Clear remember-me cookie
+    let removal_cookie = remember_me.logout();
+
+    HttpResponse::Found()
+        .cookie(removal_cookie)
+        .insert_header(("Location", "/login"))
+        .finish()
+}</code></pre>
+<p>With form login, <code>FormLoginHandler::on_logout</code> removes the cookie once it knows its name. Give it the name, path and domain set on <code>RememberMeConfig</code>: a browser keeps the cookie when the domain or the path differ.</p>
+<pre><code class="language-rust">FormLoginConfig::new()
+    .remember_me_cookie_name("remember-me")
+    .remember_me_cookie_path("/")
+    .remember_me_cookie_domain("example.com") // only if cookie_domain is set</code></pre>
+<h2 id="token-format"><a class="header" href="#token-format">Token Format</a></h2>
+<p>The remember-me token contains:</p>
+<pre><code>base64(username:expiration:signature)
+</code></pre>
+<p>Where:</p>
+<ul>
+<li><code>username</code>: The user's identifier</li>
+<li><code>expiration</code>: Unix timestamp when token expires</li>
+<li><code>signature</code>: HMAC-SHA256, keyed with the secret key, of the username, the
+expiration and the user's stored password hash</li>
+</ul>
+<p>The secret key must be at least 32 bytes, generated from a CSPRNG and loaded
+from the environment (<code>RememberMeConfig::new</code> panics on a shorter key).
+Signatures are compared in constant time.</p>
+<p>The token is signed, not encrypted: whoever has the cookie can read the username.</p>
+<h2 id="html-form-example"><a class="header" href="#html-form-example">HTML Form Example</a></h2>
+<pre><code class="language-html">&lt;form method="POST" action="/login"&gt;
+    &lt;input type="text" name="username" placeholder="Username"&gt;
+    &lt;input type="password" name="password" placeholder="Password"&gt;
+
+    &lt;label&gt;
+        &lt;input type="checkbox" name="remember-me"&gt;
+        Remember me for 14 days
+    &lt;/label&gt;
+
+    &lt;button type="submit"&gt;Login&lt;/button&gt;
+&lt;/form&gt;
+</code></pre>
+<p>Behind <code>CsrfProtection</code>, the form also carries the <a href="./csrf-protection.html">CSRF token</a>.</p>
+<h2 id="revoking-a-cookie"><a class="header" href="#revoking-a-cookie">Revoking a Cookie</a></h2>
+<p>The library keeps no record of the cookies it issues. A token is accepted until one of these happens:</p>
+<ul>
+<li>it expires, after <code>token_validity_days</code>;</li>
+<li>the stored password hash of the user changes. This ends all the remember-me cookies of that user, on every device;</li>
+<li>the lookup given to <code>auto_login</code> returns no user, because the account was deleted or your lookup refuses it;</li>
+<li>the signing key changes. This ends the cookies of all users.</li>
+</ul>
+<p>A logout removes the cookie from the browser that logs out. A copy of the cookie made before still works. The library cannot end one cookie among those of a user, list them, or detect that one was stolen, and it does not renew a token when it is used. There is no counterpart of Spring's <code>PersistentTokenBasedRememberMeServices</code>: an application that needs this has to store its own tokens and check them in its <code>Authenticator</code>, instead of using <code>RememberMeServices</code>.</p>
+<h2 id="example"><a class="header" href="#example">Example</a></h2>
+<p><a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/remember_me"><code>examples/src/remember_me</code></a> is a complete program: login, session opened from the cookie, page that needs the password, logout.</p>
+<h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
+<tr><td><code>RememberMeServices</code></td><td><code>RememberMeServices</code></td></tr>
+<tr><td><code>RememberMeConfigurer</code></td><td><code>RememberMeConfig</code></td></tr>
+<tr><td><code>TokenBasedRememberMeServices</code></td><td><code>RememberMeServices</code></td></tr>
+<tr><td><code>PersistentTokenBasedRememberMeServices</code></td><td>None, see <a href="#revoking-a-cookie">Revoking a Cookie</a></td></tr>
+<tr><td><code>.rememberMe().key()</code></td><td><code>RememberMeConfig::new(key)</code></td></tr>
+<tr><td><code>.tokenValiditySeconds()</code></td><td><code>.token_validity_seconds()</code></td></tr>
+<tr><td><code>.rememberMeParameter()</code></td><td><code>FormLoginConfig::remember_me_parameter()</code></td></tr>
+<tr><td><code>RememberMeAuthenticationToken</code></td><td><code>User::is_remember_me()</code></td></tr>
+<tr><td><code>isFullyAuthenticated()</code> / <code>isRememberMe()</code></td><td><code>isFullyAuthenticated()</code> / <code>isRememberMe()</code></td></tr>
+</tbody></table>
+</div>
+<h2 id="security-considerations"><a class="header" href="#security-considerations">Security Considerations</a></h2>
+<ol>
+<li><strong>Strong Secret Key</strong>: Use a cryptographically random key, at least 32 bytes</li>
+<li><strong>Secure Cookies</strong>: Keep <code>cookie_secure(true)</code>, the default, in production (HTTPS only)</li>
+<li><strong>HttpOnly</strong>: Keep <code>cookie_http_only(true)</code>, the default: scripts of the page cannot read the cookie</li>
+<li><strong>Limited Scope</strong>: Remember-me should not grant access to sensitive operations</li>
+<li><strong>Stolen Cookie</strong>: The token is not bound to a device or an address. A copy logs in until the token ends (see <a href="#revoking-a-cookie">Revoking a Cookie</a>)</li>
+</ol>
+<h2 id="best-practices"><a class="header" href="#best-practices">Best Practices</a></h2>
+<ul>
+<li>Don't use remember-me for sensitive operations (payments, password changes)</li>
+<li>Tell users that changing the password ends their remember-me cookies on every device</li>
+<li>Monitor for suspicious remember-me usage patterns</li>
+<li>Consider shorter validity periods for higher security requirements</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../features/audit-logging.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../features/channel-security.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../features/audit-logging.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../features/channel-security.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+        <script>
+            window.playground_line_numbers = true;
+        </script>
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+        <script src="../ace.js"></script>
+        <script src="../editor.js"></script>
+        <script src="../mode-rust.js"></script>
+        <script src="../theme-dawn.js"></script>
+        <script src="../theme-tomorrow_night.js"></script>
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/pagetoc.js"></script>
+        <script src="../theme/version-selector.js"></script>
+
+
+    </div>
+    </body>
+</html>

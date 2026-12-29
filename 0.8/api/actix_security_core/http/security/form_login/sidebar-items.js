@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FormLoginError","LoginFormError"],"fn":["is_safe_redirect"],"struct":["FormLoginConfig","FormLoginHandler","FormLoginService","LoginFields","LoginForm"]};

@@ -121,19 +121,21 @@
 <a href=#121 id=121 data-nosnippet>121</a></span><span class="kw">async fn </span>main() -&gt; std::io::Result&lt;()&gt; {
 <a href=#122 id=122 data-nosnippet>122</a>    env_logger::init_from_env(env_logger::Env::default().default_filter_or(<span class="string">"info"</span>));
 <a href=#123 id=123 data-nosnippet>123</a>
-<a href=#124 id=124 data-nosnippet>124</a>    <span class="macro">println!</span>(<span class="string">"=== Rate Limiting Example ==="</span>);
-<a href=#125 id=125 data-nosnippet>125</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
-<a href=#126 id=126 data-nosnippet>126</a>    <span class="macro">println!</span>();
-<a href=#127 id=127 data-nosnippet>127</a>    <span class="macro">println!</span>(<span class="string">"Limits on /api:"</span>);
-<a href=#128 id=128 data-nosnippet>128</a>    <span class="macro">println!</span>(<span class="string">"  - 10 requests/minute for each client address, wrong passwords included"</span>);
-<a href=#129 id=129 data-nosnippet>129</a>    <span class="macro">println!</span>(<span class="string">"  - 5 requests/minute for each user, from any address"</span>);
-<a href=#130 id=130 data-nosnippet>130</a>    <span class="macro">println!</span>();
-<a href=#131 id=131 data-nosnippet>131</a>    <span class="macro">println!</span>(<span class="string">"Test users: admin:admin, user:user"</span>);
+<a href=#124 id=124 data-nosnippet>124</a>    <span class="kw">let </span>server = run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>, trusted_proxies())<span class="question-mark">?</span>;
+<a href=#125 id=125 data-nosnippet>125</a>
+<a href=#126 id=126 data-nosnippet>126</a>    <span class="macro">println!</span>(<span class="string">"=== Rate Limiting Example ==="</span>);
+<a href=#127 id=127 data-nosnippet>127</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
+<a href=#128 id=128 data-nosnippet>128</a>    <span class="macro">println!</span>();
+<a href=#129 id=129 data-nosnippet>129</a>    <span class="macro">println!</span>(<span class="string">"Limits on /api:"</span>);
+<a href=#130 id=130 data-nosnippet>130</a>    <span class="macro">println!</span>(<span class="string">"  - 10 requests/minute for each client address, wrong passwords included"</span>);
+<a href=#131 id=131 data-nosnippet>131</a>    <span class="macro">println!</span>(<span class="string">"  - 5 requests/minute for each user, from any address"</span>);
 <a href=#132 id=132 data-nosnippet>132</a>    <span class="macro">println!</span>();
-<a href=#133 id=133 data-nosnippet>133</a>    <span class="macro">println!</span>(<span class="string">"Try, 6 times:"</span>);
-<a href=#134 id=134 data-nosnippet>134</a>    <span class="macro">println!</span>(<span class="string">"  curl -i -u user:user http://localhost:8080/api/quote"</span>);
-<a href=#135 id=135 data-nosnippet>135</a>    <span class="macro">println!</span>();
-<a href=#136 id=136 data-nosnippet>136</a>
-<a href=#137 id=137 data-nosnippet>137</a>    run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>, trusted_proxies())<span class="question-mark">?</span>.<span class="kw">await
-<a href=#138 id=138 data-nosnippet>138</a></span>}
+<a href=#133 id=133 data-nosnippet>133</a>    <span class="macro">println!</span>(<span class="string">"Test users: admin:admin, user:user"</span>);
+<a href=#134 id=134 data-nosnippet>134</a>    <span class="macro">println!</span>();
+<a href=#135 id=135 data-nosnippet>135</a>    <span class="macro">println!</span>(<span class="string">"Try, 6 times:"</span>);
+<a href=#136 id=136 data-nosnippet>136</a>    <span class="macro">println!</span>(<span class="string">"  curl -i -u user:user http://localhost:8080/api/quote"</span>);
+<a href=#137 id=137 data-nosnippet>137</a>    <span class="macro">println!</span>();
+<a href=#138 id=138 data-nosnippet>138</a>
+<a href=#139 id=139 data-nosnippet>139</a>    server.<span class="kw">await
+<a href=#140 id=140 data-nosnippet>140</a></span>}
 </code></pre></div></section></main></body></html>

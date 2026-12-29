@@ -73,23 +73,25 @@
 <a href=#73 id=73 data-nosnippet>73</a></span><span class="kw">async fn </span>main() -&gt; std::io::Result&lt;()&gt; {
 <a href=#74 id=74 data-nosnippet>74</a>    env_logger::init_from_env(env_logger::Env::default().default_filter_or(<span class="string">"info"</span>));
 <a href=#75 id=75 data-nosnippet>75</a>
-<a href=#76 id=76 data-nosnippet>76</a>    <span class="macro">println!</span>(<span class="string">"=== Security Headers Example ==="</span>);
-<a href=#77 id=77 data-nosnippet>77</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
-<a href=#78 id=78 data-nosnippet>78</a>    <span class="macro">println!</span>();
-<a href=#79 id=79 data-nosnippet>79</a>    <span class="macro">println!</span>(<span class="string">"Security headers applied:"</span>);
-<a href=#80 id=80 data-nosnippet>80</a>    <span class="macro">println!</span>(<span class="string">"  X-Frame-Options: DENY"</span>);
-<a href=#81 id=81 data-nosnippet>81</a>    <span class="macro">println!</span>(<span class="string">"  X-Content-Type-Options: nosniff"</span>);
-<a href=#82 id=82 data-nosnippet>82</a>    <span class="macro">println!</span>(<span class="string">"  X-XSS-Protection: 0"</span>);
-<a href=#83 id=83 data-nosnippet>83</a>    <span class="macro">println!</span>(<span class="string">"  Content-Security-Policy: {POLICY}"</span>);
-<a href=#84 id=84 data-nosnippet>84</a>    <span class="macro">println!</span>(<span class="string">"  Strict-Transport-Security: max-age=31536000; includeSubDomains"</span>);
-<a href=#85 id=85 data-nosnippet>85</a>    <span class="macro">println!</span>(<span class="string">"  Referrer-Policy: no-referrer"</span>);
-<a href=#86 id=86 data-nosnippet>86</a>    <span class="macro">println!</span>(<span class="string">"  Permissions-Policy: geolocation=(), camera=(), microphone=(), payment=()"</span>);
-<a href=#87 id=87 data-nosnippet>87</a>    <span class="macro">println!</span>(<span class="string">"  Cache-Control: no-cache, no-store, must-revalidate"</span>);
-<a href=#88 id=88 data-nosnippet>88</a>    <span class="macro">println!</span>();
-<a href=#89 id=89 data-nosnippet>89</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
-<a href=#90 id=90 data-nosnippet>90</a>    <span class="macro">println!</span>(<span class="string">"  curl -v http://localhost:8080/ 2&gt;&amp;1 | grep -E '^&lt; '"</span>);
-<a href=#91 id=91 data-nosnippet>91</a>    <span class="macro">println!</span>();
-<a href=#92 id=92 data-nosnippet>92</a>
-<a href=#93 id=93 data-nosnippet>93</a>    run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>)<span class="question-mark">?</span>.<span class="kw">await
-<a href=#94 id=94 data-nosnippet>94</a></span>}
+<a href=#76 id=76 data-nosnippet>76</a>    <span class="kw">let </span>server = run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>)<span class="question-mark">?</span>;
+<a href=#77 id=77 data-nosnippet>77</a>
+<a href=#78 id=78 data-nosnippet>78</a>    <span class="macro">println!</span>(<span class="string">"=== Security Headers Example ==="</span>);
+<a href=#79 id=79 data-nosnippet>79</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
+<a href=#80 id=80 data-nosnippet>80</a>    <span class="macro">println!</span>();
+<a href=#81 id=81 data-nosnippet>81</a>    <span class="macro">println!</span>(<span class="string">"Security headers applied:"</span>);
+<a href=#82 id=82 data-nosnippet>82</a>    <span class="macro">println!</span>(<span class="string">"  X-Frame-Options: DENY"</span>);
+<a href=#83 id=83 data-nosnippet>83</a>    <span class="macro">println!</span>(<span class="string">"  X-Content-Type-Options: nosniff"</span>);
+<a href=#84 id=84 data-nosnippet>84</a>    <span class="macro">println!</span>(<span class="string">"  X-XSS-Protection: 0"</span>);
+<a href=#85 id=85 data-nosnippet>85</a>    <span class="macro">println!</span>(<span class="string">"  Content-Security-Policy: {POLICY}"</span>);
+<a href=#86 id=86 data-nosnippet>86</a>    <span class="macro">println!</span>(<span class="string">"  Strict-Transport-Security: max-age=31536000; includeSubDomains"</span>);
+<a href=#87 id=87 data-nosnippet>87</a>    <span class="macro">println!</span>(<span class="string">"  Referrer-Policy: no-referrer"</span>);
+<a href=#88 id=88 data-nosnippet>88</a>    <span class="macro">println!</span>(<span class="string">"  Permissions-Policy: geolocation=(), camera=(), microphone=(), payment=()"</span>);
+<a href=#89 id=89 data-nosnippet>89</a>    <span class="macro">println!</span>(<span class="string">"  Cache-Control: no-cache, no-store, must-revalidate"</span>);
+<a href=#90 id=90 data-nosnippet>90</a>    <span class="macro">println!</span>();
+<a href=#91 id=91 data-nosnippet>91</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
+<a href=#92 id=92 data-nosnippet>92</a>    <span class="macro">println!</span>(<span class="string">"  curl -v http://localhost:8080/ 2&gt;&amp;1 | grep -E '^&lt; '"</span>);
+<a href=#93 id=93 data-nosnippet>93</a>    <span class="macro">println!</span>();
+<a href=#94 id=94 data-nosnippet>94</a>
+<a href=#95 id=95 data-nosnippet>95</a>    server.<span class="kw">await
+<a href=#96 id=96 data-nosnippet>96</a></span>}
 </code></pre></div></section></main></body></html>

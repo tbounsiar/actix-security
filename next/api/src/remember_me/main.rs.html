@@ -293,27 +293,28 @@
 <a href=#293 id=293 data-nosnippet>293</a></span><span class="kw">async fn </span>main() -&gt; std::io::Result&lt;()&gt; {
 <a href=#294 id=294 data-nosnippet>294</a>    env_logger::init_from_env(env_logger::Env::default().default_filter_or(<span class="string">"info"</span>));
 <a href=#295 id=295 data-nosnippet>295</a>
-<a href=#296 id=296 data-nosnippet>296</a>    <span class="macro">println!</span>(<span class="string">"=== Remember-Me Example ==="</span>);
-<a href=#297 id=297 data-nosnippet>297</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
-<a href=#298 id=298 data-nosnippet>298</a>    <span class="macro">println!</span>();
-<a href=#299 id=299 data-nosnippet>299</a>    <span class="macro">println!</span>(<span class="string">"Test users: admin:admin, user:user"</span>);
-<a href=#300 id=300 data-nosnippet>300</a>    <span class="macro">println!</span>();
-<a href=#301 id=301 data-nosnippet>301</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
-<a href=#302 id=302 data-nosnippet>302</a>    <span class="macro">println!</span>(<span class="string">"  # Login, with the remember-me cookie"</span>);
-<a href=#303 id=303 data-nosnippet>303</a>    <span class="macro">println!</span>(<span class="string">"  curl -c cookies.txt http://localhost:8080/login \\"</span>);
-<a href=#304 id=304 data-nosnippet>304</a>    <span class="macro">println!</span>(<span class="string">"    -H 'Content-Type: application/json' \\"</span>);
-<a href=#305 id=305 data-nosnippet>305</a>    <span class="macro">println!</span>(<span class="string">"    -d '{{\"username\":\"user\",\"password\":\"user\",\"remember_me\":true}}'"</span>);
+<a href=#296 id=296 data-nosnippet>296</a>    <span class="comment">// Demo only: with a new key at each start, a restart forgets everyone.
+<a href=#297 id=297 data-nosnippet>297</a>    // In production, load at least 32 random bytes from a secret store: the
+<a href=#298 id=298 data-nosnippet>298</a>    // same key at each start and on each instance.
+<a href=#299 id=299 data-nosnippet>299</a>    </span><span class="kw">let </span>remember_me = remember_me_config(<span class="kw-2">&amp;</span>random_key());
+<a href=#300 id=300 data-nosnippet>300</a>    <span class="kw">let </span>server = run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>, remember_me)<span class="question-mark">?</span>;
+<a href=#301 id=301 data-nosnippet>301</a>
+<a href=#302 id=302 data-nosnippet>302</a>    <span class="macro">println!</span>(<span class="string">"=== Remember-Me Example ==="</span>);
+<a href=#303 id=303 data-nosnippet>303</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
+<a href=#304 id=304 data-nosnippet>304</a>    <span class="macro">println!</span>();
+<a href=#305 id=305 data-nosnippet>305</a>    <span class="macro">println!</span>(<span class="string">"Test users: admin:admin, user:user"</span>);
 <a href=#306 id=306 data-nosnippet>306</a>    <span class="macro">println!</span>();
-<a href=#307 id=307 data-nosnippet>307</a>    <span class="macro">println!</span>(<span class="string">"  # Lose the session: the remember-me cookie opens a new one"</span>);
-<a href=#308 id=308 data-nosnippet>308</a>    <span class="macro">println!</span>(<span class="string">"  grep -v session-id cookies.txt &gt; remembered.txt"</span>);
-<a href=#309 id=309 data-nosnippet>309</a>    <span class="macro">println!</span>(<span class="string">"  curl -b remembered.txt http://localhost:8080/dashboard"</span>);
-<a href=#310 id=310 data-nosnippet>310</a>    <span class="macro">println!</span>();
-<a href=#311 id=311 data-nosnippet>311</a>
-<a href=#312 id=312 data-nosnippet>312</a>    <span class="comment">// Demo only: with a new key at each start, a restart forgets everyone.
-<a href=#313 id=313 data-nosnippet>313</a>    // In production, load at least 32 random bytes from a secret store: the
-<a href=#314 id=314 data-nosnippet>314</a>    // same key at each start and on each instance.
-<a href=#315 id=315 data-nosnippet>315</a>    </span><span class="kw">let </span>remember_me = remember_me_config(<span class="kw-2">&amp;</span>random_key());
-<a href=#316 id=316 data-nosnippet>316</a>
-<a href=#317 id=317 data-nosnippet>317</a>    run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>, remember_me)<span class="question-mark">?</span>.<span class="kw">await
-<a href=#318 id=318 data-nosnippet>318</a></span>}
+<a href=#307 id=307 data-nosnippet>307</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
+<a href=#308 id=308 data-nosnippet>308</a>    <span class="macro">println!</span>(<span class="string">"  # Login, with the remember-me cookie"</span>);
+<a href=#309 id=309 data-nosnippet>309</a>    <span class="macro">println!</span>(<span class="string">"  curl -c cookies.txt http://localhost:8080/login \\"</span>);
+<a href=#310 id=310 data-nosnippet>310</a>    <span class="macro">println!</span>(<span class="string">"    -H 'Content-Type: application/json' \\"</span>);
+<a href=#311 id=311 data-nosnippet>311</a>    <span class="macro">println!</span>(<span class="string">"    -d '{{\"username\":\"user\",\"password\":\"user\",\"remember_me\":true}}'"</span>);
+<a href=#312 id=312 data-nosnippet>312</a>    <span class="macro">println!</span>();
+<a href=#313 id=313 data-nosnippet>313</a>    <span class="macro">println!</span>(<span class="string">"  # Lose the session: the remember-me cookie opens a new one"</span>);
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="macro">println!</span>(<span class="string">"  grep -v session-id cookies.txt &gt; remembered.txt"</span>);
+<a href=#315 id=315 data-nosnippet>315</a>    <span class="macro">println!</span>(<span class="string">"  curl -b remembered.txt http://localhost:8080/dashboard"</span>);
+<a href=#316 id=316 data-nosnippet>316</a>    <span class="macro">println!</span>();
+<a href=#317 id=317 data-nosnippet>317</a>
+<a href=#318 id=318 data-nosnippet>318</a>    server.<span class="kw">await
+<a href=#319 id=319 data-nosnippet>319</a></span>}
 </code></pre></div></section></main></body></html>

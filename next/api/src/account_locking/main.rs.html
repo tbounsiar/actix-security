@@ -205,19 +205,21 @@
 <a href=#205 id=205 data-nosnippet>205</a></span><span class="kw">async fn </span>main() -&gt; std::io::Result&lt;()&gt; {
 <a href=#206 id=206 data-nosnippet>206</a>    env_logger::init_from_env(env_logger::Env::default().default_filter_or(<span class="string">"info"</span>));
 <a href=#207 id=207 data-nosnippet>207</a>
-<a href=#208 id=208 data-nosnippet>208</a>    <span class="macro">println!</span>(<span class="string">"=== Account Locking Example ==="</span>);
-<a href=#209 id=209 data-nosnippet>209</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
-<a href=#210 id=210 data-nosnippet>210</a>    <span class="macro">println!</span>();
-<a href=#211 id=211 data-nosnippet>211</a>    <span class="macro">println!</span>(<span class="string">"3 wrong passwords lock an account for 15 minutes"</span>);
+<a href=#208 id=208 data-nosnippet>208</a>    <span class="kw">let </span>server = run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>, users(), lock_config())<span class="question-mark">?</span>;
+<a href=#209 id=209 data-nosnippet>209</a>
+<a href=#210 id=210 data-nosnippet>210</a>    <span class="macro">println!</span>(<span class="string">"=== Account Locking Example ==="</span>);
+<a href=#211 id=211 data-nosnippet>211</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
 <a href=#212 id=212 data-nosnippet>212</a>    <span class="macro">println!</span>();
-<a href=#213 id=213 data-nosnippet>213</a>    <span class="macro">println!</span>(<span class="string">"Test users: admin:admin, user:user"</span>);
+<a href=#213 id=213 data-nosnippet>213</a>    <span class="macro">println!</span>(<span class="string">"3 wrong passwords lock an account for 15 minutes"</span>);
 <a href=#214 id=214 data-nosnippet>214</a>    <span class="macro">println!</span>();
-<a href=#215 id=215 data-nosnippet>215</a>    <span class="macro">println!</span>(<span class="string">"Try, 3 times, then with the right password:"</span>);
-<a href=#216 id=216 data-nosnippet>216</a>    <span class="macro">println!</span>(<span class="string">"  curl -i http://localhost:8080/login \\"</span>);
-<a href=#217 id=217 data-nosnippet>217</a>    <span class="macro">println!</span>(<span class="string">"    -H 'Content-Type: application/json' \\"</span>);
-<a href=#218 id=218 data-nosnippet>218</a>    <span class="macro">println!</span>(<span class="string">"    -d '{{\"username\":\"user\",\"password\":\"wrong\"}}'"</span>);
-<a href=#219 id=219 data-nosnippet>219</a>    <span class="macro">println!</span>();
-<a href=#220 id=220 data-nosnippet>220</a>
-<a href=#221 id=221 data-nosnippet>221</a>    run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>, users(), lock_config())<span class="question-mark">?</span>.<span class="kw">await
-<a href=#222 id=222 data-nosnippet>222</a></span>}
+<a href=#215 id=215 data-nosnippet>215</a>    <span class="macro">println!</span>(<span class="string">"Test users: admin:admin, user:user"</span>);
+<a href=#216 id=216 data-nosnippet>216</a>    <span class="macro">println!</span>();
+<a href=#217 id=217 data-nosnippet>217</a>    <span class="macro">println!</span>(<span class="string">"Try, 3 times, then with the right password:"</span>);
+<a href=#218 id=218 data-nosnippet>218</a>    <span class="macro">println!</span>(<span class="string">"  curl -i http://localhost:8080/login \\"</span>);
+<a href=#219 id=219 data-nosnippet>219</a>    <span class="macro">println!</span>(<span class="string">"    -H 'Content-Type: application/json' \\"</span>);
+<a href=#220 id=220 data-nosnippet>220</a>    <span class="macro">println!</span>(<span class="string">"    -d '{{\"username\":\"user\",\"password\":\"wrong\"}}'"</span>);
+<a href=#221 id=221 data-nosnippet>221</a>    <span class="macro">println!</span>();
+<a href=#222 id=222 data-nosnippet>222</a>
+<a href=#223 id=223 data-nosnippet>223</a>    server.<span class="kw">await
+<a href=#224 id=224 data-nosnippet>224</a></span>}
 </code></pre></div></section></main></body></html>

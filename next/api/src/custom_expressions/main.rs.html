@@ -283,38 +283,40 @@
 <a href=#283 id=283 data-nosnippet>283</a></span><span class="kw">async fn </span>main() -&gt; std::io::Result&lt;()&gt; {
 <a href=#284 id=284 data-nosnippet>284</a>    env_logger::init_from_env(env_logger::Env::default().default_filter_or(<span class="string">"info"</span>));
 <a href=#285 id=285 data-nosnippet>285</a>
-<a href=#286 id=286 data-nosnippet>286</a>    <span class="macro">println!</span>(<span class="string">"=== Custom Expressions with Parameter References Example ==="</span>);
-<a href=#287 id=287 data-nosnippet>287</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
-<a href=#288 id=288 data-nosnippet>288</a>    <span class="macro">println!</span>();
-<a href=#289 id=289 data-nosnippet>289</a>    <span class="macro">println!</span>(<span class="string">"Test users:"</span>);
-<a href=#290 id=290 data-nosnippet>290</a>    <span class="macro">println!</span>(<span class="string">"  admin:admin     - Roles: [ADMIN, USER]"</span>);
-<a href=#291 id=291 data-nosnippet>291</a>    <span class="macro">println!</span>(<span class="string">"  user:user       - Roles: [USER], tenant admin for tenant 1"</span>);
-<a href=#292 id=292 data-nosnippet>292</a>    <span class="macro">println!</span>(<span class="string">"  premium:premium - Roles: [USER], authority: premium:access"</span>);
-<a href=#293 id=293 data-nosnippet>293</a>    <span class="macro">println!</span>(<span class="string">"  guest:guest     - Roles: [GUEST]"</span>);
-<a href=#294 id=294 data-nosnippet>294</a>    <span class="macro">println!</span>();
-<a href=#295 id=295 data-nosnippet>295</a>    <span class="macro">println!</span>(<span class="string">"Endpoints:"</span>);
-<a href=#296 id=296 data-nosnippet>296</a>    <span class="macro">println!</span>(<span class="string">"  GET  /tenants/{{tenant_id}}          - is_tenant_admin(#tenant_id)"</span>);
-<a href=#297 id=297 data-nosnippet>297</a>    <span class="macro">println!</span>(
-<a href=#298 id=298 data-nosnippet>298</a>        <span class="string">"  GET  /tenants/{{tenant_id}}/settings - hasRole('ADMIN') OR is_tenant_admin(#tenant_id)"
-<a href=#299 id=299 data-nosnippet>299</a>    </span>);
-<a href=#300 id=300 data-nosnippet>300</a>    <span class="macro">println!</span>(<span class="string">"  GET  /resources/{{resource_id}}      - can_access_resource(#resource_id)"</span>);
-<a href=#301 id=301 data-nosnippet>301</a>    <span class="macro">println!</span>(<span class="string">"  GET  /products/search?min_price=N    - can_search_premium(#query)"</span>);
-<a href=#302 id=302 data-nosnippet>302</a>    <span class="macro">println!</span>(<span class="string">"  POST /orders                         - can_create_order(#body)"</span>);
-<a href=#303 id=303 data-nosnippet>303</a>    <span class="macro">println!</span>(
-<a href=#304 id=304 data-nosnippet>304</a>        <span class="string">"  POST /orders/bulk                    - hasRole('ADMIN') OR can_create_order(#body)"
-<a href=#305 id=305 data-nosnippet>305</a>    </span>);
-<a href=#306 id=306 data-nosnippet>306</a>    <span class="macro">println!</span>();
-<a href=#307 id=307 data-nosnippet>307</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
-<a href=#308 id=308 data-nosnippet>308</a>    <span class="macro">println!</span>(<span class="string">"  curl -u admin:admin http://localhost:8080/tenants/123"</span>);
-<a href=#309 id=309 data-nosnippet>309</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://localhost:8080/tenants/1"</span>);
-<a href=#310 id=310 data-nosnippet>310</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://localhost:8080/tenants/2  # 403"</span>);
-<a href=#311 id=311 data-nosnippet>311</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://localhost:8080/resources/public-doc"</span>);
-<a href=#312 id=312 data-nosnippet>312</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://localhost:8080/resources/private-doc  # 403"</span>);
-<a href=#313 id=313 data-nosnippet>313</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user 'http://localhost:8080/products/search?min_price=50'"</span>);
-<a href=#314 id=314 data-nosnippet>314</a>    <span class="macro">println!</span>(<span class="string">"  curl -u premium:premium 'http://localhost:8080/products/search?min_price=500'"</span>);
-<a href=#315 id=315 data-nosnippet>315</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user -X POST http://localhost:8080/orders -H 'Content-Type: application/json' -d '{{\"amount\": 100}}'"</span>);
-<a href=#316 id=316 data-nosnippet>316</a>    <span class="macro">println!</span>();
-<a href=#317 id=317 data-nosnippet>317</a>
-<a href=#318 id=318 data-nosnippet>318</a>    run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>)<span class="question-mark">?</span>.<span class="kw">await
-<a href=#319 id=319 data-nosnippet>319</a></span>}
+<a href=#286 id=286 data-nosnippet>286</a>    <span class="kw">let </span>server = run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>)<span class="question-mark">?</span>;
+<a href=#287 id=287 data-nosnippet>287</a>
+<a href=#288 id=288 data-nosnippet>288</a>    <span class="macro">println!</span>(<span class="string">"=== Custom Expressions with Parameter References Example ==="</span>);
+<a href=#289 id=289 data-nosnippet>289</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://localhost:8080"</span>);
+<a href=#290 id=290 data-nosnippet>290</a>    <span class="macro">println!</span>();
+<a href=#291 id=291 data-nosnippet>291</a>    <span class="macro">println!</span>(<span class="string">"Test users:"</span>);
+<a href=#292 id=292 data-nosnippet>292</a>    <span class="macro">println!</span>(<span class="string">"  admin:admin     - Roles: [ADMIN, USER]"</span>);
+<a href=#293 id=293 data-nosnippet>293</a>    <span class="macro">println!</span>(<span class="string">"  user:user       - Roles: [USER], tenant admin for tenant 1"</span>);
+<a href=#294 id=294 data-nosnippet>294</a>    <span class="macro">println!</span>(<span class="string">"  premium:premium - Roles: [USER], authority: premium:access"</span>);
+<a href=#295 id=295 data-nosnippet>295</a>    <span class="macro">println!</span>(<span class="string">"  guest:guest     - Roles: [GUEST]"</span>);
+<a href=#296 id=296 data-nosnippet>296</a>    <span class="macro">println!</span>();
+<a href=#297 id=297 data-nosnippet>297</a>    <span class="macro">println!</span>(<span class="string">"Endpoints:"</span>);
+<a href=#298 id=298 data-nosnippet>298</a>    <span class="macro">println!</span>(<span class="string">"  GET  /tenants/{{tenant_id}}          - is_tenant_admin(#tenant_id)"</span>);
+<a href=#299 id=299 data-nosnippet>299</a>    <span class="macro">println!</span>(
+<a href=#300 id=300 data-nosnippet>300</a>        <span class="string">"  GET  /tenants/{{tenant_id}}/settings - hasRole('ADMIN') OR is_tenant_admin(#tenant_id)"
+<a href=#301 id=301 data-nosnippet>301</a>    </span>);
+<a href=#302 id=302 data-nosnippet>302</a>    <span class="macro">println!</span>(<span class="string">"  GET  /resources/{{resource_id}}      - can_access_resource(#resource_id)"</span>);
+<a href=#303 id=303 data-nosnippet>303</a>    <span class="macro">println!</span>(<span class="string">"  GET  /products/search?min_price=N    - can_search_premium(#query)"</span>);
+<a href=#304 id=304 data-nosnippet>304</a>    <span class="macro">println!</span>(<span class="string">"  POST /orders                         - can_create_order(#body)"</span>);
+<a href=#305 id=305 data-nosnippet>305</a>    <span class="macro">println!</span>(
+<a href=#306 id=306 data-nosnippet>306</a>        <span class="string">"  POST /orders/bulk                    - hasRole('ADMIN') OR can_create_order(#body)"
+<a href=#307 id=307 data-nosnippet>307</a>    </span>);
+<a href=#308 id=308 data-nosnippet>308</a>    <span class="macro">println!</span>();
+<a href=#309 id=309 data-nosnippet>309</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
+<a href=#310 id=310 data-nosnippet>310</a>    <span class="macro">println!</span>(<span class="string">"  curl -u admin:admin http://localhost:8080/tenants/123"</span>);
+<a href=#311 id=311 data-nosnippet>311</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://localhost:8080/tenants/1"</span>);
+<a href=#312 id=312 data-nosnippet>312</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://localhost:8080/tenants/2  # 403"</span>);
+<a href=#313 id=313 data-nosnippet>313</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://localhost:8080/resources/public-doc"</span>);
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://localhost:8080/resources/private-doc  # 403"</span>);
+<a href=#315 id=315 data-nosnippet>315</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user 'http://localhost:8080/products/search?min_price=50'"</span>);
+<a href=#316 id=316 data-nosnippet>316</a>    <span class="macro">println!</span>(<span class="string">"  curl -u premium:premium 'http://localhost:8080/products/search?min_price=500'"</span>);
+<a href=#317 id=317 data-nosnippet>317</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user -X POST http://localhost:8080/orders -H 'Content-Type: application/json' -d '{{\"amount\": 100}}'"</span>);
+<a href=#318 id=318 data-nosnippet>318</a>    <span class="macro">println!</span>();
+<a href=#319 id=319 data-nosnippet>319</a>
+<a href=#320 id=320 data-nosnippet>320</a>    server.<span class="kw">await
+<a href=#321 id=321 data-nosnippet>321</a></span>}
 </code></pre></div></section></main></body></html>

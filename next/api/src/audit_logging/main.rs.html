@@ -246,23 +246,25 @@
 <a href=#246 id=246 data-nosnippet>246</a>    <span class="comment">// A real application writes to a file, a database or a log collector
 <a href=#247 id=247 data-nosnippet>247</a>    </span>init_audit(std::io::stdout());
 <a href=#248 id=248 data-nosnippet>248</a>
-<a href=#249 id=249 data-nosnippet>249</a>    <span class="macro">println!</span>(<span class="string">"=== Audit Logging Example ==="</span>);
-<a href=#250 id=250 data-nosnippet>250</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://127.0.0.1:8080"</span>);
-<a href=#251 id=251 data-nosnippet>251</a>    <span class="macro">println!</span>();
-<a href=#252 id=252 data-nosnippet>252</a>    <span class="macro">println!</span>(<span class="string">"Users:"</span>);
-<a href=#253 id=253 data-nosnippet>253</a>    <span class="macro">println!</span>(<span class="string">"  admin:admin - Roles: [ADMIN, USER]"</span>);
-<a href=#254 id=254 data-nosnippet>254</a>    <span class="macro">println!</span>(<span class="string">"  user:user   - Roles: [USER]"</span>);
-<a href=#255 id=255 data-nosnippet>255</a>    <span class="macro">println!</span>();
-<a href=#256 id=256 data-nosnippet>256</a>    <span class="macro">println!</span>(<span class="string">"The audit events are written below, one per line."</span>);
+<a href=#249 id=249 data-nosnippet>249</a>    <span class="kw">let </span>server = run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>)<span class="question-mark">?</span>;
+<a href=#250 id=250 data-nosnippet>250</a>
+<a href=#251 id=251 data-nosnippet>251</a>    <span class="macro">println!</span>(<span class="string">"=== Audit Logging Example ==="</span>);
+<a href=#252 id=252 data-nosnippet>252</a>    <span class="macro">println!</span>(<span class="string">"Server running at http://127.0.0.1:8080"</span>);
+<a href=#253 id=253 data-nosnippet>253</a>    <span class="macro">println!</span>();
+<a href=#254 id=254 data-nosnippet>254</a>    <span class="macro">println!</span>(<span class="string">"Users:"</span>);
+<a href=#255 id=255 data-nosnippet>255</a>    <span class="macro">println!</span>(<span class="string">"  admin:admin - Roles: [ADMIN, USER]"</span>);
+<a href=#256 id=256 data-nosnippet>256</a>    <span class="macro">println!</span>(<span class="string">"  user:user   - Roles: [USER]"</span>);
 <a href=#257 id=257 data-nosnippet>257</a>    <span class="macro">println!</span>();
-<a href=#258 id=258 data-nosnippet>258</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
-<a href=#259 id=259 data-nosnippet>259</a>    <span class="macro">println!</span>(<span class="string">"  curl http://127.0.0.1:8080/public              # Public (no auth)"</span>);
-<a href=#260 id=260 data-nosnippet>260</a>    <span class="macro">println!</span>(<span class="string">"  curl -u admin:admin http://127.0.0.1:8080/api/data  # Success"</span>);
-<a href=#261 id=261 data-nosnippet>261</a>    <span class="macro">println!</span>(<span class="string">"  curl -u admin:wrong http://127.0.0.1:8080/api/data  # Auth failure"</span>);
-<a href=#262 id=262 data-nosnippet>262</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://127.0.0.1:8080/admin       # Access denied"</span>);
-<a href=#263 id=263 data-nosnippet>263</a>    <span class="macro">println!</span>(<span class="string">"  curl -u admin:admin http://127.0.0.1:8080/api/export # Event of the application"</span>);
-<a href=#264 id=264 data-nosnippet>264</a>    <span class="macro">println!</span>();
-<a href=#265 id=265 data-nosnippet>265</a>
-<a href=#266 id=266 data-nosnippet>266</a>    run(TcpListener::bind(<span class="string">"127.0.0.1:8080"</span>)<span class="question-mark">?</span>)<span class="question-mark">?</span>.<span class="kw">await
-<a href=#267 id=267 data-nosnippet>267</a></span>}
+<a href=#258 id=258 data-nosnippet>258</a>    <span class="macro">println!</span>(<span class="string">"The audit events are written below, one per line."</span>);
+<a href=#259 id=259 data-nosnippet>259</a>    <span class="macro">println!</span>();
+<a href=#260 id=260 data-nosnippet>260</a>    <span class="macro">println!</span>(<span class="string">"Try:"</span>);
+<a href=#261 id=261 data-nosnippet>261</a>    <span class="macro">println!</span>(<span class="string">"  curl http://127.0.0.1:8080/public              # Public (no auth)"</span>);
+<a href=#262 id=262 data-nosnippet>262</a>    <span class="macro">println!</span>(<span class="string">"  curl -u admin:admin http://127.0.0.1:8080/api/data  # Success"</span>);
+<a href=#263 id=263 data-nosnippet>263</a>    <span class="macro">println!</span>(<span class="string">"  curl -u admin:wrong http://127.0.0.1:8080/api/data  # Auth failure"</span>);
+<a href=#264 id=264 data-nosnippet>264</a>    <span class="macro">println!</span>(<span class="string">"  curl -u user:user http://127.0.0.1:8080/admin       # Access denied"</span>);
+<a href=#265 id=265 data-nosnippet>265</a>    <span class="macro">println!</span>(<span class="string">"  curl -u admin:admin http://127.0.0.1:8080/api/export # Event of the application"</span>);
+<a href=#266 id=266 data-nosnippet>266</a>    <span class="macro">println!</span>();
+<a href=#267 id=267 data-nosnippet>267</a>
+<a href=#268 id=268 data-nosnippet>268</a>    server.<span class="kw">await
+<a href=#269 id=269 data-nosnippet>269</a></span>}
 </code></pre></div></section></main></body></html>

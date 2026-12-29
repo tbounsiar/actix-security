@@ -62,7 +62,7 @@ curl -u admin:admin http://localhost:8080/tenants/123
 
 # User can only access tenant 1
 curl -u user:user http://localhost:8080/tenants/1       # OK
-curl -u user:user http://localhost:8080/tenants/2       # 403 Forbidden
+curl -i -u user:user http://localhost:8080/tenants/2    # 403 Forbidden
 ```
 
 ### Resource Access
@@ -84,7 +84,7 @@ curl -u admin:admin http://localhost:8080/tenants/999/settings
 
 # User can access their tenant settings (is_tenant_admin)
 curl -u user:user http://localhost:8080/tenants/1/settings      # OK
-curl -u user:user http://localhost:8080/tenants/2/settings      # 403
+curl -i -u user:user http://localhost:8080/tenants/2/settings   # 403
 ```
 
 ### Query Parameter Extraction
@@ -94,7 +94,7 @@ curl -u user:user http://localhost:8080/tenants/2/settings      # 403
 curl -u user:user "http://localhost:8080/products/search?min_price=50"
 
 # High price search requires the premium:access authority
-curl -u user:user "http://localhost:8080/products/search?min_price=500"        # 403
+curl -i -u user:user "http://localhost:8080/products/search?min_price=500"     # 403
 curl -u premium:premium "http://localhost:8080/products/search?min_price=500"  # OK
 ```
 
@@ -107,7 +107,7 @@ curl -u user:user -X POST http://localhost:8080/orders \
      -d '{"amount": 100}'   # OK
 
 # Large orders require ADMIN role
-curl -u user:user -X POST http://localhost:8080/orders \
+curl -i -u user:user -X POST http://localhost:8080/orders \
      -H "Content-Type: application/json" \
      -d '{"amount": 5000}'  # 403 Forbidden
 ```

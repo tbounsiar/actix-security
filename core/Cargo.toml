@@ -54,6 +54,7 @@ csrf = ["session", "dep:urlencoding"]  # CSRF protection
 rate-limit = ["dep:sha2"]     # Rate limiting (brute-force protection)
 audit = ["dep:tracing", "tracing/log", "dep:log"]  # Security audit logging with tracing
 account-lock = []   # Account locking on failed attempts
+metrics = []        # In progress, records nothing yet: not part of `full`
 
 # User Details Service
 user-details = ["dep:async-trait"]  # Async UserDetailsService trait

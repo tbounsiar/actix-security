@@ -1,9 +1,16 @@
 //! How the components of the crate report a security event (internal).
 //!
-//! A component that refuses something builds a [`Report`] and emits it: one
-//! `tracing` event, and one `SecurityEvent` for the global logger when the
-//! application set one. Without the `audit` feature the types are empty and
-//! their methods do nothing, so the callers need no `cfg`.
+//! A component that refuses something builds a [`Report`] and emits it. With
+//! the `audit` feature that gives one `tracing` event, and one
+//! `SecurityEvent` for the global logger when the application set one.
+//!
+//! The callers need no `cfg`:
+//!
+//! - with `audit` or `metrics`, a report holds what happened, and
+//!   [`Refusals`] keeps it until the end of the request is known;
+//! - with `audit`, it also holds the record to write: account, address,
+//!   path, details;
+//! - without either, the types are empty and their methods do nothing.
 //!
 //! Rules for a caller:
 //!
@@ -22,9 +29,9 @@
 // variant reads nothing.
 #![allow(dead_code)]
 
-#[cfg(not(feature = "audit"))]
+#[cfg(not(any(feature = "audit", feature = "metrics")))]
 pub(crate) use disabled::{authentication, handler_refusal, Refusals, Report};
-#[cfg(feature = "audit")]
+#[cfg(any(feature = "audit", feature = "metrics"))]
 pub(crate) use enabled::{authentication, handler_refusal, Refusals, Report};
 
 /// What happened. The catalogue in `docs/src/features/audit-logging.md` has
@@ -87,21 +94,17 @@ pub(crate) fn bounded(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// What the `audit` feature writes of a report.
 #[cfg(feature = "audit")]
-mod enabled {
-    use std::cell::RefCell;
+mod record {
     use std::fmt::{self, Display};
     use std::net::IpAddr;
-    use std::rc::Rc;
 
-    use actix_web::dev::{ServiceRequest, ServiceResponse};
-    use actix_web::http::header::AUTHORIZATION;
     use actix_web::{HttpMessage, HttpRequest};
     use tracing::field::{debug, DebugValue};
     use tracing::Level;
 
-    use super::{bounded, reason, Event};
-    use crate::http::error::AuthError;
+    use super::{bounded, Event, Report};
     use crate::http::security::audit::{
         deliver, listens, SecurityEvent, SecurityEventSeverity, SecurityEventType, TARGET,
     };
@@ -265,8 +268,6 @@ mod enabled {
         method: Option<String>,
         error: Option<String>,
         details: Vec<(&'static str, Value)>,
-        /// Reported even when the request ends up authenticated.
-        regardless: bool,
     }
 
     impl Fields {
@@ -275,13 +276,6 @@ mod enabled {
                 .iter()
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| debug(value))
-        }
-
-        fn text(&self, name: &str) -> Option<&str> {
-            self.details
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.text.as_str())
         }
 
         fn client_ip(&self) -> String {
@@ -366,13 +360,12 @@ mod enabled {
         issuer,
     );
 
-    /// A security event being described. Empty when nobody listens.
-    #[must_use = "a report that is neither emitted nor deferred is lost"]
+    /// The record of a report. Empty when nobody listens.
     #[derive(Clone)]
-    pub(crate) struct Report(Option<Box<Fields>>);
+    pub(super) struct Record(Option<Box<Fields>>);
 
-    impl Report {
-        pub(crate) fn new(event: Event) -> Self {
+    impl Record {
+        pub(super) fn new(event: Event) -> Self {
             Self(event.is_wanted().then(|| {
                 Box::new(Fields {
                     event,
@@ -384,20 +377,21 @@ mod enabled {
                     method: None,
                     error: None,
                     details: Vec::new(),
-                    regardless: false,
                 })
             }))
         }
 
-        /// Credentials were presented and refused.
-        pub(crate) fn failure(credential: &'static str, reason: &'static str) -> Self {
-            Self::new(Event::AuthenticationFailure)
-                .credential(credential)
-                .reason(reason)
+        pub(super) fn write(self) {
+            if let Some(fields) = self.0 {
+                trace(&fields);
+                deliver(|| fields.into_security_event());
+            }
         }
+    }
 
+    impl Report {
         fn with(mut self, change: impl FnOnce(&mut Fields)) -> Self {
-            if let Some(fields) = &mut self.0 {
+            if let Some(fields) = &mut self.record.0 {
                 change(fields);
             }
             self
@@ -408,17 +402,9 @@ mod enabled {
             self.with(|fields| fields.details.push((name, Value { text, untrusted })))
         }
 
-        pub(crate) fn reason(self, reason: &'static str) -> Self {
-            self.value("reason", reason.to_string(), false)
-        }
-
-        pub(crate) fn credential(self, credential: &'static str) -> Self {
-            self.value("credential", credential.to_string(), false)
-        }
-
         /// A detail that holds nothing the client wrote.
         pub(crate) fn detail(self, name: &'static str, value: &dyn Display) -> Self {
-            if self.0.is_none() {
+            if self.record.0.is_none() {
                 return self;
             }
             self.value(name, value.to_string(), false)
@@ -426,7 +412,7 @@ mod enabled {
 
         /// A detail the client wrote: bounded, quoted and escaped.
         pub(crate) fn untrusted(self, name: &'static str, value: &str) -> Self {
-            if self.0.is_none() {
+            if self.record.0.is_none() {
                 return self;
             }
             self.value(name, bounded(value, MAX_TEXT_LEN).to_string(), true)
@@ -488,20 +474,104 @@ mod enabled {
         pub(crate) fn path(self, path: &str) -> Self {
             self.with(|fields| fields.path = Some(bounded(path, MAX_TEXT_LEN).to_string()))
         }
+    }
+}
+
+/// Without `audit` nothing is written, so the description is not kept.
+/// Arguments are references: describing a report formats and allocates
+/// nothing.
+#[cfg(not(feature = "audit"))]
+mod no_record {
+    use std::fmt::Display;
+    use std::net::IpAddr;
+
+    use actix_web::HttpRequest;
+
+    use super::Report;
+
+    #[rustfmt::skip]
+    impl Report {
+        #[inline(always)] pub(crate) fn detail(self, _: &'static str, _: &dyn Display) -> Self { self }
+        #[inline(always)] pub(crate) fn untrusted(self, _: &'static str, _: &str) -> Self { self }
+        #[inline(always)] pub(crate) fn error(self, _: &dyn Display) -> Self { self }
+        #[inline(always)] pub(crate) fn user(self, _: &str) -> Self { self }
+        #[inline(always)] pub(crate) fn account(self, _: Option<&str>) -> Self { self }
+        #[inline(always)] pub(crate) fn user_of(self, _: &HttpRequest) -> Self { self }
+        #[inline(always)] pub(crate) fn client(self, _: Option<IpAddr>) -> Self { self }
+        #[inline(always)] pub(crate) fn request(self, _: &HttpRequest) -> Self { self }
+        #[inline(always)] pub(crate) fn path(self, _: &str) -> Self { self }
+    }
+}
+
+#[cfg(any(feature = "audit", feature = "metrics"))]
+mod enabled {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use actix_web::dev::{ServiceRequest, ServiceResponse};
+    use actix_web::http::header::AUTHORIZATION;
+    use actix_web::HttpMessage;
+
+    #[cfg(feature = "audit")]
+    use super::record::Record;
+    use super::{reason, Event};
+    use crate::http::error::AuthError;
+    use crate::http::security::user::User;
+
+    /// A security event being reported.
+    #[must_use = "a report that is neither emitted nor deferred is lost"]
+    #[derive(Clone)]
+    pub(crate) struct Report {
+        event: Event,
+        credential: Option<&'static str>,
+        reason: Option<&'static str>,
+        /// Reported even when the request ends up authenticated.
+        regardless: bool,
+        #[cfg(feature = "audit")]
+        pub(super) record: Record,
+    }
+
+    impl Report {
+        pub(crate) fn new(event: Event) -> Self {
+            Self {
+                event,
+                credential: None,
+                reason: None,
+                regardless: false,
+                #[cfg(feature = "audit")]
+                record: Record::new(event),
+            }
+        }
+
+        /// Credentials were presented and refused.
+        pub(crate) fn failure(credential: &'static str, reason: &'static str) -> Self {
+            Self::new(Event::AuthenticationFailure)
+                .credential(credential)
+                .reason(reason)
+        }
+
+        pub(crate) fn reason(mut self, reason: &'static str) -> Self {
+            self.reason = Some(reason);
+            self.detail("reason", &reason)
+        }
+
+        pub(crate) fn credential(mut self, credential: &'static str) -> Self {
+            self.credential = Some(credential);
+            self.detail("credential", &credential)
+        }
 
         /// Reports a deferred event even if the request ends up
         /// authenticated by other credentials. A password refused for one
         /// account must not go unseen because the client is also logged in
         /// as someone else.
-        pub(crate) fn regardless(self) -> Self {
-            self.with(|fields| fields.regardless = true)
+        pub(crate) fn regardless(mut self) -> Self {
+            self.regardless = true;
+            self
         }
 
         pub(crate) fn emit(self) {
-            if let Some(fields) = self.0 {
-                trace(&fields);
-                deliver(|| fields.into_security_event());
-            }
+            #[cfg(feature = "audit")]
+            self.record.write();
         }
 
         /// Leaves the report to the middleware, for a synchronous
@@ -543,16 +613,12 @@ mod enabled {
         /// token: that is one fact, kept once with the most precise reason.
         pub(crate) fn add(&self, report: Report) {
             let mut reports = self.0.borrow_mut();
-            if let Some(new) = report.0.as_deref().filter(|new| !new.regardless) {
-                let same = reports.iter_mut().find(|known| {
-                    known.0.as_deref().is_some_and(|known| {
-                        !known.regardless && known.text("credential") == new.text("credential")
-                    })
-                });
+            if !report.regardless {
+                let same = reports
+                    .iter_mut()
+                    .find(|known| !known.regardless && known.credential == report.credential);
                 if let Some(same) = same {
-                    let vague = same.0.as_deref().and_then(|known| known.text("reason"))
-                        == Some(reason::INVALID_TOKEN);
-                    if vague {
+                    if same.reason == Some(reason::INVALID_TOKEN) {
                         *same = report;
                     }
                     return;
@@ -576,11 +642,7 @@ mod enabled {
             .unwrap_or_default();
         let refused = !refusals.is_empty();
         for report in refusals {
-            let kept = report
-                .0
-                .as_deref()
-                .is_some_and(|fields| user.is_none() || fields.regardless);
-            if kept {
+            if user.is_none() || report.regardless {
                 report.request(req.request()).emit();
             }
         }
@@ -636,21 +698,75 @@ mod enabled {
         .request(req)
         .emit();
     }
+
+    /// What holds whether or not `audit` is enabled and somebody listens.
+    /// The records are tested in `report/tests.rs`.
+    #[cfg(test)]
+    mod tests {
+        use actix_web::test::TestRequest;
+
+        use super::*;
+        use crate::http::security::report::credential;
+
+        fn kept(req: &ServiceRequest) -> Vec<(Option<&'static str>, Option<&'static str>)> {
+            let refusals = Refusals::of(req);
+            let reports = refusals.0.borrow();
+            reports
+                .iter()
+                .map(|report| (report.credential, report.reason))
+                .collect()
+        }
+
+        #[test]
+        fn deferred_refusals_keep_one_reason_for_each_credential() {
+            let req = TestRequest::default().to_srv_request();
+
+            for reason in [reason::INVALID_TOKEN, reason::EXPIRED_TOKEN, "unknown_key"] {
+                Report::failure(credential::BEARER_TOKEN, reason).defer(&req);
+            }
+            Report::failure(credential::API_KEY, "invalid_api_key").defer(&req);
+
+            assert_eq!(
+                kept(&req),
+                [
+                    (Some("bearer_token"), Some("expired_token")),
+                    (Some("api_key"), Some("invalid_api_key")),
+                ]
+            );
+        }
+
+        #[test]
+        fn report_to_emit_regardless_is_never_merged() {
+            let req = TestRequest::default().to_srv_request();
+            let refused = || Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS);
+
+            refused().regardless().defer(&req);
+            refused().defer(&req);
+            refused().regardless().defer(&req);
+
+            assert_eq!(kept(&req).len(), 3);
+        }
+
+        #[test]
+        fn end_of_the_authentication_takes_the_refusals() {
+            let req = TestRequest::default().to_srv_request();
+            Report::failure(credential::PASSWORD, reason::BAD_CREDENTIALS).defer(&req);
+
+            authentication(&req, None, false, true);
+
+            assert!(kept(&req).is_empty());
+        }
+    }
 }
 
-#[cfg(not(feature = "audit"))]
+#[cfg(not(any(feature = "audit", feature = "metrics")))]
 mod disabled {
-    use std::fmt::Display;
-    use std::net::IpAddr;
-
     use actix_web::dev::{ServiceRequest, ServiceResponse};
-    use actix_web::HttpRequest;
 
     use super::Event;
     use crate::http::security::user::User;
 
-    /// Same methods as with the `audit` feature. Arguments are references,
-    /// so that building a report formats and allocates nothing.
+    /// Same methods as in `enabled`.
     #[must_use = "a report that is neither emitted nor deferred is lost"]
     #[derive(Clone)]
     pub(crate) struct Report;
@@ -661,15 +777,6 @@ mod disabled {
         #[inline(always)] pub(crate) fn failure(_: &'static str, _: &'static str) -> Self { Self }
         #[inline(always)] pub(crate) fn reason(self, _: &'static str) -> Self { self }
         #[inline(always)] pub(crate) fn credential(self, _: &'static str) -> Self { self }
-        #[inline(always)] pub(crate) fn detail(self, _: &'static str, _: &dyn Display) -> Self { self }
-        #[inline(always)] pub(crate) fn untrusted(self, _: &'static str, _: &str) -> Self { self }
-        #[inline(always)] pub(crate) fn error(self, _: &dyn Display) -> Self { self }
-        #[inline(always)] pub(crate) fn user(self, _: &str) -> Self { self }
-        #[inline(always)] pub(crate) fn account(self, _: Option<&str>) -> Self { self }
-        #[inline(always)] pub(crate) fn user_of(self, _: &HttpRequest) -> Self { self }
-        #[inline(always)] pub(crate) fn client(self, _: Option<IpAddr>) -> Self { self }
-        #[inline(always)] pub(crate) fn request(self, _: &HttpRequest) -> Self { self }
-        #[inline(always)] pub(crate) fn path(self, _: &str) -> Self { self }
         #[inline(always)] pub(crate) fn regardless(self) -> Self { self }
         #[inline(always)] pub(crate) fn emit(self) {}
         #[inline(always)] pub(crate) fn defer(self, _: &ServiceRequest) {}

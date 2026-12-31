@@ -681,7 +681,7 @@ impl ExpressionRoot for CustomExpressionRoot {
             // Custom function: hasMinRoles(count)
             "hasMinRoles" => {
                 let count: usize = args.first()?.parse().ok()?;
-                Some(user.map_or(false, |u| u.get_roles().len() >= count))
+                Some(user.is_some_and(|u| u.get_roles().len() >= count))
             }
             // Delegate to default
             _ => self.default.evaluate_function(name, args, user),

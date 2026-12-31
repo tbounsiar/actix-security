@@ -26,7 +26,7 @@ A pull request can be merged once the required checks pass (tests on stable, bet
 
 ```bash
 cargo fmt --all
-cargo clippy --workspace --all-features -- -D warnings
+cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo test --workspace --all-features
 ```
 

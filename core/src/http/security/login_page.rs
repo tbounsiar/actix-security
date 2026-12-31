@@ -33,12 +33,14 @@
 //! ```
 
 use crate::http::security::csrf::CsrfToken;
-use crate::http::security::form_login::{is_safe_redirect, FormLoginConfig};
+use crate::http::security::form_login::FormLoginConfig;
+use crate::http::security::page::{common_css, escape_html, is_local_path, Colors, Layout};
 use actix_web::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use actix_web::{HttpMessage, HttpRequest, HttpResponse};
-use std::fmt::Write;
 
-const STYLESHEET: &str = include_str!("login_page.css");
+pub use crate::http::security::page::TextDirection;
+
+const STYLESHEET: &str = concat!(common_css!(), include_str!("login_page.css"));
 
 /// Why a [`LoginPage`] cannot be built.
 ///
@@ -77,11 +79,7 @@ impl std::error::Error for LoginPageError {}
 /// Only the format is checked. Keep a contrast of at least 4.5:1 between the
 /// accent, or the hover colour, and the text on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoginPageColors {
-    accent: String,
-    hover: String,
-    on_accent: String,
-}
+pub struct LoginPageColors(Colors);
 
 impl LoginPageColors {
     /// The accent, the accent under the pointer and the text on them, each
@@ -91,44 +89,24 @@ impl LoginPageColors {
     /// Any other notation is refused with [`LoginPageError::InvalidColor`]:
     /// the values are written into the stylesheet.
     pub fn new(accent: &str, hover: &str, on_accent: &str) -> Result<Self, LoginPageError> {
-        Ok(Self {
-            accent: checked_color(accent)?,
-            hover: checked_color(hover)?,
-            on_accent: checked_color(on_accent)?,
-        })
-    }
-
-    // The defaults repeat those of login_page.css; a test compares them.
-    fn default_light() -> Self {
-        Self {
-            accent: "#1f5a94".to_string(),
-            hover: "#174672".to_string(),
-            on_accent: "#ffffff".to_string(),
-        }
-    }
-
-    fn default_dark() -> Self {
-        Self {
-            accent: "#8ab8e6".to_string(),
-            hover: "#a8cbee".to_string(),
-            on_accent: "#10202f".to_string(),
-        }
-    }
-
-    fn declarations(&self) -> String {
-        format!(
-            "--accent: {}; --accent-hover: {}; --on-accent: {};",
-            self.accent, self.hover, self.on_accent
-        )
+        Colors::new(accent, hover, on_accent)
+            .map(Self)
+            .map_err(LoginPageError::InvalidColor)
     }
 }
 
-fn checked_color(color: &str) -> Result<String, LoginPageError> {
-    match color.strip_prefix('#') {
-        Some(digits) if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Ok(color.to_string())
-        }
-        _ => Err(LoginPageError::InvalidColor(color.to_string())),
+#[cfg(test)]
+impl LoginPageColors {
+    fn default_light() -> Self {
+        Self(Colors::default_light())
+    }
+
+    fn default_dark() -> Self {
+        Self(Colors::default_dark())
+    }
+
+    fn declarations(&self) -> String {
+        self.0.declarations()
     }
 }
 
@@ -232,22 +210,6 @@ impl LoginPageTexts {
     }
 }
 
-/// Direction of the text of the login page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TextDirection {
-    /// `dir="ltr"`, which is also the default of a page
-    #[default]
-    LeftToRight,
-    /// `dir="rtl"`, for Arabic or Hebrew for instance
-    RightToLeft,
-}
-
-#[derive(Debug, Clone)]
-struct Logo {
-    url: String,
-    name: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     FirstVisit,
@@ -292,14 +254,8 @@ pub struct LoginPage {
     username_parameter: String,
     password_parameter: String,
     remember_me_parameter: Option<String>,
-    application_name: Option<String>,
-    logo: Option<Logo>,
-    lang: String,
-    direction: TextDirection,
     texts: LoginPageTexts,
-    light: Option<LoginPageColors>,
-    dark: Option<LoginPageColors>,
-    stylesheet_url: String,
+    layout: Layout,
 }
 
 impl LoginPage {
@@ -330,20 +286,14 @@ impl LoginPage {
             username_parameter: config.get_username_parameter().to_string(),
             password_parameter: config.get_password_parameter().to_string(),
             remember_me_parameter: config.get_remember_me_parameter().map(str::to_string),
-            application_name: None,
-            logo: None,
-            lang: "en".to_string(),
-            direction: TextDirection::default(),
             texts: LoginPageTexts::new(),
-            light: None,
-            dark: None,
-            stylesheet_url: "/login.css".to_string(),
+            layout: Layout::new("/login.css"),
         })
     }
 
     /// Name of the application, shown above the heading and in the title.
     pub fn application_name(mut self, name: &str) -> Self {
-        self.application_name = Some(name.to_string());
+        self.layout.application_name = Some(name.to_string());
         self
     }
 
@@ -359,22 +309,19 @@ impl LoginPage {
     /// # Errors
     /// [`LoginPageError::InvalidUrl`] when `url` is not a path of this origin.
     pub fn logo(mut self, url: &str, name: &str) -> Result<Self, LoginPageError> {
-        self.logo = Some(Logo {
-            url: checked_url(url)?,
-            name: name.to_string(),
-        });
+        self.layout.set_logo(checked_url(url)?, name);
         Ok(self)
     }
 
     /// Language of the texts (default: `en`), for the `lang` attribute.
     pub fn lang(mut self, lang: &str) -> Self {
-        self.lang = lang.to_string();
+        self.layout.lang = lang.to_string();
         self
     }
 
     /// Direction of the texts (default: left to right).
     pub fn direction(mut self, direction: TextDirection) -> Self {
-        self.direction = direction;
+        self.layout.direction = direction;
         self
     }
 
@@ -386,13 +333,13 @@ impl LoginPage {
 
     /// Colours for a browser in light mode.
     pub fn light_colors(mut self, colors: LoginPageColors) -> Self {
-        self.light = Some(colors);
+        self.layout.light = Some(colors.0);
         self
     }
 
     /// Colours for a browser in dark mode.
     pub fn dark_colors(mut self, colors: LoginPageColors) -> Self {
-        self.dark = Some(colors);
+        self.layout.dark = Some(colors.0);
         self
     }
 
@@ -401,13 +348,13 @@ impl LoginPage {
     /// # Errors
     /// [`LoginPageError::InvalidUrl`] when `url` is not a path of this origin.
     pub fn stylesheet_url(mut self, url: &str) -> Result<Self, LoginPageError> {
-        self.stylesheet_url = checked_url(url)?;
+        self.layout.stylesheet_url = checked_url(url)?;
         Ok(self)
     }
 
     /// Get the URL of the stylesheet.
     pub fn get_stylesheet_url(&self) -> &str {
-        &self.stylesheet_url
+        &self.layout.stylesheet_url
     }
 
     /// Answer a GET of the login page.
@@ -449,64 +396,16 @@ impl LoginPage {
     pub fn stylesheet(&self) -> HttpResponse {
         HttpResponse::Ok()
             .insert_header((CONTENT_TYPE, "text/css; charset=utf-8"))
-            .body(self.css())
-    }
-
-    fn css(&self) -> String {
-        let mut css = STYLESHEET.to_string();
-        if self.light.is_some() || self.dark.is_some() {
-            // Both schemes are written even if one is set: a later `:root`
-            // for light would also replace the dark colours above it.
-            let light = self
-                .light
-                .clone()
-                .unwrap_or_else(LoginPageColors::default_light);
-            let dark = self
-                .dark
-                .clone()
-                .unwrap_or_else(LoginPageColors::default_dark);
-            css.push_str(&format!(
-                "\n:root {{ {} }}\n@media (prefers-color-scheme: dark) {{\n  :root {{ {} }}\n}}\n",
-                light.declarations(),
-                dark.declarations()
-            ));
-        }
-        css
+            .body(self.layout.css(STYLESHEET))
     }
 
     fn html(&self, state: State, token: &CsrfToken) -> String {
         let texts = &self.texts;
-        let direction = match self.direction {
-            TextDirection::LeftToRight => "",
-            TextDirection::RightToLeft => r#" dir="rtl""#,
-        };
-        let state_title = match state {
+        let title = match state {
             State::FirstVisit => &texts.heading,
             State::Refused => &texts.error_title,
             State::SignedOut => &texts.logout_title,
         };
-        let title = match &self.application_name {
-            Some(name) => format!("{state_title} - {name}"),
-            None => state_title.clone(),
-        };
-
-        let mut brand = String::new();
-        if let Some(logo) = &self.logo {
-            let alt = match self.application_name {
-                Some(_) => "",
-                None => logo.name.as_str(),
-            };
-            let _ = write!(
-                brand,
-                "\n  <img class=\"logo\" src=\"{}\" alt=\"{}\">",
-                escape_html(&logo.url),
-                escape_html(alt)
-            );
-        }
-        if let Some(name) = &self.application_name {
-            let _ = write!(brand, "\n  <p class=\"app\">{}</p>", escape_html(name));
-        }
-
         let message = match state {
             State::FirstVisit => String::new(),
             State::Refused => format!(
@@ -544,19 +443,8 @@ impl LoginPage {
             ),
         };
 
-        format!(
-            r#"<!DOCTYPE html>
-<html lang="{lang}"{direction}>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <title>{title}</title>
-  <link rel="stylesheet" href="{stylesheet_url}">
-</head>
-<body>
-<main>{brand}
-  <h1>{heading}</h1>{message}
+        let content = format!(
+            r#"{message}
   <form action="{action}" method="post">
     <input type="hidden" name="{csrf_name}" value="{csrf_value}">
     <div class="field">
@@ -568,15 +456,7 @@ impl LoginPage {
       <input type="password" id="password" name="{password_name}" autocomplete="current-password" required>
     </div>{remember_me}
     <button type="submit">{submit}</button>
-  </form>
-</main>
-</body>
-</html>
-"#,
-            lang = escape_html(&self.lang),
-            title = escape_html(&title),
-            stylesheet_url = escape_html(&self.stylesheet_url),
-            heading = escape_html(&texts.heading),
+  </form>"#,
             action = escape_html(&self.action),
             csrf_name = escape_html(token.parameter_name()),
             csrf_value = escape_html(token.value()),
@@ -585,33 +465,18 @@ impl LoginPage {
             password = escape_html(&texts.password),
             password_name = escape_html(&self.password_parameter),
             submit = escape_html(&texts.submit),
-        )
+        );
+        self.layout.html(title, &texts.heading, &content)
     }
 }
 
 /// Refuses what would leave this origin; same rule as a redirect after login.
 fn checked_url(url: &str) -> Result<String, LoginPageError> {
-    if is_safe_redirect(url) {
+    if is_local_path(url) {
         Ok(url.to_string())
     } else {
         Err(LoginPageError::InvalidUrl(url.to_string()))
     }
-}
-
-/// For element content and quoted attribute values.
-fn escape_html(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            _ => escaped.push(c),
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]

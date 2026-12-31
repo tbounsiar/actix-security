@@ -27,6 +27,7 @@
 //! ```
 
 use crate::http::security::csrf::regenerate_token;
+use crate::http::security::page::is_local_path;
 use crate::http::security::report::{credential, reason, Event, Report};
 use crate::http::security::session::{
     CredentialAuthenticator, SessionAuthenticator, SessionConfig,
@@ -52,15 +53,7 @@ use serde::{Deserialize, Deserializer};
 /// `SavedRequestAwareAuthenticationSuccessHandler` replays a saved request:
 /// only server-relative targets are followed.
 pub fn is_safe_redirect(url: &str) -> bool {
-    let mut chars = url.chars();
-    if chars.next() != Some('/') {
-        return false;
-    }
-    if matches!(chars.next(), Some('/') | Some('\\')) {
-        return false;
-    }
-    !url.chars()
-        .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
+    is_local_path(url)
 }
 
 // =============================================================================

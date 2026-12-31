@@ -218,6 +218,8 @@ pub mod metrics;
 pub mod middleware;
 #[cfg(feature = "oauth2")]
 pub mod oauth2;
+#[cfg(feature = "form-login")]
+mod page;
 pub mod password_check;
 pub mod permission;
 #[cfg(feature = "rate-limit")]

@@ -2,6 +2,8 @@
 //! encoded paths, non-canonical paths, encoded control characters, trailing
 //! slashes, overlapping rules and rules combining several criteria.
 
+// Each integration test compiles its own copy of `common`; this one does not use the test app.
+#[allow(dead_code)]
 mod common;
 
 use actix_web::middleware::NormalizePath;

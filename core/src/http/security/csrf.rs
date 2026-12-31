@@ -40,6 +40,7 @@
 //! working. Multipart bodies are not inspected: send the token in the header.
 
 use crate::http::security::constant_time::constant_time_eq_str;
+use crate::http::security::error_mark::{mark, ErrorPage};
 use crate::http::security::firewall::check_path;
 use crate::http::security::report::{Event, Report};
 use actix_session::SessionExt;
@@ -567,9 +568,8 @@ where
                         .user_of(req.request())
                         .request(req.request())
                         .emit();
-                    let response = HttpResponse::Forbidden()
-                        .body("CSRF token mismatch")
-                        .map_into_right_body();
+                    let response = HttpResponse::Forbidden().body("CSRF token mismatch");
+                    let response = mark(response, ErrorPage::PageExpired).map_into_right_body();
                     Ok(req.into_response(response))
                 }
                 None => {
@@ -578,9 +578,8 @@ where
                         .user_of(req.request())
                         .request(req.request())
                         .emit();
-                    let response = HttpResponse::Forbidden()
-                        .body("CSRF token missing")
-                        .map_into_right_body();
+                    let response = HttpResponse::Forbidden().body("CSRF token missing");
+                    let response = mark(response, ErrorPage::PageExpired).map_into_right_body();
                     Ok(req.into_response(response))
                 }
             }

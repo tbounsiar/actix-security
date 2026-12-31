@@ -52,6 +52,7 @@
 //! | `form-login` | No | Form-based login with redirect support |
 //! | `remember-me` | No | Remember-me persistent authentication |
 //! | `csrf` | No | CSRF protection middleware |
+//! | `error-pages` | No | HTML pages for the 403, 429 and 503 answers |
 //! | `oauth2` | No | OAuth2/OIDC authentication |
 //! | `user-details` | No | Async UserDetailsService trait |
 //! | `full` | No | All features enabled |
@@ -102,6 +103,9 @@ pub mod prelude {
 
     #[cfg(feature = "csrf")]
     pub use actix_security_core::http::security::{CsrfConfig, CsrfProtection, CsrfToken};
+
+    #[cfg(feature = "error-pages")]
+    pub use actix_security_core::http::security::{ErrorPage, ErrorPages};
 
     #[cfg(feature = "remember-me")]
     pub use actix_security_core::http::security::{RememberMeConfig, RememberMeServices};

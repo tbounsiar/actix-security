@@ -54,6 +54,7 @@ csrf = ["session", "dep:urlencoding"]  # CSRF protection
 rate-limit = ["dep:sha2"]     # Rate limiting (brute-force protection)
 audit = ["dep:tracing", "tracing/log", "dep:log"]  # Security audit logging with tracing
 account-lock = []   # Account locking on failed attempts
+error-pages = []  # HTML pages for the 403, 429 and 503 answers
 metrics = ["dep:metrics"]  # Security event counters, through the `metrics` facade
 
 # User Details Service
@@ -68,7 +69,7 @@ saml = ["dep:base64", "dep:urlencoding", "dep:roxmltree", "dep:rsa", "dep:sha2",
 test-util = []
 
 # Full feature set (includes all available features)
-full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "user-details", "rate-limit", "audit", "account-lock", "metrics", "ldap", "saml", "websocket"]
+full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "user-details", "rate-limit", "audit", "account-lock", "error-pages", "metrics", "ldap", "saml", "websocket"]
 
 [dependencies]
 # Actix Web 4.x

@@ -57,6 +57,7 @@
 //! `SecurityTransform`, and optionally a per-user limiter inside it.
 
 use crate::http::security::ant_matcher::AntMatcher;
+use crate::http::security::error_mark::{mark, ErrorPage};
 use crate::http::security::firewall::check_path;
 use crate::http::security::ip_address::{canonical, resolve_client_address, IpAddressMatcher};
 use crate::http::security::report::{Event, Report};
@@ -935,11 +936,12 @@ where
                     let response = if let Some(handler) = error_handler {
                         handler(exceeded.clone())
                     } else {
-                        HttpResponse::build(StatusCode::TOO_MANY_REQUESTS)
+                        let response = HttpResponse::build(StatusCode::TOO_MANY_REQUESTS)
                             .insert_header(("Retry-After", exceeded.retry_after.to_string()))
                             .insert_header(("X-RateLimit-Limit", config.max_requests.to_string()))
                             .insert_header(("X-RateLimit-Remaining", "0"))
-                            .body(exceeded.message)
+                            .body(exceeded.message);
+                        mark(response, ErrorPage::TooManyRequests)
                     };
 
                     // The inner service's body type is not known here, so the

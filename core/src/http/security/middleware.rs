@@ -15,6 +15,7 @@ use futures_util::future::{ok, LocalBoxFuture, Ready};
 
 use crate::http::security::config::{AsyncAuthenticator, AuthenticationUnavailable, Authorizer};
 use crate::http::security::context::SecurityContext;
+use crate::http::security::error_mark::{mark, ErrorPage};
 use crate::http::security::firewall::check_path;
 use crate::http::security::ip_address::{
     remember_client_address, remembered_client_address, resolve_client_address, IpAddressMatcher,
@@ -357,8 +358,8 @@ where
             if unavailable {
                 let response = HttpResponse::ServiceUnavailable()
                     .insert_header((RETRY_AFTER, RETRY_AFTER_SECS))
-                    .finish()
-                    .map_into_right_body();
+                    .finish();
+                let response = mark(response, ErrorPage::Unavailable).map_into_right_body();
                 return Ok(req.into_response(response));
             }
 

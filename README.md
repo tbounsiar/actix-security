@@ -329,6 +329,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | `resource-server` | No | Bearer JWT validation against a JWK Set, opaque token introspection (OAuth2 resource server) |
 | `user-details` | No | Async UserDetailsService trait |
 | `rate-limit` | No | Rate limiting middleware |
+| `error-pages` | No | HTML pages for the 403, 429 and 503 answers |
 | `audit` | No | Security event logging |
 | `account-lock` | No | Account locking after failed attempts |
 | `ldap` | No | LDAP/Active Directory authentication |

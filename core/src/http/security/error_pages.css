@@ -1,0 +1,15 @@
+.text { margin: 0; }
+.home {
+  display: block;
+  min-height: 2.75rem;
+  margin: 1.5rem 0 0;
+  padding: .5rem 1rem;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  text-align: center;
+  text-decoration: none;
+}
+.home:hover, .home:active { background: var(--accent-hover); }

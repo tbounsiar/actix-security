@@ -10,6 +10,7 @@
 //! - `config` - Core traits (Authenticator, Authorizer)
 //! - `crypto` - Password encoding (Argon2, BCrypt, PBKDF2, scrypt, NoOp, Delegating)
 //! - `delegating_authenticator` - Chains several authenticators (DelegatingAuthenticator)
+//! - `error_pages` - Default pages for the 403, 429 and 503 answers (ErrorPages)
 //! - `extractor` - Actix Web extractors (AuthenticatedUser, OptionalUser)
 //! - `http_basic` - HTTP Basic Authentication support
 //! - `jwt` - JWT (JSON Web Token) Authentication
@@ -53,6 +54,7 @@
 //! - `ldap`: Enables LDAP/Active Directory Authentication
 //! - `saml`: Enables SAML 2.0 Single Sign-On
 //! - `api-key`: Enables API Key Authentication
+//! - `error-pages`: Enables `ErrorPages`, HTML pages for the 403, 429 and 503 answers
 //! - `websocket`: Enables WebSocket security (origin validation, auth during handshake)
 //! - `test-util`: Enables `MockLdapClient` (with `ldap`), for tests only; not part of `full`
 
@@ -104,6 +106,8 @@ pub use csrf::{
     SessionCsrfTokenRepository,
 };
 pub use delegating_authenticator::DelegatingAuthenticator;
+#[cfg(feature = "error-pages")]
+pub use error_pages::{ErrorPage, ErrorPageColors, ErrorPageTexts, ErrorPages, ErrorPagesError};
 pub use extractor::{AuthenticatedUser, OptionalUser, SecurityExt};
 pub use firewall::{check_path, FirewallError};
 #[cfg(feature = "form-login")]
@@ -128,13 +132,15 @@ pub use ldap::{
 };
 pub use login_attempt::{LoginAttempt, LoginAttemptGuard};
 #[cfg(feature = "form-login")]
-pub use login_page::{LoginPage, LoginPageColors, LoginPageError, LoginPageTexts, TextDirection};
+pub use login_page::{LoginPage, LoginPageColors, LoginPageError, LoginPageTexts};
 pub use manager::{AuthenticationManager, AuthorizationManager};
 #[cfg(feature = "oauth2")]
 pub use oauth2::{
     ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
     ClientCredentialsToken, OAuth2Client, OAuth2Config, OAuth2Provider, OAuth2User, OidcUser,
 };
+#[cfg(any(feature = "form-login", feature = "error-pages"))]
+pub use page::TextDirection;
 pub use password_check::{PasswordCheckError, PasswordCheckLimit};
 pub use permission::{DenyAllPermissionEvaluator, PermissionError, PermissionEvaluator};
 #[cfg(feature = "rate-limit")]
@@ -177,6 +183,7 @@ pub use websocket::{
 
 // Internal modules (private implementation details)
 mod config;
+mod error_mark;
 mod extractor;
 mod report;
 mod user;
@@ -198,6 +205,8 @@ pub mod crypto;
 #[cfg(feature = "csrf")]
 pub mod csrf;
 pub mod delegating_authenticator;
+#[cfg(feature = "error-pages")]
+pub mod error_pages;
 pub mod expression;
 pub mod firewall;
 #[cfg(feature = "form-login")]
@@ -218,7 +227,7 @@ pub mod metrics;
 pub mod middleware;
 #[cfg(feature = "oauth2")]
 pub mod oauth2;
-#[cfg(feature = "form-login")]
+#[cfg(any(feature = "form-login", feature = "error-pages"))]
 mod page;
 pub mod password_check;
 pub mod permission;

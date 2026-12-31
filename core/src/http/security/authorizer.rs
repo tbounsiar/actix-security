@@ -10,6 +10,7 @@ use futures_util::future::LocalBoxFuture;
 use regex::{Regex, RegexBuilder};
 
 use crate::http::security::config::Authorizer;
+use crate::http::security::error_mark::{mark, ErrorPage};
 use crate::http::security::report::{Event, Report};
 use crate::http::security::user::User;
 
@@ -437,9 +438,9 @@ impl<B: 'static> Authorizer<B> for RequestMatcherAuthorizer {
                             .detail("rule", &format_args!("{access:?}"))
                             .emit();
                         return Box::pin(async move {
-                            Ok(req.into_response(
-                                HttpResponse::Forbidden().finish().map_into_right_body(),
-                            ))
+                            let response =
+                                mark(HttpResponse::Forbidden().finish(), ErrorPage::AccessDenied);
+                            Ok(req.into_response(response.map_into_right_body()))
                         });
                     }
                 }

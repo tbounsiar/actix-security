@@ -7,7 +7,7 @@ edition = "2021"
 
 [dependencies]
 actix-web = "4"
-actix-security = { path = "../actix-security", features = ["session"] }
+actix-security = { path = "../actix-security", features = ["error-pages", "session"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 once_cell = "1"

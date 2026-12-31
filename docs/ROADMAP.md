@@ -41,6 +41,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 | Rate limiting | none (Bucket4j and similar) | `rate-limit` |
 | Account locking | `AccountStatusUserDetailsChecker` | `account-lock` |
 | Audit events via `tracing` | `AuthenticationEventPublisher` | `audit` |
+| Counters of security events, through the `metrics` facade | Micrometer observations | `metrics` |
 
 ## Known limitations
 
@@ -54,7 +55,6 @@ Where the project stands against Spring Security, and what comes next. The last 
 
 - SAML single logout (IdP-initiated and `LogoutResponse`), encrypted assertions.
 - One-time token login, passkeys (WebAuthn), multi-factor authentication.
-- Security metrics.
 
 ### 1.0.0
 

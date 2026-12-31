@@ -94,6 +94,7 @@ Each optional capability is a Cargo feature, gated with `#[cfg(feature = "...")]
 | `rate_limit.rs` | `rate-limit` | none |
 | `account.rs` | `account-lock` | account status checks |
 | `audit.rs` | `audit` | `AuthenticationEventPublisher` |
+| `metrics.rs` | `metrics` | Micrometer observations |
 
 The default features are `argon2` and `http-basic`; `full` enables every feature except `user-details-cache`, which gates nothing today (`CachingUserDetailsService` only needs `user-details`).
 

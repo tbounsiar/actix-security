@@ -33,6 +33,7 @@ Actix Security brings the power and familiarity of Spring Security to Rust, prov
 - **Rate Limiting** - Brute-force protection with configurable algorithms (Fixed Window, Sliding Window, Token Bucket)
 - **Account Locking** - Account lockout after failed login attempts with progressive delays, applied by the password authenticators or called from a login handler
 - **Audit Logging** - Security event logging with JSON support
+- **Metrics** - Counters of logins, refusals and locks, for Prometheus or another exporter of the `metrics` facade
 - **Security Headers** - Built-in middleware for CSP, HSTS, X-Frame-Options, etc.
 - **Channel Security** - HTTPS enforcement and redirect
 
@@ -303,6 +304,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | [`remember_me`](./examples/src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `csrf`, `argon2` |
 | [`api_key_auth`](./examples/src/api_key_auth/) | API keys sent in a header | `api-key` |
 | [`audit_logging`](./examples/src/audit_logging/) | Audit events written to a log of their own | `audit`, `http-basic`, `argon2` |
+| [`metrics`](./examples/src/metrics/) | Counters of security events, served to Prometheus on a port of their own | `metrics`, `account-lock`, `http-basic`, `argon2` |
 | [`custom_expressions`](./examples/src/custom_expressions/) | `#[pre_authorize]` with your own functions and the parameters of the handler | `macros`, `http-basic`, `argon2` |
 | [`ldap_auth`](./examples/src/ldap_auth/) | LDAP authentication, with a mock directory | `ldap`, `test-util` |
 | [`oauth2_google`](./examples/src/oauth2_google/) | Login with Google | `oauth2`, `session`, `csrf` |
@@ -331,6 +333,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | `rate-limit` | No | Rate limiting middleware |
 | `audit` | No | Security event logging |
 | `account-lock` | No | Account locking after failed attempts |
+| `metrics` | No | Counters of security events, through the `metrics` facade |
 | `ldap` | No | LDAP/Active Directory authentication |
 | `saml` | No | SAML 2.0 Single Sign-On |
 | `full` | No | All of the above |

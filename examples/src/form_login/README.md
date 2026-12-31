@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.8", features = ["form-login", "csrf", "argon2"] }
+actix-security = { version = "0.8", features = ["form-login", "csrf", "error-pages", "argon2"] }
 actix-session = { version = "0.12", features = ["cookie-session"] }
 log = "0.4"
 env_logger = "0.11"
@@ -18,6 +18,7 @@ env_logger = "0.11"
 ## Features
 
 - The default login page of the library (`LoginPage`), light and dark, with its messages after a refused login and a logout
+- The error pages of the library (`ErrorPages`) for a browser that is refused, in the same style
 - CSRF protection: the token is read from the hidden `_csrf` form field
 - Session fixation protection and CSRF token regeneration on login
 - Session invalidation on logout
@@ -38,12 +39,14 @@ The server will start at `http://localhost:8080`.
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/` | GET | Home page (redirects to `/login` when not logged in) |
+| `/admin` | GET | Needs the role ADMIN |
 | `/login` | GET | Login form page with the CSRF token |
 | `/login` | POST | Process login (`_csrf` field required) |
 | `/login?error` | GET | Login form with an error message |
 | `/login?logout` | GET | Login form after a logout |
 | `/logout` | POST | Invalidate the session (`_csrf` field required) |
 | `/login.css` | GET | Style sheet of the login page, public |
+| `/error.css` | GET | Style sheet of the error pages, public |
 | `/style.css` | GET | Style sheet of the home page, public |
 
 ## Test Users
@@ -61,6 +64,8 @@ The server will start at `http://localhost:8080`.
 2. You'll be redirected to the login page
 3. Enter credentials (admin/admin or user/user)
 4. After successful login, you'll see the home page with a logout button
+5. As `user`, open `http://localhost:8080/admin`: the "Access denied" page
+6. Open the home page in two tabs. In the first, log out and log in again, then press Logout in the second: the "Page expired" page
 
 ### curl
 
@@ -73,8 +78,12 @@ curl -c cookies.txt -s http://localhost:8080/login | grep _csrf
 curl -b cookies.txt -c cookies.txt -i -X POST http://localhost:8080/login \
   -d "username=admin&password=admin&_csrf=<token>"
 
-# Without the token: 403
+# Without the token: 403, "CSRF token missing"
 curl -i -X POST http://localhost:8080/login \
+  -d "username=admin&password=admin"
+
+# The same for a browser: 403, the "Page expired" page
+curl -i -X POST http://localhost:8080/login -H "Accept: text/html" \
   -d "username=admin&password=admin"
 ```
 
@@ -94,17 +103,21 @@ let config = FormLoginConfig::new()
     .logout_url("/logout")
     .logout_success_url("/login?logout");
 let login_page = LoginPage::new(&config)?.application_name("Form Login Example");
+let error_pages = ErrorPages::new().application_name("Form Login Example").home_url("/")?;
 let form_login = FormLoginHandler::new(config, SESSION_CONFIG.clone());
 
 // Anonymous requests are sent to /login
 fn authorizer() -> RequestMatcherAuthorizer {
-    AuthorizationManager::request_matcher().login_url("/login")
+    AuthorizationManager::request_matcher()
+        .login_url("/login")
+        .add_matcher("/admin", Access::new().roles(vec!["ADMIN"]))
 }
 
 App::new()
     // Public: outside the scope, and before it
     .service(style)
     .service(login_css) // page.stylesheet()
+    .service(error_css) // error_pages.stylesheet()
     .service(
         // Reverse registration order: the session is loaded, the user is
         // read from it, then the CSRF token of a POST is checked
@@ -117,6 +130,7 @@ App::new()
             )
             .wrap(session_middleware), // SessionMiddleware, see main.rs
     )
+    .wrap(error_pages.clone())
     .wrap(SecurityHeaders::strict())
 
 // In the GET /login handler

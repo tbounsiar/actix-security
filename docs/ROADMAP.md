@@ -27,6 +27,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 | Concurrent session control: per-user limit, refuse or expire the oldest, in-memory or custom registry | `maximumSessions()`, `SessionRegistry` | `session` |
 | Form login and logout | `formLogin()` | `form-login` |
 | Default login page and its stylesheet, customizable (0.8.0) | `DefaultLoginPageGeneratingFilter` | `form-login` |
+| Default pages for the 403, 429 and 503 answers, customizable | `exceptionHandling().accessDeniedPage()` | `error-pages` |
 | Remember-me (HMAC-SHA256 signed) | `rememberMe()` | `remember-me` |
 | CSRF tokens | `csrf()` | `csrf` |
 | OAuth2 / OIDC login (authorization code, PKCE, discovery) | `oauth2Login()` | `oauth2` |

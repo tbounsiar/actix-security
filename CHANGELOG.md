@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   added for every client, and `Cache-Control: no-store` with a page. Other
   clients get the body they had, and the answers of the application are left
   alone. The application registers the route of the stylesheet.
-  `ErrorPages::render` gives the same pages from a handler.
+  `ErrorPages::render` gives the same pages from a handler. The book has a page
+  on it, and the `form_login` example shows it.
 
 ## [0.8.0] - 2026-12-29
 

@@ -1,4 +1,4 @@
-//! Counter of the security events, through the [`metrics`](https://docs.rs/metrics)
+//! Counters of the security events, through the [`metrics`](https://docs.rs/metrics)
 //! facade.
 //!
 //! The components of the crate count what they decide: logins, refused
@@ -22,7 +22,7 @@
 //! The recorder is a global of one version of the facade: an exporter built
 //! on `metrics` 0.24 receives nothing, and there is no error.
 //!
-//! # The Counter
+//! # The Counters
 //!
 //! [`EVENTS`] has three labels, always present, with `none` when one does not
 //! apply:
@@ -38,8 +38,10 @@
 //! A sum over all the events means nothing, since one request can give
 //! several: filter on `event`.
 //!
-//! `password_check_refused` and `account_lock_records_dropped` are not
-//! counted: one report of these stands for several facts.
+//! `password_check_refused` and `account_lock_records_dropped` are not in it:
+//! the first is reported once a minute at most, and the second once for many
+//! records. Each has a counter without labels, which holds the real number:
+//! [`PASSWORD_CHECKS_REFUSED`] and [`LOCK_RECORDS_DROPPED`].
 //!
 //! The `audit` feature is not needed, and its log levels and `min_severity`
 //! change no count.
@@ -67,17 +69,46 @@ use super::report::Event;
 /// Name of the counter of security events.
 pub const EVENTS: &str = "actix_security_events_total";
 
+/// Name of the counter of the password checks that a
+/// [`PasswordCheckLimit`](super::PasswordCheckLimit) refused, all the limits
+/// of the process together.
+pub const PASSWORD_CHECKS_REFUSED: &str = "actix_security_password_checks_refused_total";
+
+/// Name of the counter of the records that full `AccountLockManager` tables
+/// dropped while they still counted failures or held a lock. Idle records
+/// and those of unknown names are left out, as in the audit event.
+pub const LOCK_RECORDS_DROPPED: &str = "actix_security_account_lock_records_dropped_total";
+
 /// Value of a label that does not apply. A series without the label would be
 /// missed by a query that names it.
 const NONE: &str = "none";
 
-/// Gives the recorder the description of the counter. Call it once, after
+/// Gives the recorder the descriptions of the counters. Call it once, after
 /// the recorder is installed.
 pub fn describe() {
     ::metrics::describe_counter!(
         EVENTS,
         "Security events, by event, credential and reason of a refusal"
     );
+    ::metrics::describe_counter!(
+        PASSWORD_CHECKS_REFUSED,
+        "Password checks refused because too many were running or waiting"
+    );
+    ::metrics::describe_counter!(
+        LOCK_RECORDS_DROPPED,
+        "Account lock records in use that were dropped from a full table"
+    );
+}
+
+/// Counts one refused password check.
+pub(super) fn count_refused_password_check() {
+    guarded(|| ::metrics::counter!(PASSWORD_CHECKS_REFUSED).increment(1));
+}
+
+/// Counts the lock records in use that one step dropped.
+#[cfg(feature = "account-lock")]
+pub(super) fn count_dropped_lock_records(dropped: usize) {
+    guarded(|| ::metrics::counter!(LOCK_RECORDS_DROPPED).increment(dropped as u64));
 }
 
 /// Counts one event.
@@ -85,9 +116,7 @@ pub(super) fn count(event: Event, credential: Option<&'static str>, reason: Opti
     let Some(event) = label(event) else {
         return;
     };
-    // The panic hook has already told about a panic. The decision that is
-    // being reported must stand.
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    guarded(|| {
         ::metrics::counter!(
             EVENTS,
             "event" => event,
@@ -95,7 +124,13 @@ pub(super) fn count(event: Event, credential: Option<&'static str>, reason: Opti
             "reason" => reason.unwrap_or(NONE),
         )
         .increment(1);
-    }));
+    });
+}
+
+/// Calls the recorder of the application. The panic hook has already told
+/// about a panic, and the decision that is being counted must stand.
+fn guarded(record: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(record));
 }
 
 /// The `event` label, `None` for an event that is not counted here.
@@ -121,7 +156,7 @@ fn label(event: Event) -> Option<&'static str> {
         Event::RateLimitExceeded => "rate_limit_exceeded",
         Event::WebSocketOriginRejected => "websocket_origin_rejected",
         // Reported once a minute at most, and once for many records: a count
-        // of the reports would be wrong.
+        // of the reports would be wrong. They have their own counters.
         Event::PasswordCheckRefused | Event::AccountLockRecordsDropped => return None,
     })
 }
@@ -160,6 +195,24 @@ mod tests {
             ]
         );
         assert!(description.is_some());
+    }
+
+    #[test]
+    fn every_counter_is_described() {
+        let recorder = DebuggingRecorder::new();
+
+        ::metrics::with_local_recorder(&recorder, || {
+            describe();
+            for name in [EVENTS, PASSWORD_CHECKS_REFUSED, LOCK_RECORDS_DROPPED] {
+                ::metrics::counter!(name).increment(1);
+            }
+        });
+
+        let series = recorder.snapshotter().snapshot().into_vec();
+        assert_eq!(series.len(), 3);
+        for (key, _, description, _) in series {
+            assert!(description.is_some(), "{key:?}");
+        }
     }
 
     #[test]

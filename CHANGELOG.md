@@ -12,8 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   events in `actix_security_events_total`, through the `metrics` 0.25 facade,
   with the labels `event`, `credential` and `reason`. The application installs
   the exporter. It does not need `audit`, and no label holds a value of the
-  request. `PASSWORD_CHECK_REFUSED` and `ACCOUNT_LOCK_RECORDS_DROPPED` are not
-  counted yet.
+  request. Refused password checks and dropped account lock records have
+  counters of their own, `actix_security_password_checks_refused_total` and
+  `actix_security_account_lock_records_dropped_total`: the audit events
+  `PASSWORD_CHECK_REFUSED` and `ACCOUNT_LOCK_RECORDS_DROPPED` stand for
+  several of them.
 
 ## [0.8.0] - 2026-12-29
 

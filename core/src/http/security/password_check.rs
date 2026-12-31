@@ -54,6 +54,8 @@ use std::time::Instant;
 
 use tokio::sync::Semaphore;
 
+#[cfg(feature = "metrics")]
+use crate::http::security::metrics;
 use crate::http::security::report::{credential, Event, Report};
 
 /// Checks that may wait for each one that runs, in the shared limit.
@@ -220,7 +222,7 @@ impl PasswordCheckLimit {
     /// With the `audit` feature a warning (`PASSWORD_CHECK_REFUSED`) is also
     /// logged, for the first refusal of each minute. Its `refused_total` is
     /// this count at that moment: what a burst refused after it shows on
-    /// the next line, or here.
+    /// the next line, or here. The `metrics` feature counts every refusal.
     pub fn refused(&self) -> u64 {
         self.inner.refused.load(Ordering::Relaxed)
     }
@@ -328,6 +330,9 @@ impl PasswordCheckLimit {
 
     fn refuse(&self) {
         let refused = self.inner.refused.fetch_add(1, Ordering::Relaxed) + 1;
+        // Here and not with the log line, which stands for a whole minute.
+        #[cfg(feature = "metrics")]
+        metrics::count_refused_password_check();
         #[cfg(feature = "audit")]
         self.log_refusal(refused);
         #[cfg(not(feature = "audit"))]

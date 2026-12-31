@@ -54,6 +54,7 @@ csrf = ["actix-security-core/csrf"]
 rate-limit = ["actix-security-core/rate-limit"]
 audit = ["actix-security-core/audit"]
 account-lock = ["actix-security-core/account-lock"]
+metrics = ["actix-security-core/metrics"]
 
 # User Details Service
 user-details = ["actix-security-core/user-details"]
@@ -67,7 +68,7 @@ saml = ["actix-security-core/saml"]
 test-util = ["actix-security-core/test-util"]
 
 # Full feature set (includes all available features)
-full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "websocket", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "macros"]
+full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "websocket", "user-details", "rate-limit", "audit", "account-lock", "metrics", "ldap", "saml", "macros"]
 
 [dependencies]
 # Core library (always included)

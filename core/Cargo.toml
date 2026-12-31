@@ -54,7 +54,7 @@ csrf = ["session", "dep:urlencoding"]  # CSRF protection
 rate-limit = ["dep:sha2"]     # Rate limiting (brute-force protection)
 audit = ["dep:tracing", "tracing/log", "dep:log"]  # Security audit logging with tracing
 account-lock = []   # Account locking on failed attempts
-metrics = []        # In progress, records nothing yet: not part of `full`
+metrics = ["dep:metrics"]  # Security event counter, through the `metrics` facade
 
 # User Details Service
 user-details = ["dep:async-trait"]  # Async UserDetailsService trait
@@ -68,7 +68,7 @@ saml = ["dep:base64", "dep:urlencoding", "dep:roxmltree", "dep:rsa", "dep:sha2",
 test-util = []
 
 # Full feature set (includes all available features)
-full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "user-details", "rate-limit", "audit", "account-lock", "ldap", "saml", "websocket"]
+full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "user-details", "rate-limit", "audit", "account-lock", "metrics", "ldap", "saml", "websocket"]
 
 [dependencies]
 # Actix Web 4.x
@@ -127,10 +127,14 @@ sha1 = { version = "0.11", optional = true }
 flate2 = { version = "1", optional = true }
 log = { version = "0.4", optional = true }
 
+# Metrics (optional)
+metrics = { version = "0.25", optional = true }
+
 [dev-dependencies]
 actix-session = { version = "0.12", features = ["cookie-session"] }
 base64 = "0.23"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 log = "0.4"
+metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 tokio = { version = "1", features = ["macros", "rt"] }

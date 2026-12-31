@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `metrics` feature, part of `full`: the components count their security
+  events in `actix_security_events_total`, through the `metrics` 0.25 facade,
+  with the labels `event`, `credential` and `reason`. The application installs
+  the exporter. It does not need `audit`, and no label holds a value of the
+  request. `PASSWORD_CHECK_REFUSED` and `ACCOUNT_LOCK_RECORDS_DROPPED` are not
+  counted yet.
+
 ## [0.8.0] - 2026-12-29
 
 ### Security

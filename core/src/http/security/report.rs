@@ -2,7 +2,8 @@
 //!
 //! A component that refuses something builds a [`Report`] and emits it. With
 //! the `audit` feature that gives one `tracing` event, and one
-//! `SecurityEvent` for the global logger when the application set one.
+//! `SecurityEvent` for the global logger when the application set one. With
+//! the `metrics` feature it is counted.
 //!
 //! The callers need no `cfg`:
 //!
@@ -23,7 +24,8 @@
 //!   document. Reasons and credential kinds are `&'static str` for that.
 //! - [`Report::user`] takes the name of an account. A name nobody confirmed
 //!   may be a password typed in the wrong field: use [`Report::account`].
-//! - Emit outside any lock: the handlers of the application run in `emit`.
+//! - Emit outside any lock: the handlers and the metrics recorder of the
+//!   application run in `emit`.
 
 // Which items are used depends on the enabled features, and the disabled
 // variant reads nothing.
@@ -118,7 +120,7 @@ mod record {
     const MAX_TEXT_LEN: usize = 512;
 
     impl Event {
-        fn event_type(self) -> SecurityEventType {
+        pub(in crate::http::security) fn event_type(self) -> SecurityEventType {
             match self {
                 Event::AuthenticationSuccess => SecurityEventType::AuthenticationSuccess,
                 Event::AuthenticationFailure => SecurityEventType::AuthenticationFailure,
@@ -516,6 +518,8 @@ mod enabled {
     use super::record::Record;
     use super::{reason, Event};
     use crate::http::error::AuthError;
+    #[cfg(feature = "metrics")]
+    use crate::http::security::metrics;
     use crate::http::security::user::User;
 
     /// A security event being reported.
@@ -570,6 +574,9 @@ mod enabled {
         }
 
         pub(crate) fn emit(self) {
+            // Whether somebody listens to the audit events changes no count.
+            #[cfg(feature = "metrics")]
+            metrics::count(self.event, self.credential, self.reason);
             #[cfg(feature = "audit")]
             self.record.write();
         }

@@ -29,7 +29,7 @@
 //! - `rate_limit` - Rate limiting middleware (brute-force protection)
 //! - `audit` - Security audit logging
 //! - `account` - Account locking on failed attempts
-//! - `metrics` - Counter of security events, through the `metrics` facade
+//! - `metrics` - Counters of security events, through the `metrics` facade
 //! - `ldap` - LDAP/Active Directory Authentication
 //! - `saml` - SAML 2.0 Single Sign-On
 //! - `resource_server` - OAuth2 resource server (bearer JWT validated against a JWK Set, opaque token introspection)
@@ -49,7 +49,7 @@
 //! - `rate-limit`: Enables Rate Limiting middleware
 //! - `audit`: Enables Security Audit Logging
 //! - `account-lock`: Enables Account Locking
-//! - `metrics`: Enables the counter of security events
+//! - `metrics`: Enables the counters of security events
 //! - `ldap`: Enables LDAP/Active Directory Authentication
 //! - `saml`: Enables SAML 2.0 Single Sign-On
 //! - `api-key`: Enables API Key Authentication

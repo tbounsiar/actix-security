@@ -135,6 +135,8 @@ use futures_util::future::{select, BoxFuture};
 use tokio::sync::Notify;
 
 use crate::http::security::login_attempt::{LoginAttempt, LoginAttemptGuard};
+#[cfg(feature = "metrics")]
+use crate::http::security::metrics;
 use crate::http::security::report::{bounded, credential, reason, Event, Report};
 
 /// Maximum number of distinct IP addresses kept per account record.
@@ -1319,10 +1321,12 @@ impl AccountLockManager {
         failure(&record.lock_status, record.lock_status.is_locked())
     }
 
-    /// Tells the audit log that records in use were dropped: counts and
-    /// locks were forgotten, which `max_records` is sized to avoid.
+    /// Tells the audit log and the metrics that records in use were dropped:
+    /// counts and locks were forgotten, which `max_records` is sized to avoid.
     fn report_dropped(&self, dropped_in_use: usize) {
         if dropped_in_use > 0 {
+            #[cfg(feature = "metrics")]
+            metrics::count_dropped_lock_records(dropped_in_use);
             Report::new(Event::AccountLockRecordsDropped)
                 .detail("dropped", &dropped_in_use)
                 .detail("max_records", &self.config.max_records)

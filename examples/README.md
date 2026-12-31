@@ -42,6 +42,9 @@ examples/
 │   ├── audit_logging/          # Audit events in a log of their own
 │   │   ├── main.rs
 │   │   └── README.md
+│   ├── metrics/                # Counters for Prometheus
+│   │   ├── main.rs
+│   │   └── README.md
 │   ├── custom_expressions/     # #[pre_authorize] with your own functions
 │   │   ├── main.rs
 │   │   └── README.md
@@ -74,6 +77,7 @@ examples/
     ├── account_lock_tests.rs
     ├── remember_me_tests.rs
     ├── audit_tests.rs
+    ├── metrics_tests.rs
     ├── custom_expressions_tests.rs
     ├── security_complete_tests.rs
     └── ...
@@ -100,6 +104,7 @@ cargo run --bin account_locking
 cargo run --bin remember_me
 cargo run --bin api_key_auth
 cargo run --bin audit_logging
+cargo run --bin metrics
 cargo run --bin custom_expressions
 cargo run --bin ldap_auth
 cargo run --bin oauth2_google
@@ -125,6 +130,7 @@ cargo test -p actix-security-examples --test rate_limit_tests
 cargo test -p actix-security-examples --test account_lock_tests
 cargo test -p actix-security-examples --test remember_me_tests
 cargo test -p actix-security-examples --test audit_tests
+cargo test -p actix-security-examples --test metrics_tests
 cargo test -p actix-security-examples --test api_key_tests
 cargo test -p actix-security-examples --test csrf_tests
 cargo test -p actix-security-examples --test custom_expressions_tests
@@ -155,6 +161,7 @@ cargo test -p actix-security-examples -- --nocapture
 | [`remember_me`](src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `csrf`, `argon2` | 8080 |
 | [`api_key_auth`](src/api_key_auth/) | API keys sent in a header | `api-key` | 8080 |
 | [`audit_logging`](src/audit_logging/) | Audit events written to a log of their own | `audit`, `http-basic`, `argon2` | 8080 |
+| [`metrics`](src/metrics/) | Counters of security events, served to Prometheus on a port of their own | `metrics`, `account-lock`, `http-basic`, `argon2` | 8080, 9000 |
 | [`custom_expressions`](src/custom_expressions/) | `#[pre_authorize]` with your own functions and the parameters of the handler | `macros`, `http-basic`, `argon2` | 8080 |
 | [`ldap_auth`](src/ldap_auth/) | LDAP authentication, with a mock directory | `ldap`, `test-util` | 8080 |
 | [`oauth2_google`](src/oauth2_google/) | Login with Google | `oauth2`, `session`, `csrf` | 8080 |

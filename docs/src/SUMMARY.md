@@ -52,6 +52,7 @@
 - [Rate Limiting](./features/rate-limiting.md)
 - [Account Locking](./features/account-locking.md)
 - [Audit Logging](./features/audit-logging.md)
+- [Metrics](./features/metrics.md)
 - [Remember-Me](./features/remember-me.md)
 - [Channel Security](./features/channel-security.md)
 - [WebSocket Security](./features/websocket.md)

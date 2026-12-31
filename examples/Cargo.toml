@@ -60,6 +60,10 @@ name = "audit_logging"
 path = "src/audit_logging/main.rs"
 
 [[bin]]
+name = "metrics"
+path = "src/metrics/main.rs"
+
+[[bin]]
 name = "ldap_auth"
 path = "src/ldap_auth/main.rs"
 
@@ -104,6 +108,7 @@ futures-util = "0.3"
 base64 = "0.23"
 urlencoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 
 [dev-dependencies]
 actix-http = "3"
@@ -146,6 +151,10 @@ path = "tests/account_lock_tests.rs"
 [[test]]
 name = "audit_tests"
 path = "tests/audit_tests.rs"
+
+[[test]]
+name = "metrics_tests"
+path = "tests/metrics_tests.rs"
 
 [[test]]
 name = "remember_me_tests"

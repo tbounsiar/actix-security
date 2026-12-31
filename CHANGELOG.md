@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `actix_security_account_lock_records_dropped_total`: the audit events
   `PASSWORD_CHECK_REFUSED` and `ACCOUNT_LOCK_RECORDS_DROPPED` stand for
   several of them.
+  The guide has a page about them, and `metrics` is a new example.
 
 ## [0.8.0] - 2026-12-29
 

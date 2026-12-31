@@ -20,10 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `error-pages` feature, part of `full`: the `ErrorPages` middleware gives a
   browser an HTML page, in the style of the default login page, in place of the
   empty or one-line body of the 403, 429 and 503 answers of this crate. The
-  status and the headers do not change, other clients get the body they had,
-  and the answers of the application are left alone. The application registers
-  the route of the stylesheet. `ErrorPages::render` gives the same pages from a
-  handler.
+  status and the headers of the answer stay. `Vary: Accept, Sec-Fetch-Mode` is
+  added for every client, and `Cache-Control: no-store` with a page. Other
+  clients get the body they had, and the answers of the application are left
+  alone. The application registers the route of the stylesheet.
+  `ErrorPages::render` gives the same pages from a handler.
 
 ## [0.8.0] - 2026-12-29
 

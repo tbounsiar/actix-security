@@ -2,8 +2,13 @@
 //!
 //! Without this middleware these answers have an empty or a one-line body.
 //! [`ErrorPages`] gives a browser a small HTML page in their place, in the
-//! style of the default login page. The status and the headers stay as they
-//! are, and other clients see no change.
+//! style of the default login page. The status and the headers of the answer
+//! stay, `Retry-After` for example. These are added:
+//!
+//! - `Vary: Accept, Sec-Fetch-Mode`, for every client;
+//! - `Cache-Control: no-store` and the `Content-Type` of the page, with a page.
+//!
+//! Other clients keep the body they had.
 //!
 //! | Answer | Page |
 //! |--------|------|
@@ -13,8 +18,14 @@
 //! | 429 of `RateLimiter`, without a custom `error_response` | [`ErrorPage::TooManyRequests`] |
 //! | 503 of `SecurityTransform`, when credentials could not be checked | [`ErrorPage::Unavailable`] |
 //!
-//! No other answer is replaced: a 403, 429 or 503 of the application keeps its
-//! body.
+//! No other answer is replaced: a 403, 429 or 503 that the application makes
+//! itself keeps its body.
+//!
+//! An answer of the table that a middleware of the application changes further
+//! in is recognised by its status, if that is another one, or by its
+//! `Content-Type`: this crate sends these answers without one. So set a
+//! `Content-Type` when you rewrite the body of one of them, or the page
+//! replaces your body.
 //!
 //! # Who gets the page
 //!
@@ -40,6 +51,11 @@
 //!     .wrap(pages.clone())
 //!     .wrap(SecurityHeaders::strict())
 //! ```
+//!
+//! A middleware that adds a default `Content-Type`, such as
+//! `DefaultHeaders::add_content_type`, goes outside `ErrorPages` too. Further
+//! in, it makes every answer look like one of the application, and no page is
+//! shown.
 //!
 //! The application serves the stylesheet, on a route that neither
 //! `SecurityTransform` nor the rate limiter wraps. Behind the first one, an
@@ -1103,6 +1119,77 @@ mod tests {
             "CSRF token mismatch"
         );
         assert_eq!(calls.get(), 0);
+    }
+
+    /// Over a real connection: the server is what leaves out the body.
+    #[actix_web::test]
+    async fn head_has_the_headers_of_the_page_and_no_body() {
+        use std::io::{Read, Write};
+
+        let server =
+            actix_web::HttpServer::new(|| App::new().wrap(security()).wrap(ErrorPages::new()))
+                .workers(1)
+                .disable_signals()
+                .bind(("127.0.0.1", 0))
+                .unwrap();
+        let address = server.addrs()[0];
+        let server = server.run();
+        let handle = server.handle();
+        actix_web::rt::spawn(server);
+
+        let send = |method: &'static str| {
+            web::block(move || {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                write!(
+                    stream,
+                    "{method} /admin/x HTTP/1.1\r\nHost: localhost\r\nX-User: ann\r\n\
+                     Accept: text/html\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut answer = String::new();
+                stream.read_to_string(&mut answer).unwrap();
+                let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+                let mut head: Vec<_> = head
+                    .lines()
+                    .map(str::to_ascii_lowercase)
+                    .filter(|line| !line.starts_with("date:"))
+                    .collect();
+                head.sort();
+                (head, body.to_string())
+            })
+        };
+        let (get_head, page) = send("GET").await.unwrap();
+        let (head_head, no_body) = send("HEAD").await.unwrap();
+        handle.stop(false).await;
+
+        assert!(page.contains("<h1>Access denied</h1>"));
+        assert!(get_head.contains(&"http/1.1 403 forbidden".to_string()));
+        assert!(get_head.contains(&format!("content-length: {}", page.len())));
+        assert_eq!(head_head, get_head);
+        assert_eq!(no_body, "");
+    }
+
+    #[actix_web::test]
+    async fn default_content_type_further_in_turns_the_page_off() {
+        use actix_web::middleware::DefaultHeaders;
+
+        let inside = init_service(
+            App::new()
+                .wrap(security())
+                .wrap(DefaultHeaders::new().add_content_type())
+                .wrap(ErrorPages::new()),
+        )
+        .await;
+        let outside = init_service(
+            App::new()
+                .wrap(security())
+                .wrap(ErrorPages::new())
+                .wrap(DefaultHeaders::new().add_content_type()),
+        )
+        .await;
+        let request = || browser("/admin/x").insert_header(("X-User", "ann"));
+        assert_eq!(answer!(inside, request()).body, "");
+        assert!(answer!(outside, request()).is_html());
     }
 
     const PAGES: [ErrorPage; 4] = [

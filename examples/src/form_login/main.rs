@@ -14,16 +14,19 @@
 //! Login with admin:admin or user:user.
 
 use actix_security::http::security::{
-    middleware::SecurityTransform, Argon2PasswordEncoder, AuthenticatedUser, AuthenticationManager,
-    AuthorizationManager, CsrfConfig, CsrfProtection, CsrfToken, FormLoginConfig, FormLoginHandler,
-    LoginForm, LoginPage, MemoryAuthenticator, PasswordCheckError, PasswordEncoder,
-    RequestMatcherAuthorizer, SecurityHeaders, SessionAuthenticator, SessionConfig,
-    SessionFixationStrategy, User,
+    middleware::SecurityTransform, Access, Argon2PasswordEncoder, AuthenticatedUser,
+    AuthenticationManager, AuthorizationManager, CsrfConfig, CsrfProtection, CsrfToken, ErrorPage,
+    ErrorPages, FormLoginConfig, FormLoginHandler, LoginForm, LoginPage, MemoryAuthenticator,
+    PasswordCheckError, PasswordEncoder, RequestMatcherAuthorizer, SecurityHeaders,
+    SessionAuthenticator, SessionConfig, SessionFixationStrategy, User,
 };
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{
-    cookie::Key, dev::Server, get, post, web, App, HttpMessage, HttpRequest, HttpResponse,
-    HttpServer, Responder,
+    cookie::Key,
+    dev::Server,
+    get,
+    http::header::{HeaderValue, RETRY_AFTER},
+    post, web, App, HttpMessage, HttpRequest, HttpResponse, HttpServer, Responder,
 };
 use std::net::TcpListener;
 use std::sync::LazyLock;
@@ -61,9 +64,11 @@ fn session_authenticator() -> SessionAuthenticator {
 }
 
 /// Sends an anonymous request to `/login`, the one URL it lets through, and
-/// a logged-in user away from it.
+/// a logged-in user away from it. `/admin` needs the role ADMIN.
 fn authorizer() -> RequestMatcherAuthorizer {
-    AuthorizationManager::request_matcher().login_url("/login")
+    AuthorizationManager::request_matcher()
+        .login_url("/login")
+        .add_matcher("/admin", Access::new().roles(vec!["ADMIN"]))
 }
 
 /// CSRF token stored in the request by `CsrfProtection`, for the hidden form field.
@@ -133,6 +138,18 @@ async fn login_css(page: web::Data<LoginPage>) -> impl Responder {
     page.stylesheet()
 }
 
+/// Stylesheet of the error pages, at its default URL.
+#[get("/error.css")]
+async fn error_css(pages: web::Data<ErrorPages>) -> impl Responder {
+    pages.stylesheet()
+}
+
+/// For administrators: `user` gets the "Access denied" page.
+#[get("/admin")]
+async fn admin() -> impl Responder {
+    "Only an administrator reads this."
+}
+
 /// Login processing (POST)
 ///
 /// `CsrfProtection` has already checked the `_csrf` field of the form body.
@@ -141,6 +158,7 @@ async fn login_submit(
     req: HttpRequest,
     users: web::Data<MemoryAuthenticator>,
     form_login: web::Data<FormLoginHandler>,
+    error_pages: web::Data<ErrorPages>,
     form: web::Form<LoginForm>,
 ) -> impl Responder {
     // Runs the check off the worker thread, and spends the same time on a
@@ -151,9 +169,13 @@ async fn login_submit(
         Ok(Some(user)) => form_login.on_authentication_success(&req, &user, None),
         Ok(None) => form_login.on_authentication_failure(),
         // Too many checks at once: this password was not looked at.
-        Err(PasswordCheckError::Overloaded) => HttpResponse::ServiceUnavailable()
-            .insert_header(("Retry-After", "1"))
-            .finish(),
+        Err(PasswordCheckError::Overloaded) => {
+            let mut response = error_pages.render(ErrorPage::Unavailable, &req);
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+            response
+        }
         Err(error) => {
             log::error!("the password check of a login did not finish: {error}");
             form_login.on_authentication_failure()
@@ -185,6 +207,10 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
             .map_err(std::io::Error::other)?
             .application_name("Form Login Example"),
     );
+    let error_pages = ErrorPages::new()
+        .application_name("Form Login Example")
+        .home_url("/")
+        .map_err(std::io::Error::other)?;
     let form_login = web::Data::new(FormLoginHandler::new(config, SESSION_CONFIG.clone()));
 
     // Demo only: with a new key at each start, a restart logs everyone out,
@@ -197,9 +223,11 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
             .app_data(users.clone())
             .app_data(form_login.clone())
             .app_data(page.clone())
+            .app_data(web::Data::new(error_pages.clone()))
             // Public: outside the scope that asks for a login, and before it
             .service(style)
             .service(login_css)
+            .service(error_css)
             .service(
                 // Middlewares run in reverse registration order: the session
                 // is loaded first, then the user is read from it, then the
@@ -223,10 +251,13 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
                         .build(),
                     )
                     .service(index)
+                    .service(admin)
                     .service(login_page)
                     .service(login_submit)
                     .service(logout),
             )
+            // Around the middlewares above, whose refusals it shows to a browser
+            .wrap(error_pages.clone())
             // On every response, redirects and errors included
             .wrap(SecurityHeaders::strict())
     })

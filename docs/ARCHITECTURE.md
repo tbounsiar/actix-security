@@ -92,6 +92,7 @@ Each optional capability is a Cargo feature, gated with `#[cfg(feature = "...")]
 | `saml/` | `saml` | `saml2Login()` |
 | `websocket/` | `websocket` | WebSocket security |
 | `rate_limit.rs` | `rate-limit` | none |
+| `error_pages.rs` | `error-pages` | `exceptionHandling()` |
 | `account.rs` | `account-lock` | account status checks |
 | `audit.rs` | `audit` | `AuthenticationEventPublisher` |
 | `metrics.rs` | `metrics` | Micrometer observations |

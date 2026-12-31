@@ -50,6 +50,7 @@
 - [Security Context](./features/security-context.md)
 - [CSRF Protection](./features/csrf-protection.md)
 - [Rate Limiting](./features/rate-limiting.md)
+- [Error Pages](./features/error-pages.md)
 - [Account Locking](./features/account-locking.md)
 - [Audit Logging](./features/audit-logging.md)
 - [Metrics](./features/metrics.md)

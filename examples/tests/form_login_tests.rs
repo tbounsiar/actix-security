@@ -463,6 +463,75 @@ async fn example_page_fits_its_security_policy() {
     }
 }
 
+#[actix_web::test]
+async fn example_shows_its_error_pages_to_a_browser() {
+    let url = support::start(example::run);
+    let client = support::browser();
+    support::submit_login(&client, &url, "user", "user").await;
+
+    let requests = || {
+        [
+            (client.get(format!("{url}/admin")), "Access denied", ""),
+            (
+                client.post(format!("{url}/logout")),
+                "Page expired",
+                "CSRF token missing",
+            ),
+        ]
+    };
+    for (request, heading, _) in requests() {
+        let response = request.header("Accept", "text/html").send().await.unwrap();
+        assert_eq!(response.status(), 403, "{heading}");
+        assert!(response.headers().contains_key("content-security-policy"));
+        let html = response.text().await.unwrap();
+        assert!(html.contains(&format!("<h1>{heading}</h1>")), "{html}");
+        assert!(html.contains(r#"<link rel="stylesheet" href="/error.css">"#));
+        assert!(html.contains(r#"<a class="home" href="/">"#));
+    }
+    for (request, _, body) in requests() {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(response.text().await.unwrap(), body);
+    }
+
+    // Asked for without a session
+    let style = support::get(&support::browser(), format!("{url}/error.css")).await;
+    assert_eq!(style.status(), 200);
+    assert_eq!(style.headers()["content-type"], "text/css; charset=utf-8");
+}
+
+/// The scenario of the README: a tab left open over a new login.
+#[actix_web::test]
+async fn example_form_older_than_the_login_has_expired() {
+    let url = support::start(example::run);
+    let client = support::browser();
+    support::submit_login(&client, &url, "user", "user").await;
+    let token = support::csrf_token(&client, &format!("{url}/")).await;
+    let logout = || {
+        client
+            .post(format!("{url}/logout"))
+            .header("Accept", "text/html")
+            .form(&[("_csrf", &token)])
+            .send()
+    };
+    assert_eq!(support::location(&logout().await.unwrap()), "/login?logout");
+    support::submit_login(&client, &url, "user", "user").await;
+
+    let response = logout().await.unwrap();
+    assert_eq!(response.status(), 403);
+    let html = response.text().await.unwrap();
+    assert!(html.contains("<h1>Page expired</h1>"), "{html}");
+}
+
+#[actix_web::test]
+async fn example_lets_an_administrator_in() {
+    let url = support::start(example::run);
+    let client = support::browser();
+    support::submit_login(&client, &url, "admin", "admin").await;
+    let response = support::get(&client, format!("{url}/admin")).await;
+    assert_eq!(response.status(), 200);
+}
+
 // =============================================================================
 // The default login page
 // =============================================================================

@@ -172,6 +172,8 @@ CsrfError::TokenMismatch     // Token doesn't match
 CsrfError::StorageError(_)   // Session storage issue
 ```
 
+A browser can get a page in place of the one-line `403`: see [Error Pages](./error-pages.md).
+
 ## When to Use CSRF Protection
 
 - **Enable for**: Form submissions, state-changing operations driven by a browser session

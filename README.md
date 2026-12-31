@@ -31,6 +31,7 @@ Actix Security brings the power and familiarity of Spring Security to Rust, prov
 ### Security Features
 - **CSRF Protection** - Token-based CSRF protection middleware
 - **Rate Limiting** - Brute-force protection with configurable algorithms (Fixed Window, Sliding Window, Token Bucket)
+- **Error Pages** - HTML pages for a browser that gets a 403, 429 or 503, in the style of the default login page
 - **Account Locking** - Account lockout after failed login attempts with progressive delays, applied by the password authenticators or called from a login handler
 - **Audit Logging** - Security event logging with JSON support
 - **Metrics** - Counters of logins, refusals and locks, for Prometheus or another exporter of the `metrics` facade
@@ -295,7 +296,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | [`basic_auth`](./examples/src/basic_auth/) | HTTP Basic authentication | `http-basic`, `argon2` |
 | [`jwt_auth`](./examples/src/jwt_auth/) | JWT token authentication | `jwt` |
 | [`session_auth`](./examples/src/session_auth/) | Session-based authentication | `session` |
-| [`form_login`](./examples/src/form_login/) | Form-based login with CSRF | `form-login`, `csrf` |
+| [`form_login`](./examples/src/form_login/) | Form-based login with CSRF, default login and error pages | `form-login`, `csrf`, `error-pages` |
 | [`security_headers`](./examples/src/security_headers/) | Security HTTP headers | (core) |
 | [`oidc_keycloak`](./examples/src/oidc_keycloak/) | OAuth2/OIDC with Keycloak | `oauth2` |
 | [`resource_server`](./examples/src/resource_server/) | API accepting Keycloak access tokens (JWK Set or introspection) | `resource-server` |
@@ -376,6 +377,7 @@ Coming from Spring Security? See our [Migration Guide](./docs/src/reference/migr
 | HTTP Basic | `http-basic` feature | Supported |
 | Form Login | `form-login` feature | Supported |
 | Default login page | `LoginPage` (`form-login` feature) | Supported |
+| Error pages (`accessDeniedPage`) | `ErrorPages` (`error-pages` feature) | Supported, for the 403, 429 and 503 answers |
 | Session Management | `session` feature | Supported, including `maximumSessions` with a pluggable `SessionRegistry` |
 | Remember-Me | `remember-me` feature | Supported |
 | CSRF Protection | `csrf` feature | Supported |

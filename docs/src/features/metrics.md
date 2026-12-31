@@ -55,7 +55,15 @@ HttpServer::new(move || App::new().app_data(handle.clone()).service(counters))
 
 With `install_recorder()`, the application calls `handle.run_upkeep()` from a periodic task. This crate records counters only, but the histograms of the application would grow without it.
 
-The exporter can also run its own HTTP server, with its `http-listener` feature and `with_http_listener()`.
+The exporter can also run its own HTTP server, with its `http-listener` feature. Give it an address: without one, it listens on `0.0.0.0:9000`, that is on every interface.
+
+```rust
+PrometheusBuilder::new()
+    .with_http_listener(([127, 0, 0, 1], 9000))
+    .install()
+    .expect("the metrics exporter starts");
+metrics::describe();
+```
 
 ## Keep the Endpoint Private
 
@@ -119,7 +127,9 @@ A record is in use while it counts failures or holds a lock. When a table is ful
 The counter goes up by the number of records dropped, like the field `dropped` of `ACCOUNT_LOCK_RECORDS_DROPPED`. It leaves out:
 
 - idle records, which protect nothing any more and go first;
-- records of names that no account has. They have a bound of their own and never take the place of an account.
+- records of names reported as unknown. They have a bound of their own and never take the place of an account.
+
+The built-in authenticators report the names that their user store does not have, and `PendingAttempt::fail_unknown_user()` does it in your own login code. `record_failure()`, `record_failure_with_ip()` and `PendingAttempt::fail()` take every name for the one of an account: made-up names are then counted here, and can take the place of an account.
 
 ## Alerts
 
@@ -135,7 +145,7 @@ sum by (credential) (rate(actix_security_events_total{event="authentication_fail
 # Many accounts locked within a quarter of an hour
 sum(increase(actix_security_events_total{event="account_locked"}[15m])) > 10
 
-# Credentials that could not be checked: user store, directory or keys
+# A user store, a directory or a key set that does not answer
 sum(rate(actix_security_events_total{event=~"authentication_backend_error|jwks_refresh_failed"}[5m])) > 0
 
 # Logins refused because the server is busy
@@ -145,14 +155,17 @@ sum(rate(actix_security_password_checks_refused_total[5m])) > 0
 sum(increase(actix_security_account_lock_records_dropped_total[15m])) > 0
 ```
 
-`rate()` and `increase()` need two samples of a series. The event that creates a series is the first one, so they do not see it: an alert on `> 0` fires from the second event. For a rare event, this expression is true when the series has just appeared:
+`rate()` and `increase()` need two samples of a series. The event that creates a series is the first one, so they do not see it: an alert on `> 0` fires from the second event. For a rare event, add the series that were absent 15 minutes ago:
 
 ```promql
-actix_security_account_lock_records_dropped_total
-  unless actix_security_account_lock_records_dropped_total offset 15m
+increase(actix_security_account_lock_records_dropped_total[15m]) > 0
+  or (
+    actix_security_account_lock_records_dropped_total
+      unless actix_security_account_lock_records_dropped_total offset 15m
+  )
 ```
 
-It is also true for 15 minutes after a restart that is followed by such an event.
+Do not use the `unless` part alone. For 15 minutes after a restart, its `offset` side still finds the series of the previous process, so the alert would come late. `increase()` covers that case while the old samples are in its window. The `unless` part can also be true without a new event, when a gap in the scraping left no sample 15 minutes ago.
 
 ## Behaviour
 

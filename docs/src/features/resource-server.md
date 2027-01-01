@@ -8,7 +8,7 @@ Use it when tokens are issued by someone else. When your application signs its o
 
 ```toml
 [dependencies]
-actix-security = { version = "0.8", features = ["resource-server"] }
+actix-security = { version = "0.9", features = ["resource-server"] }
 ```
 
 The feature enables `jwt`.

@@ -1,5 +1,19 @@
 # Migration Guide
 
+## Upgrading from 0.8 to 0.9
+
+```toml
+[dependencies]
+actix-security = "0.9"
+```
+
+No signature and no default changes. 0.9 adds two features, both off by default and part of `full`:
+
+- [`metrics`](../features/metrics.md): counters of security events, through the `metrics` facade.
+- [`error-pages`](../features/error-pages.md): HTML pages for the 403, 429 and 503 answers of this crate.
+
+An application that enables `full` compiles both. Neither changes an answer on its own: the counters go nowhere until the application installs a recorder, and the pages are served only where the application wraps `ErrorPages`. If the application already installs a `metrics` 0.25 recorder for its own metrics, the counters of this crate appear on its endpoint after the upgrade: [keep that endpoint private](../features/metrics.md#keep-the-endpoint-private).
+
 ## Upgrading from 0.7 to 0.8
 
 ```toml
@@ -406,7 +420,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = "0.8"
+actix-security = "0.9"
 ```
 
 ### Step 2: Update Annotations

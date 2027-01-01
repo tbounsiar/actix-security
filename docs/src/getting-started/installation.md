@@ -6,7 +6,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-actix-security = "0.8"
+actix-security = "0.9"
 ```
 
 ## Feature Flags
@@ -30,7 +30,7 @@ For a minimal installation without optional features:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.8", default-features = false }
+actix-security = { version = "0.9", default-features = false }
 ```
 
 This leaves out every password hash. `MemoryAuthenticator::new()`,
@@ -41,7 +41,7 @@ it:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.8", default-features = false, features = ["bcrypt", "http-basic"] }
+actix-security = { version = "0.9", default-features = false, features = ["bcrypt", "http-basic"] }
 ```
 
 With several, the first of Argon2, BCrypt, scrypt and PBKDF2 is the default. To
@@ -54,13 +54,14 @@ For all features:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.8", features = ["full"] }
+actix-security = { version = "0.9", features = ["full"] }
 ```
 
 ## Compatibility
 
 | Actix Security | Actix Web | Rust |
 |----------------|-----------|------|
+| 0.9.x | 4.15+ | 1.89+ |
 | 0.8.x | 4.15+ | 1.89+ |
 | 0.7.x | 4.15+ | 1.89+ |
 | 0.6.1 | 4.15+ | 1.89+ |

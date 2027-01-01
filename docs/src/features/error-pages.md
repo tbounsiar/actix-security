@@ -6,7 +6,7 @@ By default, a browser that is refused gets an empty page or one line of text. Th
 
 ```toml
 [dependencies]
-actix-security = { version = "0.8", features = ["error-pages"] }
+actix-security = { version = "0.9", features = ["error-pages"] }
 ```
 
 The feature has no dependency. It is part of `full`, not of the default features.

@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.8", features = ["metrics", "account-lock", "http-basic", "argon2"] }
+actix-security = { version = "0.9", features = ["metrics", "account-lock", "http-basic", "argon2"] }
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 futures-util = "0.3"
 env_logger = "0.11"

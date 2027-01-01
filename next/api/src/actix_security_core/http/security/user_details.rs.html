@@ -970,9 +970,9 @@
 <a href=#970 id=970 data-nosnippet>970</a>        UserDetailsError::NotFound =&gt; refused(reason::BAD_CREDENTIALS).account(<span class="prelude-val">None</span>),
 <a href=#971 id=971 data-nosnippet>971</a>        UserDetailsError::InvalidCredentials =&gt; refused(reason::BAD_CREDENTIALS),
 <a href=#972 id=972 data-nosnippet>972</a>        UserDetailsError::AccountLocked =&gt; refused(reason::ACCOUNT_LOCKED).user(username),
-<a href=#973 id=973 data-nosnippet>973</a>        UserDetailsError::AccountDisabled =&gt; refused(<span class="string">"account_disabled"</span>).user(username),
-<a href=#974 id=974 data-nosnippet>974</a>        UserDetailsError::AccountExpired =&gt; refused(<span class="string">"account_expired"</span>).user(username),
-<a href=#975 id=975 data-nosnippet>975</a>        UserDetailsError::CredentialsExpired =&gt; refused(<span class="string">"credentials_expired"</span>).user(username),
+<a href=#973 id=973 data-nosnippet>973</a>        UserDetailsError::AccountDisabled =&gt; refused(reason::ACCOUNT_DISABLED).user(username),
+<a href=#974 id=974 data-nosnippet>974</a>        UserDetailsError::AccountExpired =&gt; refused(reason::ACCOUNT_EXPIRED).user(username),
+<a href=#975 id=975 data-nosnippet>975</a>        UserDetailsError::CredentialsExpired =&gt; refused(reason::CREDENTIALS_EXPIRED).user(username),
 <a href=#976 id=976 data-nosnippet>976</a>        UserDetailsError::Overloaded =&gt; PasswordCheckError::Overloaded.report(),
 <a href=#977 id=977 data-nosnippet>977</a>        UserDetailsError::AlreadyExists
 <a href=#978 id=978 data-nosnippet>978</a>        | UserDetailsError::StorageError(<span class="kw">_</span>)

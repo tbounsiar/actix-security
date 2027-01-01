@@ -244,7 +244,7 @@ metrics::describe();</code></pre>
 <p>The three labels of <code>actix_security_events_total</code> are always there, with <code>none</code> when one does not apply.</p>
 <div class="table-wrapper"><table><thead><tr><th>Label</th><th>Content</th><th>Examples</th></tr></thead><tbody>
 <tr><td><code>event</code></td><td>Name of a <a href="./audit-logging.html#built-in-events">built-in event</a>, in lower case</td><td><code>authentication_failure</code>, <code>access_denied</code></td></tr>
-<tr><td><code>credential</code></td><td>What the client presented</td><td><code>password</code>, <code>bearer_token</code>, <code>api_key</code>, <code>none</code></td></tr>
+<tr><td><code>credential</code></td><td>What the client presented</td><td><code>password</code>, <code>bearer_token</code>, <code>api_key</code>, <code>one_time_token</code>, <code>none</code></td></tr>
 <tr><td><code>reason</code></td><td>Why it was refused</td><td><code>bad_credentials</code>, <code>expired_token</code>, <code>none</code></td></tr>
 </tbody></table>
 </div>
@@ -252,6 +252,8 @@ metrics::describe();</code></pre>
 <div class="table-wrapper"><table><thead><tr><th><code>event</code></th><th><code>credential</code></th><th><code>reason</code></th></tr></thead><tbody>
 <tr><td><code>authentication_success</code></td><td><code>none</code> for a request authenticated by the middleware, the credential for a login</td><td><code>none</code></td></tr>
 <tr><td><code>authentication_failure</code></td><td>What was refused</td><td>See the <a href="./audit-logging.html#authentication">reasons</a></td></tr>
+<tr><td><code>authentication_unavailable</code></td><td><code>none</code>, or <code>one_time_token</code> for a dropped request for a token</td><td><code>overloaded</code>, <code>token_limit</code></td></tr>
+<tr><td><code>authentication_backend_error</code></td><td><code>none</code>, or the credential that could not be checked</td><td><code>none</code>, <code>delivery_failed</code></td></tr>
 <tr><td><code>account_locked</code></td><td><code>none</code></td><td><code>none</code></td></tr>
 <tr><td><code>session_created</code></td><td><code>none</code></td><td><code>none</code></td></tr>
 <tr><td><code>access_denied</code></td><td><code>none</code></td><td><code>url_rule</code>, <code>method_security</code>, <code>websocket</code></td></tr>

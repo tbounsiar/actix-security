@@ -16,6 +16,7 @@
 //! - `jwt` - JWT (JSON Web Token) Authentication
 //! - `login_attempt` - Guard asked about each login attempt of the password authenticators (LoginAttemptGuard)
 //! - `login_page` - Default login page and its stylesheet, for form login
+//! - `one_time_token` - One-time token login: the token, what a store keeps of it, and an in-memory store
 //! - `session` - Session-based Authentication, concurrent session control
 //! - `manager` - Factory methods (AuthenticationManager, AuthorizationManager)
 //! - `middleware` - Security middleware (SecurityTransform)
@@ -54,6 +55,7 @@
 //! - `ldap`: Enables LDAP/Active Directory Authentication
 //! - `saml`: Enables SAML 2.0 Single Sign-On
 //! - `api-key`: Enables API Key Authentication
+//! - `one-time-token`: Enables the one-time token, its store trait and the in-memory store (with `user-details`)
 //! - `error-pages`: Enables `ErrorPages`, HTML pages for the 403, 429 and 503 answers
 //! - `websocket`: Enables WebSocket security (origin validation, auth during handshake)
 //! - `test-util`: Enables `MockLdapClient` (with `ldap`), for tests only; not part of `full`
@@ -138,6 +140,11 @@ pub use manager::{AuthenticationManager, AuthorizationManager};
 pub use oauth2::{
     ClientAuthenticationMethod, ClientCredentialsConfig, ClientCredentialsManager,
     ClientCredentialsToken, OAuth2Client, OAuth2Config, OAuth2Provider, OAuth2User, OidcUser,
+};
+#[cfg(feature = "one-time-token")]
+pub use one_time_token::{
+    InMemoryOneTimeTokenStore, OneTimeToken, OneTimeTokenEntry, OneTimeTokenError,
+    OneTimeTokenStore,
 };
 #[cfg(any(feature = "form-login", feature = "error-pages"))]
 pub use page::TextDirection;
@@ -227,6 +234,8 @@ pub mod metrics;
 pub mod middleware;
 #[cfg(feature = "oauth2")]
 pub mod oauth2;
+#[cfg(feature = "one-time-token")]
+pub mod one_time_token;
 #[cfg(any(feature = "form-login", feature = "error-pages"))]
 mod page;
 pub mod password_check;

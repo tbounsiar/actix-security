@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["OneTimeTokenError"],"struct":["InMemoryOneTimeTokenStore","OneTimeToken","OneTimeTokenEntry"],"trait":["OneTimeTokenStore"]};

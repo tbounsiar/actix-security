@@ -1,0 +1,89 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="One-time token login: the token and its store."><title>actix_security::http::security::one_time_token - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-020b02a2.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="actix_security" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module one_time_token</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../../actix_security/index.html">actix_<wbr>security</a><span class="version">0.9.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module one_<wbr>time_<wbr>token</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#overview" title="Overview">Overview</a></li><li><a href="#usage" title="Usage">Usage</a><ul><li><a href="#issuing-a-token" title="Issuing a token">Issuing a token</a></li><li><a href="#a-store-of-your-own" title="A store of your own">A store of your own</a></li></ul></li><li><a href="#security-considerations" title="Security Considerations">Security Considerations</a></li><li><a href="#spring-security-comparison" title="Spring Security Comparison">Spring Security Comparison</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#traits" title="Traits">Traits</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In actix_<wbr>security::<wbr>http::<wbr>security</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../../index.html">actix_security</a>::<wbr><a href="../../index.html">http</a>::<wbr><a href="../index.html">security</a></div><h1>Module <span>one_<wbr>time_<wbr>token</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../../src/actix_security_core/http/security/mod.rs.html#238">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>One-time token login: the token and its store.</p>
+<h2 id="overview"><a class="doc-anchor" href="#overview">§</a>Overview</h2>
+<p>A one-time token logs a user in without a password: the application sends
+it, in a link, to an address the user owns, and whoever presents it once,
+before it expires, is that user. This module holds the parts such a login
+is built from:</p>
+<ul>
+<li><a href="../struct.OneTimeToken.html" title="struct actix_security::http::security::OneTimeToken"><code>OneTimeToken</code></a>, the secret that is sent: 32 bytes from the thread
+CSPRNG, as 43 base64url characters. Its <code>Debug</code> output is redacted and
+it has no <code>Display</code>.</li>
+<li><a href="../struct.OneTimeTokenEntry.html" title="struct actix_security::http::security::OneTimeTokenEntry"><code>OneTimeTokenEntry</code></a>, what is kept of a token: its SHA-256 hash, the
+username and the expiry. Never the token, so a leaked table or a memory
+dump of the store gives nothing that logs in.</li>
+<li><a href="../trait.OneTimeTokenStore.html" title="trait actix_security::http::security::OneTimeTokenStore"><code>OneTimeTokenStore</code></a>, where the entries live. <a href="../trait.OneTimeTokenStore.html#tymethod.take" title="method actix_security::http::security::OneTimeTokenStore::take"><code>take</code></a> removes an entry
+and returns it in one step: of any number of requests that present one
+token, one gets the entry.</li>
+<li><a href="../struct.InMemoryOneTimeTokenStore.html" title="struct actix_security::http::security::InMemoryOneTimeTokenStore"><code>InMemoryOneTimeTokenStore</code></a>, for one instance. It is bounded and
+refuses a new entry when it is full.</li>
+</ul>
+<h2 id="usage"><a class="doc-anchor" href="#usage">§</a>Usage</h2><h3 id="issuing-a-token"><a class="doc-anchor" href="#issuing-a-token">§</a>Issuing a token</h3>
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security::http::security::one_time_token::{
+    InMemoryOneTimeTokenStore, OneTimeToken, OneTimeTokenEntry, OneTimeTokenStore,
+};
+
+<span class="kw">let </span>store = InMemoryOneTimeTokenStore::new();
+
+<span class="kw">let </span>token = OneTimeToken::generate();
+<span class="comment">// Seconds since the Unix epoch: here, five minutes from now
+</span><span class="kw">let </span>expires_at = now + <span class="number">300</span>;
+<span class="kw">let </span>entry = OneTimeTokenEntry::for_token(<span class="kw-2">&amp;</span>token, <span class="string">"alice"</span>, expires_at);
+
+<span class="comment">// `false`: alice already has 3 tokens that have not expired
+</span><span class="kw">if </span>store.save(entry, <span class="number">3</span>).<span class="kw">await</span><span class="question-mark">? </span>{
+    send_link(<span class="macro">format!</span>(<span class="string">"https://example.com/login/ott?token={}"</span>, token.value()));
+}</code></pre></div>
+<p>Build the link from a configured URL, never from the <code>Host</code> header of the
+request: whoever sets that header would receive the token.</p>
+<h3 id="a-store-of-your-own"><a class="doc-anchor" href="#a-store-of-your-own">§</a>A store of your own</h3>
+<p>Several instances need a shared store. What has to hold is that
+<a href="../trait.OneTimeTokenStore.html#tymethod.take" title="method actix_security::http::security::OneTimeTokenStore::take"><code>take</code></a> is one atomic operation, and that the store is given the hash
+only:</p>
+
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security::http::security::one_time_token::{
+    OneTimeTokenEntry, OneTimeTokenError, OneTimeTokenStore,
+};
+<span class="kw">use </span>async_trait::async_trait;
+
+<span class="attr">#[async_trait]
+</span><span class="kw">impl </span>OneTimeTokenStore <span class="kw">for </span>SqlStore {
+    <span class="kw">async fn </span>take(<span class="kw-2">&amp;</span><span class="self">self</span>, hash: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;OneTimeTokenEntry&gt;, OneTimeTokenError&gt; {
+        <span class="comment">// DELETE FROM one_time_tokens WHERE token_hash = $1
+        // RETURNING token_hash, username, expires_at
+        </span><span class="kw">let </span>row = <span class="self">self</span>.delete_returning(hash).<span class="kw">await</span>.map_err(|<span class="kw">_</span>| {
+            <span class="comment">// No value of the row in the message
+            </span>OneTimeTokenError::Store(<span class="string">"delete failed"</span>.into())
+        })<span class="question-mark">?</span>;
+        <span class="prelude-val">Ok</span>(row.map(|r| OneTimeTokenEntry::new(r.token_hash, r.username, r.expires_at)))
+    }
+
+    <span class="comment">// save: count the unexpired rows of the user and insert, in one
+    // serializable transaction or with the row of the user locked
+    // remove_user: DELETE FROM one_time_tokens WHERE username = $1
+</span>}</code></pre></div><h2 id="security-considerations"><a class="doc-anchor" href="#security-considerations">§</a>Security Considerations</h2>
+<ul>
+<li><strong>Entropy.</strong> A token is 256 random bits. At that size a fast hash is
+enough for storage, unlike for a password: there is nothing to guess.</li>
+<li><strong>Single use.</strong> Only <a href="../trait.OneTimeTokenStore.html#tymethod.take" title="method actix_security::http::security::OneTimeTokenStore::take"><code>take</code></a> reads an entry, and it removes it. An
+expired entry is returned like any other and is spent too; the caller
+checks the expiry.</li>
+<li><strong>A full store refuses.</strong> It never drops a live entry to make room:
+otherwise whoever fills the store would cancel the links of other users.</li>
+<li><strong>Errors.</strong> No <a href="../enum.OneTimeTokenError.html" title="enum actix_security::http::security::OneTimeTokenError"><code>OneTimeTokenError</code></a> message holds a token or a hash.</li>
+</ul>
+<h2 id="spring-security-comparison"><a class="doc-anchor" href="#spring-security-comparison">§</a>Spring Security Comparison</h2><div class="table"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
+<tr><td><code>OneTimeToken</code>, <code>DefaultOneTimeToken</code></td><td><a href="../struct.OneTimeToken.html" title="struct actix_security::http::security::OneTimeToken"><code>OneTimeToken</code></a> (the value), <a href="../struct.OneTimeTokenEntry.html" title="struct actix_security::http::security::OneTimeTokenEntry"><code>OneTimeTokenEntry</code></a> (username and expiry, with the hash)</td></tr>
+<tr><td><code>InMemoryOneTimeTokenService</code> (its storage)</td><td><a href="../struct.InMemoryOneTimeTokenStore.html" title="struct actix_security::http::security::InMemoryOneTimeTokenStore"><code>InMemoryOneTimeTokenStore</code></a></td></tr>
+<tr><td><code>JdbcOneTimeTokenService</code> (its storage)</td><td>an implementation of <a href="../trait.OneTimeTokenStore.html" title="trait actix_security::http::security::OneTimeTokenStore"><code>OneTimeTokenStore</code></a> over SQL</td></tr>
+</tbody></table>
+</div>
+<p>Differences: a Spring <code>OneTimeTokenService</code> generates, stores and
+consumes; a store here only keeps entries, and returns an expired one for
+its caller to refuse. Spring generates a UUID and
+<code>JdbcOneTimeTokenService</code> stores it as it is; here a token is 256 bits
+and a store only ever gets its SHA-256 hash.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.InMemoryOneTimeTokenStore.html" title="struct actix_security::http::security::one_time_token::InMemoryOneTimeTokenStore">InMemory<wbr>OneTime<wbr>Token<wbr>Store</a></dt><dd>In-memory <a href="../trait.OneTimeTokenStore.html" title="trait actix_security::http::security::OneTimeTokenStore"><code>OneTimeTokenStore</code></a>, for an application that runs as one
+instance.</dd><dt><a class="struct" href="struct.OneTimeToken.html" title="struct actix_security::http::security::one_time_token::OneTimeToken">OneTime<wbr>Token</a></dt><dd>A one-time token: the secret sent to the user.</dd><dt><a class="struct" href="struct.OneTimeTokenEntry.html" title="struct actix_security::http::security::one_time_token::OneTimeTokenEntry">OneTime<wbr>Token<wbr>Entry</a></dt><dd>What a <a href="../trait.OneTimeTokenStore.html" title="trait actix_security::http::security::OneTimeTokenStore"><code>OneTimeTokenStore</code></a> keeps of a token:
+its hash, the user it logs in and when it stops being accepted. Never the
+token.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.OneTimeTokenError.html" title="enum actix_security::http::security::one_time_token::OneTimeTokenError">OneTime<wbr>Token<wbr>Error</a></dt><dd>Errors of the one-time token code.</dd></dl><h2 id="traits" class="section-header">Traits<a href="#traits" class="anchor">§</a></h2><dl class="item-table"><dt><a class="trait" href="trait.OneTimeTokenStore.html" title="trait actix_security::http::security::one_time_token::OneTimeTokenStore">OneTime<wbr>Token<wbr>Store</a></dt><dd>Store of the one-time tokens that can still log in, one
+<a href="../struct.OneTimeTokenEntry.html" title="struct actix_security::http::security::OneTimeTokenEntry"><code>OneTimeTokenEntry</code></a> per token.</dd></dl></section></div></main></body></html>

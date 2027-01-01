@@ -304,6 +304,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | [`account_locking`](./examples/src/account_locking/) | Account lock after repeated wrong passwords | `account-lock`, `argon2` |
 | [`remember_me`](./examples/src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `csrf`, `argon2` |
 | [`api_key_auth`](./examples/src/api_key_auth/) | API keys sent in a header | `api-key` |
+| [`one_time_token`](./examples/src/one_time_token/) | Login by a link sent to the user, used once | `one-time-token`, `form-login`, `rate-limit`, `error-pages` |
 | [`audit_logging`](./examples/src/audit_logging/) | Audit events written to a log of their own | `audit`, `http-basic`, `argon2` |
 | [`metrics`](./examples/src/metrics/) | Counters of security events, served to Prometheus on a port of their own | `metrics`, `account-lock`, `http-basic`, `argon2` |
 | [`custom_expressions`](./examples/src/custom_expressions/) | `#[pre_authorize]` with your own functions and the parameters of the handler | `macros`, `http-basic`, `argon2` |
@@ -328,6 +329,7 @@ cargo run -p actix-security-examples --bin <example_name>
 | `form-login` | No | Form-based login |
 | `csrf` | No | CSRF protection middleware |
 | `remember-me` | No | Remember-me authentication |
+| `one-time-token` | No | One-time token login: a link sent to the user |
 | `oauth2` | No | OAuth2/OIDC authentication |
 | `resource-server` | No | Bearer JWT validation against a JWK Set, opaque token introspection (OAuth2 resource server) |
 | `user-details` | No | Async UserDetailsService trait |
@@ -388,7 +390,8 @@ Coming from Spring Security? See our [Migration Guide](./docs/src/reference/migr
 | LDAP Authentication | `ldap` feature | Supported |
 | SAML 2.0 | `saml` feature | Partial: no single logout handling, encrypted assertions rejected |
 | Password Encoding | `argon2`, `bcrypt`, `pbkdf2`, `scrypt` features | Supported; PBKDF2 and scrypt hashes use the PHC format, not Spring's |
-| One-time token, passkeys, MFA | - | Not supported |
+| One-time token login | `one-time-token` feature | Supported, runs in handlers rather than the filter chain |
+| Passkeys, MFA | - | Not supported |
 | Security Headers | `SecurityHeaders` middleware | Supported |
 
 ## Contributing

@@ -87,6 +87,7 @@ Each optional capability is a Cargo feature, gated with `#[cfg(feature = "...")]
 | `csrf.rs` | `csrf` | `csrf()` |
 | `oauth2.rs` | `oauth2` | `oauth2Login()` |
 | `api_key/` | `api-key` | custom filter |
+| `one_time_token/` | `one-time-token` | `oneTimeTokenLogin()` |
 | `user_details.rs` | `user-details` | `UserDetailsService` |
 | `ldap.rs` | `ldap` | `ldapAuthentication()` |
 | `saml/` | `saml` | `saml2Login()` |

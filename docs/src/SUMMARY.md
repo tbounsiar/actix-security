@@ -17,6 +17,7 @@
     - [JWT Authentication](./authentication/jwt.md)
     - [Session Authentication](./authentication/session-auth.md)
     - [Default Login Page](./authentication/login-page.md)
+    - [One-Time Token Login](./authentication/one-time-token.md)
     - [OAuth2 / OIDC](./authentication/oauth2.md)
     - [Custom Authenticators](./authentication/custom.md)
 

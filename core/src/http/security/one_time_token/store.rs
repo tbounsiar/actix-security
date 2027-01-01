@@ -8,6 +8,7 @@ use async_trait::async_trait;
 
 use super::clock::Clock;
 use super::entry::has_expired;
+use super::token::is_token_hash;
 use super::{OneTimeTokenEntry, OneTimeTokenError};
 use crate::http::security::constant_time::constant_time_eq_str;
 
@@ -30,6 +31,11 @@ use crate::http::security::constant_time::constant_time_eq_str;
 ///   epoch, is greater than the current time
 ///   ([`OneTimeTokenEntry::is_expired_at`]). Expired entries are of no use:
 ///   drop them when it suits the store (a TTL, a periodic delete).
+/// - [`save`](Self::save) answers an entry that has already expired with
+///   [`OneTimeTokenError::AlreadyExpired`], and one whose hash is not 64
+///   lowercase hex characters with [`OneTimeTokenError::InvalidHash`] (in
+///   SQL, a `CHECK` on the column). Neither is saved, and neither gets
+///   `Ok(true)`: its caller sends the link on that answer.
 /// - A store that is full refuses with an error. It must not drop an
 ///   unexpired entry to make room: whoever fills it would cancel the links
 ///   of other users.
@@ -60,8 +66,16 @@ pub trait OneTimeTokenStore: Send + Sync {
     /// stay, so asking for more links cannot cancel the ones already sent.
     /// Expired entries do not count.
     ///
+    /// `Ok(true)` means that the token can log in from now on: the caller
+    /// sends the link on that answer and on no other.
+    ///
     /// # Errors
-    /// When the store is full or failed. Nothing was saved.
+    /// Nothing was saved:
+    /// - [`OneTimeTokenError::AlreadyExpired`] when `entry` is not accepted
+    ///   any more at the time of the store: a link to it would be dead;
+    /// - [`OneTimeTokenError::InvalidHash`] when its hash is not 64 lowercase
+    ///   hex characters, as the text of a token passed by mistake;
+    /// - another error when the store is full or failed.
     async fn save(
         &self,
         entry: OneTimeTokenEntry,
@@ -113,16 +127,35 @@ struct Held {
     expires_at: u64,
 }
 
-#[derive(Default)]
 struct Inner {
     /// By token hash.
     entries: HashMap<String, Held>,
     /// The hashes of each user, to count and remove them without a scan.
     by_user: HashMap<String, HashSet<String>>,
+    /// No entry held expires before this second. Exact after a scan, and a
+    /// lower bound after removals, which is the safe side: the next scan
+    /// comes too early, never too late.
+    earliest_expiry: u64,
+    /// Number of walks over every entry, for the tests of the skip.
+    #[cfg(test)]
+    scans: usize,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_user: HashMap::new(),
+            earliest_expiry: u64::MAX,
+            #[cfg(test)]
+            scans: 0,
+        }
+    }
 }
 
 impl Inner {
     fn insert(&mut self, entry: OneTimeTokenEntry) {
+        self.earliest_expiry = self.earliest_expiry.min(entry.expires_at());
         self.by_user
             .entry(entry.username().to_string())
             .or_default()
@@ -154,6 +187,17 @@ impl Inner {
     }
 
     fn remove_expired(&mut self, now: u64) {
+        // Nothing can have expired yet: no walk. A store full of live
+        // entries would otherwise walk all of them at every save, under
+        // the lock that `take` needs.
+        if !has_expired(self.earliest_expiry, now) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.scans += 1;
+        }
+
         let expired: Vec<String> = self
             .entries
             .iter()
@@ -163,6 +207,12 @@ impl Inner {
         for hash in expired {
             self.remove(&hash);
         }
+        self.earliest_expiry = self
+            .entries
+            .values()
+            .map(|held| held.expires_at)
+            .min()
+            .unwrap_or(u64::MAX);
     }
 
     fn remove_expired_of(&mut self, username: &str, now: u64) {
@@ -197,7 +247,8 @@ impl Inner {
 ///   [`OneTimeTokenError::StoreFull`]; an unexpired entry is never dropped
 ///   to make room;
 /// - the expired entries of a user are dropped when an entry is saved for
-///   that user, and every expired entry when the store is full.
+///   that user, and every expired entry when the store is full. A full
+///   store is walked only when one of its entries can have expired.
 ///
 /// The store lives in the process. After a restart, or on another instance,
 /// the tokens it does not know are refused and their users ask for a new
@@ -268,9 +319,19 @@ impl InMemoryOneTimeTokenStore {
         entry: OneTimeTokenEntry,
         max_live: usize,
     ) -> Result<bool, OneTimeTokenError> {
+        // The text of a token is not a hash: given in its place, it would
+        // sit in the store as it is.
+        if !is_token_hash(entry.token_hash()) {
+            return Err(OneTimeTokenError::InvalidHash);
+        }
+
         // Before anything is touched: without the time, expired entries
         // cannot be told from live ones.
         let now = self.clock.now()?;
+        if entry.is_expired_at(now) {
+            // Never `Ok(true)` for it: the caller would send a dead link.
+            return Err(OneTimeTokenError::AlreadyExpired);
+        }
         let mut inner = self.lock();
 
         if inner.entries.contains_key(entry.token_hash()) {
@@ -354,6 +415,7 @@ impl OneTimeTokenStore for InMemoryOneTimeTokenStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
     use std::thread;
 
@@ -424,34 +486,45 @@ mod tests {
     #[test]
     fn hundred_concurrent_takes_give_the_entry_once() {
         const CALLS: usize = 100;
+        // One round passes by luck of scheduling: a lookup and a removal
+        // under two locks only show when two threads meet between them.
+        const ROUNDS: usize = 300;
 
         let (store, clock) = store();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let token = runtime.block_on(issue(&store, &clock, "alice"));
-        let hash = hash_token_value(token.value());
+        let hashes: Vec<String> = (0..ROUNDS)
+            .map(|round| {
+                let token = runtime.block_on(issue(&store, &clock, &format!("user-{round}")));
+                hash_token_value(token.value())
+            })
+            .collect();
+        let taken: Vec<AtomicUsize> = (0..ROUNDS).map(|_| AtomicUsize::new(0)).collect();
 
-        // One thread per call, all released together.
+        // One thread per call; the barrier holds them all before each round.
+        // No assertion inside a thread: one that stops would leave the
+        // others at the barrier.
         let barrier = Barrier::new(CALLS);
-        let taken: Vec<Option<OneTimeTokenEntry>> = thread::scope(|scope| {
-            let calls: Vec<_> = (0..CALLS)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .build()
-                            .unwrap();
+        thread::scope(|scope| {
+            for _ in 0..CALLS {
+                scope.spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    for (hash, taken) in hashes.iter().zip(&taken) {
                         barrier.wait();
-                        runtime.block_on(store.take(&hash)).unwrap()
-                    })
-                })
-                .collect();
-            calls.into_iter().map(|call| call.join().unwrap()).collect()
+                        if let Ok(Some(_)) = runtime.block_on(store.take(hash)) {
+                            taken.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
         });
 
-        let entries: Vec<&OneTimeTokenEntry> = taken.iter().flatten().collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].username(), "alice");
+        for (round, taken) in taken.iter().enumerate() {
+            assert_eq!(taken.load(Ordering::SeqCst), 1, "round {round}");
+        }
         assert!(store.is_empty());
     }
 
@@ -747,6 +820,17 @@ mod tests {
             )
             .await
             .unwrap_err();
+        let wrong_hash = store
+            .save(
+                OneTimeTokenEntry::new(other.value(), "bob", NOW + LIFETIME),
+                MAX_LIVE,
+            )
+            .await
+            .unwrap_err();
+        let expired = store
+            .save(OneTimeTokenEntry::for_token(&other, "bob", NOW), MAX_LIVE)
+            .await
+            .unwrap_err();
         clock.fail();
         let no_clock = store
             .save(
@@ -759,13 +843,216 @@ mod tests {
         assert!(matches!(duplicate, OneTimeTokenError::Store(_)));
         assert!(matches!(full, OneTimeTokenError::StoreFull));
         assert!(matches!(no_clock, OneTimeTokenError::ClockUnavailable));
-        for error in [duplicate, full, no_clock] {
+        assert!(matches!(wrong_hash, OneTimeTokenError::InvalidHash));
+        assert!(matches!(expired, OneTimeTokenError::AlreadyExpired));
+        for error in [duplicate, full, no_clock, wrong_hash, expired] {
             let text = format!("{error} {error:?}");
             for token in [&token, &other] {
                 assert!(!text.contains(token.value()));
                 assert!(!text.contains(&hash_token_value(token.value())));
             }
         }
+    }
+
+    fn scans(store: &InMemoryOneTimeTokenStore) -> usize {
+        store.lock().scans
+    }
+
+    async fn refused_as_full(store: &InMemoryOneTimeTokenStore, username: &str) -> bool {
+        let entry = OneTimeTokenEntry::for_token(&OneTimeToken::generate(), username, u64::MAX);
+        matches!(
+            store.save(entry, MAX_LIVE).await,
+            Err(OneTimeTokenError::StoreFull)
+        )
+    }
+
+    #[tokio::test]
+    async fn hash_of_the_wrong_shape_is_not_saved() {
+        let (store, _clock) = store();
+        let token = OneTimeToken::generate();
+        let hash = hash_token_value(token.value());
+
+        for wrong in [
+            // The token in place of its hash.
+            token.value().to_string(),
+            String::new(),
+            hash[..63].to_string(),
+            format!("{hash}0"),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            let entry = OneTimeTokenEntry::new(wrong, "alice", NOW + LIFETIME);
+            assert!(matches!(
+                store.save(entry, MAX_LIVE).await,
+                Err(OneTimeTokenError::InvalidHash)
+            ));
+        }
+        assert!(store.is_empty());
+        assert_consistent(&store);
+
+        let entry = OneTimeTokenEntry::new(hash, "alice", NOW + LIFETIME);
+        assert!(store.save(entry, MAX_LIVE).await.unwrap());
+        assert!(take(&store, &token).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn entry_already_expired_is_not_saved() {
+        let (store, _clock) = store();
+
+        for expires_at in [0, NOW - 1, NOW] {
+            let entry =
+                OneTimeTokenEntry::for_token(&OneTimeToken::generate(), "alice", expires_at);
+            assert!(matches!(
+                store.save(entry, MAX_LIVE).await,
+                Err(OneTimeTokenError::AlreadyExpired)
+            ));
+        }
+        assert!(store.is_empty());
+
+        // One second of life is enough.
+        let token = OneTimeToken::generate();
+        let entry = OneTimeTokenEntry::for_token(&token, "alice", NOW + 1);
+        assert!(store.save(entry, MAX_LIVE).await.unwrap());
+        assert!(take(&store, &token).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn full_store_of_live_entries_is_not_walked_at_every_save() {
+        let clock = ManualClock::at(NOW);
+        let store = InMemoryOneTimeTokenStore::new()
+            .maximum_entries(3)
+            .with_clock(clock.clock());
+        for username in ["alice", "bob", "carol"] {
+            issue(&store, &clock, username).await;
+        }
+
+        for _ in 0..5 {
+            assert!(refused_as_full(&store, "dave").await);
+        }
+        clock.advance(LIFETIME - 1);
+        for _ in 0..5 {
+            assert!(refused_as_full(&store, "dave").await);
+        }
+
+        assert_eq!(scans(&store), 0);
+        assert_eq!(store.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn skipped_walk_does_not_keep_expired_entries_once_time_has_moved() {
+        let clock = ManualClock::at(NOW);
+        let store = InMemoryOneTimeTokenStore::new()
+            .maximum_entries(3)
+            .with_clock(clock.clock());
+        let first = [
+            issue(&store, &clock, "alice").await,
+            issue(&store, &clock, "bob").await,
+        ];
+        clock.advance(10);
+        let carol = issue(&store, &clock, "carol").await;
+
+        // Full of live entries: refused without a walk.
+        clock.advance(LIFETIME - 11);
+        assert!(refused_as_full(&store, "dave").await);
+        assert_eq!(scans(&store), 0);
+
+        // The second the first two expire, they go and there is room.
+        clock.advance(1);
+        let dave = issue(&store, &clock, "dave").await;
+        assert_eq!(scans(&store), 1);
+        assert_eq!(store.len(), 2);
+        for token in &first {
+            assert!(take(&store, token).await.is_none());
+        }
+
+        // Full again. The walk left the expiry of carol as the earliest one:
+        // no walk before it, one walk at it.
+        let erin = issue(&store, &clock, "erin").await;
+        assert!(refused_as_full(&store, "frank").await);
+        clock.advance(9);
+        assert!(refused_as_full(&store, "frank").await);
+        assert_eq!(scans(&store), 1);
+
+        clock.advance(1);
+        let frank = issue(&store, &clock, "frank").await;
+        assert_eq!(scans(&store), 2);
+        assert_consistent(&store);
+        assert!(take(&store, &carol).await.is_none());
+        for token in [&dave, &erin, &frank] {
+            assert!(take(&store, token).await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn entry_saved_after_a_walk_with_an_earlier_expiry_is_purged_in_time() {
+        let clock = ManualClock::at(NOW);
+        let store = InMemoryOneTimeTokenStore::new()
+            .maximum_entries(2)
+            .with_clock(clock.clock());
+        let long = OneTimeToken::generate();
+        let entry = OneTimeTokenEntry::for_token(&long, "alice", NOW + 1_000);
+        assert!(store.save(entry, MAX_LIVE).await.unwrap());
+        let short = OneTimeToken::generate();
+        let entry = OneTimeTokenEntry::for_token(&short, "bob", NOW + 50);
+        assert!(store.save(entry, MAX_LIVE).await.unwrap());
+
+        // A first walk, at the expiry of the short one.
+        clock.advance(50);
+        let carol = issue(&store, &clock, "carol").await;
+        assert_eq!(scans(&store), 1);
+        assert!(take(&store, &short).await.is_none());
+        assert!(take(&store, &carol).await.is_some());
+
+        // An entry saved after that walk, which expires before everything
+        // the walk saw.
+        let shorter = OneTimeToken::generate();
+        let entry = OneTimeTokenEntry::for_token(&shorter, "dave", NOW + 60);
+        assert!(store.save(entry, MAX_LIVE).await.unwrap());
+
+        clock.advance(9);
+        assert!(refused_as_full(&store, "erin").await);
+        assert_eq!(scans(&store), 1);
+
+        clock.advance(1);
+        let erin = issue(&store, &clock, "erin").await;
+        assert_eq!(scans(&store), 2);
+        assert!(take(&store, &shorter).await.is_none());
+        assert!(take(&store, &long).await.is_some());
+        assert!(take(&store, &erin).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn walk_after_the_earliest_entry_was_taken_comes_early_and_once() {
+        let clock = ManualClock::at(NOW);
+        let store = InMemoryOneTimeTokenStore::new()
+            .maximum_entries(2)
+            .with_clock(clock.clock());
+        let early = OneTimeToken::generate();
+        let entry = OneTimeTokenEntry::for_token(&early, "alice", NOW + 100);
+        assert!(store.save(entry, MAX_LIVE).await.unwrap());
+        let entry = OneTimeTokenEntry::for_token(&OneTimeToken::generate(), "bob", NOW + 500);
+        assert!(store.save(entry, MAX_LIVE).await.unwrap());
+
+        // The entry the bound came from leaves; the bound stays.
+        assert!(take(&store, &early).await.is_some());
+        let entry = OneTimeTokenEntry::for_token(&OneTimeToken::generate(), "carol", NOW + 500);
+        assert!(store.save(entry, MAX_LIVE).await.unwrap());
+
+        // At the old bound a walk finds nothing to drop, and sets the bound
+        // right: the next saves do not walk.
+        clock.advance(100);
+        assert!(refused_as_full(&store, "dave").await);
+        assert_eq!(scans(&store), 1);
+        assert!(refused_as_full(&store, "dave").await);
+        clock.advance(399);
+        assert!(refused_as_full(&store, "dave").await);
+        assert_eq!(scans(&store), 1);
+        assert_eq!(store.len(), 2);
+
+        clock.advance(1);
+        issue(&store, &clock, "dave").await;
+        assert_eq!(scans(&store), 2);
+        assert_eq!(store.len(), 1);
     }
 
     #[tokio::test]

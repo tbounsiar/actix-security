@@ -26,6 +26,17 @@ pub enum OneTimeTokenError {
     /// which entries have expired.
     #[display("system clock is not readable")]
     ClockUnavailable,
+
+    /// The hash of the entry is not a SHA-256 in lowercase hex, which is
+    /// what the text of a token would be if it were passed in place of its
+    /// hash. Nothing was saved.
+    #[display("one-time token entry has a hash that is not 64 lowercase hex characters")]
+    InvalidHash,
+
+    /// The entry had already expired when it was given to the store: the
+    /// link would be dead when sent. Nothing was saved.
+    #[display("one-time token entry has already expired")]
+    AlreadyExpired,
 }
 
 #[cfg(test)]
@@ -45,6 +56,14 @@ mod tests {
         assert_eq!(
             OneTimeTokenError::ClockUnavailable.to_string(),
             "system clock is not readable"
+        );
+        assert_eq!(
+            OneTimeTokenError::InvalidHash.to_string(),
+            "one-time token entry has a hash that is not 64 lowercase hex characters"
+        );
+        assert_eq!(
+            OneTimeTokenError::AlreadyExpired.to_string(),
+            "one-time token entry has already expired"
         );
     }
 }

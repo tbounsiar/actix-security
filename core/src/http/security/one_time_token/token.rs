@@ -62,6 +62,12 @@ pub(crate) fn hash_token_value(value: &str) -> String {
     hash
 }
 
+/// Whether `hash` has the shape [`hash_token_value`] gives: 64 lowercase hex
+/// characters. The text of a token, 43 characters, does not.
+pub(crate) fn is_token_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -132,5 +138,24 @@ mod tests {
         assert!(!hash.contains(token.value()));
         assert_eq!(hash, hash_token_value(token.value()));
         assert_ne!(hash, hash_token_value(OneTimeToken::generate().value()));
+    }
+
+    #[test]
+    fn only_a_lowercase_hex_sha256_has_the_shape_of_a_hash() {
+        let token = OneTimeToken::generate();
+        let hash = hash_token_value(token.value());
+
+        assert!(is_token_hash(&hash));
+        assert!(is_token_hash(&"0".repeat(64)));
+
+        assert!(!is_token_hash(token.value()));
+        assert!(!is_token_hash(""));
+        assert!(!is_token_hash(&hash[..63]));
+        assert!(!is_token_hash(&format!("{hash}0")));
+        assert!(!is_token_hash(&"A".repeat(64)));
+        assert!(!is_token_hash(&"g".repeat(64)));
+        assert!(!is_token_hash(&format!("{}-", &hash[..63])));
+        // 64 bytes, 32 characters
+        assert!(!is_token_hash(&"\u{e9}".repeat(32)));
     }
 }

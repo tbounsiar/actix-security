@@ -37,6 +37,24 @@ pub enum OneTimeTokenError {
     /// link would be dead when sent. Nothing was saved.
     #[display("one-time token entry has already expired")]
     AlreadyExpired,
+
+    /// The token was not sent.
+    ///
+    /// The text is written by the
+    /// [`OneTimeTokenDelivery`](super::OneTimeTokenDelivery) and ends up in
+    /// logs: it must not hold the token or the link.
+    #[display("one-time token delivery error: {_0}")]
+    Delivery(#[error(not(source))] String),
+
+    /// The token does not log in.
+    ///
+    /// The one answer of
+    /// [`OneTimeTokenService::consume`](super::OneTimeTokenService::consume)
+    /// to every refusal: an unknown, used or expired token, an account that
+    /// is disabled or locked, a store that failed. Which one it was is in the
+    /// audit log, and must not reach the client.
+    #[display("one-time token refused")]
+    Refused,
 }
 
 #[cfg(test)]
@@ -64,6 +82,14 @@ mod tests {
         assert_eq!(
             OneTimeTokenError::AlreadyExpired.to_string(),
             "one-time token entry has already expired"
+        );
+        assert_eq!(
+            OneTimeTokenError::Delivery("relay refused".into()).to_string(),
+            "one-time token delivery error: relay refused"
+        );
+        assert_eq!(
+            OneTimeTokenError::Refused.to_string(),
+            "one-time token refused"
         );
     }
 }

@@ -92,7 +92,7 @@ The three labels of `actix_security_events_total` are always there, with `none` 
 | Label | Content | Examples |
 |-------|---------|----------|
 | `event` | Name of a [built-in event](./audit-logging.md#built-in-events), in lower case | `authentication_failure`, `access_denied` |
-| `credential` | What the client presented | `password`, `bearer_token`, `api_key`, `none` |
+| `credential` | What the client presented | `password`, `bearer_token`, `api_key`, `one_time_token`, `none` |
 | `reason` | Why it was refused | `bad_credentials`, `expired_token`, `none` |
 
 The most useful events:
@@ -101,6 +101,8 @@ The most useful events:
 |---------|--------------|----------|
 | `authentication_success` | `none` for a request authenticated by the middleware, the credential for a login | `none` |
 | `authentication_failure` | What was refused | See the [reasons](./audit-logging.md#authentication) |
+| `authentication_unavailable` | `none`, or `one_time_token` for a dropped request for a token | `overloaded`, `token_limit` |
+| `authentication_backend_error` | `none`, or the credential that could not be checked | `none`, `delivery_failed` |
 | `account_locked` | `none` | `none` |
 | `session_created` | `none` | `none` |
 | `access_denied` | `none` | `url_rule`, `method_security`, `websocket` |

@@ -970,9 +970,9 @@ fn store_report(error: &UserDetailsError, username: &str) -> Report {
         UserDetailsError::NotFound => refused(reason::BAD_CREDENTIALS).account(None),
         UserDetailsError::InvalidCredentials => refused(reason::BAD_CREDENTIALS),
         UserDetailsError::AccountLocked => refused(reason::ACCOUNT_LOCKED).user(username),
-        UserDetailsError::AccountDisabled => refused("account_disabled").user(username),
-        UserDetailsError::AccountExpired => refused("account_expired").user(username),
-        UserDetailsError::CredentialsExpired => refused("credentials_expired").user(username),
+        UserDetailsError::AccountDisabled => refused(reason::ACCOUNT_DISABLED).user(username),
+        UserDetailsError::AccountExpired => refused(reason::ACCOUNT_EXPIRED).user(username),
+        UserDetailsError::CredentialsExpired => refused(reason::CREDENTIALS_EXPIRED).user(username),
         UserDetailsError::Overloaded => PasswordCheckError::Overloaded.report(),
         UserDetailsError::AlreadyExists
         | UserDetailsError::StorageError(_)

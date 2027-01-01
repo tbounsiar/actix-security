@@ -73,6 +73,7 @@ pub(crate) mod credential {
     pub(crate) const REMEMBER_ME: &str = "remember_me";
     pub(crate) const SAML_RESPONSE: &str = "saml_response";
     pub(crate) const OAUTH2_CALLBACK: &str = "oauth2_callback";
+    pub(crate) const ONE_TIME_TOKEN: &str = "one_time_token";
 }
 
 /// Reasons that several components give, for [`Report::reason`].
@@ -82,6 +83,9 @@ pub(crate) mod reason {
     pub(crate) const ACCOUNT_LOCKED: &str = "account_locked";
     pub(crate) const INVALID_TOKEN: &str = "invalid_token";
     pub(crate) const EXPIRED_TOKEN: &str = "expired_token";
+    pub(crate) const ACCOUNT_DISABLED: &str = "account_disabled";
+    pub(crate) const ACCOUNT_EXPIRED: &str = "account_expired";
+    pub(crate) const CREDENTIALS_EXPIRED: &str = "credentials_expired";
 }
 
 /// `text` cut to at most `max` bytes, on a character boundary.

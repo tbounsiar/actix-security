@@ -62,6 +62,16 @@ pub(crate) fn hash_token_value(value: &str) -> String {
     hash
 }
 
+/// Whether `text` has the shape of a token: 43 base64url characters. Anything
+/// else was not generated here, whatever a store says.
+pub(crate) fn is_token_text(text: &str) -> bool {
+    // 32 bytes in base64 without padding.
+    text.len() == 43
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Whether `hash` has the shape [`hash_token_value`] gives: 64 lowercase hex
 /// characters. The text of a token, 43 characters, does not.
 pub(crate) fn is_token_hash(hash: &str) -> bool {
@@ -138,6 +148,27 @@ mod tests {
         assert!(!hash.contains(token.value()));
         assert_eq!(hash, hash_token_value(token.value()));
         assert_ne!(hash, hash_token_value(OneTimeToken::generate().value()));
+    }
+
+    #[test]
+    fn only_43_base64url_characters_have_the_shape_of_a_token() {
+        let token = OneTimeToken::generate();
+        let value = token.value();
+
+        assert!(is_token_text(value));
+        assert!(is_token_text(&"A".repeat(43)));
+        assert!(is_token_text(&format!("{}-", "_".repeat(42))));
+
+        assert!(!is_token_text(""));
+        assert!(!is_token_text(&value[..42]));
+        assert!(!is_token_text(&format!("{value}A")));
+        assert!(!is_token_text(&format!("{}=", &value[..42])));
+        assert!(!is_token_text(&format!("{}+", &value[..42])));
+        assert!(!is_token_text(&format!("{}/", &value[..42])));
+        assert!(!is_token_text(&format!("{} ", &value[..42])));
+        assert!(!is_token_text(&hash_token_value(value)));
+        // 43 bytes that are not 43 characters
+        assert!(!is_token_text(&format!("{}\u{e9}", &value[..41])));
     }
 
     #[test]

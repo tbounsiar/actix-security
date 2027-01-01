@@ -143,8 +143,8 @@ pub use oauth2::{
 };
 #[cfg(feature = "one-time-token")]
 pub use one_time_token::{
-    InMemoryOneTimeTokenStore, OneTimeToken, OneTimeTokenEntry, OneTimeTokenError,
-    OneTimeTokenStore,
+    InMemoryOneTimeTokenStore, OneTimeToken, OneTimeTokenDelivery, OneTimeTokenEntry,
+    OneTimeTokenError, OneTimeTokenService, OneTimeTokenStore,
 };
 #[cfg(any(feature = "form-login", feature = "error-pages"))]
 pub use page::TextDirection;

@@ -16,6 +16,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `take` removes and returns an entry in one step, so a token is used once.
   `InMemoryOneTimeTokenStore` is bounded (100,000 entries by default), refuses
   a new entry when it is full and never drops a live one to make room.
+- `OneTimeTokenService` and `OneTimeTokenDelivery`, in the `one-time-token`
+  feature. `request(username)` returns at once and says nothing: the user
+  lookup, the store write and the delivery run in a background task, for
+  known and unknown names alike. At most `max_pending_requests` (64) run at
+  once, each for `request_timeout` (30 seconds) at most, and a user has at
+  most `max_live_per_user` (3) unexpired tokens; past either bound, the
+  request is dropped and the earlier links stay valid.
+  `consume(token, client_address)` spends the token, checks its expiry
+  (`lifetime`, 5 minutes), loads the user again and asks the
+  `login_attempt_guard` if one is set, then removes the other tokens of the
+  user and returns the `User`. Every refusal is the same
+  `OneTimeTokenError::Refused`; the cause goes to the audit log and the
+  `metrics` counters under the credential `one_time_token`, without the
+  token, its hash or the link. The crate adds no route: two handlers of the
+  application call the service.
 
 ## [0.9.0] - 2027-01-01
 

@@ -1,0 +1,69 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Default pages for the 403, 429 and 503 answers of this crate."><title>actix_security::http::security::error_pages - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-020b02a2.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="actix_security" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module error_pages</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../../actix_security/index.html">actix_<wbr>security</a><span class="version">0.9.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module error_<wbr>pages</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#who-gets-the-page" title="Who gets the page">Who gets the page</a></li><li><a href="#where-to-put-it" title="Where to put it">Where to put it</a></li><li><a href="#spring-security-comparison" title="Spring Security Comparison">Spring Security Comparison</a></li><li><a href="#example" title="Example">Example</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In actix_<wbr>security::<wbr>http::<wbr>security</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../../index.html">actix_security</a>::<wbr><a href="../../index.html">http</a>::<wbr><a href="../index.html">security</a></div><h1>Module <span>error_<wbr>pages</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../../src/actix_security_core/http/security/mod.rs.html#209">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Default pages for the 403, 429 and 503 answers of this crate.</p>
+<p>Without this middleware these answers have an empty or a one-line body.
+<a href="../../../prelude/struct.ErrorPages.html" title="struct actix_security::http::security::error_pages::ErrorPages"><code>ErrorPages</code></a> gives a browser a small HTML page in their place, in the
+style of the default login page. The status and the headers of the answer
+stay, <code>Retry-After</code> for example. These are added:</p>
+<ul>
+<li><code>Vary: Accept, Sec-Fetch-Mode</code>, for every client;</li>
+<li><code>Cache-Control: no-store</code> and the <code>Content-Type</code> of the page, with a page.</li>
+</ul>
+<p>Other clients keep the body they had.</p>
+<div class="table"><table><thead><tr><th>Answer</th><th>Page</th></tr></thead><tbody>
+<tr><td>403 of a URL rule</td><td><a href="../../../prelude/enum.ErrorPage.html#variant.AccessDenied" title="variant actix_security::prelude::ErrorPage::AccessDenied"><code>ErrorPage::AccessDenied</code></a></td></tr>
+<tr><td>403 of a security macro, or <a href="../../error/enum.AuthError.html#variant.Forbidden" title="variant actix_security::http::error::AuthError::Forbidden"><code>AuthError::Forbidden</code></a> from a handler</td><td><a href="../../../prelude/enum.ErrorPage.html#variant.AccessDenied" title="variant actix_security::prelude::ErrorPage::AccessDenied"><code>ErrorPage::AccessDenied</code></a></td></tr>
+<tr><td>403 of <code>CsrfProtection</code></td><td><a href="../../../prelude/enum.ErrorPage.html#variant.PageExpired" title="variant actix_security::prelude::ErrorPage::PageExpired"><code>ErrorPage::PageExpired</code></a></td></tr>
+<tr><td>429 of <code>RateLimiter</code>, without a custom <code>error_response</code></td><td><a href="../../../prelude/enum.ErrorPage.html#variant.TooManyRequests" title="variant actix_security::prelude::ErrorPage::TooManyRequests"><code>ErrorPage::TooManyRequests</code></a></td></tr>
+<tr><td>503 of <code>SecurityTransform</code>, when credentials could not be checked</td><td><a href="../../../prelude/enum.ErrorPage.html#variant.Unavailable" title="variant actix_security::prelude::ErrorPage::Unavailable"><code>ErrorPage::Unavailable</code></a></td></tr>
+</tbody></table>
+</div>
+<p>No other answer is replaced: a 403, 429 or 503 that the application makes
+itself keeps its body.</p>
+<p>An answer of the table that a middleware of the application changes further
+in is recognised by its status, if that is another one, or by its
+<code>Content-Type</code>: this crate sends these answers without one. So set a
+<code>Content-Type</code> when you rewrite the body of one of them, or the page
+replaces your body.</p>
+<h2 id="who-gets-the-page"><a class="doc-anchor" href="#who-gets-the-page">§</a>Who gets the page</h2>
+<p>A request whose <code>Accept</code> names <code>text/html</code> or <code>application/xhtml+xml</code> with
+a quality above 0. <code>*/*</code> alone is not enough: <code>curl</code> and <code>fetch()</code> send it.
+If the request has a <code>Sec-Fetch-Mode</code>, it must be <code>navigate</code>.</p>
+<h2 id="where-to-put-it"><a class="doc-anchor" href="#where-to-put-it">§</a>Where to put it</h2>
+<p>Outside the middlewares whose answers it replaces, so after them in the
+list of <code>wrap</code> calls, and inside <code>SecurityHeaders</code>:</p>
+
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">let </span>pages = ErrorPages::new()
+    .application_name(<span class="string">"Riverside Library"</span>)
+    .home_url(<span class="string">"/"</span>)<span class="question-mark">?</span>;
+
+App::new()
+    .wrap(security_transform)
+    .wrap(csrf)
+    .wrap(session)
+    .wrap(rate_limiter)
+    .wrap(pages.clone())
+    .wrap(SecurityHeaders::strict())</code></pre></div>
+<p>A middleware that adds a default <code>Content-Type</code>, such as
+<code>DefaultHeaders::add_content_type</code>, goes outside <code>ErrorPages</code> too. Further
+in, it makes every answer look like one of the application, and no page is
+shown.</p>
+<p>The application serves the stylesheet, on a route that neither
+<code>SecurityTransform</code> nor the rate limiter wraps. Behind the first one, an
+anonymous visitor gets the login page in place of the style; behind the
+second one, the 429 page has none.</p>
+<h2 id="spring-security-comparison"><a class="doc-anchor" href="#spring-security-comparison">§</a>Spring Security Comparison</h2><div class="table"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
+<tr><td><code>exceptionHandling().accessDeniedPage(..)</code></td><td><a href="../../../prelude/struct.ErrorPages.html" title="struct actix_security::http::security::error_pages::ErrorPages"><code>ErrorPages</code></a></td></tr>
+<tr><td><code>AccessDeniedHandlerImpl</code></td><td><a href="../../../prelude/enum.ErrorPage.html#variant.AccessDenied" title="variant actix_security::prelude::ErrorPage::AccessDenied"><code>ErrorPage::AccessDenied</code></a>, <a href="../../../prelude/enum.ErrorPage.html#variant.PageExpired" title="variant actix_security::prelude::ErrorPage::PageExpired"><code>ErrorPage::PageExpired</code></a></td></tr>
+</tbody></table>
+</div><h2 id="example"><a class="doc-anchor" href="#example">§</a>Example</h2>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security_core::http::security::{ErrorPages, ErrorPagesError};
+<span class="kw">use </span>actix_web::{web, HttpResponse};
+
+<span class="kw">async fn </span>error_css(pages: web::Data&lt;ErrorPages&gt;) -&gt; HttpResponse {
+    pages.stylesheet()
+}
+
+<span class="kw">let </span>pages = ErrorPages::new()
+    .application_name(<span class="string">"Riverside Library"</span>)
+    .home_url(<span class="string">"/"</span>)<span class="question-mark">?</span>;
+<span class="macro">assert_eq!</span>(pages.get_stylesheet_url(), <span class="string">"/error.css"</span>);</code></pre></div></div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.ErrorPageColors.html" title="struct actix_security::http::security::error_pages::ErrorPageColors">Error<wbr>Page<wbr>Colors</a></dt><dd>Colours of the link, for one colour scheme.</dd><dt><a class="struct" href="struct.ErrorPageTexts.html" title="struct actix_security::http::security::error_pages::ErrorPageTexts">Error<wbr>Page<wbr>Texts</a></dt><dd>Texts of the pages, in English by default.</dd><dt><a class="struct" href="struct.ErrorPages.html" title="struct actix_security::http::security::error_pages::ErrorPages">Error<wbr>Pages</a></dt><dd>Middleware that answers a browser with a page where this crate refuses a
+request, and the stylesheet of these pages.</dd><dt><a class="struct" href="struct.ErrorPagesMiddleware.html" title="struct actix_security::http::security::error_pages::ErrorPagesMiddleware">Error<wbr>Pages<wbr>Middleware</a></dt><dd>Error pages middleware service.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.ErrorPage.html" title="enum actix_security::http::security::error_pages::ErrorPage">Error<wbr>Page</a></dt><dd>The answers that have a page.</dd><dt><a class="enum" href="enum.ErrorPagesError.html" title="enum actix_security::http::security::error_pages::ErrorPagesError">Error<wbr>Pages<wbr>Error</a></dt><dd>Why <a href="../../../prelude/struct.ErrorPages.html" title="struct actix_security::http::security::error_pages::ErrorPages"><code>ErrorPages</code></a> cannot be built.</dd><dt><a class="enum" href="enum.TextDirection.html" title="enum actix_security::http::security::error_pages::TextDirection">Text<wbr>Direction</a></dt><dd>Direction of the text of a page.</dd></dl></section></div></main></body></html>

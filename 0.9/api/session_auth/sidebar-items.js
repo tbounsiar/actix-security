@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["main","run","session_authenticator","users"],"static":["SESSION_CONFIG"],"struct":["LoginRequest","admin","dashboard","index","login","logout"]};

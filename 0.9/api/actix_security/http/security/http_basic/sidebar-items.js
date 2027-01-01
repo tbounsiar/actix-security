@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["basic_credentials","extract_basic_auth"],"struct":["HttpBasicConfig"]};

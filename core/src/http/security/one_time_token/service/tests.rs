@@ -130,6 +130,8 @@ struct Watched {
     fails: Arc<Mutex<Option<Operation>>>,
     /// `take` answers with the entry of another token.
     answers_another: Arc<AtomicBool>,
+    /// `take` never answers.
+    hangs_on_take: Arc<AtomicBool>,
 }
 
 impl Watched {
@@ -139,6 +141,7 @@ impl Watched {
             takes: Arc::default(),
             fails: Arc::default(),
             answers_another: Arc::default(),
+            hangs_on_take: Arc::default(),
         }
     }
 
@@ -177,6 +180,9 @@ impl OneTimeTokenStore for Watched {
     async fn take(&self, token_hash: &str) -> Result<Option<OneTimeTokenEntry>, OneTimeTokenError> {
         self.takes.fetch_add(1, Ordering::SeqCst);
         self.failure(Operation::Take, token_hash)?;
+        if self.hangs_on_take.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.answers_another.load(Ordering::SeqCst) {
             let other = OneTimeToken::generate();
             return Ok(Some(OneTimeTokenEntry::for_token(
@@ -230,6 +236,17 @@ impl Reports {
                 format!("{user:?}")
             };
             assert_eq!(event.field("user"), user);
+        }
+    }
+
+    /// The `error` of the last event holds `text`.
+    #[track_caller]
+    #[cfg_attr(not(feature = "audit"), allow(unused_variables))]
+    fn error_holds(&self, text: &str) {
+        #[cfg(feature = "audit")]
+        {
+            let event = self.captured.all().pop().expect("an event");
+            assert!(event.field("error").contains(text), "{event:?}");
         }
     }
 
@@ -603,16 +620,82 @@ mod request {
         assert!(fixture.service.consume(&token, None).await.is_ok());
     }
 
+    /// Three entries left behind would block the links of the user for
+    /// their lifetime.
     #[tokio::test]
-    async fn delivery_that_panics_gives_its_place_back() {
+    async fn delivery_that_panics_is_reported_and_its_token_is_removed() {
+        let reports = Reports::start();
         let fixture = Fixture::new().configured(|service| service.max_pending_requests(1));
         fixture.outbox.panics.store(true, Ordering::SeqCst);
 
         fixture.request("alice").await;
+
+        let token = fixture.outbox.tokens().pop().unwrap();
+        assert_eq!(fixture.store.len(), 0);
+        reports.only(
+            "AUTHENTICATION_BACKEND_ERROR",
+            "delivery_failed",
+            "alice",
+            &[&token, &hash_token_value(&token), "delivery failure"],
+        );
+
+        // Neither a place of the service nor one of the user is kept.
+        fixture.request("alice").await;
+        fixture.request("alice").await;
         fixture.outbox.panics.store(false, Ordering::SeqCst);
         fixture.request("alice").await;
+        assert_eq!(fixture.outbox.tokens().len(), 4);
+        assert_eq!(fixture.store.len(), 1);
+    }
 
-        assert_eq!(fixture.outbox.tokens().len(), 2);
+    /// The entry counts against the user until it expires: the report
+    /// says so.
+    #[tokio::test]
+    async fn entry_that_cannot_be_taken_back_is_reported() {
+        let failures: [fn(&Fixture); 3] = [
+            |fixture| fixture.outbox.fails.store(true, Ordering::SeqCst),
+            |fixture| fixture.outbox.panics.store(true, Ordering::SeqCst),
+            |fixture| fixture.outbox.hangs.store(true, Ordering::SeqCst),
+        ];
+        for fail in failures {
+            let reports = Reports::start();
+            let fixture = Fixture::new()
+                .configured(|service| service.request_timeout(Duration::from_millis(50)));
+            fail(&fixture);
+            fixture.store.fail(Operation::Take);
+
+            fixture.request("alice").await;
+
+            let token = fixture.outbox.tokens().pop().unwrap();
+            assert_eq!(fixture.store.len(), 1);
+            reports.only(
+                "AUTHENTICATION_BACKEND_ERROR",
+                "delivery_failed",
+                "alice",
+                &[&token, &hash_token_value(&token)],
+            );
+            reports.error_holds("was not removed and counts against the user");
+        }
+    }
+
+    #[tokio::test]
+    async fn store_that_does_not_take_the_entry_back_in_time_is_reported() {
+        let reports = Reports::start();
+        let fixture =
+            Fixture::new().configured(|service| service.request_timeout(Duration::from_millis(50)));
+        fixture.outbox.hangs.store(true, Ordering::SeqCst);
+        fixture.store.hangs_on_take.store(true, Ordering::SeqCst);
+
+        fixture.request("alice").await;
+
+        assert_eq!(fixture.store.len(), 1);
+        reports.only(
+            "AUTHENTICATION_BACKEND_ERROR",
+            "delivery_failed",
+            "alice",
+            &[],
+        );
+        reports.error_holds("the store did not answer in time");
     }
 
     #[tokio::test]
@@ -952,6 +1035,43 @@ mod consume {
         assert_eq!(fixture.store.len(), 0);
     }
 
+    /// A remote store may have removed the entry by then.
+    #[tokio::test]
+    async fn call_dropped_while_the_store_answers_is_reported() {
+        use futures_util::FutureExt;
+
+        let reports = Reports::start();
+        let fixture = Fixture::new();
+        let token = fixture.token().await;
+        fixture.store.hangs_on_take.store(true, Ordering::SeqCst);
+
+        let outcome = fixture.service.consume(&token, address()).now_or_never();
+
+        assert!(outcome.is_none());
+        assert_eq!(fixture.store.takes(), 1);
+        reports.only(
+            "AUTHENTICATION_FAILURE",
+            "abandoned",
+            "",
+            &[&token, &hash_token_value(&token), "alice"],
+        );
+    }
+
+    /// Nothing was asked of the store: nothing can be spent.
+    #[tokio::test]
+    async fn text_that_cannot_be_a_token_is_never_reported_as_abandoned() {
+        use futures_util::FutureExt;
+
+        let reports = Reports::start();
+        let fixture = Fixture::new();
+        fixture.store.hangs_on_take.store(true, Ordering::SeqCst);
+
+        let outcome = fixture.service.consume("nothing", None).now_or_never();
+
+        Fixture::refused(outcome.expect("answered at once"));
+        reports.only("AUTHENTICATION_FAILURE", "invalid_token", "", &[]);
+    }
+
     #[tokio::test]
     async fn entry_of_another_token_logs_nobody_in() {
         let reports = Reports::start();
@@ -1199,6 +1319,62 @@ mod guard {
 
             assert_eq!(locks.get_failed_attempts("alice").await, 2);
             assert!(!locks.is_locked("alice").await);
+        }
+
+        /// A password check in progress on the account: it holds a place.
+        async fn password_check(locks: &AccountLockManager) -> LoginAttempt {
+            let attempt = LoginAttempt::new("alice", None);
+            assert!(locks.permits(&attempt).await);
+            attempt
+        }
+
+        /// The token is spent by then: the login is late, not lost.
+        #[tokio::test]
+        async fn link_waits_while_password_checks_hold_the_places_of_the_account() {
+            let locks = locks(1);
+            let fixture = locked_by(&locks);
+            let token = fixture.token().await;
+            let checking = password_check(&locks).await;
+
+            let mut login = std::pin::pin!(fixture.service.consume(&token, None));
+            assert!(futures_util::poll!(&mut login).is_pending());
+            assert_eq!(fixture.store.len(), 0);
+
+            locks.abandoned(&checking);
+            let login = tokio::time::timeout(Duration::from_secs(5), login).await;
+            assert!(login.expect("the place was given back").is_ok());
+        }
+
+        /// The link is burnt, and the wait leaves nothing behind.
+        #[tokio::test]
+        async fn link_dropped_during_the_wait_is_reported_and_takes_no_place() {
+            let reports = Reports::start();
+            let locks = locks(1);
+            let fixture = locked_by(&locks);
+            let token = fixture.token().await;
+            let checking = password_check(&locks).await;
+
+            {
+                let mut login = std::pin::pin!(fixture.service.consume(&token, address()));
+                assert!(futures_util::poll!(&mut login).is_pending());
+            }
+
+            reports.only(
+                "AUTHENTICATION_FAILURE",
+                "abandoned",
+                "alice",
+                &[&token, &hash_token_value(&token)],
+            );
+            Fixture::refused(fixture.service.consume(&altered(&token), None).await);
+
+            // The one place of the account is free again once the password
+            // check ends: the dropped login holds none.
+            locks.abandoned(&checking);
+            let next = LoginAttempt::new("alice", None);
+            let permitted = tokio::time::timeout(Duration::from_secs(5), locks.permits(&next));
+            assert!(permitted.await.expect("the guard answers"));
+            locks.abandoned(&next);
+            assert_eq!(locks.get_failed_attempts("alice").await, 0);
         }
 
         /// A place kept by each login would leave none to the passwords.

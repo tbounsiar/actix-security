@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["credentials","server"],"struct":["TestUsers"]};
+window.SIDEBAR_ITEMS = {"mod":["credentials","page","server"],"struct":["TestUsers"]};

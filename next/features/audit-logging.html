@@ -185,7 +185,7 @@
 <h2 id="enabling-audit-logging"><a class="header" href="#enabling-audit-logging">Enabling Audit Logging</a></h2>
 <p>Add the <code>audit</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.8", features = ["audit"] }
+actix-security = { version = "0.9", features = ["audit"] }
 </code></pre>
 <p>With the feature on, the components of the crate report their events by themselves: see <a href="#built-in-events">Built-in Events</a>. They go to the <code>tracing</code> subscriber. Without one, they go to the logger of the <code>log</code> crate, such as <code>env_logger</code>. A <a href="#global-logger">global logger</a> receives them as well.</p>
 <h2 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h2>

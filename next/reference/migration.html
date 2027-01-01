@@ -181,6 +181,16 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="migration-guide"><a class="header" href="#migration-guide">Migration Guide</a></h1>
+<h2 id="upgrading-from-08-to-09"><a class="header" href="#upgrading-from-08-to-09">Upgrading from 0.8 to 0.9</a></h2>
+<pre><code class="language-toml">[dependencies]
+actix-security = "0.9"
+</code></pre>
+<p>No signature and no default changes. 0.9 adds two features, both off by default and part of <code>full</code>:</p>
+<ul>
+<li><a href="../features/metrics.html"><code>metrics</code></a>: counters of security events, through the <code>metrics</code> facade.</li>
+<li><a href="../features/error-pages.html"><code>error-pages</code></a>: HTML pages for the 403, 429 and 503 answers of this crate.</li>
+</ul>
+<p>An application that enables <code>full</code> compiles both. Neither changes an answer on its own: the counters go nowhere until the application installs a recorder, and the pages are served only where the application wraps <code>ErrorPages</code>. If the application already installs a <code>metrics</code> 0.25 recorder for its own metrics, the counters of this crate appear on its endpoint after the upgrade: <a href="../features/metrics.html#keep-the-endpoint-private">keep that endpoint private</a>.</p>
 <h2 id="upgrading-from-07-to-08"><a class="header" href="#upgrading-from-07-to-08">Upgrading from 0.7 to 0.8</a></h2>
 <pre><code class="language-toml">[dependencies]
 actix-security = "0.8"
@@ -444,7 +454,7 @@ actix-security = "0.3"
 </code></pre>
 <p><strong>After (Cargo.toml):</strong></p>
 <pre><code class="language-toml">[dependencies]
-actix-security = "0.8"
+actix-security = "0.9"
 </code></pre>
 <h3 id="step-2-update-annotations"><a class="header" href="#step-2-update-annotations">Step 2: Update Annotations</a></h3>
 <p><strong>Before (Java):</strong></p>

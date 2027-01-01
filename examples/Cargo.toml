@@ -91,6 +91,10 @@ path = "src/account_locking/main.rs"
 name = "remember_me"
 path = "src/remember_me/main.rs"
 
+[[bin]]
+name = "one_time_token"
+path = "src/one_time_token/main.rs"
+
 [dependencies]
 # test-util: the ldap_auth example runs against MockLdapClient.
 actix-security = { path = "../actix-security", features = ["full", "test-util"] }
@@ -109,6 +113,7 @@ base64 = "0.23"
 urlencoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
+async-trait = "0.1"
 
 [dev-dependencies]
 actix-http = "3"
@@ -159,6 +164,10 @@ path = "tests/metrics_tests.rs"
 [[test]]
 name = "remember_me_tests"
 path = "tests/remember_me_tests.rs"
+
+[[test]]
+name = "one_time_token_tests"
+path = "tests/one_time_token_tests.rs"
 
 [[test]]
 name = "csrf_tests"

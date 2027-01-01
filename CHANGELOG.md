@@ -32,6 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `metrics` counters under the credential `one_time_token`, without the
   token, its hash or the link. The crate adds no route: two handlers of the
   application call the service.
+- Guide page "One-Time Token Login" and the `one_time_token` example: the
+  two routes, the `GET` page with a button that spends nothing, its
+  `Referrer-Policy` and `Cache-Control` headers, the rate limiter on both
+  routes, a delivery that builds the link from a configured URL, a sketch of
+  a SQL store, and the limits of the feature.
 
 ## [0.9.0] - 2027-01-01
 

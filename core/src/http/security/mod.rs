@@ -55,7 +55,7 @@
 //! - `ldap`: Enables LDAP/Active Directory Authentication
 //! - `saml`: Enables SAML 2.0 Single Sign-On
 //! - `api-key`: Enables API Key Authentication
-//! - `one-time-token`: Enables the one-time token, its store trait and the in-memory store (with `user-details`)
+//! - `one-time-token`: Enables one-time token login: the service, the delivery and store traits, the in-memory store (with `user-details`)
 //! - `error-pages`: Enables `ErrorPages`, HTML pages for the 403, 429 and 503 answers
 //! - `websocket`: Enables WebSocket security (origin validation, auth during handshake)
 //! - `test-util`: Enables `MockLdapClient` (with `ldap`), for tests only; not part of `full`

@@ -29,6 +29,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 | Default login page and its stylesheet, customizable (0.8.0) | `DefaultLoginPageGeneratingFilter` | `form-login` |
 | Default pages for the 403, 429 and 503 answers, customizable | `exceptionHandling().accessDeniedPage()` | `error-pages` |
 | Remember-me (HMAC-SHA256 signed) | `rememberMe()` | `remember-me` |
+| One-time token login: a link sent to the user, used once; in-memory or custom store | `oneTimeTokenLogin()` | `one-time-token` |
 | CSRF tokens | `csrf()` | `csrf` |
 | OAuth2 / OIDC login (authorization code, PKCE, discovery) | `oauth2Login()` | `oauth2` |
 | OAuth2 client credentials for service-to-service calls, cached token | `OAuth2AuthorizedClientManager` (client credentials) | `oauth2` |
@@ -55,7 +56,7 @@ Where the project stands against Spring Security, and what comes next. The last 
 ### Later
 
 - SAML single logout (IdP-initiated and `LogoutResponse`), encrypted assertions.
-- One-time token login, passkeys (WebAuthn), multi-factor authentication.
+- Passkeys (WebAuthn), multi-factor authentication.
 
 ### 1.0.0
 

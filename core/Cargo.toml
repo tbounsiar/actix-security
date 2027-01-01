@@ -48,7 +48,7 @@ oauth2 = ["dep:oauth2", "dep:openidconnect", "dep:reqwest", "dep:base64", "dep:s
 resource-server = ["jwt", "dep:reqwest", "dep:base64", "dep:sha2", "dep:url"]  # OAuth2 resource server: bearer JWTs against a JWK Set, opaque tokens by introspection
 api-key = ["dep:urlencoding"]  # API Key authentication
 websocket = []  # WebSocket security (origin validation, auth during handshake)
-one-time-token = ["user-details", "dep:sha2", "dep:base64"]  # One-time token login: token, store trait and in-memory store
+one-time-token = ["user-details", "dep:sha2", "dep:base64"]  # One-time token login: service, delivery and store traits, in-memory store
 
 # Security Features
 csrf = ["session", "dep:urlencoding"]  # CSRF protection

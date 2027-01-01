@@ -38,6 +38,9 @@ examples/
 │   ├── remember_me/           # Login that outlives the session
 │   │   ├── main.rs
 │   │   └── README.md
+│   ├── one_time_token/        # Login by a link, used once
+│   │   ├── main.rs
+│   │   └── README.md
 │   ├── api_key_auth/           # API keys for services
 │   │   ├── main.rs
 │   │   └── README.md
@@ -78,6 +81,7 @@ examples/
     ├── rate_limit_tests.rs
     ├── account_lock_tests.rs
     ├── remember_me_tests.rs
+    ├── one_time_token_tests.rs
     ├── audit_tests.rs
     ├── metrics_tests.rs
     ├── custom_expressions_tests.rs
@@ -104,6 +108,7 @@ cargo run --bin oidc_keycloak
 cargo run --bin rate_limiting
 cargo run --bin account_locking
 cargo run --bin remember_me
+cargo run --bin one_time_token
 cargo run --bin api_key_auth
 cargo run --bin audit_logging
 cargo run --bin metrics
@@ -131,6 +136,7 @@ cargo test -p actix-security-examples --test security_headers_tests
 cargo test -p actix-security-examples --test rate_limit_tests
 cargo test -p actix-security-examples --test account_lock_tests
 cargo test -p actix-security-examples --test remember_me_tests
+cargo test -p actix-security-examples --test one_time_token_tests
 cargo test -p actix-security-examples --test audit_tests
 cargo test -p actix-security-examples --test metrics_tests
 cargo test -p actix-security-examples --test api_key_tests
@@ -161,6 +167,7 @@ cargo test -p actix-security-examples -- --nocapture
 | [`rate_limiting`](src/rate_limiting/) | Rate limits by client address and by user | `rate-limit`, `http-basic`, `argon2` | 8080 |
 | [`account_locking`](src/account_locking/) | Account lock after repeated wrong passwords | `account-lock`, `argon2` | 8080 |
 | [`remember_me`](src/remember_me/) | Remember-me cookie that opens a new session | `remember-me`, `session`, `csrf`, `argon2` | 8080 |
+| [`one_time_token`](src/one_time_token/) | Login by a link sent to the user, used once | `one-time-token`, `form-login`, `rate-limit`, `error-pages` | 8080 |
 | [`api_key_auth`](src/api_key_auth/) | API keys sent in a header | `api-key` | 8080 |
 | [`audit_logging`](src/audit_logging/) | Audit events written to a log of their own | `audit`, `http-basic`, `argon2` | 8080 |
 | [`metrics`](src/metrics/) | Counters of security events, served to Prometheus on a port of their own | `metrics`, `account-lock`, `http-basic`, `argon2` | 8080, 9000 |
@@ -317,6 +324,23 @@ curl -b remembered.txt http://localhost:8080/dashboard
 ```
 
 See [remember_me/README.md](src/remember_me/README.md) for full details.
+
+### one_time_token
+
+A login without a password: the user asks for a link, and the link logs in once. The server prints the link instead of sending a mail.
+
+```bash
+cargo run --bin one_time_token
+
+# The login page: the session cookie and the CSRF token
+curl -c cookies.txt -s http://localhost:8080/login | grep _csrf
+
+# Ask for a link: the server prints it
+curl -b cookies.txt -X POST http://localhost:8080/ott/generate \
+  -d "username=user&_csrf=<csrf token>"
+```
+
+Open the link in a browser and press the button, or see [one_time_token/README.md](src/one_time_token/README.md) for the rest with curl.
 
 ### security_complete
 

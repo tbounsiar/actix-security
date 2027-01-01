@@ -22,7 +22,7 @@ actix-security = "0.9"
 | `jwt` | | Enables JWT authentication |
 | `session` | | Enables Session-based authentication |
 | `oauth2` | | Enables OAuth2/OIDC authentication |
-| `one-time-token` | | Enables the one-time token, its store trait and the in-memory store |
+| `one-time-token` | | Enables one-time token login: the service, the delivery and store traits, the in-memory store |
 | `full` | | All features enabled |
 
 ### Minimal Installation

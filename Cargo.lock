@@ -167,6 +167,7 @@ dependencies = [
  "actix-session",
  "actix-web",
  "actix-ws",
+ "async-trait",
  "base64 0.23.1",
  "env_logger",
  "futures-util",

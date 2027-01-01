@@ -202,7 +202,59 @@ App::new()
 
 Outside `SecurityTransform`, `client_address` gives the socket peer. Behind a reverse proxy that is the proxy: call `resolve_client_address(&req, &proxies)` with the addresses of your proxies instead.
 
-The [`one_time_token`](https://github.com/tbounsiar/actix-security/tree/main/examples/src/one_time_token) example is a complete application with these routes.
+### Back to the Page Asked For
+
+`on_authentication_success` redirects to the `default_success_url` of the `FormLoginConfig`. The library does not keep the page an anonymous visitor asked for: the authorizer redirects to the login page and saves nothing. To land on that page after the login, save it in the session before the redirect, with `FormLoginHandler::save_request`, from a small middleware:
+
+```rust
+use actix_security::http::security::FormLoginHandler;
+use actix_session::SessionExt;
+use actix_web::body::MessageBody;
+use actix_web::dev::{ServiceRequest, ServiceResponse};
+use actix_web::http::{header::LOCATION, StatusCode};
+use actix_web::middleware::Next;
+use actix_web::{web, Error};
+
+async fn remember_target(
+    req: ServiceRequest,
+    next: Next<impl MessageBody>,
+) -> Result<ServiceResponse<impl MessageBody>, Error> {
+    let session = req.get_session();
+    let form_login = req.app_data::<web::Data<FormLoginHandler>>().cloned();
+    let target = req
+        .uri()
+        .path_and_query()
+        .map(|target| target.as_str().to_string());
+
+    let response = next.call(req).await?;
+
+    // The authorizer sent an anonymous visitor to the login page
+    let to_login = response.status() == StatusCode::FOUND
+        && response.headers().get(LOCATION).is_some_and(|url| url == "/login");
+    if let (true, Some(form_login), Some(target)) = (to_login, form_login, target) {
+        form_login.save_request(&session, &target);
+    }
+    Ok(response)
+}
+```
+
+Register it on the scope of `SecurityTransform`, after it, so that it sees the redirect. The session middleware is further out, so the session is there:
+
+```rust
+web::scope("")
+    .wrap(
+        SecurityTransform::new()
+            .config_authenticator(session_authenticator)
+            .config_authorizer(|| AuthorizationManager::request_matcher().login_url("/login")),
+    )
+    .wrap(actix_web::middleware::from_fn(remember_target))
+```
+
+`on_authentication_success(&req, &user, None)` then reads the page from the session, removes it and redirects to it. `save_request` and the login both check the target with `is_safe_redirect`: one that leads off the site is dropped. `always_use_default_success_url(true)` ignores the saved page.
+
+The page is kept in the session of the browser that asked. A link opened in another browser logs in there and lands on the default page.
+
+The [`one_time_token`](https://github.com/tbounsiar/actix-security/tree/main/examples/src/one_time_token) example is a complete application with these routes. It has one page, and does not save the request.
 
 ## The Page With the Button
 

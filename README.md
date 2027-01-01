@@ -57,7 +57,7 @@ Add dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = { version = "0.8", features = ["argon2", "http-basic"] }
+actix-security = { version = "0.9", features = ["argon2", "http-basic"] }
 ```
 
 Create a secured application:

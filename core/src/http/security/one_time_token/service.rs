@@ -3,11 +3,13 @@
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::{select, Either};
+use futures_util::FutureExt;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
@@ -158,11 +160,18 @@ impl OneTimeTokenService {
     /// given up, its token is removed and the failure is reported. A mail
     /// that left all the same carries a link that no longer works.
     ///
+    /// Removing the token is one more call to the store, which gets as long
+    /// again: a request holds its place for twice `timeout` at most.
+    ///
     /// Without it, a user store or a delivery that never answers would keep
     /// its place for ever, and
     /// [`max_pending_requests`](Self::max_pending_requests) of them would
-    /// end every request. It is not applied on a runtime built without
-    /// timers.
+    /// end every request.
+    ///
+    /// That limit needs a runtime with timers, as Actix's is. On a Tokio
+    /// runtime built without `enable_time`, a request is not limited, and
+    /// each one runs the panic hook, which ends the process with
+    /// `panic = "abort"`.
     ///
     /// # Panics
     /// If `timeout` is zero.
@@ -186,6 +195,13 @@ impl OneTimeTokenService {
     /// The cost: whoever locks an account with wrong passwords also blocks
     /// its links for the time of the lock. Without a guard, a lock of that
     /// kind does not touch this login.
+    ///
+    /// The guard is asked once the token is spent, and may take its time.
+    /// `AccountLockManager` makes the attempt wait, for a minute at most,
+    /// while password checks hold all the attempts the account has left. A
+    /// client that gives up during that wait has burnt its link: the call
+    /// is reported with the reason `abandoned`, and the place it waited for
+    /// is not taken.
     pub fn login_attempt_guard(mut self, guard: impl LoginAttemptGuard + 'static) -> Self {
         self.guard = Some(Arc::new(guard));
         self
@@ -247,19 +263,35 @@ impl OneTimeTokenService {
             return;
         }
 
-        let mut report = backend_error().error(&"the request did not end within request_timeout");
+        let mut report = backend_error();
         if progress.delivering {
             report = report.reason("delivery_failed");
         }
         if let Some(name) = &progress.user {
             report = report.user(name);
         }
+        let mut left = None;
         if let Some(hash) = &progress.hash {
             // The save or the send was cut short: the entry may be there,
-            // for a token that may not have left.
-            let _ = in_time(self.request_timeout, self.store.take(hash)).await;
+            // for a token that may not have left. The store gets as long
+            // again to remove it.
+            let taking = self.take_back(hash, [hash, hash]);
+            left = in_time(self.request_timeout, taking)
+                .await
+                .unwrap_or_else(|| {
+                    Some(format!("{NOT_REMOVED}: the store did not answer in time"))
+                });
         }
-        report.emit();
+        let cause = "the request did not end within request_timeout";
+        report.error(&failure(cause, left)).emit();
+    }
+
+    /// Takes back the entry of a token that nobody received: it would only
+    /// take one of the places of the user until it expires. Returns what to
+    /// add to the report when the entry was not removed.
+    async fn take_back(&self, hash: &str, secrets: [&str; 2]) -> Option<String> {
+        let error = self.store.take(hash).await.err()?;
+        Some(format!("{NOT_REMOVED}: {}", ErrorText::of(&error, secrets)))
     }
 
     /// What a request does in the background.
@@ -319,16 +351,21 @@ impl OneTimeTokenService {
         }
 
         progress.delivering = true;
-        if let Err(error) = self.delivery.deliver(&user, &token).await {
-            // Nobody holds this token: its entry would only take one of
-            // the places of the user until it expires.
-            let _ = self.store.take(&hash).await;
-            backend_error()
-                .reason("delivery_failed")
-                .user(name)
-                .error(&ErrorText::of(&error, secrets))
-                .emit();
-        }
+        let delivery = AssertUnwindSafe(self.delivery.deliver(&user, &token)).catch_unwind();
+        let cause = match delivery.await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => ErrorText::of(&error, secrets).to_string(),
+            // Caught, or the entry of a token nobody received would stay.
+            // The message of the panic is not written: the delivery had
+            // the token.
+            Err(_) => "the delivery panicked".to_string(),
+        };
+        let left = self.take_back(&hash, secrets).await;
+        backend_error()
+            .reason("delivery_failed")
+            .user(name)
+            .error(&failure(&cause, left))
+            .emit();
     }
 
     /// Log in the user `token` was sent to.
@@ -345,9 +382,10 @@ impl OneTimeTokenService {
     /// account disabled since the link was sent does not log in. A login
     /// removes the other tokens of the user.
     ///
-    /// A call that is dropped before it ends, because the client went away
-    /// for instance, has spent the token too. It is reported with the
-    /// reason `abandoned`.
+    /// A call that is dropped once the store was asked, because the client
+    /// went away for instance, has spent the token too, or may have when
+    /// the store had not answered yet. It is reported with the reason
+    /// `abandoned`.
     ///
     /// Call it from a `POST` handler only. A `GET` must show a page with a
     /// button: mail scanners open links, and would spend the token.
@@ -365,20 +403,24 @@ impl OneTimeTokenService {
         token: &str,
         client_address: Option<IpAddr>,
     ) -> Result<User, OneTimeTokenError> {
-        let outcome = match self.spend(token).await {
-            Ok((entry, hash)) => {
-                let mut unanswered = Unanswered {
-                    user: entry.username(),
-                    client: client_address,
-                    answered: false,
-                };
-                let outcome = self
-                    .check(&entry, [token, hash.as_str()], client_address)
-                    .await;
-                unanswered.answered = true;
-                outcome
-            }
-            Err(report) => Err(report),
+        // A text that was not generated here has no entry: the store is
+        // not asked, and a text of any length is not hashed.
+        let outcome = if is_token_text(token) {
+            let hash = hash_token_value(token);
+            // From before the store is asked: a call that is dropped while
+            // a remote store answers may have spent the token.
+            let mut unanswered = Unanswered {
+                user: None,
+                client: client_address,
+                answered: false,
+            };
+            let outcome = self
+                .check([token, hash.as_str()], client_address, &mut unanswered.user)
+                .await;
+            unanswered.answered = true;
+            outcome
+        } else {
+            Err(refused(reason::INVALID_TOKEN))
         };
         match outcome {
             Ok(user) => {
@@ -398,44 +440,32 @@ impl OneTimeTokenService {
         }
     }
 
-    /// Takes the entry of `token` out of the store. Returns it with the
-    /// hash of the token.
-    async fn spend(&self, token: &str) -> Result<(OneTimeTokenEntry, String), Report> {
-        // A text that was not generated here has no entry: the store is
-        // not asked, and a text of any length is not hashed.
-        if !is_token_text(token) {
-            return Err(refused(reason::INVALID_TOKEN));
-        }
-        let hash = hash_token_value(token);
+    /// Spends a token and tells whether it logs its user in, with what to
+    /// report when it does not. `secrets` are the token and its hash.
+    /// `spent_for` gets the name of the user once the entry is taken.
+    async fn check(
+        &self,
+        secrets: [&str; 2],
+        client_address: Option<IpAddr>,
+        spent_for: &mut Option<String>,
+    ) -> Result<User, Report> {
+        let hash = secrets[1];
 
         // Taken before anything is looked at. Whatever is refused
         // afterwards, the token is spent: a check that fails after a read
         // would leave it to be tried again.
-        let entry = match self.store.take(&hash).await {
+        let entry = match self.store.take(hash).await {
             Ok(Some(entry)) => entry,
             Ok(None) => return Err(refused(reason::INVALID_TOKEN)),
-            Err(error) => {
-                let secrets = [token, hash.as_str()];
-                return Err(backend_error().error(&ErrorText::of(&error, secrets)));
-            }
+            Err(error) => return Err(backend_error().error(&ErrorText::of(&error, secrets))),
         };
         // A store answers for the hash it was asked. One that gives the
         // entry of another token would log in another user.
-        if !constant_time_eq_str(entry.token_hash(), &hash) {
+        if !constant_time_eq_str(entry.token_hash(), hash) {
             return Err(refused(reason::INVALID_TOKEN));
         }
-        Ok((entry, hash))
-    }
-
-    /// Whether the entry of a token that was just spent logs its user in,
-    /// with what to report when it does not.
-    async fn check(
-        &self,
-        entry: &OneTimeTokenEntry,
-        secrets: [&str; 2],
-        client_address: Option<IpAddr>,
-    ) -> Result<User, Report> {
         let name = entry.username();
+        *spent_for = Some(name.to_string());
 
         // After the take, so that an expired token is spent too. Without
         // the time nothing tells that the token is still good: refused.
@@ -527,23 +557,38 @@ async fn in_time<F: Future>(limit: Duration, work: F) -> Option<F::Output> {
     }
 }
 
+/// Start of what a report says of an undelivered token whose entry stays.
+const NOT_REMOVED: &str =
+    "the entry of the token was not removed and counts against the user until it expires";
+
+/// The text of a failure, with what it left behind.
+fn failure(cause: &str, left: Option<String>) -> String {
+    match left {
+        Some(left) => format!("{cause}; {left}"),
+        None => cause.to_string(),
+    }
+}
+
 /// Reports the token of a `consume` that is dropped before its answer: the
 /// client went away, or a timeout of the server ended the handler. The token
-/// is spent, and nothing else would say where it went.
-struct Unanswered<'a> {
-    user: &'a str,
+/// is spent, or may be, and nothing else would say where it went.
+struct Unanswered {
+    /// The user of the token, once its entry is taken.
+    user: Option<String>,
     client: Option<IpAddr>,
     answered: bool,
 }
 
-impl Drop for Unanswered<'_> {
+impl Drop for Unanswered {
     fn drop(&mut self) {
-        if !self.answered {
-            refused("abandoned")
-                .user(self.user)
-                .client(self.client)
-                .emit();
+        if self.answered {
+            return;
         }
+        let mut report = refused("abandoned").client(self.client);
+        if let Some(user) = &self.user {
+            report = report.user(user);
+        }
+        report.emit();
     }
 }
 

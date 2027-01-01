@@ -20,9 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   feature. `request(username)` returns at once and says nothing: the user
   lookup, the store write and the delivery run in a background task, for
   known and unknown names alike. At most `max_pending_requests` (64) run at
-  once, each for `request_timeout` (30 seconds) at most, and a user has at
-  most `max_live_per_user` (3) unexpired tokens; past either bound, the
-  request is dropped and the earlier links stay valid.
+  once, each given up after `request_timeout` (30 seconds), with as long
+  again to remove its token, and a user has at most `max_live_per_user` (3)
+  unexpired tokens; past either bound, the request is dropped and the
+  earlier links stay valid.
   `consume(token, client_address)` spends the token, checks its expiry
   (`lifetime`, 5 minutes), loads the user again and asks the
   `login_attempt_guard` if one is set, then removes the other tokens of the

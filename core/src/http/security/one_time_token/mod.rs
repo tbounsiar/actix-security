@@ -165,6 +165,9 @@
 //! - **A backend that hangs.** The background work of a request has a
 //!   `request_timeout`. Without it, a user store or a delivery that never
 //!   answers would keep its place, and the places would run out.
+//! - **A token nobody received.** When the delivery fails, panics or does
+//!   not end in time, the entry is removed: it would count against the
+//!   user until it expires.
 //! - **Account locking.** With `login_attempt_guard`, the link of a locked
 //!   account is refused. A token never counts as a failed login, and a login
 //!   by link neither lifts a lock nor clears its count.

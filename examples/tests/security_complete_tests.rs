@@ -189,10 +189,15 @@ async fn clients_behind_a_trusted_proxy_are_told_apart() {
 async fn pages_fit_the_strict_policy() {
     let url = start(&[]);
     let client = support::browser();
+    let login = support::get(&client, format!("{url}/login?error")).await;
+    let mut pages = vec![login];
 
     support::submit_login(&client, &url, "admin", "admin").await;
     for path in ["/", "/admin"] {
-        let page = support::get(&client, format!("{url}{path}")).await;
+        pages.push(support::get(&client, format!("{url}{path}")).await);
+    }
+    for page in pages {
+        let path = page.url().path().to_string();
         let policy = page.headers()["content-security-policy"].to_str().unwrap();
         assert!(!policy.contains("unsafe-inline"), "{policy}");
         let html = page.text().await.unwrap();

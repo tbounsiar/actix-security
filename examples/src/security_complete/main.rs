@@ -28,6 +28,7 @@ use actix_security::http::security::{
     MemoryAuthenticator, PasswordCheckError, PasswordEncoder, RateLimitConfig, RateLimiter,
     RequestMatcherAuthorizer, SecurityHeaders, SessionAuthenticator, SessionConfig, User,
 };
+use actix_security_examples::page::{page, style};
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{
     cookie::Key, dev::Server, get, guard, post, web, App, HttpMessage, HttpRequest, HttpResponse,
@@ -104,41 +105,17 @@ fn escape_html(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// A page of the example. The style sheet has its own URL, because
-/// `SecurityHeaders::strict()` refuses inline styles.
-fn page(title: &str, body: &str) -> HttpResponse {
-    HttpResponse::Ok()
-        .content_type("text/html; charset=utf-8")
-        .body(format!(
-            r#"<!DOCTYPE html>
-<html>
-<head>
-    <title>{title} - Security Complete Example</title>
-    <link rel="stylesheet" href="/style.css">
-</head>
-<body>
-    <h1>Security Complete Example</h1>
-    {body}
-</body>
-</html>"#
-        ))
-}
-
-/// Style sheet of the pages
-#[get("/style.css")]
-async fn style() -> impl Responder {
-    HttpResponse::Ok()
-        .content_type("text/css; charset=utf-8")
-        .body(include_str!("style.css"))
-}
+/// Name shown on every page
+const APPLICATION: &str = "Security Complete Example";
 
 /// Home page - requires authentication
 #[get("/")]
 async fn index(req: HttpRequest, user: AuthenticatedUser) -> impl Responder {
     page(
+        APPLICATION,
         "Home",
         &format!(
-            r#"<h2>Welcome, {}!</h2>
+            r#"<p>Welcome, {}!</p>
     <p><a href="/admin">Admin area</a> (ADMIN role only)</p>
     <form action="/logout" method="post">
         <input type="hidden" name="_csrf" value="{}">
@@ -154,6 +131,7 @@ async fn index(req: HttpRequest, user: AuthenticatedUser) -> impl Responder {
 #[get("/admin")]
 async fn admin(user: AuthenticatedUser) -> impl Responder {
     page(
+        APPLICATION,
         "Admin",
         &format!(
             "<p>Welcome to the admin area, {}.</p>",
@@ -165,22 +143,34 @@ async fn admin(user: AuthenticatedUser) -> impl Responder {
 /// Login page. A failed login comes back here with `?error`.
 #[get("/login")]
 async fn login_page(req: HttpRequest) -> impl Responder {
-    let error = if req.query_string() == "error" {
-        r#"<p class="error">Invalid username or password</p>"#
+    let (error, described_by) = if req.query_string() == "error" {
+        (
+            r#"<div class="message" id="login-message">
+        <p>Invalid username or password</p>
+    </div>"#,
+            r#" aria-describedby="login-message""#,
+        )
     } else {
-        ""
+        ("", "")
     };
     page(
-        "Login",
+        APPLICATION,
+        "Sign in",
         &format!(
             r#"{error}
     <form action="/login" method="post">
         <input type="hidden" name="_csrf" value="{}">
-        <input type="text" name="username" placeholder="Username" required>
-        <input type="password" name="password" placeholder="Password" required>
+        <div class="field">
+            <label for="username">Username</label>
+            <input type="text" id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus{described_by}>
+        </div>
+        <div class="field">
+            <label for="password">Password</label>
+            <input type="password" id="password" name="password" autocomplete="current-password" required>
+        </div>
         <button type="submit">Login</button>
     </form>
-    <p class="info">Test users: admin / admin, user / user</p>"#,
+    <p class="hint">Test users: admin / admin, user / user</p>"#,
             csrf_token(&req)
         ),
     )

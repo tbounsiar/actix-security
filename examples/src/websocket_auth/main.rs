@@ -29,6 +29,7 @@ use actix_security::http::security::{
     Argon2PasswordEncoder, AuthenticationManager, JwtAuthenticator, JwtConfig, JwtTokenService,
     MemoryAuthenticator, OptionalUser, PasswordCheckError, PasswordEncoder, User,
 };
+use actix_security_examples::page::{page, style};
 use actix_web::{
     cookie::Key, dev::Server, get, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder,
 };
@@ -256,54 +257,53 @@ async fn index() -> impl Responder {
 /// Simple test page with JavaScript WebSocket client
 #[get("/test")]
 async fn test_page() -> impl Responder {
-    HttpResponse::Ok().content_type("text/html").body(
-        r#"<!DOCTYPE html>
-<html>
-<head>
-    <title>WebSocket Auth Test</title>
-    <style>
-        body { font-family: sans-serif; padding: 20px; max-width: 800px; margin: 0 auto; }
-        pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f0f0f0; padding: 10px; }
-        #log { background: #f0f0f0; padding: 10px; height: 300px; overflow-y: scroll; font-family: monospace; }
-        input, button { margin: 5px; padding: 8px; }
-        button { cursor: pointer; background: #007bff; color: white; border: none; border-radius: 4px; }
-        button:hover { background: #0056b3; }
-        .section { margin: 20px 0; padding: 15px; border: 1px solid #ddd; border-radius: 4px; }
-        h2 { margin-top: 0; }
-    </style>
-</head>
-<body>
-    <h1>WebSocket Authentication Test</h1>
-
-    <div class="section">
+    page(
+        "WebSocket Authentication Example",
+        "Browser test",
+        r#"<section>
         <h2>1. Connect as anonymous</h2>
         <p>A page cannot set the <code>Authorization</code> header of a WebSocket: it only reaches the public endpoint.</p>
-        <button onclick="connectPublic()">Connect to /ws/public</button>
-        <button onclick="disconnect()">Disconnect</button>
-    </div>
+        <div class="actions">
+            <button type="button" onclick="connectPublic()">Connect to /ws/public</button>
+            <button type="button" onclick="disconnect()">Disconnect</button>
+        </div>
+    </section>
 
-    <div class="section">
+    <section>
         <h2>2. Send Message</h2>
-        <input id="message" placeholder="message" style="width: 300px;">
-        <button onclick="send()">Send</button>
-        <button onclick="sendAdminCmd()">Send Admin Command</button>
+        <div class="field">
+            <label for="message">Message</label>
+            <input type="text" id="message" autocomplete="off">
+        </div>
+        <div class="actions">
+            <button type="button" onclick="send()">Send</button>
+            <button type="button" onclick="sendAdminCmd()">Send Admin Command</button>
+        </div>
         <p>The admin command is refused here: the connection has no user.</p>
-    </div>
+    </section>
 
-    <div class="section">
-        <h2>Log</h2>
-        <div id="log"></div>
-    </div>
+    <section>
+        <h2 id="log-title">Log</h2>
+        <div id="log" class="log" role="log" aria-labelledby="log-title" tabindex="0"></div>
+    </section>
 
-    <div class="section">
+    <section>
         <h2>3. Connect with a token</h2>
-        <input id="username" placeholder="username" value="admin">
-        <input id="password" type="password" placeholder="password" value="admin">
-        <button onclick="login()">Login</button>
+        <div class="field">
+            <label for="username">Username</label>
+            <input type="text" id="username" autocomplete="username" autocapitalize="none" spellcheck="false" value="admin">
+        </div>
+        <div class="field">
+            <label for="password">Password</label>
+            <input type="password" id="password" autocomplete="current-password" value="admin">
+        </div>
+        <div class="actions">
+            <button type="button" onclick="login()">Login</button>
+        </div>
         <p>Then run this command, and send <code>admin-command</code>:</p>
         <pre id="command">Log in to get the command</pre>
         <p>It needs websocat: <code>cargo install websocat</code></p>
-    </div>
+    </section>
 
     <script>
         let ws = null;
@@ -381,9 +381,7 @@ async fn test_page() -> impl Responder {
             ws.send('admin-command');
             log('Sent: admin-command');
         }
-    </script>
-</body>
-</html>"#,
+    </script>"#,
     )
 }
 
@@ -418,6 +416,7 @@ pub fn run(listener: TcpListener) -> std::io::Result<Server> {
                     // itself, the others are public.
                     .method_security_only(),
             )
+            .service(style)
             .service(index)
             .service(test_page)
             .service(login)

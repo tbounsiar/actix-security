@@ -599,3 +599,16 @@ async fn example_public_endpoint_still_checks_the_origin() {
     let status = handshake(&url, "/ws/public", Some("https://evil.example"), None).await;
     assert_eq!(status, 403);
 }
+
+#[actix_web::test]
+async fn example_test_page_has_its_stylesheet() {
+    let url = support::start(example::run);
+    let client = support::browser();
+
+    let page = support::get(&client, format!("{url}/test")).await;
+    let html = page.text().await.unwrap();
+    assert!(html.contains(r#"href="/style.css""#), "{html}");
+    let style = support::get(&client, format!("{url}/style.css")).await;
+    assert_eq!(style.status(), 200);
+    assert_eq!(style.headers()["content-type"], "text/css; charset=utf-8");
+}

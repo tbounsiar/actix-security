@@ -15,6 +15,8 @@ log = "0.4"
 env_logger = "0.11"
 ```
 
+The pages use `examples/src/page.rs` and `examples/src/style.css`. In your own project, copy both next to `main.rs`, add `mod page;` and import `page::{page, style}` from there.
+
 ## Features
 
 - The default login page of the library (`LoginPage`), light and dark, with its messages after a refused login and a logout
@@ -47,7 +49,7 @@ The server will start at `http://localhost:8080`.
 | `/logout` | POST | Invalidate the session (`_csrf` field required) |
 | `/login.css` | GET | Style sheet of the login page, public |
 | `/error.css` | GET | Style sheet of the error pages, public |
-| `/style.css` | GET | Style sheet of the home page, public |
+| `/style.css` | GET | Style sheet of the home page, public. It is `examples/src/style.css`, common to the examples |
 
 ## Test Users
 

@@ -5,6 +5,8 @@
 
 use actix_security::http::security::{Argon2PasswordEncoder, PasswordEncoder, User};
 
+pub mod page;
+
 /// Common test users for all examples.
 pub struct TestUsers {
     pub admin: User,

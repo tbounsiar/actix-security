@@ -18,6 +18,8 @@ env_logger = "0.11"
 log = "0.4"
 ```
 
+The pages use `examples/src/page.rs` and `examples/src/style.css`. In your own project, copy both next to `main.rs`, add `mod page;` and import `page::{page, style}` from there.
+
 ## Features
 
 - SAML 2.0 Service Provider (SP) implementation
@@ -65,6 +67,7 @@ The example stops with a message when a required variable is missing or when the
 | `/saml/acs` | POST | Assertion Consumer Service: `401` for a response that is not valid, or not for this browser |
 | `/saml/metadata` | GET | SP metadata XML |
 | `/saml/logout` | POST | Close the session of this application. Needs the CSRF token |
+| `/style.css` | GET | Style sheet of the examples, public |
 
 `/saml/acs` is left out of the CSRF check, because the IdP posts to it without a token. The request ID does that work there.
 

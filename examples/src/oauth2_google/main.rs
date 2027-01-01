@@ -31,6 +31,7 @@ use actix_security::http::security::{
     CsrfConfig, CsrfProtection, CsrfToken, OAuth2Client, OAuth2Config, OAuth2Provider,
     OptionalUser, SessionAuthenticator, SessionConfig, SessionFixationStrategy,
 };
+use actix_security_examples::page::{page, style};
 use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::http::header::LOCATION;
 use actix_web::{cookie::Key, get, post, web, App, HttpResponse, HttpServer};
@@ -73,42 +74,37 @@ async fn index(
     session: Session,
     csrf: web::ReqData<CsrfToken>,
 ) -> HttpResponse {
-    let content = match user.into_inner() {
+    let (heading, content) = match user.into_inner() {
         Some(user) => {
             let email: Option<String> = session.get(EMAIL).ok().flatten();
-            format!(
-                r#"<p>Principal: <code>{}</code></p>
+            (
+                "Home",
+                format!(
+                    r#"<p>Principal: <code>{}</code></p>
     <p>Email: {}</p>
     <form method="post" action="/logout">
         <input type="hidden" name="_csrf" value="{}">
         <button type="submit">Logout</button>
     </form>"#,
-                escape_html(user.get_username()),
-                escape_html(email.as_deref().unwrap_or("not verified by Google")),
-                csrf.value(),
+                    escape_html(user.get_username()),
+                    escape_html(email.as_deref().unwrap_or("not verified by Google")),
+                    csrf.value(),
+                ),
             )
         }
-        None => format!(
-            r#"<form method="post" action="/auth/login">
+        None => (
+            "Sign in",
+            format!(
+                r#"<form method="post" action="/auth/login">
         <input type="hidden" name="_csrf" value="{}">
         <button type="submit">Sign in with Google</button>
     </form>"#,
-            csrf.value(),
+                csrf.value(),
+            ),
         ),
     };
 
-    HttpResponse::Ok()
-        .content_type("text/html; charset=utf-8")
-        .body(format!(
-            r#"<!DOCTYPE html>
-<html>
-<head><title>Google Login Example</title></head>
-<body>
-    <h1>Google Login Example</h1>
-    {content}
-</body>
-</html>"#
-        ))
+    page("Google Login Example", heading, &content)
 }
 
 /// Starts a login: redirects to Google with a new state, nonce and PKCE
@@ -215,6 +211,8 @@ pub fn routes(cfg: &mut web::ServiceConfig, client: &OAuth2Client, session_key: 
         .cookie_secure(client.config().redirect_uri.starts_with("https://"))
         .build();
 
+    // Public: outside the scope below, and before it
+    cfg.service(style);
     cfg.app_data(web::Data::new(client.clone())).service(
         web::scope("")
             // The last middleware registered runs first: the session has to

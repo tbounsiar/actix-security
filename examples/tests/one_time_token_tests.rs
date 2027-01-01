@@ -97,6 +97,36 @@ async fn press_button(client: &Client, url: &str, link: &str) -> Response {
         .expect("response")
 }
 
+/// What a client can tell two answers apart by.
+#[derive(Debug, PartialEq)]
+struct Answer {
+    status: StatusCode,
+    /// Sorted. Without `date`, and without the count of the rate limiter,
+    /// which goes down with each request whatever the name.
+    header_names: Vec<String>,
+    content_type: Option<String>,
+    body: String,
+}
+
+async fn answer(response: Response) -> Answer {
+    let mut header_names: Vec<String> = response
+        .headers()
+        .keys()
+        .map(|name| name.as_str().to_string())
+        .filter(|name| name != "date" && !name.starts_with("x-ratelimit-"))
+        .collect();
+    header_names.sort();
+    Answer {
+        status: response.status(),
+        header_names,
+        content_type: response
+            .headers()
+            .get("content-type")
+            .map(|value| value.to_str().unwrap().to_string()),
+        body: response.text().await.unwrap(),
+    }
+}
+
 async fn home_status(client: &Client, url: &str) -> StatusCode {
     support::get(client, format!("{url}/")).await.status()
 }
@@ -106,15 +136,13 @@ async fn answer_is_the_same_for_a_known_and_an_unknown_name() {
     let (url, mailbox) = start_example();
     let client = support::browser();
 
-    let known = ask_for_link(&client, &url, "user").await;
-    let known = (known.status(), known.text().await.unwrap());
+    let known = answer(ask_for_link(&client, &url, "user").await).await;
     let link = mailbox.next_link(0).await;
-    let unknown = ask_for_link(&client, &url, "nobody").await;
-    let unknown = (unknown.status(), unknown.text().await.unwrap());
+    let unknown = answer(ask_for_link(&client, &url, "nobody").await).await;
 
-    assert_eq!(known.0, StatusCode::OK);
+    assert_eq!(known.status, StatusCode::OK);
     assert!(known
-        .1
+        .body
         .contains("If the account exists, a link has been sent"));
     assert_eq!(known, unknown);
 
@@ -261,7 +289,8 @@ async fn requests_for_links_are_limited_by_address() {
         let response = ask_for_link(&client, &url, "nobody").await;
         assert_eq!(response.status(), StatusCode::OK, "request {n}");
     }
-    let response = ask_for_link(&client, &url, "user").await;
+    // Another session, the same address
+    let response = ask_for_link(&support::browser(), &url, "user").await;
 
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     actix_web::rt::time::sleep(Duration::from_millis(200)).await;
@@ -278,7 +307,8 @@ async fn logins_with_a_link_are_limited_by_address() {
         let response = press_button(&client, &url, &guess).await;
         assert_eq!(support::location(&response), "/login?error", "guess {n}");
     }
-    let response = press_button(&client, &url, &guess).await;
+    // Another session, the same address
+    let response = press_button(&support::browser(), &url, &guess).await;
 
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
 }

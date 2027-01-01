@@ -211,7 +211,8 @@ use actix_security::http::security::FormLoginHandler;
 use actix_session::SessionExt;
 use actix_web::body::MessageBody;
 use actix_web::dev::{ServiceRequest, ServiceResponse};
-use actix_web::http::{header::LOCATION, StatusCode};
+use actix_web::http::header::{ACCEPT, LOCATION};
+use actix_web::http::{Method, StatusCode};
 use actix_web::middleware::Next;
 use actix_web::{web, Error};
 
@@ -221,9 +222,18 @@ async fn remember_target(
 ) -> Result<ServiceResponse<impl MessageBody>, Error> {
     let session = req.get_session();
     let form_login = req.app_data::<web::Data<FormLoginHandler>>().cloned();
+    // Only a page a browser asked for. The redirect after the login is a
+    // `GET`, and the request for an image must not replace the page
+    let is_page = req.method() == Method::GET
+        && req
+            .headers()
+            .get(ACCEPT)
+            .and_then(|accept| accept.to_str().ok())
+            .is_some_and(|accept| accept.contains("text/html"));
     let target = req
         .uri()
         .path_and_query()
+        .filter(|_| is_page)
         .map(|target| target.as_str().to_string());
 
     let response = next.call(req).await?;
@@ -249,6 +259,8 @@ web::scope("")
     )
     .wrap(actix_web::middleware::from_fn(remember_target))
 ```
+
+The middleware keeps a `GET` whose `Accept` header has `text/html`, which is what a browser sends for a page. Anything else is left out: a form sent with `POST` would come back as a `GET`, and the request for an icon would replace the page.
 
 `on_authentication_success(&req, &user, None)` then reads the page from the session, removes it and redirects to it. `save_request` and the login both check the target with `is_safe_redirect`: one that leads off the site is dropped. `always_use_default_success_url(true)` ignores the saved page.
 
@@ -346,10 +358,10 @@ impl OneTimeTokenStore for SqlStore {
         }
 
         let mut tx = self.pool.begin().await.map_err(failed)?;
-        // One save at a time for a user: two requests in parallel would
-        // both count 2 and both insert. The row of the user is locked
-        // until the transaction ends
-        sqlx::query("SELECT 1 FROM users WHERE username = $1 FOR UPDATE")
+        // One save at a time for a name: two requests in parallel would
+        // both count 2 and both insert. The lock is held until the
+        // transaction ends
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(entry.username())
             .execute(&mut *tx)
             .await
@@ -406,7 +418,7 @@ What the service relies on:
 - `take` is one statement. `DELETE ... RETURNING` removes the row and returns it: of any number of requests that present one token, one gets the entry and the others get `None`. A `SELECT` followed by a `DELETE` lets two requests log in with one link.
 - `take` returns an expired entry like any other, and the entry is gone afterwards. The service checks the expiry.
 - `save` answers `Ok(true)` once the token can log in: the link is sent on that answer and on no other.
-- `save` answers `Ok(false)` when the user already has `max_live` unexpired entries. Nothing is saved and the earlier entries stay. Expired entries do not count. The count and the insert are one step for a user: the row of the user locked as above, an advisory lock on the name, or a serializable transaction that is run again when it fails.
+- `save` answers `Ok(false)` when the user already has `max_live` unexpired entries. Nothing is saved and the earlier entries stay. Expired entries do not count. The count and the insert are one step for a user. The sketch takes an advisory lock on the name (`hashtextextended` needs PostgreSQL 11), and holds at the default isolation level, `READ COMMITTED`: the count is a new statement, so it sees what the previous holder of the lock committed. Under `REPEATABLE READ` the count would read the snapshot taken before the wait and miss it. Other ways: the row of the user locked with `SELECT ... FOR UPDATE`, when the store can reach the table of the users, or a serializable transaction that is run again when it fails.
 - `save` answers `Err(OneTimeTokenError::AlreadyExpired)` for an entry that is already expired at the time of the store: a link to it would be dead.
 - `save` answers `Err(OneTimeTokenError::InvalidHash)` for a hash that is not 64 lowercase hex characters, as the text of a token passed by mistake. Refuse it before it reaches the table.
 - A hash already in the table is an error, here the primary key violation mapped to `OneTimeTokenError::Store`. Never replace the row.

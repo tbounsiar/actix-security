@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `one-time-token` feature, part of `full` (it enables `user-details`): the
+  building blocks of a login by a link sent to the user. `OneTimeToken` is 32
+  bytes from the CSPRNG in base64url, with a redacted `Debug` and no
+  `Display`. A `OneTimeTokenStore` keeps a `OneTimeTokenEntry` for it: the
+  SHA-256 hash of the token, the username and the expiry, never the token.
+  `take` removes and returns an entry in one step, so a token is used once.
+  `InMemoryOneTimeTokenStore` is bounded (100,000 entries by default), refuses
+  a new entry when it is full and never drops a live one to make room.
+
 ## [0.9.0] - 2027-01-01
 
 ### Added

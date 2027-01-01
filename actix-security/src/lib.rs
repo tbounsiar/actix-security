@@ -54,6 +54,7 @@
 //! | `csrf` | No | CSRF protection middleware |
 //! | `error-pages` | No | HTML pages for the 403, 429 and 503 answers |
 //! | `oauth2` | No | OAuth2/OIDC authentication |
+//! | `one-time-token` | No | One-time token login: token, store trait and in-memory store |
 //! | `user-details` | No | Async UserDetailsService trait |
 //! | `full` | No | All features enabled |
 //!

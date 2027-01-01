@@ -48,6 +48,7 @@ oauth2 = ["dep:oauth2", "dep:openidconnect", "dep:reqwest", "dep:base64", "dep:s
 resource-server = ["jwt", "dep:reqwest", "dep:base64", "dep:sha2", "dep:url"]  # OAuth2 resource server: bearer JWTs against a JWK Set, opaque tokens by introspection
 api-key = ["dep:urlencoding"]  # API Key authentication
 websocket = []  # WebSocket security (origin validation, auth during handshake)
+one-time-token = ["user-details", "dep:sha2", "dep:base64"]  # One-time token login: token, store trait and in-memory store
 
 # Security Features
 csrf = ["session", "dep:urlencoding"]  # CSRF protection
@@ -69,7 +70,7 @@ saml = ["dep:base64", "dep:urlencoding", "dep:roxmltree", "dep:rsa", "dep:sha2",
 test-util = []
 
 # Full feature set (includes all available features)
-full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "user-details", "rate-limit", "audit", "account-lock", "error-pages", "metrics", "ldap", "saml", "websocket"]
+full = ["argon2", "bcrypt", "pbkdf2", "scrypt", "http-basic", "jwt", "session", "form-login", "csrf", "remember-me", "oauth2", "resource-server", "api-key", "one-time-token", "user-details", "rate-limit", "audit", "account-lock", "error-pages", "metrics", "ldap", "saml", "websocket"]
 
 [dependencies]
 # Actix Web 4.x

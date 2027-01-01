@@ -21,6 +21,8 @@ actix-session = { version = "0.12", features = ["cookie-session"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ```
 
+The pages use `examples/src/page.rs` and `examples/src/style.css`. In your own project, copy both next to `main.rs`, add `mod page;` and import `page::{page, style}` from there.
+
 ## Features
 
 - **Rate Limiting**: 5 logins per minute for each client address

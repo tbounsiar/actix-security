@@ -16,6 +16,8 @@ env_logger = "0.11"
 log = "0.4"
 ```
 
+The pages use `examples/src/page.rs` and `examples/src/style.css`. In your own project, copy both next to `main.rs`, add `mod page;` and import `page::{page, style}` from there.
+
 ## Prerequisites
 
 1. Create a Google Cloud project at https://console.cloud.google.com

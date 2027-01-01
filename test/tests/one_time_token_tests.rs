@@ -216,7 +216,11 @@ async fn login_by_link(
 ) -> HttpResponse {
     match service.consume(&form.token, client_address(&req)).await {
         Ok(user) => form_login.on_authentication_success(&req, &user, None),
-        Err(_) => form_login.on_authentication_failure(),
+        // The one error of a token that does not log in. Any other is
+        // answered apart, so that a refusal the service reports otherwise
+        // does not pass for this one.
+        Err(OneTimeTokenError::Refused) => form_login.on_authentication_failure(),
+        Err(_) => HttpResponse::InternalServerError().finish(),
     }
 }
 
@@ -313,6 +317,13 @@ fn location<B>(response: &ServiceResponse<B>) -> Option<&str> {
 fn assert_redirect<B>(response: &ServiceResponse<B>, to: &str) {
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(location(response), Some(to));
+}
+
+/// A refusal of the CSRF check starts no session and replaces none.
+#[track_caller]
+fn assert_forbidden_without_session<B>(response: &ServiceResponse<B>) {
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(session_cookie(response).is_none());
 }
 
 /// The value of a hidden field of a page.
@@ -451,15 +462,22 @@ async fn login_by_link_renews_the_session_and_the_csrf_token() {
     let app = app!(default_config, service);
     let mut browser = Browser::default();
 
-    // The private page starts the session, the login page writes the CSRF
-    // token into it: a write alone leaves the cookie as it is.
+    // The first request starts the session, with the CSRF token and the
+    // page to go back to.
     assert_eq!(browser.user(&app).await, None);
     let started = browser.session();
     browser.ask_for_link(&app, USER).await;
     let token = mailbox.next_token().await;
-    let csrf_before = browser.open_link(&app, &token).await;
-    let before = browser.session();
+    let csrf_started = browser.open_link(&app, &token).await;
+
+    // Without a login, a request that writes to the session sends its cookie
+    // again with the same identifier, and the CSRF token stays.
+    let response = browser.get(&app, PRIVATE).await;
+    assert_redirect(&response, LOGIN_PAGE);
+    let before = session_cookie(&response).expect("the session was not written");
     assert_eq!(before.value(), started.value());
+    let csrf_before = browser.open_link(&app, &token).await;
+    assert_eq!(csrf_before, csrf_started);
 
     let response = browser.post_token(&app, &token, Some(&csrf_before)).await;
     assert_redirect(&response, PRIVATE);
@@ -613,14 +631,14 @@ async fn post_without_the_csrf_token_is_refused_and_leaves_the_token_usable() {
     let session = browser.session();
 
     let response = browser.post_token(&app, &token, None).await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_forbidden_without_session(&response);
     let response = browser.post_token(&app, &token, Some("made-up")).await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_forbidden_without_session(&response);
     // The form of another site: the browser sends it without the cookie.
     let response = Browser::default()
         .post_token(&app, &token, Some(&csrf))
         .await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_forbidden_without_session(&response);
 
     // None of them reached the service: the session is the one the page was
     // shown in, and the token still logs in.

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `ChannelSecurity`: a `require_https` pattern that names a `+` now covers a
+  request that sends it as `%2B`. `/files/a%2Bb` was served over plain HTTP
+  while `/files/a+b` was redirected, and both give the handler the same path
+  parameter. `RequestMatcherAuthorizer` has done so since 0.6.1.
+
 ### Added
 - `one-time-token` feature, part of `full` (it enables `user-details`): the
   building blocks of a login by a link sent to the user. `OneTimeToken` is 32

@@ -288,7 +288,7 @@ fn toggle_trailing_slash(path: &str) -> Option<String> {
 }
 
 /// `path` with its encoded plus signs decoded; `None` when it has none.
-fn decode_plus(path: &str) -> Option<String> {
+pub(super) fn decode_plus(path: &str) -> Option<String> {
     (path.contains("%2B") || path.contains("%2b"))
         .then(|| path.replace("%2B", "+").replace("%2b", "+"))
 }

@@ -54,6 +54,7 @@ use actix_web::{
 use futures_util::future::LocalBoxFuture;
 
 use super::ant_matcher::AntMatcher;
+use super::authorizer::decode_plus;
 use super::firewall::check_path;
 use super::ip_address::IpAddressMatcher;
 use super::report::{Event, Report};
@@ -154,6 +155,9 @@ impl ChannelSecurityConfig {
     }
 
     /// Add paths that require HTTPS
+    ///
+    /// A pattern that names a `+` also covers a request that sends it as
+    /// `%2B`, even when an earlier rule exempts the `%2B` spelling.
     pub fn require_https(mut self, patterns: &[&str]) -> Self {
         for pattern in patterns {
             self.rules.push(ChannelRule {
@@ -302,12 +306,22 @@ impl ChannelSecurityConfig {
 
     /// Get the requirement for a given path
     fn get_requirement(&self, path: &str) -> ChannelRequirement {
-        for rule in &self.rules {
-            if rule.matcher.matches(path) {
-                return rule.requirement;
-            }
+        // The router leaves `%2B` in the path it matches, and `web::Path`
+        // decodes it: the handler is given the `+` a rule may name. HTTPS is
+        // required as soon as one of the two spellings requires it.
+        let decoded = decode_plus(path).and_then(|path| self.rule_for(&path));
+        if decoded == Some(ChannelRequirement::Secure) {
+            return ChannelRequirement::Secure;
         }
-        self.default_requirement
+        self.rule_for(path).unwrap_or(self.default_requirement)
+    }
+
+    /// The requirement of the first rule whose pattern matches `path`.
+    fn rule_for(&self, path: &str) -> Option<ChannelRequirement> {
+        self.rules
+            .iter()
+            .find(|rule| rule.matcher.matches(path))
+            .map(|rule| rule.requirement)
     }
 
     /// Whether the client reached the application over HTTPS.
@@ -951,6 +965,31 @@ mod tests {
                 .insert_header((header::HOST, "example.com"));
             let (status, _) = call(require_https(), req).await;
             assert_eq!(status, 301);
+        }
+
+        #[actix_web::test]
+        async fn a_plus_in_a_rule_covers_its_encoded_spellings() {
+            for path in ["/files/a+b", "/files/a%2Bb", "/files/a%2bb"] {
+                let config = ChannelSecurityConfig::new().require_https(&["/files/a+b"]);
+                let req = test::TestRequest::get()
+                    .uri(path)
+                    .insert_header((header::HOST, "example.com"));
+                let (status, location) = call(config, req).await;
+                assert_eq!(status, 301, "{path}");
+                assert_eq!(location, Some(format!("https://example.com{path}")));
+            }
+        }
+
+        #[actix_web::test]
+        async fn exempting_a_plus_does_not_exempt_its_encoded_spelling() {
+            let config = ChannelSecurityConfig::require_https_everywhere().allow_http(&["/a+b"]);
+            assert_eq!(config.get_requirement("/a+b"), ChannelRequirement::Any);
+            assert_eq!(config.get_requirement("/a%2Bb"), ChannelRequirement::Secure);
+
+            let config = ChannelSecurityConfig::new()
+                .allow_http(&["/a%2Bb"])
+                .require_https(&["/a+b"]);
+            assert_eq!(config.get_requirement("/a%2Bb"), ChannelRequirement::Secure);
         }
 
         #[actix_web::test]

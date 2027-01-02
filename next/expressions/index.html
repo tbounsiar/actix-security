@@ -222,6 +222,7 @@
 </tbody></table>
 </div>
 <p><strong>Note:</strong> Operators are case-insensitive (<code>AND</code>, <code>and</code>, <code>And</code> all work).</p>
+<p>An expression parsed at run time, with <code>SecurityExpression::parse</code> or <code>ExpressionEvaluator::evaluate_str</code>, holds at most 128 operators and opening parentheses, those of function calls left out. A longer one is a parse error (<code>ParseError::TooComplex</code>). To check a long list of roles or authorities, use <code>hasAnyRole</code> or <code>hasAnyAuthority</code>. An <code>Expression</code> built by hand has no limit: the application has to bound its depth.</p>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <h3 id="basic-expressions"><a class="header" href="#basic-expressions">Basic Expressions</a></h3>
 <pre><code class="language-rust">// Single role check (both styles work)

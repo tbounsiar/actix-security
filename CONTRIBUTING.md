@@ -41,6 +41,7 @@ If you changed the book in `docs/`, also run `mdbook build docs`.
 - Add an entry under `[Unreleased]` in `CHANGELOG.md` for any user-visible change.
 - Public items get `///` docs. New modules start with `//!` docs that include a `# Spring Security Comparison` section.
 - Tests: unit tests in a `#[cfg(test)] mod tests`, integration tests in `test/tests/` or `examples/tests/` with `#[actix_web::test]`.
+- Property tests: the functions that read a path, a pattern, an expression or a network are also checked on generated inputs (`core/tests/parser_property_tests.rs`, `test/tests/path_spelling_property_tests.rs`). A new way to spell an input goes into their lists of pieces; a failing case becomes an example test with its fix.
 
 ## Security-sensitive changes
 

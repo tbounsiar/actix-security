@@ -142,7 +142,9 @@ pub enum KeyExtractor {
     /// of one path share a count. A path that the firewall of
     /// `SecurityTransform` refuses, such as one with an encoded `/`, `%` or
     /// `.`, a `//` or a dot segment, is counted on the IP alone, all such
-    /// paths together.
+    /// paths together. Outside `SecurityTransform`, a handler value that has
+    /// such a spelling is then reached through two counts, so at most twice
+    /// the limit.
     IpAndEndpoint,
     /// Custom key extractor function.
     ///
@@ -977,7 +979,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::test::{init_service, try_call_service, TestRequest};
+    use actix_web::test::{call_and_read_body, init_service, try_call_service, TestRequest};
     use actix_web::{web, App};
 
     fn peer(ip: &str) -> SocketAddr {
@@ -1399,6 +1401,16 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn the_handler_reads_each_spelling_of_a_plus_as_a_plus() {
+        let app =
+            init_service(App::new().route("/u/{name}/login", web::get().to(name_handler))).await;
+        for uri in ["/u/a+b/login", "/u/a%2Bb/login", "/u/a%2bb/login"] {
+            let req = TestRequest::get().uri(uri).to_request();
+            assert_eq!(call_and_read_body(&app, req).await, "a+b");
+        }
+    }
+
+    #[actix_web::test]
     async fn spellings_of_a_plus_share_the_endpoint_limit() {
         let statuses = statuses_per_endpoint(
             "10.0.0.11",
@@ -1437,7 +1449,7 @@ mod tests {
         .await;
         assert_eq!(statuses[0], StatusCode::OK);
         for status in &statuses[1..5] {
-            assert_ne!(*status, StatusCode::OK);
+            assert_eq!(*status, StatusCode::TOO_MANY_REQUESTS);
         }
         assert_eq!(statuses[5], StatusCode::OK);
     }

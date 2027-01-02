@@ -41,8 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has it now, past any cache. Its default calls `load_user_by_username`, so a
   service that reads its store at each call has nothing to change.
   `CachingUserDetailsService` overrides it: it asks the service it wraps,
-  keeps the user it got in place of the cached one, and drops the cached one
-  when the store has no such user or refuses the account.
+  keeps the user it got in place of the cached one, and drops the entry under
+  `username` when the store has no such user or refuses the account; a user
+  cached under another spelling stays until it expires.
   `OneTimeTokenService::consume` reloads the user with it, so an account
   disabled since the link was sent is refused behind a
   `CachingUserDetailsService` too. Password logins keep

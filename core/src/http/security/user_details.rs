@@ -156,8 +156,10 @@ pub trait UserDetailsService: Send + Sync {
     ///
     /// A service that reads its store at each call has nothing to override:
     /// the default calls [`load_user_by_username`](Self::load_user_by_username).
-    /// A wrapper that answers from a cache overrides it, and asks the service
-    /// it wraps through this same method.
+    /// An implementation that delegates to another service overrides it and
+    /// forwards it to the service it wraps, whether it answers from a cache
+    /// or only traces or counts the calls: the default would call its own
+    /// `load_user_by_username`, and so the cached path of whatever it wraps.
     ///
     /// The crate calls it where a stale account would let someone in: the
     /// login by one-time token, which reloads the user when the link is used.
@@ -421,11 +423,11 @@ struct CachedUser {
 ///
 /// [`load_user_fresh`](UserDetailsService::load_user_fresh) never answers
 /// from the cache: it asks the inner service, then keeps the user it got in
-/// place of the cached one, or drops the cached one when the store has no
-/// such user or refuses the account (disabled, locked). On an error it drops
-/// the entry only when `username` is the name the user is cached under. A
-/// lookup that was still waiting for the store when it ended does not cache
-/// what it read, which may be the account as it was before.
+/// place of the cached one. When the store has no such user or refuses the
+/// account (disabled, locked), the entry dropped is the one under
+/// `username`, so a user cached under another spelling stays until it
+/// expires. A lookup that was still waiting for the store when it ended
+/// does not cache what it read, which may be the account as it was before.
 ///
 /// # Which name is cached
 ///
@@ -459,9 +461,9 @@ struct Cache(std::sync::RwLock<CacheTable>);
 struct CacheTable {
     /// By the username of the user itself.
     users: HashMap<String, CachedUser>,
-    /// Changes at each invalidation and at the end of each fresh load. A
-    /// user whose load began before one may be the old one, and is not
-    /// cached.
+    /// Changes at each invalidation, at the end of each fresh load and when
+    /// the store answers a load with an error. A user whose load began
+    /// before one may be the old one, and is not cached.
     generation: u64,
 }
 
@@ -597,7 +599,17 @@ where
             table.generation
         };
 
-        let result = self.inner.load_user_by_username(username).await?;
+        let result = match self.inner.load_user_by_username(username).await {
+            Ok(result) => result,
+            Err(error) => {
+                // A refusal invalidates what was read before it: a fresh
+                // load that is still waiting for the store must not cache
+                // the account as it was.
+                let mut table = self.cache.write();
+                table.generation = table.generation.wrapping_add(1);
+                return Err(error);
+            }
+        };
 
         let mut table = self.cache.write();
         table.users.retain(|_, entry| self.is_valid(entry));
@@ -1993,6 +2005,31 @@ mod tests {
         let next = cached.load_user_by_username("alice").await.unwrap();
         assert!(next.unwrap().has_role("ADMIN"));
         assert_eq!(inner.store.lookups(), 2, "the fresh user is the cached one");
+    }
+
+    /// The held fresh load read the store while the account was still
+    /// accepted. Its caller gets that user, and the cache must not.
+    #[tokio::test]
+    async fn fresh_load_that_read_the_store_before_a_refused_load_is_not_cached_after_it() {
+        let cached = CachingUserDetailsService::new(HeldOnce::with(&["alice"]).await);
+        let inner = cached.inner();
+
+        let held = cached.load_user_fresh("alice");
+        let refused = async {
+            inner.asked.notified().await;
+            inner.store.disable();
+            let refused = cached.load_user_by_username("alice").await;
+            inner.answer.notify_one();
+            refused
+        };
+        let (held, refused) = futures_util::future::join(held, refused).await;
+
+        assert!(matches!(refused, Err(UserDetailsError::AccountDisabled)));
+        assert!(held.unwrap().is_some(), "read before the refusal");
+        assert_eq!(cached.cached_count().await, 0);
+        let next = cached.load_user_by_username("alice").await;
+        assert!(matches!(next, Err(UserDetailsError::AccountDisabled)));
+        assert_eq!(inner.store.lookups(), 3, "the store is asked again");
     }
 
     /// Store that goes through with a password change nobody waits for.

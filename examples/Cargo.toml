@@ -99,7 +99,7 @@ path = "src/one_time_token/main.rs"
 # test-util: the ldap_auth example runs against MockLdapClient.
 actix-security = { path = "../actix-security", features = ["full", "test-util"] }
 actix-web = "4"
-actix-ws = "0.3"
+actix-ws = "0.5"
 actix-session = { version = "0.12", features = ["cookie-session"] }
 actix-rt = "2"
 serde = { version = "1", features = ["derive"] }

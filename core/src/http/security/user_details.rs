@@ -423,7 +423,9 @@ struct CachedUser {
 /// from the cache: it asks the inner service, then keeps the user it got in
 /// place of the cached one, or drops the cached one when the store has no
 /// such user or refuses the account (disabled, locked). On an error it drops
-/// the entry only when `username` is the name the user is cached under.
+/// the entry only when `username` is the name the user is cached under. A
+/// lookup that was still waiting for the store when it ended does not cache
+/// what it read, which may be the account as it was before.
 ///
 /// # Which name is cached
 ///
@@ -457,8 +459,9 @@ struct Cache(std::sync::RwLock<CacheTable>);
 struct CacheTable {
     /// By the username of the user itself.
     users: HashMap<String, CachedUser>,
-    /// Changes at each invalidation. A user whose load began before one may
-    /// be the old one, and is not cached.
+    /// Changes at each invalidation and at the end of each fresh load. A
+    /// user whose load began before one may be the old one, and is not
+    /// cached.
     generation: u64,
 }
 
@@ -645,6 +648,10 @@ where
                 table.users.remove(username);
             }
         }
+        // An invalidation for the loads still in flight: an account refused
+        // a moment ago must not come back into the cache from a read made
+        // before the refusal.
+        table.generation = table.generation.wrapping_add(1);
 
         result
     }
@@ -1902,6 +1909,90 @@ mod tests {
 
         assert!(loaded.unwrap().is_some());
         assert_eq!(cached.cached_count().await, 0);
+    }
+
+    /// Store that holds back the answer of its first lookup, read before the
+    /// hold, until the test lets it go.
+    struct HeldOnce {
+        store: CaseInsensitive,
+        held: std::sync::atomic::AtomicBool,
+        asked: tokio::sync::Notify,
+        answer: tokio::sync::Notify,
+    }
+
+    impl HeldOnce {
+        async fn with(names: &[&str]) -> Self {
+            Self {
+                store: CaseInsensitive::with(names).await,
+                held: Default::default(),
+                asked: Default::default(),
+                answer: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl UserDetailsService for HeldOnce {
+        async fn load_user_by_username(
+            &self,
+            username: &str,
+        ) -> Result<Option<User>, UserDetailsError> {
+            let user = self.store.load_user_by_username(username).await;
+            if !self.held.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.asked.notify_one();
+                self.answer.notified().await;
+            }
+            user
+        }
+    }
+
+    /// The held load read the store while the account was still accepted.
+    /// Its caller gets that user, and the cache must not.
+    #[tokio::test]
+    async fn load_that_read_the_store_before_a_refusal_is_not_cached_after_a_fresh_load() {
+        let cached = CachingUserDetailsService::new(HeldOnce::with(&["alice"]).await);
+        let inner = cached.inner();
+
+        let held = cached.load_user_by_username("alice");
+        let fresh = async {
+            inner.asked.notified().await;
+            inner.store.disable();
+            let fresh = cached.load_user_fresh("alice").await;
+            inner.answer.notify_one();
+            fresh
+        };
+        let (held, fresh) = futures_util::future::join(held, fresh).await;
+
+        assert!(matches!(fresh, Err(UserDetailsError::AccountDisabled)));
+        assert!(held.unwrap().is_some(), "read before the refusal");
+        assert_eq!(cached.cached_count().await, 0);
+        let next = cached.load_user_by_username("alice").await;
+        assert!(matches!(next, Err(UserDetailsError::AccountDisabled)));
+        assert_eq!(inner.store.lookups(), 3, "the store is asked again");
+    }
+
+    #[tokio::test]
+    async fn load_that_read_the_store_before_a_change_does_not_replace_a_fresh_load() {
+        let cached = CachingUserDetailsService::new(HeldOnce::with(&["alice"]).await);
+        let inner = cached.inner();
+
+        let held = cached.load_user_by_username("alice");
+        let fresh = async {
+            inner.asked.notified().await;
+            let promoted =
+                User::with_encoded_password("alice", "password".into()).roles(&["ADMIN".into()]);
+            inner.store.users.update_user(&promoted).await.unwrap();
+            let fresh = cached.load_user_fresh("alice").await;
+            inner.answer.notify_one();
+            fresh
+        };
+        let (held, fresh) = futures_util::future::join(held, fresh).await;
+
+        assert!(fresh.unwrap().unwrap().has_role("ADMIN"));
+        assert!(!held.unwrap().unwrap().has_role("ADMIN"), "read before");
+        let next = cached.load_user_by_username("alice").await.unwrap();
+        assert!(next.unwrap().has_role("ADMIN"));
+        assert_eq!(inner.store.lookups(), 2, "the fresh user is the cached one");
     }
 
     /// Store that goes through with a password change nobody waits for.

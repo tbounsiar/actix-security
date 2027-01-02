@@ -37,6 +37,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Referrer-Policy` and `Cache-Control` headers, the rate limiter on both
   routes, a delivery that builds the link from a configured URL, a sketch of
   a SQL store, and the limits of the feature.
+- `UserDetailsService::load_user_fresh(username)`: the account as the store
+  has it now, past any cache. Its default calls `load_user_by_username`, so a
+  service that reads its store at each call has nothing to change.
+  `CachingUserDetailsService` overrides it: it asks the service it wraps,
+  keeps the user it got in place of the cached one, and drops the cached one
+  when the store has no such user or refuses the account.
+  `OneTimeTokenService::consume` reloads the user with it, so an account
+  disabled since the link was sent is refused behind a
+  `CachingUserDetailsService` too. Password logins keep
+  `load_user_by_username`.
 
 ## [0.9.0] - 2027-01-01
 

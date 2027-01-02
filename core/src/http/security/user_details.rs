@@ -152,6 +152,21 @@ pub trait UserDetailsService: Send + Sync {
     async fn load_user_by_username(&self, username: &str)
         -> Result<Option<User>, UserDetailsError>;
 
+    /// Load the account as the store has it now, past any cache.
+    ///
+    /// A service that reads its store at each call has nothing to override:
+    /// the default calls [`load_user_by_username`](Self::load_user_by_username).
+    /// A wrapper that answers from a cache overrides it, and asks the service
+    /// it wraps through this same method.
+    ///
+    /// The crate calls it where a stale account would let someone in: the
+    /// login by one-time token, which reloads the user when the link is used.
+    /// Password logins keep `load_user_by_username`, because sparing the
+    /// store at login is what a cache is for.
+    async fn load_user_fresh(&self, username: &str) -> Result<Option<User>, UserDetailsError> {
+        self.load_user_by_username(username).await
+    }
+
     /// Check if a user exists.
     async fn user_exists(&self, username: &str) -> Result<bool, UserDetailsError> {
         Ok(self.load_user_by_username(username).await?.is_some())
@@ -404,6 +419,12 @@ struct CachedUser {
 /// [`clear_cache`](Self::clear_cache) is called. Expired entries are
 /// evicted on every cache miss.
 ///
+/// [`load_user_fresh`](UserDetailsService::load_user_fresh) never answers
+/// from the cache: it asks the inner service, then keeps the user it got in
+/// place of the cached one, or drops the cached one when the store has no
+/// such user or refuses the account (disabled, locked). On an error it drops
+/// the entry only when `username` is the name the user is cached under.
+///
 /// # Which name is cached
 ///
 /// A user is cached under the username of the [`User`] the inner service
@@ -594,6 +615,38 @@ where
         }
 
         Ok(result)
+    }
+
+    async fn load_user_fresh(&self, username: &str) -> Result<Option<User>, UserDetailsError> {
+        let generation = self.cache.read().generation;
+
+        let result = self.inner.load_user_fresh(username).await;
+
+        let mut table = self.cache.write();
+        table.users.retain(|_, entry| self.is_valid(entry));
+        match &result {
+            Ok(Some(user)) if table.generation == generation => {
+                table.users.insert(
+                    user.get_username().to_string(),
+                    CachedUser {
+                        user: user.clone(),
+                        cached_at: Instant::now(),
+                    },
+                );
+            }
+            // Loaded before an invalidation: not cached. The entry in place
+            // goes, since it may be older than this answer.
+            Ok(Some(user)) => {
+                table.users.remove(user.get_username());
+            }
+            // An account the store refuses now (disabled, locked) must not be
+            // answered from the cache at the next password login.
+            Ok(None) | Err(_) => {
+                table.users.remove(username);
+            }
+        }
+
+        result
     }
 }
 
@@ -1479,6 +1532,8 @@ mod tests {
         lookups: Arc<std::sync::atomic::AtomicUsize>,
         /// Lookups fail while set.
         down: Arc<std::sync::atomic::AtomicBool>,
+        /// Every account is refused while set.
+        disabled: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl CaseInsensitive {
@@ -1493,11 +1548,17 @@ mod tests {
                 users,
                 lookups: Arc::default(),
                 down: Arc::default(),
+                disabled: Arc::default(),
             }
         }
 
         fn lookups(&self) -> usize {
             self.lookups.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn disable(&self) {
+            self.disabled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -1511,6 +1572,9 @@ mod tests {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             if self.down.load(Ordering::SeqCst) {
                 return Err(UserDetailsError::StorageError("down".into()));
+            }
+            if self.disabled.load(Ordering::SeqCst) {
+                return Err(UserDetailsError::AccountDisabled);
             }
             self.users
                 .load_user_by_username(&username.to_lowercase())
@@ -1692,6 +1756,146 @@ mod tests {
         let invalidate = async {
             cached.inner().asked.notified().await;
             cached.clear_cache().await;
+            cached.inner().answer.notify_one();
+        };
+        let (loaded, ()) = futures_util::future::join(load, invalidate).await;
+
+        assert!(loaded.unwrap().is_some());
+        assert_eq!(cached.cached_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn plain_service_loads_fresh_as_it_loads_by_username() {
+        let store = CaseInsensitive::with(&["alice"]).await;
+
+        let user = store.load_user_fresh("ALICE").await.unwrap();
+        assert_eq!(user.unwrap().get_username(), "alice");
+        assert!(store.load_user_fresh("nobody").await.unwrap().is_none());
+        assert_eq!(store.lookups(), 2);
+
+        store.disable();
+        let refused = store.load_user_fresh("alice").await;
+        assert!(matches!(refused, Err(UserDetailsError::AccountDisabled)));
+    }
+
+    /// The account was disabled without the wrapper, as another process
+    /// would: the cached path goes on answering with the account as it was.
+    #[tokio::test]
+    async fn fresh_load_drops_the_entry_of_an_account_the_store_refuses() {
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let cached = CachingUserDetailsService::new(inner.clone());
+        password_of(&cached, "alice").await;
+        inner.disable();
+
+        let stale = cached.load_user_by_username("alice").await.unwrap();
+        assert!(stale.is_some(), "the cache does not know yet");
+        assert_eq!(inner.lookups(), 1);
+
+        let fresh = cached.load_user_fresh("alice").await;
+        assert!(matches!(fresh, Err(UserDetailsError::AccountDisabled)));
+        assert_eq!(cached.cached_count().await, 0);
+
+        let next = cached.load_user_by_username("alice").await;
+        assert!(matches!(next, Err(UserDetailsError::AccountDisabled)));
+        assert_eq!(inner.lookups(), 3, "the store is asked again");
+    }
+
+    #[tokio::test]
+    async fn fresh_load_replaces_the_cached_user() {
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let cached = CachingUserDetailsService::new(inner.clone());
+        password_of(&cached, "alice").await;
+
+        // Written without the wrapper, as another process would.
+        let promoted =
+            User::with_encoded_password("alice", "password".into()).roles(&["ADMIN".into()]);
+        inner.users.update_user(&promoted).await.unwrap();
+
+        let fresh = cached.load_user_fresh("ALICE").await.unwrap().unwrap();
+        assert!(fresh.has_role("ADMIN"));
+        assert_eq!(inner.lookups(), 2, "the cache is not read");
+
+        let next = cached.load_user_by_username("alice").await.unwrap();
+        assert!(next.unwrap().has_role("ADMIN"));
+        assert_eq!(inner.lookups(), 2, "answered from the cache");
+        assert_eq!(cached.cached_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn fresh_load_drops_the_entry_of_a_user_the_store_no_longer_has() {
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let cached = CachingUserDetailsService::new(inner.clone());
+        password_of(&cached, "alice").await;
+        inner.users.delete_user("alice").await.unwrap();
+
+        let fresh = cached.load_user_fresh("alice").await.unwrap();
+        assert!(fresh.is_none());
+        assert_eq!(cached.cached_count().await, 0);
+        assert_eq!(password_of(&cached, "alice").await, None);
+    }
+
+    #[tokio::test]
+    async fn fresh_load_goes_through_a_cache_inside_a_cache() {
+        let inner = CaseInsensitive::with(&["alice"]).await;
+        let cached = CachingUserDetailsService::new(CachingUserDetailsService::new(inner.clone()));
+        password_of(&cached, "alice").await;
+        inner.disable();
+
+        let fresh = cached.load_user_fresh("alice").await;
+        assert!(matches!(fresh, Err(UserDetailsError::AccountDisabled)));
+        assert_eq!(cached.cached_count().await, 0);
+        assert_eq!(cached.inner().cached_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn user_loaded_fresh_before_an_invalidation_is_not_cached_after_it() {
+        let users = service();
+        users.add_user(test_user()).await;
+        let cached = CachingUserDetailsService::new(Slow {
+            users,
+            asked: Default::default(),
+            answer: Default::default(),
+        });
+
+        let load = cached.load_user_fresh("testuser");
+        let invalidate = async {
+            cached.inner().asked.notified().await;
+            cached.clear_cache().await;
+            cached.inner().answer.notify_one();
+        };
+        let (loaded, ()) = futures_util::future::join(load, invalidate).await;
+
+        assert!(loaded.unwrap().is_some());
+        assert_eq!(cached.cached_count().await, 0);
+    }
+
+    /// The invalidation of another user leaves the entry of this one, which
+    /// may be older than what the store answered: it is not kept either.
+    #[tokio::test]
+    async fn fresh_load_that_crossed_an_invalidation_drops_the_entry_in_place() {
+        let users = service();
+        users.add_user(test_user()).await;
+        users.add_user(User::new("other".into(), "pw".into())).await;
+        let cached = CachingUserDetailsService::new(Slow {
+            users,
+            asked: Default::default(),
+            answer: Default::default(),
+        });
+        for name in ["testuser", "other"] {
+            let load = cached.load_user_by_username(name);
+            let answer = async {
+                cached.inner().asked.notified().await;
+                cached.inner().answer.notify_one();
+            };
+            futures_util::future::join(load, answer).await.0.unwrap();
+        }
+        assert_eq!(cached.cached_count().await, 2);
+
+        let load = cached.load_user_fresh("testuser");
+        let invalidate = async {
+            cached.inner().asked.notified().await;
+            // Cached under that very name: the store is not asked.
+            cached.invalidate("other").await;
             cached.inner().answer.notify_one();
         };
         let (loaded, ()) = futures_util::future::join(load, invalidate).await;

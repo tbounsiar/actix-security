@@ -50,10 +50,13 @@ use crate::http::security::User;
 /// bounds on the requests it runs as there are workers, and with the
 /// in-memory store as many stores.
 ///
-/// Give it the user store itself, not a `CachingUserDetailsService`. A
-/// token is only as good as the account is when it is presented, and a
-/// cached user is the account of some minutes ago: one disabled since
-/// would still log in.
+/// A `CachingUserDetailsService` in front of the user store is fine. A
+/// token is only as good as the account is when it is presented, so
+/// [`consume`](Self::consume) asks the store itself, through
+/// [`UserDetailsService::load_user_fresh`]. A wrapper of the application's
+/// own around the store, cache or not, must forward that method to the
+/// service it wraps: without it `consume` can get the account of some
+/// minutes ago, and one disabled since would still log in.
 ///
 /// # What it does not do
 ///
@@ -477,9 +480,10 @@ impl OneTimeTokenService {
             return Err(refused(reason::EXPIRED_TOKEN).user(name));
         }
 
-        // Loaded again: the account may have been disabled, locked or
-        // removed since the link was sent.
-        let user = match self.users.load_user_by_username(name).await {
+        // Loaded again, from the store itself and not from a cache in front
+        // of it: the account may have been disabled, locked or removed since
+        // the link was sent.
+        let user = match self.users.load_user_fresh(name).await {
             Ok(Some(user)) => user,
             Ok(None) => return Err(refused(reason::BAD_CREDENTIALS).account(None)),
             Err(error) => return Err(user_store_report(&error, name)),

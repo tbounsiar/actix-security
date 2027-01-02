@@ -158,10 +158,11 @@
 //!   clock: refused. At [`consume`] the token is spent all the same, and
 //!   also when the call is dropped before its answer.
 //! - **Account state.** The user is loaded again at [`consume`]: an account
-//!   disabled since the link was sent does not log in. That holds for a
-//!   user store that answers with the account as it is now, not for a
-//!   `CachingUserDetailsService`. A login removes the other tokens of the
-//!   user.
+//!   disabled since the link was sent does not log in. The reload asks the
+//!   store itself (`UserDetailsService::load_user_fresh`), also behind a
+//!   `CachingUserDetailsService`; a wrapper of the application's own around
+//!   the store, cache or not, must forward that method. A login removes the
+//!   other tokens of the user.
 //! - **A backend that hangs.** The background work of a request has a
 //!   `request_timeout`. Without it, a user store or a delivery that never
 //!   answers would keep its place, and the places would run out.

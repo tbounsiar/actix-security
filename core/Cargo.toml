@@ -85,7 +85,7 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 # Utilities
 regex = "1"
-rand = "0.8"
+rand = "0.10"
 derive_more = { version = "1", features = ["display", "error"] }
 
 # Password encoding (optional - Spring's PasswordEncoder equivalent)

@@ -184,7 +184,7 @@
 <p>By default, a browser that is refused gets an empty page or one line of text. The <code>ErrorPages</code> middleware shows a small HTML page in its place, in the style of the <a href="../authentication/login-page.html">default login page</a>: light and dark, without a script. It works under <code>SecurityHeaders::strict()</code>.</p>
 <h2 id="feature-flag"><a class="header" href="#feature-flag">Feature Flag</a></h2>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.9", features = ["error-pages"] }
+actix-security = { version = "0.10", features = ["error-pages"] }
 </code></pre>
 <p>The feature has no dependency. It is part of <code>full</code>, not of the default features.</p>
 <h2 id="setup"><a class="header" href="#setup">Setup</a></h2>

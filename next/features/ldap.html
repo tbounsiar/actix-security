@@ -185,7 +185,7 @@
 <h2 id="enabling-ldap-authentication"><a class="header" href="#enabling-ldap-authentication">Enabling LDAP Authentication</a></h2>
 <p>Add the <code>ldap</code> feature to your <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.9", features = ["ldap"] }
+actix-security = { version = "0.10", features = ["ldap"] }
 </code></pre>
 <p>The crate ships no LDAP client. Your application implements the <code>LdapOperations</code> trait over the client it uses, such as <code>ldap3</code>: see <a href="#writing-the-client">Writing the Client</a>.</p>
 <h2 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h2>
@@ -375,7 +375,7 @@ config.group_role_attribute = "cn".to_string();    // Default: "cn"</code></pre>
 <h2 id="testing-with-mockldapclient"><a class="header" href="#testing-with-mockldapclient">Testing with MockLdapClient</a></h2>
 <p><code>MockLdapClient</code> answers from a list of users in memory. It is behind the <code>test-util</code> feature, which <code>full</code> does not include, so that it cannot end up in a production build by accident. Turn it on for your tests:</p>
 <pre><code class="language-toml">[dev-dependencies]
-actix-security = { version = "0.9", features = ["ldap", "test-util"] }
+actix-security = { version = "0.10", features = ["ldap", "test-util"] }
 </code></pre>
 <pre><code class="language-rust">use actix_security::http::security::MockLdapClient;
 use std::collections::HashMap;

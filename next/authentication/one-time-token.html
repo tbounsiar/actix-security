@@ -185,7 +185,7 @@
 <p><code>OneTimeTokenService</code> issues the tokens and consumes them. As with form login, the library adds no route: your handlers call the service, and the session code you already have does the login.</p>
 <h2 id="feature-flag"><a class="header" href="#feature-flag">Feature Flag</a></h2>
 <pre><code class="language-toml">[dependencies]
-actix-security = { version = "0.9", features = ["one-time-token", "form-login", "rate-limit"] }
+actix-security = { version = "0.10", features = ["one-time-token", "form-login", "rate-limit"] }
 actix-session = { version = "0.12", features = ["cookie-session"] }
 async-trait = "0.1"
 </code></pre>

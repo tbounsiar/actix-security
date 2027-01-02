@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `SecurityExpression::parse` and `ExpressionEvaluator::evaluate_str` refuse an
+  expression with more than 128 operators and opening parentheses, those of
+  function calls left out, with the new `ParseError::TooComplex`. The parser
+  and the evaluator recurse once per operator and per group: a text nested
+  about a thousand times deep overflowed the stack, which stops the process.
+  An application that parses a text it does not control was exposed. The
+  macros parse at build time, and the rest of the crate parses no expression.
+  An `Expression` built by hand has no limit: the application has to bound its
+  depth.
+
 ### Added
 - `one-time-token` feature, part of `full` (it enables `user-details`): the
   building blocks of a login by a link sent to the user. `OneTimeToken` is 32
@@ -48,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   disabled since the link was sent is refused behind a
   `CachingUserDetailsService` too. Password logins keep
   `load_user_by_username`.
+
+### Changed
+- **Breaking:** `SecurityExpression::parse` refuses an expression with more than
+  128 operators and opening parentheses, and `ParseError` has a new variant for
+  it, `TooComplex`.
 
 ## [0.9.0] - 2027-01-01
 

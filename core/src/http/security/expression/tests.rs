@@ -218,6 +218,69 @@ fn test_parse_error_empty_expression() {
     assert!(matches!(result, Err(ParseError::EmptyExpression)));
 }
 
+/// The deepest and longest texts that hold `operators` of the counted tokens.
+fn nested_and_chained(operators: usize) -> [String; 4] {
+    [
+        format!("{}permitAll()", "NOT ".repeat(operators)),
+        format!(
+            "{}permitAll(){}",
+            "(".repeat(operators),
+            ")".repeat(operators)
+        ),
+        vec!["permitAll()"; operators + 1].join(" AND "),
+        vec!["denyAll()"; operators + 1].join(" OR "),
+    ]
+}
+
+#[actix_web::test]
+async fn test_largest_expressions_parse_and_evaluate() {
+    let evaluator = ExpressionEvaluator::new();
+    // `NOT` is there an even number of times.
+    for (text, expected) in nested_and_chained(parser::MAX_OPERATORS)
+        .iter()
+        .zip([true, true, true, false])
+    {
+        let expr = SecurityExpression::parse(text).unwrap();
+        assert_eq!(evaluator.evaluate(expr.ast(), None).unwrap(), expected);
+        assert_eq!(
+            evaluator.evaluate_async(expr.ast(), None).await.unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn test_parse_error_one_operator_too_many() {
+    for text in nested_and_chained(parser::MAX_OPERATORS + 1) {
+        assert!(matches!(
+            SecurityExpression::parse(&text),
+            Err(ParseError::TooComplex)
+        ));
+    }
+}
+
+// Each of these overflowed the stack, in the parser or in the evaluator,
+// before the limit: the test process would stop instead of failing.
+#[test]
+fn test_parse_error_instead_of_a_stack_overflow() {
+    const DEPTH: usize = 100_000;
+    let unclosed_groups = "(".repeat(DEPTH);
+
+    for text in nested_and_chained(DEPTH)
+        .into_iter()
+        .chain([unclosed_groups])
+    {
+        assert!(matches!(
+            SecurityExpression::parse(&text),
+            Err(ParseError::TooComplex)
+        ));
+        assert!(matches!(
+            ExpressionEvaluator::new().evaluate_str(&text, None),
+            Err(ExpressionError::Parse(ParseError::TooComplex))
+        ));
+    }
+}
+
 // =============================================================================
 // Evaluator Tests
 // =============================================================================

@@ -288,7 +288,7 @@
 <a href=#288 id=288 data-nosnippet>288</a>}
 <a href=#289 id=289 data-nosnippet>289</a>
 <a href=#290 id=290 data-nosnippet>290</a><span class="doccomment">/// `path` with its encoded plus signs decoded; `None` when it has none.
-<a href=#291 id=291 data-nosnippet>291</a></span><span class="kw">fn </span>decode_plus(path: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
+<a href=#291 id=291 data-nosnippet>291</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>decode_plus(path: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
 <a href=#292 id=292 data-nosnippet>292</a>    (path.contains(<span class="string">"%2B"</span>) || path.contains(<span class="string">"%2b"</span>))
 <a href=#293 id=293 data-nosnippet>293</a>        .then(|| path.replace(<span class="string">"%2B"</span>, <span class="string">"+"</span>).replace(<span class="string">"%2b"</span>, <span class="string">"+"</span>))
 <a href=#294 id=294 data-nosnippet>294</a>}

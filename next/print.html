@@ -8699,6 +8699,7 @@ ChannelSecurityConfig::new()
 <p>Prefer <code>require_https_everywhere()</code> with a few <code>allow_http</code> exceptions to a list of paths to protect: a path that was forgotten is then redirected to HTTPS instead of being served in clear.</p>
 <p><code>require_http</code> redirects HTTPS requests to plain HTTP (Spring's <code>requiresInsecure()</code>). The client repeats the request without TLS, cookies not marked <code>Secure</code> included. To exempt a health check or an ACME challenge from HTTPS, use <code>allow_http</code>, which never redirects away from HTTPS.</p>
 <p>Patterns are matched against the percent-decoded path. A path that is not in normal form (<code>//</code>, <code>/../</code>, <code>%2F</code> and the like) is answered with <code>400 Bad Request</code> before any rule is looked at.</p>
+<p>A plus sign sent as <code>%2B</code> is the exception: the router keeps it encoded, while <code>web::Path</code> gives the handler a <code>+</code>. <code>require_https(&amp;["/files/a+b"])</code> covers both spellings, even when an earlier rule exempts the <code>%2B</code> one. An exemption for <code>/files/a+b</code> does not cover <code>/files/a%2Bb</code>.</p>
 <h2 id="redirects"><a class="header" href="#redirects">Redirects</a></h2>
 <p>The redirect keeps the path and the query string:</p>
 <ul>

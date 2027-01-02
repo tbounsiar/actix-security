@@ -2518,47 +2518,74 @@ mod tests {
     /// self-signature; the verifier never checks the certificate's own
     /// signature, only the key it carries.
     fn certificate_base64(key: &PrivateKey) -> String {
-        use x509_cert::der::asn1::{BitString, UtcTime};
+        let spki = key.to_public_key().to_public_key_der().unwrap();
+        STANDARD.encode(certificate_der(spki.as_bytes()))
+    }
+
+    /// DER X.509 certificate around the DER `SubjectPublicKeyInfo` `spki`,
+    /// with the same placeholder self-signature.
+    fn certificate_der(spki: &[u8]) -> Vec<u8> {
+        use x509_cert::der::asn1::{AnyRef, BitString, ContextSpecific, UtcTime};
         use x509_cert::der::oid::ObjectIdentifier;
-        use x509_cert::der::{Decode, Encode};
+        use x509_cert::der::{Decode, Encode, Tag, TagMode, TagNumber};
         use x509_cert::name::Name;
         use x509_cert::serial_number::SerialNumber;
-        use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+        use x509_cert::spki::AlgorithmIdentifierOwned;
         use x509_cert::time::{Time, Validity};
-        use x509_cert::{Certificate, TbsCertificate, Version};
+        use x509_cert::{Certificate, Version};
 
-        let spki_der = key.to_public_key().to_public_key_der().unwrap();
-        let spki = SubjectPublicKeyInfoOwned::from_der(spki_der.as_bytes()).unwrap();
+        fn sequence(fields: &[&[u8]]) -> Vec<u8> {
+            AnyRef::new(Tag::Sequence, &fields.concat())
+                .unwrap()
+                .to_der()
+                .unwrap()
+        }
+
+        let version = ContextSpecific {
+            tag_number: TagNumber(0),
+            tag_mode: TagMode::Explicit,
+            value: Version::V3,
+        }
+        .to_der()
+        .unwrap();
+        let serial_number: SerialNumber = SerialNumber::new(&[1]).unwrap();
+        let serial_number = serial_number.to_der().unwrap();
         let algorithm = AlgorithmIdentifierOwned {
             oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11"),
             parameters: None,
-        };
-        let name: Name = "CN=Test IdP".parse().unwrap();
-        let validity = Validity {
-            not_before: Time::UtcTime(
-                UtcTime::from_unix_duration(Duration::from_secs(1_700_000_000)).unwrap(),
-            ),
-            not_after: Time::UtcTime(
-                UtcTime::from_unix_duration(Duration::from_secs(2_000_000_000)).unwrap(),
-            ),
-        };
-        let certificate = Certificate {
-            tbs_certificate: TbsCertificate {
-                version: Version::V3,
-                serial_number: SerialNumber::new(&[1]).unwrap(),
-                signature: algorithm.clone(),
-                issuer: name.clone(),
-                validity,
-                subject: name,
-                subject_public_key_info: spki,
-                issuer_unique_id: None,
-                subject_unique_id: None,
-                extensions: None,
-            },
-            signature_algorithm: algorithm,
-            signature: BitString::from_bytes(&[0u8; 256]).unwrap(),
-        };
-        STANDARD.encode(certificate.to_der().unwrap())
+        }
+        .to_der()
+        .unwrap();
+        let name = "CN=Test IdP".parse::<Name>().unwrap().to_der().unwrap();
+        let validity: Validity = Validity::new(
+            Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(1_700_000_000)).unwrap()),
+            Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(2_000_000_000)).unwrap()),
+        );
+        let validity = validity.to_der().unwrap();
+        let signature = BitString::from_bytes(&[0u8; 256])
+            .unwrap()
+            .to_der()
+            .unwrap();
+
+        let tbs_certificate = sequence(&[
+            &version,
+            &serial_number,
+            &algorithm,
+            &name,
+            &validity,
+            &name,
+            spki,
+        ]);
+        let der = sequence(&[&tbs_certificate, &algorithm, &signature]);
+
+        // `x509-cert` only builds a `Certificate` by decoding one or through
+        // its `builder` feature, so the fields are assembled by hand. Decoding
+        // the result proves that it is a certificate carrying `spki`, and not
+        // bytes the verifier would refuse for being malformed.
+        let certificate = Certificate::from_der(&der).unwrap();
+        let carried = certificate.tbs_certificate().subject_public_key_info();
+        assert_eq!(carried.to_der().unwrap(), spki);
+        der
     }
 
     /// RFC 3339 timestamp `offset_secs` from now.
@@ -2965,18 +2992,18 @@ mod tests {
         use rsa::pkcs8::DecodePublicKey;
         use x509_cert::der::oid::ObjectIdentifier;
         use x509_cert::der::{Decode, Encode};
-        use x509_cert::Certificate;
+        use x509_cert::spki::SubjectPublicKeyInfoOwned;
 
-        let der = STANDARD.decode(certificate_base64(idp_key())).unwrap();
-        let mut certificate = Certificate::from_der(&der).unwrap();
-        let spki = &mut certificate.tbs_certificate.subject_public_key_info;
+        let spki = idp_key().to_public_key().to_public_key_der().unwrap();
+        let mut spki = SubjectPublicKeyInfoOwned::from_der(spki.as_bytes()).unwrap();
         spki.algorithm.oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
         spki.algorithm.parameters = None;
         let spki = spki.to_der().unwrap();
         // The key is refused for its algorithm, not because it is malformed.
         assert!(rsa::PublicKey::from_public_key_der(&spki).is_ok());
+        let certificate = certificate_der(&spki);
 
-        for der in [spki, certificate.to_der().unwrap()] {
+        for der in [spki, certificate] {
             let config = signed_config().idp_certificate(STANDARD.encode(der));
             assert!(matches!(
                 config.validate(),

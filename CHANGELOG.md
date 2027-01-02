@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `SecurityExpression::parse` refuses an expression with more than
   128 operators and opening parentheses, and `ParseError` has a new variant for
   it, `TooComplex`.
+- The `saml` feature requires `x509-cert` 0.3 (0.2 before). It shares `der`
+  0.8 with `rsa`, so `der` 0.7 and `spki` 0.7 are no longer built.
 
 ## [0.9.0] - 2027-01-01
 

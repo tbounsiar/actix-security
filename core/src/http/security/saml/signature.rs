@@ -106,8 +106,8 @@ impl IdpVerifyingKey {
         let key = match Certificate::from_der(&der) {
             Ok(certificate) => {
                 let spki = certificate
-                    .tbs_certificate
-                    .subject_public_key_info
+                    .tbs_certificate()
+                    .subject_public_key_info()
                     .to_der()
                     .map_err(|_| {
                         SamlError::Configuration(

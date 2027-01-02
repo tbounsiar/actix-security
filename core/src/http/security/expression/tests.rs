@@ -218,6 +218,56 @@ fn test_parse_error_empty_expression() {
     assert!(matches!(result, Err(ParseError::EmptyExpression)));
 }
 
+// `permitAll()` holds one of the counted tokens, its parenthesis.
+fn negated(times: usize) -> String {
+    format!("{}permitAll()", "NOT ".repeat(times))
+}
+
+#[test]
+fn test_parse_accepts_the_largest_expression() {
+    let expr = SecurityExpression::parse(&negated(parser::MAX_OPERATORS - 1)).unwrap();
+    let evaluator = ExpressionEvaluator::new();
+    // An odd number of negations of `true`.
+    assert!(!evaluator.evaluate(expr.ast(), None).unwrap());
+}
+
+#[test]
+fn test_parse_error_one_operator_too_many() {
+    let result = SecurityExpression::parse(&negated(parser::MAX_OPERATORS));
+    assert!(matches!(result, Err(ParseError::TooComplex)));
+}
+
+// Each of these overflowed the stack, in the parser or in the evaluator,
+// before the limit: the test process would stop instead of failing.
+#[test]
+fn test_parse_error_instead_of_a_stack_overflow() {
+    const DEPTH: usize = 100_000;
+    let groups = format!("{}permitAll(){}", "(".repeat(DEPTH), ")".repeat(DEPTH));
+    let unclosed_groups = "(".repeat(DEPTH);
+    let negations = negated(DEPTH);
+    let symbols = format!("{}permitAll()", "!".repeat(DEPTH));
+    let conjunction = vec!["permitAll()"; DEPTH].join(" AND ");
+    let disjunction = vec!["true"; DEPTH].join(" || ");
+
+    for text in [
+        groups,
+        unclosed_groups,
+        negations,
+        symbols,
+        conjunction,
+        disjunction,
+    ] {
+        assert!(matches!(
+            SecurityExpression::parse(&text),
+            Err(ParseError::TooComplex)
+        ));
+        assert!(matches!(
+            ExpressionEvaluator::new().evaluate_str(&text, None),
+            Err(ExpressionError::Parse(ParseError::TooComplex))
+        ));
+    }
+}
+
 // =============================================================================
 // Evaluator Tests
 // =============================================================================

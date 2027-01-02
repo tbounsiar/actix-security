@@ -44,6 +44,10 @@
 //! - `NOT` / `not` / `!` - Logical NOT
 //! - `(` `)` - Grouping
 //!
+//! An expression holds at most 128 operators and opening parentheses, those of
+//! function calls included. A longer one does not parse
+//! ([`ParseError::TooComplex`]).
+//!
 //! # Examples
 //! ```ignore
 //! use actix_security_core::http::security::expression::SecurityExpression;

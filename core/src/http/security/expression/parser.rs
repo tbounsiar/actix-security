@@ -35,7 +35,18 @@ pub enum ParseError {
         /// Number of arguments given
         found: usize,
     },
+    /// More than 128 operators and opening parentheses
+    TooComplex,
 }
+
+/// Largest number of `AND`, `OR`, `NOT` and opening parentheses, those of
+/// function calls included, in an expression.
+///
+/// The parser and the evaluator recurse once per operator and per
+/// parenthesis, so a text nested deep enough overflows the stack. That stops
+/// the process: no error can be returned from there. Rules written by hand
+/// hold a few operators.
+pub(super) const MAX_OPERATORS: usize = 128;
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -55,6 +66,10 @@ impl fmt::Display for ParseError {
                 f,
                 "wrong number of arguments for '{}': expected {}, found {}",
                 function, expected, found
+            ),
+            ParseError::TooComplex => write!(
+                f,
+                "more than {MAX_OPERATORS} operators and parentheses in the expression"
             ),
         }
     }
@@ -132,6 +147,15 @@ impl SecurityExpression {
         let tokens = tokenize(expr)?;
         if tokens.is_empty() {
             return Err(ParseError::EmptyExpression);
+        }
+        // Counted on the tokens, before the first recursive call: every level
+        // of the tree costs one of these tokens, so its depth is bounded too.
+        let operators = tokens
+            .iter()
+            .filter(|token| matches!(token, Token::And | Token::Or | Token::Not | Token::LParen))
+            .count();
+        if operators > MAX_OPERATORS {
+            return Err(ParseError::TooComplex);
         }
 
         let ast = Parser::new(tokens).parse()?;

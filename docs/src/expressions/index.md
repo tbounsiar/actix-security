@@ -53,6 +53,8 @@ Both Spring Security style and Rust style operators are supported:
 
 **Note:** Operators are case-insensitive (`AND`, `and`, `And` all work).
 
+An expression parsed at run time, with `SecurityExpression::parse` or `ExpressionEvaluator::evaluate_str`, holds at most 128 operators and opening parentheses, those of function calls included. A longer one is a parse error (`ParseError::TooComplex`).
+
 ## Examples
 
 ### Basic Expressions

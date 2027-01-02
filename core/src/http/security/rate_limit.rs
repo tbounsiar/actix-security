@@ -57,6 +57,7 @@
 //! `SecurityTransform`, and optionally a per-user limiter inside it.
 
 use crate::http::security::ant_matcher::AntMatcher;
+use crate::http::security::authorizer::decode_plus;
 use crate::http::security::error_mark::{mark, ErrorPage};
 use crate::http::security::firewall::check_path;
 use crate::http::security::ip_address::{canonical, resolve_client_address, IpAddressMatcher};
@@ -259,9 +260,13 @@ impl KeyExtractor {
                     })
                     .unwrap_or_else(ip_key)
             }
-            // The decoded path, so `/%6cogin` and `/login` share a bucket.
+            // The decoded path, so `/%6cogin` and `/login` share a bucket. The
+            // router leaves `%2B` in it, which `web::Path` gives the handler
+            // as `+`: without its decoding, each spelling has its own count.
             KeyExtractor::IpAndEndpoint => {
-                format!("{}:{}", ip_key(), req.match_info().get_ref().path())
+                let path = req.match_info().get_ref().path();
+                let decoded = decode_plus(path);
+                format!("{}:{}", ip_key(), decoded.as_deref().unwrap_or(path))
             }
             KeyExtractor::Custom(f) => f(req).unwrap_or_else(ip_key),
         }
@@ -1351,6 +1356,7 @@ mod tests {
         assert_eq!(key("/%6cogin"), key("/login"));
         assert_eq!(key("/l%6Fgin"), key("/login"));
         assert_ne!(key("/logout"), key("/login"));
+        assert_eq!(key("/u/a%2Bb%2bc/login"), key("/u/a+b+c/login"));
     }
 
     #[test]

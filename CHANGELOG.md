@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `KeyExtractor::IpAndEndpoint` counts `/users/a+b` and `/users/a%2Bb`
+  together. Both give the handler the same path parameter and each had its own
+  count, so a client got more requests than the limit on a route that takes an
+  email address in its path.
+
 ### Added
 - `one-time-token` feature, part of `full` (it enables `user-details`): the
   building blocks of a login by a link sent to the user. `OneTimeToken` is 32

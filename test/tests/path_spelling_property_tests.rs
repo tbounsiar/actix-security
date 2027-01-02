@@ -9,6 +9,8 @@
 #[allow(dead_code)]
 mod common;
 
+use std::cell::Cell;
+
 use actix_web::body::MessageBody;
 use actix_web::dev::{Service, ServiceResponse};
 use actix_web::http::{header, Uri};
@@ -28,6 +30,9 @@ use actix_security::http::security::{MemoryAuthenticator, NoOpPasswordEncoder, U
 use common::basic_auth;
 
 const ADMIN_BODY: &[u8] = b"admin";
+
+/// One generated path in this many, at least, has to get to the rule.
+const FLOOR_DIVISOR: u32 = 5;
 
 async fn admin() -> HttpResponse {
     HttpResponse::Ok().body(ADMIN_BODY)
@@ -122,24 +127,38 @@ const FRAGMENTS: &[&str] = &[
     "%2b", "%2B", "%3b", "+", ";", "\\",
 ];
 
-/// One piece of a raw path: a character, plain or encoded, or a fragment.
+/// Characters that a path holds in good faith. Percent-encoded or not, the
+/// firewall accepts them.
+const BENIGN: &[char] = &[
+    'a', 'd', 'm', 'i', 'n', 'x', 'Z', '0', '7', '-', '_', '~', '+', ';', '=', ' ', 'é',
+];
+
+fn as_it_is(c: char) -> String {
+    let mut out = String::new();
+    plain(c, &mut out);
+    out
+}
+
+fn encoded((c, upper): (char, (bool, bool))) -> String {
+    let mut out = String::new();
+    encode(c, upper, &mut out);
+    out
+}
+
+/// One piece of a raw path. Four in five are harmless, so that a path often
+/// gets past the firewall and to the rules with one or two of the others.
 fn piece() -> impl Strategy<Value = String> {
     prop_oneof![
-        3 => select(CHARS).prop_map(|c| {
-            let mut out = String::new();
-            plain(c, &mut out);
-            out
-        }),
-        3 => (select(CHARS), any::<(bool, bool)>()).prop_map(|(c, upper)| {
-            let mut out = String::new();
-            encode(c, upper, &mut out);
-            out
-        }),
-        2 => select(FRAGMENTS).prop_map(str::to_owned),
+        6 => select(BENIGN).prop_map(as_it_is),
+        4 => (select(BENIGN), any::<(bool, bool)>()).prop_map(encoded),
+        2 => Just("/".to_owned()),
+        1 => select(CHARS).prop_map(as_it_is),
+        1 => (select(CHARS), any::<(bool, bool)>()).prop_map(encoded),
+        1 => select(FRAGMENTS).prop_map(str::to_owned),
     ]
 }
 
-/// `text` with some of its characters percent-encoded, `/` included.
+/// `text` with some of its characters percent-encoded.
 fn any_spelling(text: &'static str) -> impl Strategy<Value = String> {
     prop::collection::vec(any::<(bool, bool, bool)>(), text.chars().count()).prop_map(
         move |choices| {
@@ -158,8 +177,13 @@ fn any_spelling(text: &'static str) -> impl Strategy<Value = String> {
 
 /// A raw path, most of the time under some spelling of `/admin/`.
 fn raw_path() -> impl Strategy<Value = String> {
+    // An encoded separator is refused at once: it is tried, but rarely.
+    let separator = prop_oneof![
+        7 => Just("/"),
+        1 => select(&["%2F", "%2f"][..]),
+    ];
     let prefix = prop_oneof![
-        4 => any_spelling("admin/"),
+        5 => (any_spelling("admin"), separator).prop_map(|(name, separator)| format!("{name}{separator}")),
         1 => any_spelling("ADMIN/"),
         1 => Just(String::new()),
     ];
@@ -170,8 +194,14 @@ fn raw_path() -> impl Strategy<Value = String> {
 /// A canonical path under `/admin/` and one of its harmless spellings: letters,
 /// digits, `-` and `_` percent-encoded, never a separator or a dot.
 fn harmless_spelling() -> impl Strategy<Value = (String, String)> {
-    prop::collection::vec("[a-z0-9_-]{1,6}", 1..4)
-        .prop_map(|segments| format!("/admin/{}", segments.join("/")))
+    (
+        prop::collection::vec("[a-z0-9_-]{1,6}", 1..4),
+        any::<bool>(),
+    )
+        .prop_map(|(segments, trailing_slash)| {
+            let slash = if trailing_slash { "/" } else { "" };
+            format!("/admin/{}{slash}", segments.join("/"))
+        })
         .prop_flat_map(|path| {
             let choices = prop::collection::vec(any::<(bool, bool, bool)>(), path.len());
             (Just(path), choices)
@@ -189,9 +219,10 @@ fn harmless_spelling() -> impl Strategy<Value = (String, String)> {
         })
 }
 
+/// 2048 cases, or more with `PROPTEST_CASES`.
 fn config() -> Config {
     Config {
-        cases: 512,
+        cases: Config::default().cases.max(2048),
         // A failing case goes into `authorization_bypass_tests.rs` with its
         // fix, not into a regression file.
         failure_persistence: None,
@@ -239,8 +270,12 @@ fn no_spelling_reaches_the_admin_handler_without_the_role() {
     let system = actix_web::rt::System::new();
     let plain_app = system.block_on(plain_app!());
     let normalizing_app = system.block_on(normalizing_app!());
+    let config = config();
+    let cases = config.cases;
+    // Paths that got past the firewall and that the rule refused to `user`.
+    let refused_by_the_rule = Cell::new(0u32);
 
-    let result = TestRunner::new(config()).run(&raw_path(), |raw| {
+    let result = TestRunner::new(config).run(&raw_path(), |raw| {
         prop_assume!(raw.parse::<Uri>().is_ok());
         for user in [None, Some("user")] {
             let (status, body) = system.block_on(get(&plain_app, user, &raw));
@@ -248,6 +283,9 @@ fn no_spelling_reaches_the_admin_handler_without_the_role() {
                 body != ADMIN_BODY,
                 "{raw:?} reached the admin handler as {user:?} ({status})"
             );
+            if user.is_some() && status == 403 {
+                refused_by_the_rule.set(refused_by_the_rule.get() + 1);
+            }
             let (status, body) = system.block_on(get(&normalizing_app, user, &raw));
             prop_assert!(
                 body != ADMIN_BODY,
@@ -259,6 +297,13 @@ fn no_spelling_reaches_the_admin_handler_without_the_role() {
     if let Err(error) = result {
         panic!("{error}");
     }
+    // Shrinking is over: the count is that of the generated cases. Without a
+    // floor, a generator that the firewall stops every time would pass.
+    let refused = refused_by_the_rule.get();
+    assert!(
+        refused >= cases / FLOOR_DIVISOR,
+        "only {refused} of {cases} paths were refused by the rule"
+    );
 }
 
 #[test]

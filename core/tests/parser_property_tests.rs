@@ -15,9 +15,10 @@ use actix_security_core::http::security::expression::SecurityExpression;
 use actix_security_core::http::security::firewall::check_path;
 use actix_security_core::http::security::ip_address::IpAddressMatcher;
 
+/// 4096 cases, or more with `PROPTEST_CASES`.
 fn config() -> ProptestConfig {
     ProptestConfig {
-        cases: 4096,
+        cases: ProptestConfig::default().cases.max(4096),
         failure_persistence: None,
         ..ProptestConfig::default()
     }
@@ -28,16 +29,28 @@ fn soup(pieces: &'static [&'static str], max: usize) -> impl Strategy<Value = St
     prop::collection::vec(select(pieces), 0..max).prop_map(|pieces| pieces.concat())
 }
 
-// --- Path firewall ---
-
-/// What a raw path is made of: plain characters, separators, dots, escapes
-/// (whole, cut short, doubled), controls and a character above ASCII.
-const PATH_PIECES: &[&str] = &[
-    "a", "admin", "x", "9", "/", "/", ".", "..", "~", "-", "_", "+", ";", "=", " ", "é", "\\", "%",
-    "%2", "%zz", "%2e", "%2E", "%2f", "%2F", "%5c", "%5C", "%25", "%252f", "%00", "%0a", "%0D",
-    "%1f", "%7f", "%7F", "%20", "%61", "%41", "%2b", "%3b", "%C3%A9", "%ff", "\t", "\n", "\0",
-    "\u{7f}",
+/// Pieces of a raw path that the firewall accepts on their own.
+const PLAIN_PIECES: &[&str] = &[
+    "a", "admin", "x", "9", "/", "/", "/", ".", "~", "-", "_", "+", ";", "=", " ", "é", "%20",
+    "%61", "%41", "%2b", "%3b", "%C3%A9", "%ff",
 ];
+
+/// Pieces that it refuses, or that change what a neighbour means: dots,
+/// escapes (whole, cut short, doubled), controls.
+const HOSTILE_PIECES: &[&str] = &[
+    "..", ".", "/", "\\", "%", "%2", "%zz", "%2e", "%2E", "%2f", "%2F", "%5c", "%5C", "%25",
+    "%252f", "%00", "%0a", "%0D", "%1f", "%7f", "%7F", "\t", "\n", "\0", "\u{7f}",
+];
+
+/// What follows the first `/` of a raw path. Five pieces in six are plain, so
+/// that many paths are accepted with several segments.
+fn raw_tail() -> impl Strategy<Value = String> {
+    let piece = prop_oneof![
+        5 => select(PLAIN_PIECES),
+        1 => select(HOSTILE_PIECES),
+    ];
+    prop::collection::vec(piece, 1..8).prop_map(|pieces| pieces.concat())
+}
 
 /// Percent-decodes as a router does: `%` and two hexadecimal digits are one
 /// byte, anything else is kept.
@@ -49,6 +62,8 @@ fn percent_decode(raw: &str) -> Vec<u8> {
         let escape = (bytes[i] == b'%')
             .then(|| raw.get(i + 1..i + 3))
             .flatten()
+            // `from_str_radix` alone would take a sign.
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|hex| u8::from_str_radix(hex, 16).ok());
         match escape {
             Some(byte) => {
@@ -75,9 +90,9 @@ proptest! {
     /// Once decoded, an accepted path has the separators it had before, no
     /// segment that moves up or stays in place, and nothing left to decode.
     #[test]
-    fn an_accepted_path_means_the_same_once_decoded(tail in soup(PATH_PIECES, 8)) {
+    fn an_accepted_path_means_the_same_once_decoded(tail in raw_tail()) {
         let raw = format!("/{tail}");
-        // Most generated paths are refused: those say nothing here.
+        // A refused path says nothing here.
         if check_path(&raw).is_err() {
             return Ok(());
         }
@@ -124,8 +139,6 @@ proptest! {
     }
 }
 
-// --- Ant patterns ---
-
 const PATTERN_PIECES: &[&str] = &[
     "a", "b", "/", "/", "*", "**", "?", ".", "{", "}", "{id}", "{a}{b}", "/**", "/*", "**/", "é",
 ];
@@ -151,15 +164,25 @@ proptest! {
     }
 
     #[test]
-    fn a_pattern_without_wildcard_matches_itself_only(
+    fn a_pattern_without_wildcard_matches_no_other_path(
         path in segments(5),
         other in segments(5),
+        extra in "[a-z0-9]{1,5}",
     ) {
         let pattern = format!("/{}", path.join("/"));
         let matcher = AntMatcher::new(&pattern);
         prop_assert!(matcher.matches(&pattern));
+
         let other = format!("/{}", other.join("/"));
         prop_assert_eq!(matcher.matches(&other), other == pattern, "{:?} on {:?}", pattern, other);
+
+        // The paths that differ from the pattern by one segment or one character.
+        let longer = format!("{pattern}/{extra}");
+        prop_assert!(!matcher.matches(&longer), "{:?} on {:?}", pattern, longer);
+        let altered = format!("{pattern}{extra}");
+        prop_assert!(!matcher.matches(&altered), "{:?} on {:?}", pattern, altered);
+        let shorter = format!("/{}", path[..path.len() - 1].join("/"));
+        prop_assert!(!matcher.matches(&shorter), "{:?} on {:?}", pattern, shorter);
     }
 
     #[test]
@@ -188,8 +211,6 @@ proptest! {
         prop_assert!(!matcher.matches(&two_segments), "{:?}", two_segments);
     }
 }
-
-// --- Expressions ---
 
 const EXPRESSION_PIECES: &[&str] = &[
     "hasRole",
@@ -371,8 +392,6 @@ proptest! {
     }
 }
 
-// --- `hasIpAddress` networks ---
-
 const NETWORK_PIECES: &[&str] = &[
     "0", "1", "10", "127", "255", "256", "999", ".", ".", ":", "::", "ffff", "f", "/", "/8", "/32",
     "/33", "/128", "/129", "/-1", "/+8", " ", "%eth0", "[", "]", "x", "é",
@@ -420,6 +439,31 @@ proptest! {
         prop_assert_eq!(printed.matches(IpAddr::V4(other)), inside, "{} in {}", other, matcher);
     }
 
+    /// `::ffff:a.b.c.d/96+n` is the IPv4 network `a.b.c.d/n`.
+    #[test]
+    fn an_ipv4_mapped_network_is_the_ipv4_network(
+        network in any::<u32>(),
+        prefix in 0u32..=32,
+        noise in any::<u32>(),
+        cleared in 0u32..=32,
+    ) {
+        let network = Ipv4Addr::from(network);
+        let other = Ipv4Addr::from(u32::from(network) ^ low_bits(u128::from(noise), cleared) as u32);
+        let plain = IpAddressMatcher::new(&format!("{network}/{prefix}")).expect("a valid network");
+        let spec = format!("{}/{}", network.to_ipv6_mapped(), 96 + prefix);
+        let mapped = IpAddressMatcher::new(&spec).expect("a valid network");
+        prop_assert_eq!(
+            mapped.matches(IpAddr::V4(other)),
+            plain.matches(IpAddr::V4(other)),
+            "{} in {}", other, spec
+        );
+        prop_assert_eq!(
+            mapped.matches(IpAddr::V6(other.to_ipv6_mapped())),
+            plain.matches(IpAddr::V4(other)),
+            "::ffff:{} in {}", other, spec
+        );
+    }
+
     #[test]
     fn an_ipv6_network_holds_the_addresses_of_its_prefix(
         network in any::<u128>(),
@@ -440,8 +484,6 @@ proptest! {
         prop_assert_eq!(printed.matches(IpAddr::V6(other)), inside, "{} in {}", other, matcher);
     }
 }
-
-// --- LDAP escapes ---
 
 #[cfg(feature = "ldap")]
 mod ldap {
@@ -495,7 +537,11 @@ mod ldap {
                 out.push(c);
                 continue;
             }
-            let byte = u8::from_str_radix(escaped.get(i + 1..i + 3)?, 16).ok()?;
+            let hex = escaped.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let byte = u8::from_str_radix(hex, 16).ok()?;
             out.push(char::from(byte));
             chars.nth(1);
         }

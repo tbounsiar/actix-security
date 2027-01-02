@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   macros parse at build time, and the rest of the crate parses no expression.
   An `Expression` built by hand has no limit: the application has to bound its
   depth.
+- `ChannelSecurity`: a `require_https` pattern that names a `+`, written `+` or
+  `%2B`, now covers a request that sends either. With a rule for `/files/a+b`,
+  that path was redirected while `/files/a%2Bb` was served over plain HTTP,
+  and both give the handler the same path parameter.
 - `KeyExtractor::IpAndEndpoint` counts `/users/a+b` and `/users/a%2Bb`
   together. Both give the handler the same path parameter and each had its own
   count, so a client got more requests than the limit on a route that takes an

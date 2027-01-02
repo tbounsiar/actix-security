@@ -61,6 +61,8 @@ Prefer `require_https_everywhere()` with a few `allow_http` exceptions to a list
 
 Patterns are matched against the percent-decoded path. A path that is not in normal form (`//`, `/../`, `%2F` and the like) is answered with `400 Bad Request` before any rule is looked at.
 
+A plus sign sent as `%2B` is the exception: the router keeps it encoded, while `web::Path` gives the handler a `+`. `require_https(&["/files/a+b"])` covers both spellings, even when an earlier rule exempts the `%2B` one. An exemption for `/files/a+b` does not cover `/files/a%2Bb`.
+
 ## Redirects
 
 The redirect keeps the path and the query string:

@@ -53,10 +53,10 @@ use crate::http::security::User;
 /// A `CachingUserDetailsService` in front of the user store is fine. A
 /// token is only as good as the account is when it is presented, so
 /// [`consume`](Self::consume) asks the store itself, through
-/// [`UserDetailsService::load_user_fresh`]. A cache of the application's own
-/// in front of the store must override that method: without it `consume`
-/// gets the account of some minutes ago, and one disabled since would still
-/// log in.
+/// [`UserDetailsService::load_user_fresh`]. A wrapper of the application's
+/// own around the store, cache or not, must forward that method to the
+/// service it wraps: without it `consume` can get the account of some
+/// minutes ago, and one disabled since would still log in.
 ///
 /// # What it does not do
 ///

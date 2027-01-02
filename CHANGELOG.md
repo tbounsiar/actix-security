@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `SecurityExpression::parse` and `ExpressionEvaluator::evaluate_str` refuse an
+  expression with more than 128 operators and opening parentheses, those of
+  function calls left out, with the new `ParseError::TooComplex`. The parser
+  and the evaluator recurse once per operator and per group: a text nested
+  about a thousand times deep overflowed the stack, which stops the process.
+  An application that parses a text it does not control was exposed. The
+  macros parse at build time, and the rest of the crate parses no expression.
+  An `Expression` built by hand has no limit: the application has to bound its
+  depth.
 - `ChannelSecurity`: a `require_https` pattern that names a `+`, written `+` or
   `%2B`, now covers a request that sends either. With a rule for `/files/a+b`,
   that path was redirected while `/files/a%2Bb` was served over plain HTTP,
@@ -43,6 +52,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Referrer-Policy` and `Cache-Control` headers, the rate limiter on both
   routes, a delivery that builds the link from a configured URL, a sketch of
   a SQL store, and the limits of the feature.
+- `UserDetailsService::load_user_fresh(username)`: the account as the store
+  has it now, past any cache. Its default calls `load_user_by_username`, so a
+  service that reads its store at each call has nothing to change.
+  `CachingUserDetailsService` overrides it: it asks the service it wraps,
+  keeps the user it got in place of the cached one, and drops the entry under
+  `username` when the store has no such user or refuses the account; a user
+  cached under another spelling stays until it expires.
+  `OneTimeTokenService::consume` reloads the user with it, so an account
+  disabled since the link was sent is refused behind a
+  `CachingUserDetailsService` too. Password logins keep
+  `load_user_by_username`.
+
+### Changed
+- **Breaking:** `SecurityExpression::parse` refuses an expression with more than
+  128 operators and opening parentheses, and `ParseError` has a new variant for
+  it, `TooComplex`.
 
 ## [0.9.0] - 2027-01-01
 

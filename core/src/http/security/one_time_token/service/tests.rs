@@ -8,6 +8,7 @@ use super::*;
 use crate::http::security::login_attempt::testing::Recording;
 use crate::http::security::one_time_token::clock::testing::ManualClock;
 use crate::http::security::one_time_token::InMemoryOneTimeTokenStore;
+use crate::http::security::user_details::CachingUserDetailsService;
 
 const NOW: u64 = 1_800_000_000;
 const REFUSED: &str = "one-time token refused";
@@ -272,11 +273,22 @@ impl Fixture {
     }
 
     fn over(users: Users) -> Self {
+        Self::behind(users.clone(), users)
+    }
+
+    /// With a cache in front of the user store.
+    fn cached() -> Self {
+        let users = Users::default();
+        Self::behind(CachingUserDetailsService::new(users.clone()), users)
+    }
+
+    /// `front` is what the service is given: `users`, or a wrapper of it.
+    fn behind(front: impl UserDetailsService + 'static, users: Users) -> Self {
         users.set("alice", Account::Active);
         let clock = ManualClock::at(NOW);
         let store = Watched::new(&clock);
         let outbox = Outbox::default();
-        let service = OneTimeTokenService::new(users.clone(), store.clone(), outbox.clone())
+        let service = OneTimeTokenService::new(front, store.clone(), outbox.clone())
             .with_clock(clock.clock());
         Self {
             users,
@@ -919,6 +931,40 @@ mod consume {
             fixture.users.set("alice", Account::Active);
             Fixture::refused(fixture.service.consume(&token, None).await);
         }
+    }
+
+    /// The request of the link left the account in the cache, as it was
+    /// then.
+    #[tokio::test]
+    async fn account_disabled_since_the_link_was_sent_does_not_log_in_behind_a_cache() {
+        let reports = Reports::start();
+        let fixture = Fixture::cached();
+        let token = fixture.token().await;
+        fixture.users.set(
+            "alice",
+            Account::Refused(|| UserDetailsError::AccountDisabled),
+        );
+
+        Fixture::refused(fixture.service.consume(&token, None).await);
+
+        reports.only(
+            "AUTHENTICATION_FAILURE",
+            "account_disabled",
+            "alice",
+            &[&token, &hash_token_value(&token)],
+        );
+    }
+
+    #[tokio::test]
+    async fn user_store_is_asked_at_consume_behind_a_cache() {
+        let fixture = Fixture::cached();
+        let token = fixture.token().await;
+        fixture.request("alice").await;
+        assert_eq!(fixture.users.lookups(), 1, "requests read the cache");
+
+        fixture.service.consume(&token, None).await.unwrap();
+
+        assert_eq!(fixture.users.lookups(), 2);
     }
 
     #[tokio::test]

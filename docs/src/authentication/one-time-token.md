@@ -50,7 +50,7 @@ HttpServer::new(move || App::new().app_data(service.clone()) /* ... */)
 
 Build one service and clone the `web::Data` into every worker. A service built inside the `HttpServer::new` closure exists once per worker, each with its own in-memory store: a link would work on one worker in N.
 
-Give the service the user store itself, not a `CachingUserDetailsService`. The user is loaded again when the link is used, so that an account disabled in between does not log in. A cache answers with the account as it was ([#87](https://github.com/tbounsiar/actix-security/issues/87)).
+A `CachingUserDetailsService` in front of the user store is fine. The user is loaded again when the link is used, so that an account disabled in between does not log in, and `consume` asks the store itself for it, with `UserDetailsService::load_user_fresh`. A wrapper of your own around the user store, whether it caches or only traces or counts the calls, must forward `load_user_fresh` to the service it wraps: the default calls the wrapper's own `load_user_by_username`, and `consume` then gets the account as a cache has it.
 
 ## The Delivery
 
@@ -446,7 +446,7 @@ The full tables are in [Audit Logging](../features/audit-logging.md#authenticati
 ## Limits
 
 - **One service for all workers.** See [The Service](#the-service). With several instances, the in-memory store does not do: a link would work on the instance that issued it only.
-- **No cache in front of the user store.** `consume` reloads the user to refuse an account disabled since the link was sent. Behind a `CachingUserDetailsService` it gets the cached account ([#87](https://github.com/tbounsiar/actix-security/issues/87)).
+- **A wrapper of your own around the user store.** `consume` reloads the user to refuse an account disabled since the link was sent, and asks the store itself, with `load_user_fresh`. `CachingUserDetailsService` answers that from the store it wraps. Behind a wrapper of your own, cache or not, that does not forward `load_user_fresh` to the service it wraps, `consume` gets the cached account.
 - **What the guard costs.** With `login_attempt_guard`, the link of a locked account is refused. So whoever fails passwords on purpose on an account also blocks its links, for as long as the lock lasts. Without the guard, a lock of that kind does not touch this login. A link never counts as a failed login, and a login by link neither lifts a lock nor clears its count. The guard is asked once the token is spent: `AccountLockManager` makes the login wait, for a minute at most, while password checks hold all the attempts the account has left, and a client that gives up during that wait has burnt its link.
 - **A link opened on another device logs in there.** The token is not bound to the browser that asked for it. Whoever reads the mailbox, or the message on its way, logs in. The mailbox is the credential: this login is as strong as its mail.
 - **A refused token is spent.** `consume` removes the entry before it checks anything else. A link used while the account is locked, or when the user store fails, does not work afterwards.

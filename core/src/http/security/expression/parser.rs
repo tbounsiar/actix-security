@@ -35,7 +35,20 @@ pub enum ParseError {
         /// Number of arguments given
         found: usize,
     },
+    /// More than 128 operators and opening parentheses, those of function
+    /// calls left out
+    TooComplex,
 }
+
+/// Largest number of `AND`, `OR`, `NOT` and opening parentheses in an
+/// expression. The parentheses of a function call do not count: a call is a
+/// leaf of the tree.
+///
+/// The parser and the evaluator recurse once per operator and per group, so a
+/// text nested deep enough overflows the stack. That stops the process: no
+/// error can be returned from there. Rules written by hand hold a few
+/// operators.
+pub(super) const MAX_OPERATORS: usize = 128;
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -55,6 +68,10 @@ impl fmt::Display for ParseError {
                 f,
                 "wrong number of arguments for '{}': expected {}, found {}",
                 function, expected, found
+            ),
+            ParseError::TooComplex => write!(
+                f,
+                "more than {MAX_OPERATORS} operators and opening parentheses in the expression"
             ),
         }
     }
@@ -132,6 +149,21 @@ impl SecurityExpression {
         let tokens = tokenize(expr)?;
         if tokens.is_empty() {
             return Err(ParseError::EmptyExpression);
+        }
+        // Counted on the tokens, before the first recursive call: every level
+        // of the tree costs one of these tokens, so its depth is bounded too.
+        let mut operators = 0;
+        let mut previous: Option<&Token> = None;
+        for token in &tokens {
+            operators += match token {
+                Token::And | Token::Or | Token::Not => 1,
+                Token::LParen if !matches!(previous, Some(Token::Ident(_))) => 1,
+                _ => 0,
+            };
+            previous = Some(token);
+        }
+        if operators > MAX_OPERATORS {
+            return Err(ParseError::TooComplex);
         }
 
         let ast = Parser::new(tokens).parse()?;

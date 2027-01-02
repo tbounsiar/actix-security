@@ -44,6 +44,11 @@
 //! - `NOT` / `not` / `!` - Logical NOT
 //! - `(` `)` - Grouping
 //!
+//! An expression parsed at run time holds at most 128 operators and opening
+//! parentheses, those of function calls left out. A longer one does not parse
+//! ([`ParseError::TooComplex`]). An [`Expression`] built by hand has no limit:
+//! one nested too deep overflows the stack when it is evaluated or dropped.
+//!
 //! # Examples
 //! ```ignore
 //! use actix_security_core::http::security::expression::SecurityExpression;

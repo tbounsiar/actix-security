@@ -13,7 +13,7 @@ Actix Security follows the model of Spring Security: an authenticator identifies
 
 The crate is before 1.0.0. A minor release can change the API; the [changelog](./CHANGELOG.md) lists every breaking change. Only the latest minor release gets security fixes.
 
-It has not had an external security audit. Two internal reviews led to the fixes of 0.3.0 and of 0.6.0 to 0.7.1, and the [security advisories](https://github.com/tbounsiar/actix-security/security/advisories) are public. Do not use a version before 0.3.0: they have authentication and access control bypasses. The [security policy](./SECURITY.md) says how to report a problem.
+It has not had an external security audit. Two internal reviews led to the fixes of 0.3.0 and of 0.6.0 to 0.7.1, and the [security advisories](https://github.com/tbounsiar/actix-security/security/advisories) are public. Use the latest release: the advisories concern every version before 0.7.1, and versions before 0.3.0 have authentication and access control bypasses. The [security policy](./SECURITY.md) says how to report a problem.
 
 What 1.0.0 requires is in the [roadmap](./docs/ROADMAP.md).
 
@@ -361,9 +361,10 @@ cargo run -p actix-security-examples --bin <example_name>
 
 | Actix Security | Actix Web | Rust |
 |----------------|-----------|------|
-| 0.7.x to 0.9.x | 4.15+ | 1.89+ |
-| 0.3.x to 0.6.x | 4.x | 1.89+ |
-| 0.2.x | 4.x | 1.78+ |
+| 0.6.1 to 0.9.x | 4.15+ | 1.89+ |
+| 0.3.x to 0.6.0 | 4.x | 1.89+ |
+| 0.2.3 | 4.x | 1.85+ |
+| 0.2.0 to 0.2.2 | 4.x | 1.78+ |
 
 ## Spring Security Comparison
 

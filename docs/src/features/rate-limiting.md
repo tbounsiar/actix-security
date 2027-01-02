@@ -143,6 +143,8 @@ RateLimitConfig::new()
 
 `KeyExtractor::User` uses the username of the `User` the security middleware put in the request extensions, so the rate limiter must be wrapped inside `SecurityTransform` for that to apply. Without an authenticated user it uses the client IP. `KeyExtractor::Header` hashes the header value, so API keys are never kept in memory in clear text, and uses it only for authenticated requests; otherwise it also uses the client IP. A value the client can pick freely would give every request a fresh bucket. The limit is checked before the wrapped service runs. Outside `SecurityTransform`, a throttled request never reaches authentication or password hashing; inside it, authentication has already run, and requests the authorizer rejects with 401 or 403 never reach the limiter. To slow down password guessing, put an `IpAddress` limiter outside `SecurityTransform`, and add a per-user limiter inside it if needed. A `Custom` extractor returning `None` also falls back to the IP: a request is never exempt from limiting because it carries no key.
 
+`KeyExtractor::IpAndEndpoint` uses the decoded path, with `%2B` read as `+`, so `/l%6Fgin` and `/login` share a count, and so do `/users/a+b` and `/users/a%2Bb`. A path that the firewall of `SecurityTransform` refuses, such as one with `%2F`, `%25`, `//` or a dot segment, is counted on the IP alone, all such paths together. Inside `SecurityTransform` such a request gets a 400 before it reaches the limiter. Outside it, a handler value that has such a spelling is reached through two counts, its own and the one of the IP, so at most twice the limit.
+
 ## Response Headers
 
 When `add_headers` is enabled, the following headers are added:

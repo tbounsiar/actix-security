@@ -57,6 +57,7 @@
 //! `SecurityTransform`, and optionally a per-user limiter inside it.
 
 use crate::http::security::ant_matcher::AntMatcher;
+use crate::http::security::authorizer::decode_plus;
 use crate::http::security::error_mark::{mark, ErrorPage};
 use crate::http::security::firewall::check_path;
 use crate::http::security::ip_address::{canonical, resolve_client_address, IpAddressMatcher};
@@ -135,7 +136,15 @@ pub enum KeyExtractor {
     ///
     /// Only meaningful when the limiter is wrapped inside `SecurityTransform`.
     Header(String),
-    /// Rate limit by IP + endpoint combination
+    /// Rate limit by IP + endpoint combination.
+    ///
+    /// The endpoint is the decoded path, `%2B` read as `+`, so the spellings
+    /// of one path share a count. A path that the firewall of
+    /// `SecurityTransform` refuses, such as one with an encoded `/`, `%` or
+    /// `.`, a `//` or a dot segment, is counted on the IP alone, all such
+    /// paths together. Outside `SecurityTransform`, a handler value that has
+    /// such a spelling is then reached through two counts, so at most twice
+    /// the limit.
     IpAndEndpoint,
     /// Custom key extractor function.
     ///
@@ -259,9 +268,19 @@ impl KeyExtractor {
                     })
                     .unwrap_or_else(ip_key)
             }
-            // The decoded path, so `/%6cogin` and `/login` share a bucket.
+            // The decoded path, so `/%6cogin` and `/login` share a bucket. The
+            // router leaves `%2B` in it, which `web::Path` gives the handler
+            // as `+`: without its decoding, each spelling has its own count.
             KeyExtractor::IpAndEndpoint => {
-                format!("{}:{}", ip_key(), req.match_info().get_ref().path())
+                // A path the firewall refuses has other spellings that reach
+                // one handler (`%2F` and `%2f`, an escape inside an escape):
+                // they are counted together, on the IP alone.
+                if check_path(req.path()).is_err() {
+                    return ip_key();
+                }
+                let path = req.match_info().get_ref().path();
+                let decoded = decode_plus(path);
+                format!("{}:{}", ip_key(), decoded.as_deref().unwrap_or(path))
             }
             KeyExtractor::Custom(f) => f(req).unwrap_or_else(ip_key),
         }
@@ -960,7 +979,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::test::{init_service, try_call_service, TestRequest};
+    use actix_web::test::{call_and_read_body, init_service, try_call_service, TestRequest};
     use actix_web::{web, App};
 
     fn peer(ip: &str) -> SocketAddr {
@@ -1351,6 +1370,88 @@ mod tests {
         assert_eq!(key("/%6cogin"), key("/login"));
         assert_eq!(key("/l%6Fgin"), key("/login"));
         assert_ne!(key("/logout"), key("/login"));
+        assert_eq!(key("/u/a%2Bb%2bc/login"), key("/u/a+b+c/login"));
+        assert_eq!(key("/u/a%2Fb/login"), "ip:10.0.0.3");
+        assert_eq!(key("/u/%2561/login"), "ip:10.0.0.3");
+    }
+
+    async fn name_handler(name: web::Path<String>) -> String {
+        name.into_inner()
+    }
+
+    async fn statuses_per_endpoint(ip: &str, uris: &[&str]) -> Vec<StatusCode> {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::new()
+                .max_requests(1)
+                .key_extractor(KeyExtractor::IpAndEndpoint),
+        );
+        let app = init_service(
+            App::new()
+                .wrap(limiter)
+                .route("/u/{name}/login", web::get().to(name_handler)),
+        )
+        .await;
+
+        let mut statuses = Vec::new();
+        for uri in uris {
+            let req = TestRequest::get().uri(uri).peer_addr(peer(ip)).to_request();
+            statuses.push(status_of(&app, req).await);
+        }
+        statuses
+    }
+
+    #[actix_web::test]
+    async fn the_handler_reads_each_spelling_of_a_plus_as_a_plus() {
+        let app =
+            init_service(App::new().route("/u/{name}/login", web::get().to(name_handler))).await;
+        for uri in ["/u/a+b/login", "/u/a%2Bb/login", "/u/a%2bb/login"] {
+            let req = TestRequest::get().uri(uri).to_request();
+            assert_eq!(call_and_read_body(&app, req).await, "a+b");
+        }
+    }
+
+    #[actix_web::test]
+    async fn spellings_of_a_plus_share_the_endpoint_limit() {
+        let statuses = statuses_per_endpoint(
+            "10.0.0.11",
+            &[
+                "/u/a+b/login",
+                "/u/a%2Bb/login",
+                "/u/a%2bb/login",
+                "/u/c+d/login",
+            ],
+        )
+        .await;
+        assert_eq!(
+            statuses,
+            [
+                StatusCode::OK,
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::OK,
+            ]
+        );
+    }
+
+    #[actix_web::test]
+    async fn paths_the_firewall_refuses_share_one_limit() {
+        let statuses = statuses_per_endpoint(
+            "10.0.0.12",
+            &[
+                "/u/a%2Fb/login",
+                "/u/a%2fb/login",
+                "/u/%%361lice/login",
+                "/u/%2561lice/login",
+                "/u//alice/login",
+                "/u/alice/login",
+            ],
+        )
+        .await;
+        assert_eq!(statuses[0], StatusCode::OK);
+        for status in &statuses[1..5] {
+            assert_eq!(*status, StatusCode::TOO_MANY_REQUESTS);
+        }
+        assert_eq!(statuses[5], StatusCode::OK);
     }
 
     #[test]

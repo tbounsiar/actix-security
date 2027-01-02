@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["APPLICATION"],"fn":["authorizer","csrf_token","escape_html","login_with_link","main","request_link","run","session_authenticator"],"static":["SESSION_CONFIG"],"struct":["ConsoleDelivery","RequestForm","TokenForm","TokenQuery","Users","error_css","index","link_page","login_page","logout"]};

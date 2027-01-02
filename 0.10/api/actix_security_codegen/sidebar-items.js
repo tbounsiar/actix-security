@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"attr":["authenticated","deny_all","has_access","has_role","permit_all","post_authorize","pre_authorize","roles_allowed","secured"]};

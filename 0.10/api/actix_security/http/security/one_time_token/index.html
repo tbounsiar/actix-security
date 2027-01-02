@@ -1,0 +1,199 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="One-time token login: a link sent to the user instead of a password."><title>actix_security::http::security::one_time_token - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-020b02a2.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="actix_security" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module one_time_token</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../../actix_security/index.html">actix_<wbr>security</a><span class="version">0.10.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module one_<wbr>time_<wbr>token</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#overview" title="Overview">Overview</a></li><li><a href="#usage" title="Usage">Usage</a><ul><li><a href="#the-service-and-its-two-handlers" title="The service and its two handlers">The service and its two handlers</a></li><li><a href="#without-the-service" title="Without the service">Without the service</a></li><li><a href="#a-store-of-your-own" title="A store of your own">A store of your own</a></li></ul></li><li><a href="#security-considerations" title="Security Considerations">Security Considerations</a></li><li><a href="#spring-security-comparison" title="Spring Security Comparison">Spring Security Comparison</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#traits" title="Traits">Traits</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In actix_<wbr>security::<wbr>http::<wbr>security</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../../index.html">actix_security</a>::<wbr><a href="../../index.html">http</a>::<wbr><a href="../index.html">security</a></div><h1>Module <span>one_<wbr>time_<wbr>token</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../../../src/actix_security_core/http/security/mod.rs.html#238">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>One-time token login: a link sent to the user instead of a password.</p>
+<h2 id="overview"><a class="doc-anchor" href="#overview">§</a>Overview</h2>
+<p>A one-time token logs a user in without a password: the application sends
+it, in a link, to an address the user owns, and whoever presents it once,
+before it expires, is that user.</p>
+<p><a href="../struct.OneTimeTokenService.html" title="struct actix_security::http::security::OneTimeTokenService"><code>OneTimeTokenService</code></a> issues the tokens and consumes them. The
+application gives it a user store, a <a href="../trait.OneTimeTokenDelivery.html" title="trait actix_security::http::security::OneTimeTokenDelivery"><code>OneTimeTokenDelivery</code></a> that sends
+the link, and a <a href="../trait.OneTimeTokenStore.html" title="trait actix_security::http::security::OneTimeTokenStore"><code>OneTimeTokenStore</code></a>. As with form login, the crate adds
+no route: two handlers call the service, and the session code that exists
+does the login.</p>
+<p>The parts:</p>
+<ul>
+<li><a href="../struct.OneTimeTokenService.html" title="struct actix_security::http::security::OneTimeTokenService"><code>OneTimeTokenService</code></a>: <a href="../struct.OneTimeTokenService.html#method.request" title="method actix_security::http::security::OneTimeTokenService::request"><code>request</code></a> sends a token to a user, in the
+background, and says nothing of whether the user exists; <a href="../struct.OneTimeTokenService.html#method.consume" title="method actix_security::http::security::OneTimeTokenService::consume"><code>consume</code></a>
+takes a token back and returns the <a href="../../../prelude/struct.User.html" title="struct actix_security::prelude::User"><code>User</code></a>
+it was sent to.</li>
+<li><a href="../trait.OneTimeTokenDelivery.html" title="trait actix_security::http::security::OneTimeTokenDelivery"><code>OneTimeTokenDelivery</code></a>, how the token reaches the user: a mail, an
+SMS. The application writes it.</li>
+<li><a href="../struct.OneTimeToken.html" title="struct actix_security::http::security::OneTimeToken"><code>OneTimeToken</code></a>, the secret that is sent: 32 bytes from the thread
+CSPRNG, as 43 base64url characters. Its <code>Debug</code> output is redacted and
+it has no <code>Display</code>.</li>
+<li><a href="../struct.OneTimeTokenEntry.html" title="struct actix_security::http::security::OneTimeTokenEntry"><code>OneTimeTokenEntry</code></a>, what is kept of a token: its SHA-256 hash, the
+username and the expiry. Never the token, so a leaked table or a memory
+dump of the store gives nothing that logs in.</li>
+<li><a href="../trait.OneTimeTokenStore.html" title="trait actix_security::http::security::OneTimeTokenStore"><code>OneTimeTokenStore</code></a>, where the entries live. <a href="../trait.OneTimeTokenStore.html#tymethod.take" title="method actix_security::http::security::OneTimeTokenStore::take"><code>take</code></a> removes an entry
+and returns it in one step: of any number of requests that present one
+token, one gets the entry.</li>
+<li><a href="../struct.InMemoryOneTimeTokenStore.html" title="struct actix_security::http::security::InMemoryOneTimeTokenStore"><code>InMemoryOneTimeTokenStore</code></a>, for one instance. It is bounded and
+refuses a new entry when it is full.</li>
+</ul>
+<h2 id="usage"><a class="doc-anchor" href="#usage">§</a>Usage</h2><h3 id="the-service-and-its-two-handlers"><a class="doc-anchor" href="#the-service-and-its-two-handlers">§</a>The service and its two handlers</h3>
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security::http::security::client_address;
+<span class="kw">use </span>actix_security::http::security::one_time_token::{
+    InMemoryOneTimeTokenStore, OneTimeTokenService,
+};
+
+<span class="comment">// Once, before `HttpServer::new`, then `.app_data(service.clone())`
+</span><span class="kw">let </span>service = web::Data::new(
+    OneTimeTokenService::new(users, InMemoryOneTimeTokenStore::new(), MailDelivery::new())
+        .lifetime(Duration::from_secs(<span class="number">300</span>))
+        .max_live_per_user(<span class="number">3</span>)
+        .login_attempt_guard(LOCKS.clone()),
+);
+
+<span class="attr">#[post(<span class="string">"/ott/generate"</span>)]
+</span><span class="kw">async fn </span>generate(
+    service: web::Data&lt;OneTimeTokenService&gt;,
+    form: web::Form&lt;GenerateForm&gt;,
+) -&gt; HttpResponse {
+    <span class="comment">// Returns at once and says nothing
+    </span>service.request(<span class="kw-2">&amp;</span>form.username);
+    HttpResponse::Ok().body(<span class="string">"If the account exists, a link has been sent"</span>)
+}
+
+<span class="attr">#[post(<span class="string">"/login/ott"</span>)]
+</span><span class="kw">async fn </span>login(
+    req: HttpRequest,
+    service: web::Data&lt;OneTimeTokenService&gt;,
+    form_login: web::Data&lt;FormLoginHandler&gt;,
+    form: web::Form&lt;TokenForm&gt;,
+) -&gt; HttpResponse {
+    <span class="kw">match </span>service.consume(<span class="kw-2">&amp;</span>form.token, client_address(<span class="kw-2">&amp;</span>req)).<span class="kw">await </span>{
+        <span class="prelude-val">Ok</span>(user) =&gt; form_login.on_authentication_success(<span class="kw-2">&amp;</span>req, <span class="kw-2">&amp;</span>user, <span class="prelude-val">None</span>),
+        <span class="prelude-val">Err</span>(<span class="kw">_</span>) =&gt; form_login.on_authentication_failure(),
+    }
+}</code></pre></div>
+<p>The link of the mail leads to a <code>GET</code> page that shows a button, and the
+button sends the <code>POST</code> above with the CSRF token. Put a <code>RateLimiter</code> by
+address on both routes.</p>
+<h3 id="without-the-service"><a class="doc-anchor" href="#without-the-service">§</a>Without the service</h3>
+<p>The token and the store can be used on their own:</p>
+
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security::http::security::one_time_token::{
+    InMemoryOneTimeTokenStore, OneTimeToken, OneTimeTokenEntry, OneTimeTokenStore,
+};
+
+<span class="kw">let </span>store = InMemoryOneTimeTokenStore::new();
+
+<span class="kw">let </span>token = OneTimeToken::generate();
+<span class="comment">// Seconds since the Unix epoch: here, five minutes from now
+</span><span class="kw">let </span>expires_at = now + <span class="number">300</span>;
+<span class="kw">let </span>entry = OneTimeTokenEntry::for_token(<span class="kw-2">&amp;</span>token, <span class="string">"alice"</span>, expires_at);
+
+<span class="comment">// `false`: alice already has 3 tokens that have not expired
+</span><span class="kw">if </span>store.save(entry, <span class="number">3</span>).<span class="kw">await</span><span class="question-mark">? </span>{
+    send_link(<span class="macro">format!</span>(<span class="string">"https://example.com/login/ott?token={}"</span>, token.value()));
+}</code></pre></div>
+<p>Build the link from a configured URL, never from the <code>Host</code> header of the
+request: whoever sets that header would receive the token.</p>
+<h3 id="a-store-of-your-own"><a class="doc-anchor" href="#a-store-of-your-own">§</a>A store of your own</h3>
+<p>Several instances need a shared store. What has to hold is that
+<a href="../trait.OneTimeTokenStore.html#tymethod.take" title="method actix_security::http::security::OneTimeTokenStore::take"><code>take</code></a> is one atomic operation, and that the store is given the hash
+only:</p>
+
+<div class="example-wrap ignore"><a href="#" class="tooltip" title="This example is not tested">ⓘ</a><pre class="rust rust-example-rendered"><code><span class="kw">use </span>actix_security::http::security::one_time_token::{
+    OneTimeTokenEntry, OneTimeTokenError, OneTimeTokenStore,
+};
+<span class="kw">use </span>async_trait::async_trait;
+
+<span class="attr">#[async_trait]
+</span><span class="kw">impl </span>OneTimeTokenStore <span class="kw">for </span>SqlStore {
+    <span class="kw">async fn </span>take(<span class="kw-2">&amp;</span><span class="self">self</span>, hash: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;OneTimeTokenEntry&gt;, OneTimeTokenError&gt; {
+        <span class="comment">// DELETE FROM one_time_tokens WHERE token_hash = $1
+        // RETURNING token_hash, username, expires_at
+        </span><span class="kw">let </span>row = <span class="self">self</span>.delete_returning(hash).<span class="kw">await</span>.map_err(|<span class="kw">_</span>| {
+            <span class="comment">// No value of the row in the message
+            </span>OneTimeTokenError::Store(<span class="string">"delete failed"</span>.into())
+        })<span class="question-mark">?</span>;
+        <span class="prelude-val">Ok</span>(row.map(|r| OneTimeTokenEntry::new(r.token_hash, r.username, r.expires_at)))
+    }
+
+    <span class="comment">// save: count the unexpired rows of the user and insert, in one
+    // serializable transaction or with the row of the user locked
+    // remove_user: DELETE FROM one_time_tokens WHERE username = $1
+</span>}</code></pre></div><h2 id="security-considerations"><a class="doc-anchor" href="#security-considerations">§</a>Security Considerations</h2>
+<ul>
+<li><strong>Enumeration.</strong> The store write and the send only happen for a name
+that exists, and would make its answer slower. <a href="../struct.OneTimeTokenService.html#method.request" title="method actix_security::http::security::OneTimeTokenService::request"><code>request</code></a> does them
+in a background task, with the lookup, and returns at once. The tasks
+are bounded, and the bound is judged before the lookup.</li>
+<li><strong>What the bound still tells.</strong> A request for a name that exists keeps
+its place longer, for the time of the send. Whoever fills the places
+with requests for accounts of their own could see, by which of their
+mails arrive, whether another name took a place for long. Keep the
+delivery short, by handing the mail to a queue, and limit the requests
+of one address.</li>
+<li><strong>One answer.</strong> <a href="../struct.OneTimeTokenService.html#method.consume" title="method actix_security::http::security::OneTimeTokenService::consume"><code>consume</code></a> gives <a href="../enum.OneTimeTokenError.html#variant.Refused" title="variant actix_security::http::security::OneTimeTokenError::Refused"><code>OneTimeTokenError::Refused</code></a> for
+every refusal: unknown, used, expired, account disabled or locked, a
+store that failed. The cause goes to the audit log and to the <code>metrics</code>
+counters, under the credential <code>one_time_token</code>. The token, its hash
+and the link are never written there.</li>
+<li><strong>Fail closed.</strong> A store error, a user store error, an unreadable
+clock: refused. At <a href="../struct.OneTimeTokenService.html#method.consume" title="method actix_security::http::security::OneTimeTokenService::consume"><code>consume</code></a> the token is spent all the same, and
+also when the call is dropped before its answer.</li>
+<li><strong>Account state.</strong> The user is loaded again at <a href="../struct.OneTimeTokenService.html#method.consume" title="method actix_security::http::security::OneTimeTokenService::consume"><code>consume</code></a>: an account
+disabled since the link was sent does not log in. The reload asks the
+store itself (<code>UserDetailsService::load_user_fresh</code>), also behind a
+<code>CachingUserDetailsService</code>; a wrapper of the application’s own around
+the store, cache or not, must forward that method. A login removes the
+other tokens of the user.</li>
+<li><strong>A backend that hangs.</strong> The background work of a request has a
+<code>request_timeout</code>. Without it, a user store or a delivery that never
+answers would keep its place, and the places would run out.</li>
+<li><strong>A token nobody received.</strong> When the delivery fails, panics or does
+not end in time, the entry is removed: it would count against the
+user until it expires.</li>
+<li><strong>Account locking.</strong> With <code>login_attempt_guard</code>, the link of a locked
+account is refused. A token never counts as a failed login, and a login
+by link neither lifts a lock nor clears its count.</li>
+<li><strong>Flooding.</strong> <code>max_live_per_user</code> bounds what one account is sent.
+Past it a request is dropped and the earlier links stay valid: a third
+party cannot cancel them.</li>
+<li><strong>Mail scanners.</strong> They open links, so a <code>GET</code> must never consume the
+token: it shows a button that sends a <code>POST</code>. No automatic submit, some
+scanners run scripts.</li>
+<li><strong>Token in the URL.</strong> It reaches access logs and the browser history.
+The short life and the single use limit the damage. Give the page
+<code>Referrer-Policy: no-referrer</code> and <code>Cache-Control: no-store</code>.</li>
+<li><strong>The link of someone else.</strong> An attacker can send a victim a link to
+the account of the attacker. The page should say which login is about
+to happen.</li>
+<li><strong>The link.</strong> Build it from a configured URL, never from the <code>Host</code>
+header: see <a href="../trait.OneTimeTokenDelivery.html" title="trait actix_security::http::security::OneTimeTokenDelivery"><code>OneTimeTokenDelivery</code></a>.</li>
+<li><strong>Entropy.</strong> A token is 256 random bits. At that size a fast hash is
+enough for storage, unlike for a password: there is nothing to guess.</li>
+<li><strong>Single use.</strong> Only <a href="../trait.OneTimeTokenStore.html#tymethod.take" title="method actix_security::http::security::OneTimeTokenStore::take"><code>take</code></a> reads an entry, and it removes it. An
+expired entry is returned like any other and is spent too; the caller
+checks the expiry.</li>
+<li><strong>A full store refuses.</strong> It never drops a live entry to make room:
+otherwise whoever fills the store would cancel the links of other users.</li>
+<li><strong>Errors.</strong> No <a href="../enum.OneTimeTokenError.html" title="enum actix_security::http::security::OneTimeTokenError"><code>OneTimeTokenError</code></a> message of the crate holds a token
+or a hash. A store or a delivery writes the text of its own errors: one
+that holds the token or its hash is not written to the audit log.</li>
+</ul>
+<h2 id="spring-security-comparison"><a class="doc-anchor" href="#spring-security-comparison">§</a>Spring Security Comparison</h2><div class="table"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
+<tr><td><code>OneTimeTokenService</code> (<code>generate</code>, <code>consume</code>)</td><td><a href="../struct.OneTimeTokenService.html" title="struct actix_security::http::security::OneTimeTokenService"><code>OneTimeTokenService</code></a> (<code>request</code>, <code>consume</code>)</td></tr>
+<tr><td><code>OneTimeTokenGenerationSuccessHandler</code></td><td><a href="../trait.OneTimeTokenDelivery.html" title="trait actix_security::http::security::OneTimeTokenDelivery"><code>OneTimeTokenDelivery</code></a></td></tr>
+<tr><td><code>GenerateOneTimeTokenFilter</code> on <code>POST /ott/generate</code></td><td>a handler of yours that calls <a href="../struct.OneTimeTokenService.html#method.request" title="method actix_security::http::security::OneTimeTokenService::request"><code>request</code></a></td></tr>
+<tr><td><code>OneTimeTokenAuthenticationFilter</code> on <code>POST /login/ott</code></td><td>a handler of yours that calls <a href="../struct.OneTimeTokenService.html#method.consume" title="method actix_security::http::security::OneTimeTokenService::consume"><code>consume</code></a></td></tr>
+<tr><td><code>OneTimeToken</code>, <code>DefaultOneTimeToken</code></td><td><a href="../struct.OneTimeToken.html" title="struct actix_security::http::security::OneTimeToken"><code>OneTimeToken</code></a> (the value), <a href="../struct.OneTimeTokenEntry.html" title="struct actix_security::http::security::OneTimeTokenEntry"><code>OneTimeTokenEntry</code></a> (username and expiry, with the hash)</td></tr>
+<tr><td><code>InMemoryOneTimeTokenService</code> (its storage)</td><td><a href="../struct.InMemoryOneTimeTokenStore.html" title="struct actix_security::http::security::InMemoryOneTimeTokenStore"><code>InMemoryOneTimeTokenStore</code></a></td></tr>
+<tr><td><code>JdbcOneTimeTokenService</code> (its storage)</td><td>an implementation of <a href="../trait.OneTimeTokenStore.html" title="trait actix_security::http::security::OneTimeTokenStore"><code>OneTimeTokenStore</code></a> over SQL</td></tr>
+</tbody></table>
+</div>
+<p>Differences: a Spring <code>OneTimeTokenService</code> generates, stores and
+consumes; a store here only keeps entries, and returns an expired one for
+the service to refuse. Spring generates a UUID and
+<code>JdbcOneTimeTokenService</code> stores it as it is; here a token is 256 bits
+and a store only ever gets its SHA-256 hash. Spring generates the token
+in the request and gives it to the handler that sends it; here the
+lookup and the send run in the background, so that the answer takes the
+same time for every name. Spring has no bound on the tokens of one user.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.InMemoryOneTimeTokenStore.html" title="struct actix_security::http::security::one_time_token::InMemoryOneTimeTokenStore">InMemory<wbr>OneTime<wbr>Token<wbr>Store</a></dt><dd>In-memory <a href="../trait.OneTimeTokenStore.html" title="trait actix_security::http::security::OneTimeTokenStore"><code>OneTimeTokenStore</code></a>, for an application that runs as one
+instance.</dd><dt><a class="struct" href="struct.OneTimeToken.html" title="struct actix_security::http::security::one_time_token::OneTimeToken">OneTime<wbr>Token</a></dt><dd>A one-time token: the secret sent to the user.</dd><dt><a class="struct" href="struct.OneTimeTokenEntry.html" title="struct actix_security::http::security::one_time_token::OneTimeTokenEntry">OneTime<wbr>Token<wbr>Entry</a></dt><dd>What a <a href="../trait.OneTimeTokenStore.html" title="trait actix_security::http::security::OneTimeTokenStore"><code>OneTimeTokenStore</code></a> keeps of a token:
+its hash, the user it logs in and when it stops being accepted. Never the
+token.</dd><dt><a class="struct" href="struct.OneTimeTokenService.html" title="struct actix_security::http::security::one_time_token::OneTimeTokenService">OneTime<wbr>Token<wbr>Service</a></dt><dd>Issues one-time tokens and logs in the users who present them.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.OneTimeTokenError.html" title="enum actix_security::http::security::one_time_token::OneTimeTokenError">OneTime<wbr>Token<wbr>Error</a></dt><dd>Errors of the one-time token code.</dd></dl><h2 id="traits" class="section-header">Traits<a href="#traits" class="anchor">§</a></h2><dl class="item-table"><dt><a class="trait" href="trait.OneTimeTokenDelivery.html" title="trait actix_security::http::security::one_time_token::OneTimeTokenDelivery">OneTime<wbr>Token<wbr>Delivery</a></dt><dd>Sends a one-time token to the user it logs in: by mail, by text message,
+or through whatever channel the application trusts to reach that user
+and nobody else.</dd><dt><a class="trait" href="trait.OneTimeTokenStore.html" title="trait actix_security::http::security::one_time_token::OneTimeTokenStore">OneTime<wbr>Token<wbr>Store</a></dt><dd>Store of the one-time tokens that can still log in, one
+<a href="../struct.OneTimeTokenEntry.html" title="struct actix_security::http::security::OneTimeTokenEntry"><code>OneTimeTokenEntry</code></a> per token.</dd></dl></section></div></main></body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["authenticator","config_from_env","escape_html","is_https","main","request_cookie","required","routes","saml_config"],"static":["SESSION_CONFIG"],"struct":["AcsForm","acs","index","login","logout","metadata"]};

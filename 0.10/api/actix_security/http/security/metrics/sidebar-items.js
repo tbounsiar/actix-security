@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["EVENTS","LOCK_RECORDS_DROPPED","PASSWORD_CHECKS_REFUSED"],"fn":["describe"]};

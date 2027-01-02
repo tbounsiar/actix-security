@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["echo","jwt_authenticator","main","run","signing_secret","users"],"static":["JWT_CONFIG"],"struct":["LoginRequest","TokenResponse","index","login","test_page","ws_config_handler","ws_handler","ws_public_handler"]};

@@ -1,0 +1,650 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>One-Time Token Login - Actix Security</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="Spring Security-inspired authentication and authorization for Actix Web">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="../highlight.css">
+        <link rel="stylesheet" href="../tomorrow-night.css">
+        <link rel="stylesheet" href="../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/pagetoc.css">
+
+    </head>
+    <body class="sidebar-visible no-js">
+    <div id="body-container">
+        <!-- Provide site root to javascript -->
+        <script>
+            var path_to_root = "../";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "ayu" : "light";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                var theme = localStorage.getItem('mdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            var theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('light')
+            html.classList.add(theme);
+            var body = document.querySelector('body');
+            body.classList.remove('no-js')
+            body.classList.add('js');
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            var body = document.querySelector('body');
+            var sidebar = null;
+            var sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            body.classList.remove('sidebar-visible');
+            body.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item affix "><a href="../introduction.html">Introduction</a></li><li class="chapter-item affix "><li class="part-title">Getting Started</li><li class="chapter-item "><a href="../getting-started/quick-start.html"><strong aria-hidden="true">1.</strong> Quick Start</a></li><li class="chapter-item "><a href="../getting-started/installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item "><a href="../getting-started/first-app.html"><strong aria-hidden="true">3.</strong> Your First Secured App</a></li><li class="chapter-item affix "><li class="part-title">Core Concepts</li><li class="chapter-item expanded "><a href="../authentication/index.html"><strong aria-hidden="true">4.</strong> Authentication</a><a class="toggle"><div>❱</div></a></li><li><ol class="section"><li class="chapter-item "><a href="../authentication/memory.html"><strong aria-hidden="true">4.1.</strong> In-Memory Authentication</a></li><li class="chapter-item "><a href="../authentication/password-encoding.html"><strong aria-hidden="true">4.2.</strong> Password Encoding</a></li><li class="chapter-item "><a href="../authentication/http-basic.html"><strong aria-hidden="true">4.3.</strong> HTTP Basic</a></li><li class="chapter-item "><a href="../authentication/jwt.html"><strong aria-hidden="true">4.4.</strong> JWT Authentication</a></li><li class="chapter-item "><a href="../authentication/session-auth.html"><strong aria-hidden="true">4.5.</strong> Session Authentication</a></li><li class="chapter-item "><a href="../authentication/login-page.html"><strong aria-hidden="true">4.6.</strong> Default Login Page</a></li><li class="chapter-item expanded "><a href="../authentication/one-time-token.html" class="active"><strong aria-hidden="true">4.7.</strong> One-Time Token Login</a></li><li class="chapter-item "><a href="../authentication/oauth2.html"><strong aria-hidden="true">4.8.</strong> OAuth2 / OIDC</a></li><li class="chapter-item "><a href="../authentication/custom.html"><strong aria-hidden="true">4.9.</strong> Custom Authenticators</a></li></ol></li><li class="chapter-item "><a href="../authorization/index.html"><strong aria-hidden="true">5.</strong> Authorization</a><a class="toggle"><div>❱</div></a></li><li><ol class="section"><li class="chapter-item "><a href="../authorization/url-based.html"><strong aria-hidden="true">5.1.</strong> URL-Based Authorization</a></li><li class="chapter-item "><a href="../authorization/method-security.html"><strong aria-hidden="true">5.2.</strong> Method Security</a></li><li class="chapter-item "><a href="../authorization/roles-authorities.html"><strong aria-hidden="true">5.3.</strong> Roles vs Authorities</a></li><li class="chapter-item "><a href="../authorization/role-hierarchy.html"><strong aria-hidden="true">5.4.</strong> Role Hierarchy</a></li><li class="chapter-item "><a href="../authorization/permissions.html"><strong aria-hidden="true">5.5.</strong> Domain Object Permissions</a></li><li class="chapter-item "><a href="../authorization/custom.html"><strong aria-hidden="true">5.6.</strong> Custom Authorizers</a></li></ol></li><li class="chapter-item "><li class="part-title">Macros & Annotations</li><li class="chapter-item "><a href="../macros/index.html"><strong aria-hidden="true">6.</strong> Overview</a></li><li class="chapter-item "><a href="../macros/secured.html"><strong aria-hidden="true">7.</strong> @secured</a></li><li class="chapter-item "><a href="../macros/pre-authorize.html"><strong aria-hidden="true">8.</strong> @pre_authorize</a></li><li class="chapter-item "><a href="../macros/post-authorize.html"><strong aria-hidden="true">9.</strong> @post_authorize</a></li><li class="chapter-item "><a href="../macros/permit-all.html"><strong aria-hidden="true">10.</strong> @permit_all</a></li><li class="chapter-item "><a href="../macros/deny-all.html"><strong aria-hidden="true">11.</strong> @deny_all</a></li><li class="chapter-item "><a href="../macros/roles-allowed.html"><strong aria-hidden="true">12.</strong> @roles_allowed</a></li><li class="chapter-item affix "><li class="part-title">Security Expressions</li><li class="chapter-item "><a href="../expressions/index.html"><strong aria-hidden="true">13.</strong> Expression Language</a></li><li class="chapter-item "><a href="../expressions/builtin.html"><strong aria-hidden="true">14.</strong> Built-in Functions</a></li><li class="chapter-item "><a href="../expressions/custom.html"><strong aria-hidden="true">15.</strong> Custom Expressions</a></li><li class="chapter-item affix "><li class="part-title">Additional Features</li><li class="chapter-item "><a href="../features/security-headers.html"><strong aria-hidden="true">16.</strong> Security Headers</a></li><li class="chapter-item "><a href="../features/security-context.html"><strong aria-hidden="true">17.</strong> Security Context</a></li><li class="chapter-item "><a href="../features/csrf-protection.html"><strong aria-hidden="true">18.</strong> CSRF Protection</a></li><li class="chapter-item "><a href="../features/rate-limiting.html"><strong aria-hidden="true">19.</strong> Rate Limiting</a></li><li class="chapter-item "><a href="../features/error-pages.html"><strong aria-hidden="true">20.</strong> Error Pages</a></li><li class="chapter-item "><a href="../features/account-locking.html"><strong aria-hidden="true">21.</strong> Account Locking</a></li><li class="chapter-item "><a href="../features/audit-logging.html"><strong aria-hidden="true">22.</strong> Audit Logging</a></li><li class="chapter-item "><a href="../features/metrics.html"><strong aria-hidden="true">23.</strong> Metrics</a></li><li class="chapter-item "><a href="../features/remember-me.html"><strong aria-hidden="true">24.</strong> Remember-Me</a></li><li class="chapter-item "><a href="../features/channel-security.html"><strong aria-hidden="true">25.</strong> Channel Security</a></li><li class="chapter-item "><a href="../features/websocket.html"><strong aria-hidden="true">26.</strong> WebSocket Security</a></li><li class="chapter-item "><a href="../features/api-key.html"><strong aria-hidden="true">27.</strong> API Key Authentication</a></li><li class="chapter-item "><a href="../features/resource-server.html"><strong aria-hidden="true">28.</strong> OAuth2 Resource Server</a></li><li class="chapter-item "><a href="../features/ldap.html"><strong aria-hidden="true">29.</strong> LDAP Authentication</a></li><li class="chapter-item "><a href="../features/saml.html"><strong aria-hidden="true">30.</strong> SAML 2.0 Authentication</a></li><li class="chapter-item affix "><li class="part-title">Advanced Topics</li><li class="chapter-item "><a href="../advanced/architecture.html"><strong aria-hidden="true">31.</strong> Architecture</a></li><li class="chapter-item "><a href="../advanced/extending.html"><strong aria-hidden="true">32.</strong> Extending the Framework</a></li><li class="chapter-item "><a href="../advanced/testing.html"><strong aria-hidden="true">33.</strong> Testing</a></li><li class="chapter-item "><a href="../advanced/limits.html"><strong aria-hidden="true">34.</strong> Limits and Responsibilities</a></li><li class="chapter-item affix "><li class="part-title">Reference</li><li class="chapter-item "><a href="../reference/api.html"><strong aria-hidden="true">35.</strong> API Documentation</a></li><li class="chapter-item "><a href="../reference/spring-comparison.html"><strong aria-hidden="true">36.</strong> Spring Security Comparison</a></li><li class="chapter-item "><a href="../reference/migration.html"><strong aria-hidden="true">37.</strong> Migration Guide</a></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <!-- Track and set sidebar scroll position -->
+        <script>
+            var sidebarScrollbox = document.querySelector('#sidebar .sidebar-scrollbox');
+            sidebarScrollbox.addEventListener('click', function(e) {
+                if (e.target.tagName === 'A') {
+                    sessionStorage.setItem('sidebar-scroll', sidebarScrollbox.scrollTop);
+                }
+            }, { passive: true });
+            var sidebarScrollTop = sessionStorage.getItem('sidebar-scroll');
+            sessionStorage.removeItem('sidebar-scroll');
+            if (sidebarScrollTop) {
+                // preserve sidebar scroll position when navigating via links within sidebar
+                sidebarScrollbox.scrollTop = sidebarScrollTop;
+            } else {
+                // scroll sidebar to current active section when navigating via "next/previous chapter" buttons
+                var activeSection = document.querySelector('#sidebar .active');
+                if (activeSection) {
+                    activeSection.scrollIntoView({ block: 'center' });
+                }
+            }
+        </script>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Actix Security</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/tbounsiar/actix-security" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/tbounsiar/actix-security/edit/main/docs/src/authentication/one-time-token.md" title="Suggest an edit" aria-label="Suggest an edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="one-time-token-login"><a class="header" href="#one-time-token-login">One-Time Token Login</a></h1>
+<p>A one-time token logs a user in without a password. The user gives a username, the application sends a link to the address it holds for that account, and the link logs in once, for a few minutes.</p>
+<p><code>OneTimeTokenService</code> issues the tokens and consumes them. As with form login, the library adds no route: your handlers call the service, and the session code you already have does the login.</p>
+<h2 id="feature-flag"><a class="header" href="#feature-flag">Feature Flag</a></h2>
+<pre><code class="language-toml">[dependencies]
+actix-security = { version = "0.10", features = ["one-time-token", "form-login", "rate-limit"] }
+actix-session = { version = "0.12", features = ["cookie-session"] }
+async-trait = "0.1"
+</code></pre>
+<p><code>one-time-token</code> turns on <code>user-details</code>. <code>form-login</code> brings the session and the CSRF protection used below, <code>rate-limit</code> the limiter of the two routes.</p>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How It Works</a></h2>
+<ol>
+<li><code>POST /ott/generate</code> with a username. The handler calls <code>request</code>, which returns at once, and answers the same page for every name.</li>
+<li>In the background, the service looks the user up, saves the SHA-256 hash of a new token, and calls your <code>OneTimeTokenDelivery</code>, which sends the link.</li>
+<li><code>GET /login/ott?token=...</code>, the link. The page shows a button and spends nothing.</li>
+<li><code>POST /login/ott</code>, the button, with the token and the CSRF token. The handler calls <code>consume</code>, which gives the user back once, and stores that user in the session.</li>
+</ol>
+<h2 id="the-service"><a class="header" href="#the-service">The Service</a></h2>
+<p>The service takes three parts: the user store, a token store and a delivery.</p>
+<pre><code class="language-rust">use std::time::Duration;
+
+use actix_security::http::security::one_time_token::{
+    InMemoryOneTimeTokenStore, OneTimeTokenService,
+};
+use actix_web::web;
+
+// Once, before `HttpServer::new`
+let service = web::Data::new(
+    OneTimeTokenService::new(
+        users,                            // your UserDetailsService
+        InMemoryOneTimeTokenStore::new(), // one instance: see "A Store of Your Own"
+        MailDelivery::new(public_url, mailer),
+    )
+    .lifetime(Duration::from_secs(5 * 60))
+    .max_live_per_user(3),
+);
+
+HttpServer::new(move || App::new().app_data(service.clone()) /* ... */)</code></pre>
+<p>Build one service and clone the <code>web::Data</code> into every worker. A service built inside the <code>HttpServer::new</code> closure exists once per worker, each with its own in-memory store: a link would work on one worker in N.</p>
+<p>A <code>CachingUserDetailsService</code> in front of the user store is fine. The user is loaded again when the link is used, so that an account disabled in between does not log in, and <code>consume</code> asks the store itself for it, with <code>UserDetailsService::load_user_fresh</code>. A wrapper of your own around the user store, whether it caches or only traces or counts the calls, must forward <code>load_user_fresh</code> to the service it wraps: the default calls the wrapper's own <code>load_user_by_username</code>, and <code>consume</code> then gets the account as a cache has it.</p>
+<h2 id="the-delivery"><a class="header" href="#the-delivery">The Delivery</a></h2>
+<p>The delivery is yours: a mail, a text message, whatever reaches that user and nobody else. The service calls it for an account that exists, once the token is saved.</p>
+<pre><code class="language-rust">use actix_security::http::security::one_time_token::{
+    OneTimeToken, OneTimeTokenDelivery, OneTimeTokenError,
+};
+use actix_security::http::security::User;
+use async_trait::async_trait;
+
+struct MailDelivery {
+    // "https://example.com", from the configuration
+    public_url: String,
+    mailer: Mailer,
+}
+
+#[async_trait]
+impl OneTimeTokenDelivery for MailDelivery {
+    async fn deliver(&amp;self, user: &amp;User, token: &amp;OneTimeToken) -&gt; Result&lt;(), OneTimeTokenError&gt; {
+        let link = format!("{}/login/ott?token={}", self.public_url, token.value());
+        self.mailer
+            .send(self.address_of(user), "Your login link", &amp;link)
+            .await
+            // No token and no link in the text: it goes to the logs
+            .map_err(|_| OneTimeTokenError::Delivery("mail relay refused the message".into()))
+    }
+}</code></pre>
+<ul>
+<li>Build the link from a configured URL, never from the <code>Host</code> header of the request. That header is written by the client: a link built from it leads to a server the client chose, and the user who follows it hands the token over.</li>
+<li>Send to the address the user store holds, not to one the request gave.</li>
+<li>Give the send a timeout, or hand the message to a queue. The service gives up after <code>request_timeout</code> and removes the token.</li>
+<li>When <code>deliver</code> returns an error or panics, the token is removed too, and the failure is reported. The client that asked is not told.</li>
+</ul>
+<h2 id="routes"><a class="header" href="#routes">Routes</a></h2>
+<pre><code class="language-rust">use actix_security::http::security::one_time_token::OneTimeTokenService;
+use actix_security::http::security::{client_address, FormLoginHandler};
+use actix_web::http::header::{CACHE_CONTROL, REFERRER_POLICY};
+use actix_web::{get, web, HttpRequest, HttpResponse};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct RequestForm {
+    username: String,
+}
+
+#[derive(Deserialize)]
+struct TokenQuery {
+    #[serde(default)]
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct TokenForm {
+    token: String,
+}
+
+// POST /ott/generate
+async fn request_link(
+    service: web::Data&lt;OneTimeTokenService&gt;,
+    form: web::Form&lt;RequestForm&gt;,
+) -&gt; HttpResponse {
+    // Returns at once and says nothing
+    service.request(&amp;form.username);
+    HttpResponse::Ok().body("If the account exists, a link has been sent")
+}
+
+// GET /login/ott?token=...
+#[get("/login/ott")]
+async fn link_page(req: HttpRequest, query: web::Query&lt;TokenQuery&gt;) -&gt; HttpResponse {
+    HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .insert_header((REFERRER_POLICY, "no-referrer"))
+        .insert_header((CACHE_CONTROL, "no-store"))
+        // Yours: a form with the button and two hidden fields, the CSRF
+        // token and the token, both escaped
+        .body(button_page(&amp;csrf_token(&amp;req), &amp;query.token))
+}
+
+// POST /login/ott
+async fn login_with_link(
+    req: HttpRequest,
+    service: web::Data&lt;OneTimeTokenService&gt;,
+    form_login: web::Data&lt;FormLoginHandler&gt;,
+    form: web::Form&lt;TokenForm&gt;,
+) -&gt; HttpResponse {
+    match service.consume(&amp;form.token, client_address(&amp;req)).await {
+        // New session id, new CSRF token, redirect
+        Ok(user) =&gt; form_login.on_authentication_success(&amp;req, &amp;user, None),
+        // One answer for every refusal
+        Err(_) =&gt; form_login.on_authentication_failure(),
+    }
+}</code></pre>
+<p><code>request</code> takes the name as it was typed. The service saves the token under the name the user store returned, so one account is counted once whatever spelling was used.</p>
+<p><code>consume</code> answers <code>OneTimeTokenError::Refused</code> for every refusal: a token never issued, used, expired, an account disabled or locked, a store that failed. Show one message for all of them. The cause is in the <a href="#audit-log-and-counters">audit log</a>.</p>
+<p><code>RequestMatcherAuthorizer</code> lets an anonymous request reach one URL, the login URL, and redirects every other one to it. The three routes above are for a visitor who is not logged in: register them before the scope that <code>SecurityTransform</code> wraps, inside a scope that has the session and the CSRF protection.</p>
+<pre><code class="language-rust">// Made once, outside the closure: the workers share the counters
+let request_limiter = RateLimiter::new(RateLimitConfig::new().requests_per_minute(5));
+let login_limiter = RateLimiter::new(RateLimitConfig::new().requests_per_minute(10));
+
+App::new()
+    .app_data(service.clone())
+    .app_data(form_login.clone())
+    .service(
+        // Reverse registration order: the session is loaded, then the CSRF
+        // token of a POST is checked
+        web::scope("")
+            .wrap(CsrfProtection::new(CsrfConfig::new()))
+            .wrap(session_middleware)
+            .service(
+                web::resource("/ott/generate")
+                    .guard(guard::Post())
+                    .wrap(request_limiter.clone())
+                    .to(request_link),
+            )
+            .service(link_page)
+            .service(
+                web::resource("/login/ott")
+                    .guard(guard::Post())
+                    .wrap(login_limiter.clone())
+                    .to(login_with_link),
+            )
+            .service(
+                web::scope("")
+                    .wrap(
+                        SecurityTransform::new()
+                            .config_authenticator(session_authenticator)
+                            .config_authorizer(|| {
+                                AuthorizationManager::request_matcher().login_url("/login")
+                            }),
+                    )
+                    // The form that asks for a link, and the rest of the application
+                    .service(login_page)
+                    .service(home),
+            ),
+    )
+    .wrap(SecurityHeaders::strict())</code></pre>
+<p>Outside <code>SecurityTransform</code>, <code>client_address</code> gives the socket peer. Behind a reverse proxy that is the proxy: call <code>resolve_client_address(&amp;req, &amp;proxies)</code> with the addresses of your proxies instead.</p>
+<h3 id="back-to-the-page-asked-for"><a class="header" href="#back-to-the-page-asked-for">Back to the Page Asked For</a></h3>
+<p><code>on_authentication_success</code> redirects to the <code>default_success_url</code> of the <code>FormLoginConfig</code>. The library does not keep the page an anonymous visitor asked for: the authorizer redirects to the login page and saves nothing. To land on that page after the login, save it in the session before the redirect, with <code>FormLoginHandler::save_request</code>, from a small middleware:</p>
+<pre><code class="language-rust">use actix_security::http::security::FormLoginHandler;
+use actix_session::SessionExt;
+use actix_web::body::MessageBody;
+use actix_web::dev::{ServiceRequest, ServiceResponse};
+use actix_web::http::header::{ACCEPT, LOCATION};
+use actix_web::http::{Method, StatusCode};
+use actix_web::middleware::Next;
+use actix_web::{web, Error};
+
+async fn remember_target(
+    req: ServiceRequest,
+    next: Next&lt;impl MessageBody&gt;,
+) -&gt; Result&lt;ServiceResponse&lt;impl MessageBody&gt;, Error&gt; {
+    let session = req.get_session();
+    let form_login = req.app_data::&lt;web::Data&lt;FormLoginHandler&gt;&gt;().cloned();
+    // Only a page a browser asked for. The redirect after the login is a
+    // `GET`, and the request for an image must not replace the page
+    let is_page = req.method() == Method::GET
+        &amp;&amp; req
+            .headers()
+            .get(ACCEPT)
+            .and_then(|accept| accept.to_str().ok())
+            .is_some_and(|accept| accept.contains("text/html"));
+    let target = req
+        .uri()
+        .path_and_query()
+        .filter(|_| is_page)
+        .map(|target| target.as_str().to_string());
+
+    let response = next.call(req).await?;
+
+    // The authorizer sent an anonymous visitor to the login page
+    let to_login = response.status() == StatusCode::FOUND
+        &amp;&amp; response.headers().get(LOCATION).is_some_and(|url| url == "/login");
+    if let (true, Some(form_login), Some(target)) = (to_login, form_login, target) {
+        form_login.save_request(&amp;session, &amp;target);
+    }
+    Ok(response)
+}</code></pre>
+<p>Register it on the scope of <code>SecurityTransform</code>, after it, so that it sees the redirect. The session middleware is further out, so the session is there:</p>
+<pre><code class="language-rust">web::scope("")
+    .wrap(
+        SecurityTransform::new()
+            .config_authenticator(session_authenticator)
+            .config_authorizer(|| AuthorizationManager::request_matcher().login_url("/login")),
+    )
+    .wrap(actix_web::middleware::from_fn(remember_target))</code></pre>
+<p>The middleware keeps a <code>GET</code> whose <code>Accept</code> header has <code>text/html</code>, which is what a browser sends for a page. Anything else is left out: a form sent with <code>POST</code> would come back as a <code>GET</code>, and the request for an icon would replace the page.</p>
+<p><code>on_authentication_success(&amp;req, &amp;user, None)</code> then reads the page from the session, removes it and redirects to it. <code>save_request</code> and the login both check the target with <code>is_safe_redirect</code>: one that leads off the site is dropped. <code>always_use_default_success_url(true)</code> ignores the saved page.</p>
+<p>The page is kept in the session of the browser that asked. A link opened in another browser logs in there and lands on the default page.</p>
+<p>The <a href="https://github.com/tbounsiar/actix-security/tree/main/examples/src/one_time_token"><code>one_time_token</code></a> example is a complete application with these routes. It has one page, and does not save the request.</p>
+<h2 id="the-page-with-the-button"><a class="header" href="#the-page-with-the-button">The Page With the Button</a></h2>
+<p>The link is a <code>GET</code>, and a <code>GET</code> must never log in. Mail scanners, link previews and antivirus gateways open the links of a message before its reader does. If the <code>GET</code> consumed the token, the user would find a link that is already used.</p>
+<p>So the page of the link does not call the service. It shows a form with the token in a hidden field, the CSRF token and a button, and the button sends the <code>POST</code>. No script that submits the form: some scanners run scripts.</p>
+<p>The address of that page holds the token. Send the page with:</p>
+<ul>
+<li><code>Referrer-Policy: no-referrer</code>, so that the address does not leave in the <code>Referer</code> header of a request the page makes or a link it holds;</li>
+<li><code>Cache-Control: no-store</code>, so that no cache keeps the page.</li>
+</ul>
+<p><code>SecurityHeaders</code> writes its headers over the ones a handler set. <code>SecurityHeaders::strict()</code> sends both on every response, <code>no-cache, no-store, must-revalidate</code> for the second. <code>SecurityHeaders::default()</code> sends <code>Referrer-Policy: strict-origin-when-cross-origin</code>, which replaces the <code>no-referrer</code> of the handler, and no <code>Cache-Control</code>. With it, give the policy to the middleware, <code>SecurityHeaders::default().referrer_policy(ReferrerPolicy::NoReferrer)</code> (<code>ReferrerPolicy</code> is in <code>actix_security::http::security::headers</code>), and keep <code>Cache-Control</code> in the handler. Without the middleware, the handler above sends both.</p>
+<p>Escape the token when you write it into the page: it comes from the query string.</p>
+<p>The token still reaches the access logs and the browser history. Its short life and its single use limit what they give.</p>
+<p>Someone can send a victim a link to their own account, and hope the victim then works in it. The page should say that a login is about to happen, and to which application. It cannot name the account: only <code>consume</code> reads an entry, and it spends it.</p>
+<h2 id="rate-limiting"><a class="header" href="#rate-limiting">Rate Limiting</a></h2>
+<p>Put a <code>RateLimiter</code> by client address on both <code>POST</code> routes, as in the code above.</p>
+<ul>
+<li>On the request route, it bounds the messages one client can cause. <code>max_live_per_user</code> bounds what one account receives, not what one client sends to many accounts.</li>
+<li>On the login route, it bounds the tokens one client can try. A token is 256 random bits, so guessing is hopeless; the limit keeps the store from being asked for nothing.</li>
+</ul>
+<p>Register each limiter on its route, so that it runs after <code>CsrfProtection</code>: a request without CSRF token is refused before it is counted. Behind a reverse proxy, give the limiters its addresses with <code>trusted_proxies</code>: see <a href="../features/rate-limiting.html#client-ip-and-proxies">Client IP and proxies</a>.</p>
+<h2 id="configuration-options"><a class="header" href="#configuration-options">Configuration Options</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Method</th><th>Default</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>lifetime(Duration)</code></td><td>5 minutes</td><td>How long a token is accepted. Counted in whole seconds; panics under one second</td></tr>
+<tr><td><code>max_live_per_user(usize)</code></td><td>3</td><td>Unexpired tokens one user may have. Past it a request is dropped and the earlier links stay valid</td></tr>
+<tr><td><code>max_pending_requests(usize)</code></td><td>64</td><td>Requests handled at once in the background. Past it a request is dropped</td></tr>
+<tr><td><code>request_timeout(Duration)</code></td><td>30 seconds</td><td>Time the lookup, the save and the delivery of one request may take together</td></tr>
+<tr><td><code>login_attempt_guard(guard)</code></td><td>none</td><td>Refuses the link of a locked account: see <a href="#limits">Limits</a></td></tr>
+</tbody></table>
+</div>
+<p>The defaults are also constants: <code>OneTimeTokenService::DEFAULT_LIFETIME</code>, <code>DEFAULT_MAX_LIVE_PER_USER</code>, <code>DEFAULT_MAX_PENDING_REQUESTS</code> and <code>DEFAULT_REQUEST_TIMEOUT</code>.</p>
+<p><code>InMemoryOneTimeTokenStore::new()</code> holds 100,000 entries at most; <code>maximum_entries(n)</code> changes it. A full store refuses a new token. It never drops a live one to make room: whoever fills the store would cancel the links of other users.</p>
+<p><code>request</code> needs a Tokio runtime, which every Actix handler has. When a request runs out of time, the service takes its token back, and gives that removal as long again.</p>
+<h2 id="a-store-of-your-own"><a class="header" href="#a-store-of-your-own">A Store of Your Own</a></h2>
+<p>Several instances need a store they share. A store keeps entries and nothing else: the SHA-256 hash of the token, the username and the expiry in seconds since the Unix epoch. It never sees a token.</p>
+<p>A sketch over PostgreSQL with <code>sqlx</code>:</p>
+<pre><code class="language-rust">use actix_security::http::security::one_time_token::{
+    OneTimeTokenEntry, OneTimeTokenError, OneTimeTokenStore,
+};
+use async_trait::async_trait;
+use sqlx::PgPool;
+
+// CREATE TABLE one_time_tokens (
+//     token_hash TEXT PRIMARY KEY CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+//     username   TEXT NOT NULL,
+//     expires_at BIGINT NOT NULL
+// );
+// CREATE INDEX one_time_tokens_username ON one_time_tokens (username);
+struct SqlStore {
+    pool: PgPool,
+}
+
+// The text of a driver error can hold values of the row, the hash included:
+// keep it out of the message
+fn failed(_: sqlx::Error) -&gt; OneTimeTokenError {
+    OneTimeTokenError::Store("database error".into())
+}
+
+#[async_trait]
+impl OneTimeTokenStore for SqlStore {
+    async fn save(
+        &amp;self,
+        entry: OneTimeTokenEntry,
+        max_live: usize,
+    ) -&gt; Result&lt;bool, OneTimeTokenError&gt; {
+        let hash = entry.token_hash();
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(OneTimeTokenError::InvalidHash);
+        }
+        let now = unix_seconds()?; // OneTimeTokenError::ClockUnavailable
+        if entry.is_expired_at(now) {
+            return Err(OneTimeTokenError::AlreadyExpired);
+        }
+
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // One save at a time for a name: two requests in parallel would
+        // both count 2 and both insert. The lock is held until the
+        // transaction ends
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(entry.username())
+            .execute(&amp;mut *tx)
+            .await
+            .map_err(failed)?;
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM one_time_tokens WHERE username = $1 AND expires_at &gt; $2",
+        )
+        .bind(entry.username())
+        .bind(now as i64)
+        .fetch_one(&amp;mut *tx)
+        .await
+        .map_err(failed)?;
+        if live &gt;= max_live as i64 {
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO one_time_tokens (token_hash, username, expires_at) VALUES ($1, $2, $3)")
+            .bind(hash)
+            .bind(entry.username())
+            .bind(entry.expires_at() as i64)
+            .execute(&amp;mut *tx)
+            .await
+            .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
+    }
+
+    async fn take(&amp;self, hash: &amp;str) -&gt; Result&lt;Option&lt;OneTimeTokenEntry&gt;, OneTimeTokenError&gt; {
+        let row: Option&lt;(String, String, i64)&gt; = sqlx::query_as(
+            "DELETE FROM one_time_tokens WHERE token_hash = $1 \
+             RETURNING token_hash, username, expires_at",
+        )
+        .bind(hash)
+        .fetch_optional(&amp;self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(row.map(|(hash, username, expires_at)| {
+            OneTimeTokenEntry::new(hash, username, expires_at as u64)
+        }))
+    }
+
+    async fn remove_user(&amp;self, username: &amp;str) -&gt; Result&lt;(), OneTimeTokenError&gt; {
+        sqlx::query("DELETE FROM one_time_tokens WHERE username = $1")
+            .bind(username)
+            .execute(&amp;self.pool)
+            .await
+            .map_err(failed)?;
+        Ok(())
+    }
+}</code></pre>
+<p>What the service relies on:</p>
+<ul>
+<li><code>take</code> is one statement. <code>DELETE ... RETURNING</code> removes the row and returns it: of any number of requests that present one token, one gets the entry and the others get <code>None</code>. A <code>SELECT</code> followed by a <code>DELETE</code> lets two requests log in with one link.</li>
+<li><code>take</code> returns an expired entry like any other, and the entry is gone afterwards. The service checks the expiry.</li>
+<li><code>save</code> answers <code>Ok(true)</code> once the token can log in: the link is sent on that answer and on no other.</li>
+<li><code>save</code> answers <code>Ok(false)</code> when the user already has <code>max_live</code> unexpired entries. Nothing is saved and the earlier entries stay. Expired entries do not count. The count and the insert are one step for a user. The sketch takes an advisory lock on the name (<code>hashtextextended</code> needs PostgreSQL 11), and holds at the default isolation level, <code>READ COMMITTED</code>: the count is a new statement, so it sees what the previous holder of the lock committed. Under <code>REPEATABLE READ</code> the count would read the snapshot taken before the wait and miss it. Other ways: the row of the user locked with <code>SELECT ... FOR UPDATE</code>, when the store can reach the table of the users, or a serializable transaction that is run again when it fails.</li>
+<li><code>save</code> answers <code>Err(OneTimeTokenError::AlreadyExpired)</code> for an entry that is already expired at the time of the store: a link to it would be dead.</li>
+<li><code>save</code> answers <code>Err(OneTimeTokenError::InvalidHash)</code> for a hash that is not 64 lowercase hex characters, as the text of a token passed by mistake. Refuse it before it reaches the table.</li>
+<li>A hash already in the table is an error, here the primary key violation mapped to <code>OneTimeTokenError::Store</code>. Never replace the row.</li>
+<li><code>remove_user</code> removes every entry of a name. None to remove is not an error.</li>
+</ul>
+<p>Delete the expired rows from time to time (<code>DELETE FROM one_time_tokens WHERE expires_at &lt;= $1</code>). Never delete live rows to make room.</p>
+<h2 id="audit-log-and-counters"><a class="header" href="#audit-log-and-counters">Audit Log and Counters</a></h2>
+<p>With the <code>audit</code> feature, the service reports under <code>credential=one_time_token</code>:</p>
+<div class="table-wrapper"><table><thead><tr><th>Event</th><th>When</th></tr></thead><tbody>
+<tr><td><code>AUTHENTICATION_SUCCESS</code></td><td><code>consume</code> returned the user</td></tr>
+<tr><td><code>AUTHENTICATION_FAILURE</code></td><td><code>consume</code> refused. <code>reason</code> is <code>invalid_token</code> (never issued, already used, or not the text of a token), <code>expired_token</code>, <code>account_locked</code>, <code>account_disabled</code>, <code>account_expired</code>, <code>credentials_expired</code>, <code>bad_credentials</code> (the account is gone) or <code>abandoned</code> (the call was dropped before its answer)</td></tr>
+<tr><td><code>AUTHENTICATION_UNAVAILABLE</code></td><td><code>request</code> dropped a request and sent nothing: <code>reason=overloaded</code> past <code>max_pending_requests</code>, <code>reason=token_limit</code> past <code>max_live_per_user</code></td></tr>
+<tr><td><code>AUTHENTICATION_BACKEND_ERROR</code></td><td>The user store, the token store or the clock failed, or a request took longer than <code>request_timeout</code>. <code>reason=delivery_failed</code> when the delivery failed, panicked or did not end in time</td></tr>
+</tbody></table>
+</div>
+<p>A request for a name the user store does not have is not reported: nothing was presented. No event holds the token, its hash or the link, and an error text of a store or a delivery that holds one of them is withheld.</p>
+<p>With the <code>metrics</code> feature, the same events are counted in <code>actix_security_events_total</code>, with the labels <code>event</code>, <code>credential</code> and <code>reason</code>.</p>
+<p>The full tables are in <a href="../features/audit-logging.html#authentication">Audit Logging</a> and <a href="../features/metrics.html#labels">Metrics</a>.</p>
+<h2 id="limits"><a class="header" href="#limits">Limits</a></h2>
+<ul>
+<li><strong>One service for all workers.</strong> See <a href="#the-service">The Service</a>. With several instances, the in-memory store does not do: a link would work on the instance that issued it only.</li>
+<li><strong>A wrapper of your own around the user store.</strong> <code>consume</code> reloads the user to refuse an account disabled since the link was sent, and asks the store itself, with <code>load_user_fresh</code>. <code>CachingUserDetailsService</code> answers that from the store it wraps. Behind a wrapper of your own, cache or not, that does not forward <code>load_user_fresh</code> to the service it wraps, <code>consume</code> gets the cached account.</li>
+<li><strong>What the guard costs.</strong> With <code>login_attempt_guard</code>, the link of a locked account is refused. So whoever fails passwords on purpose on an account also blocks its links, for as long as the lock lasts. Without the guard, a lock of that kind does not touch this login. A link never counts as a failed login, and a login by link neither lifts a lock nor clears its count. The guard is asked once the token is spent: <code>AccountLockManager</code> makes the login wait, for a minute at most, while password checks hold all the attempts the account has left, and a client that gives up during that wait has burnt its link.</li>
+<li><strong>A link opened on another device logs in there.</strong> The token is not bound to the browser that asked for it. Whoever reads the mailbox, or the message on its way, logs in. The mailbox is the credential: this login is as strong as its mail.</li>
+<li><strong>A refused token is spent.</strong> <code>consume</code> removes the entry before it checks anything else. A link used while the account is locked, or when the user store fails, does not work afterwards.</li>
+<li><strong>What the bound on requests still tells.</strong> A request for an account that exists keeps its place among the <code>max_pending_requests</code> for the time of the delivery. Whoever fills the places could learn from it whether a name exists. Keep the delivery short and limit the requests of one address.</li>
+<li><strong>A login removes the other links of the user.</strong> A user who asked twice and uses the first link finds the second one dead.</li>
+</ul>
+<h2 id="spring-security-comparison"><a class="header" href="#spring-security-comparison">Spring Security Comparison</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Spring Security</th><th>Actix Security</th></tr></thead><tbody>
+<tr><td><code>oneTimeTokenLogin()</code></td><td><code>OneTimeTokenService</code> and three routes of yours</td></tr>
+<tr><td><code>OneTimeTokenService</code> (<code>generate</code>, <code>consume</code>)</td><td><code>OneTimeTokenService</code> (<code>request</code>, <code>consume</code>)</td></tr>
+<tr><td><code>OneTimeTokenGenerationSuccessHandler</code></td><td><code>OneTimeTokenDelivery</code></td></tr>
+<tr><td><code>GenerateOneTimeTokenFilter</code> on <code>POST /ott/generate</code></td><td>a handler that calls <code>request</code></td></tr>
+<tr><td><code>DefaultOneTimeTokenSubmitPageGeneratingFilter</code> on <code>GET /login/ott</code></td><td>a page of yours with the button</td></tr>
+<tr><td><code>OneTimeTokenAuthenticationFilter</code> on <code>POST /login/ott</code></td><td>a handler that calls <code>consume</code></td></tr>
+<tr><td><code>InMemoryOneTimeTokenService</code></td><td><code>InMemoryOneTimeTokenStore</code></td></tr>
+<tr><td><code>JdbcOneTimeTokenService</code></td><td>an implementation of <code>OneTimeTokenStore</code> over SQL</td></tr>
+</tbody></table>
+</div>
+<p>Differences:</p>
+<ul>
+<li>Spring generates a UUID and <code>JdbcOneTimeTokenService</code> stores it as it is. Here a token is 256 random bits and a store only gets its SHA-256 hash.</li>
+<li>Spring generates the token in the request and gives it to the handler that sends it. Here the lookup and the send run in the background, so that the answer takes the same time for every name.</li>
+<li>Spring has no bound on the tokens of one user. Here <code>max_live_per_user</code> is one.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../authentication/login-page.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="../authentication/oauth2.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../authentication/login-page.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="../authentication/oauth2.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+        <script>
+            window.playground_line_numbers = true;
+        </script>
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+        <script src="../ace.js"></script>
+        <script src="../editor.js"></script>
+        <script src="../mode-rust.js"></script>
+        <script src="../theme-dawn.js"></script>
+        <script src="../theme-tomorrow_night.js"></script>
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/pagetoc.js"></script>
+        <script src="../theme/version-selector.js"></script>
+
+
+    </div>
+    </body>
+</html>

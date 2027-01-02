@@ -8,7 +8,7 @@ Metrics tell how many and how fast, for graphs and alerts. To know who and where
 
 ```toml
 [dependencies]
-actix-security = { version = "0.9", features = ["metrics"] }
+actix-security = { version = "0.10", features = ["metrics"] }
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 ```
 

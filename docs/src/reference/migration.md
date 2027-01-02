@@ -1,5 +1,22 @@
 # Migration Guide
 
+## Upgrading from 0.9 to 0.10
+
+```toml
+[dependencies]
+actix-security = "0.10"
+```
+
+Three changes can alter what an application does, or stop it from compiling:
+
+- **Expressions have a size limit.** `SecurityExpression::parse` and `ExpressionEvaluator::evaluate_str` refuse an expression with more than 128 operators and opening parentheses, those of function calls left out, with `ParseError::TooComplex`. A `match` on `ParseError` without a wildcard arm needs the new variant. An `Expression` built by hand has no limit.
+- **A plus sign in a path has one spelling.** A `require_https` pattern of `ChannelSecurity` that names a `+` covers `+` and `%2B` alike, and `KeyExtractor::IpAndEndpoint` counts the two together. A request that was served over plain HTTP, or that had a count of its own, is now redirected or counted with the other spelling. A path the firewall refuses is counted on the IP alone.
+- **Two optional dependencies move up.** The `saml` feature requires `x509-cert` 0.3 and the `bcrypt` feature requires `bcrypt` 0.19. This matters only to an application that names one of these crates itself. The format of the bcrypt hashes does not change.
+
+0.10 adds one feature, off by default and part of `full`: [`one-time-token`](../authentication/one-time-token.md), a login by a link sent to the user. The crate adds no route for it: two handlers of the application call the service.
+
+`UserDetailsService` has a new method, `load_user_fresh`, with a default: an existing implementation compiles as it is. A wrapper of your own around a user store forwards it to the service it wraps, so that the login by one-time token reads the account from the store and not from a cache.
+
 ## Upgrading from 0.8 to 0.9
 
 ```toml
@@ -420,7 +437,7 @@ This guide helps Spring Security developers transition to Actix Security.
 **After (Cargo.toml):**
 ```toml
 [dependencies]
-actix-security = "0.9"
+actix-security = "0.10"
 ```
 
 ### Step 2: Update Annotations

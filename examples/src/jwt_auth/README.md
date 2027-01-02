@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = { version = "4", features = ["secure-cookies"] }  # Key, for the random secret
-actix-security = { version = "0.9", features = ["jwt", "user-details", "argon2"] }
+actix-security = { version = "0.10", features = ["jwt", "user-details", "argon2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"

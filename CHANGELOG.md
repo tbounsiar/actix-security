@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
 ### Security
 - `SecurityExpression::parse` and `ExpressionEvaluator::evaluate_str` refuse an
   expression with more than 128 operators and opening parentheses, those of
@@ -78,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, `TooComplex`.
 - The `saml` feature requires `x509-cert` 0.3 (0.2 before). It shares `der`
   0.8 with `rsa`, so `der` 0.7 and `spki` 0.7 are no longer built.
+- The `bcrypt` feature requires `bcrypt` 0.19 (0.16 before). The format of
+  the hashes does not change.
 
 ## [0.9.0] - 2027-01-01
 
@@ -1596,7 +1600,8 @@ async fn get_settings(tenant_id: Path<i64>, user: AuthenticatedUser) -> impl Res
 - Security headers middleware
 - Security context for accessing current user
 
-[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/tbounsiar/actix-security/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/tbounsiar/actix-security/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/tbounsiar/actix-security/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/tbounsiar/actix-security/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/tbounsiar/actix-security/compare/v0.7.0...v0.7.1

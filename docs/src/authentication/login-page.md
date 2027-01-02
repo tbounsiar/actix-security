@@ -8,7 +8,7 @@ The library writes the page. Your application registers the routes.
 
 ```toml
 [dependencies]
-actix-security = { version = "0.9", features = ["form-login", "argon2"] }
+actix-security = { version = "0.10", features = ["form-login", "argon2"] }
 actix-session = { version = "0.12", features = ["cookie-session"] }
 ```
 

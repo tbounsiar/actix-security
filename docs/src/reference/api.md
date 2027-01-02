@@ -266,17 +266,17 @@ SecurityContext::is_authenticated()     // bool
 
 ```toml
 # Default features (argon2, http-basic)
-actix-security = "0.9"
+actix-security = "0.10"
 
 # Minimal
-actix-security = { version = "0.9", default-features = false }
+actix-security = { version = "0.10", default-features = false }
 
 # With JWT
-actix-security = { version = "0.9", features = ["jwt"] }
+actix-security = { version = "0.10", features = ["jwt"] }
 
 # With Session
-actix-security = { version = "0.9", features = ["session"] }
+actix-security = { version = "0.10", features = ["session"] }
 
 # All features
-actix-security = { version = "0.9", features = ["full"] }
+actix-security = { version = "0.10", features = ["full"] }
 ```

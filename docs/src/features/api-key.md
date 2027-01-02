@@ -12,7 +12,7 @@ Enable API Key authentication by adding the `api-key` feature:
 
 ```toml
 [dependencies]
-actix-security = { version = "0.9", features = ["api-key"] }
+actix-security = { version = "0.10", features = ["api-key"] }
 ```
 
 ## Key Locations

@@ -13,7 +13,7 @@
 //! ```toml
 //! [dependencies]
 //! actix-web = "4"
-//! actix-security = { version = "0.9", features = ["argon2", "http-basic"] }
+//! actix-security = { version = "0.10", features = ["argon2", "http-basic"] }
 //! ```
 //!
 //! ## Example

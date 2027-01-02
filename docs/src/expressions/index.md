@@ -53,7 +53,7 @@ Both Spring Security style and Rust style operators are supported:
 
 **Note:** Operators are case-insensitive (`AND`, `and`, `And` all work).
 
-An expression parsed at run time, with `SecurityExpression::parse` or `ExpressionEvaluator::evaluate_str`, holds at most 128 operators and opening parentheses, those of function calls included. A longer one is a parse error (`ParseError::TooComplex`).
+An expression parsed at run time, with `SecurityExpression::parse` or `ExpressionEvaluator::evaluate_str`, holds at most 128 operators and opening parentheses, those of function calls left out. A longer one is a parse error (`ParseError::TooComplex`). To check a long list of roles or authorities, use `hasAnyRole` or `hasAnyAuthority`. An `Expression` built by hand has no limit: the application has to bound its depth.
 
 ## Examples
 

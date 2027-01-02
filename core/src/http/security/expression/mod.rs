@@ -44,9 +44,10 @@
 //! - `NOT` / `not` / `!` - Logical NOT
 //! - `(` `)` - Grouping
 //!
-//! An expression holds at most 128 operators and opening parentheses, those of
-//! function calls included. A longer one does not parse
-//! ([`ParseError::TooComplex`]).
+//! An expression parsed at run time holds at most 128 operators and opening
+//! parentheses, those of function calls left out. A longer one does not parse
+//! ([`ParseError::TooComplex`]). An [`Expression`] built by hand has no limit:
+//! one nested too deep overflows the stack when it is evaluated or dropped.
 //!
 //! # Examples
 //! ```ignore

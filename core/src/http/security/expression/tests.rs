@@ -218,23 +218,45 @@ fn test_parse_error_empty_expression() {
     assert!(matches!(result, Err(ParseError::EmptyExpression)));
 }
 
-// `permitAll()` holds one of the counted tokens, its parenthesis.
-fn negated(times: usize) -> String {
-    format!("{}permitAll()", "NOT ".repeat(times))
+/// The deepest and longest texts that hold `operators` of the counted tokens.
+fn nested_and_chained(operators: usize) -> [String; 4] {
+    [
+        format!("{}permitAll()", "NOT ".repeat(operators)),
+        format!(
+            "{}permitAll(){}",
+            "(".repeat(operators),
+            ")".repeat(operators)
+        ),
+        vec!["permitAll()"; operators + 1].join(" AND "),
+        vec!["denyAll()"; operators + 1].join(" OR "),
+    ]
 }
 
-#[test]
-fn test_parse_accepts_the_largest_expression() {
-    let expr = SecurityExpression::parse(&negated(parser::MAX_OPERATORS - 1)).unwrap();
+#[actix_web::test]
+async fn test_largest_expressions_parse_and_evaluate() {
     let evaluator = ExpressionEvaluator::new();
-    // An odd number of negations of `true`.
-    assert!(!evaluator.evaluate(expr.ast(), None).unwrap());
+    // `NOT` is there an even number of times.
+    for (text, expected) in nested_and_chained(parser::MAX_OPERATORS)
+        .iter()
+        .zip([true, true, true, false])
+    {
+        let expr = SecurityExpression::parse(text).unwrap();
+        assert_eq!(evaluator.evaluate(expr.ast(), None).unwrap(), expected);
+        assert_eq!(
+            evaluator.evaluate_async(expr.ast(), None).await.unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]
 fn test_parse_error_one_operator_too_many() {
-    let result = SecurityExpression::parse(&negated(parser::MAX_OPERATORS));
-    assert!(matches!(result, Err(ParseError::TooComplex)));
+    for text in nested_and_chained(parser::MAX_OPERATORS + 1) {
+        assert!(matches!(
+            SecurityExpression::parse(&text),
+            Err(ParseError::TooComplex)
+        ));
+    }
 }
 
 // Each of these overflowed the stack, in the parser or in the evaluator,
@@ -242,21 +264,12 @@ fn test_parse_error_one_operator_too_many() {
 #[test]
 fn test_parse_error_instead_of_a_stack_overflow() {
     const DEPTH: usize = 100_000;
-    let groups = format!("{}permitAll(){}", "(".repeat(DEPTH), ")".repeat(DEPTH));
     let unclosed_groups = "(".repeat(DEPTH);
-    let negations = negated(DEPTH);
-    let symbols = format!("{}permitAll()", "!".repeat(DEPTH));
-    let conjunction = vec!["permitAll()"; DEPTH].join(" AND ");
-    let disjunction = vec!["true"; DEPTH].join(" || ");
 
-    for text in [
-        groups,
-        unclosed_groups,
-        negations,
-        symbols,
-        conjunction,
-        disjunction,
-    ] {
+    for text in nested_and_chained(DEPTH)
+        .into_iter()
+        .chain([unclosed_groups])
+    {
         assert!(matches!(
             SecurityExpression::parse(&text),
             Err(ParseError::TooComplex)

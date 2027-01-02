@@ -20,7 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `KeyExtractor::IpAndEndpoint` counts `/users/a+b` and `/users/a%2Bb`
   together. Both give the handler the same path parameter and each had its own
   count, so a client got more requests than the limit on a route that takes an
-  email address in its path.
+  email address in its path. A path that the firewall refuses (`%2F`, `%25`,
+  `//`, a dot segment) is now counted on the IP alone, all such paths
+  together: a limiter that is not inside `SecurityTransform` gave one count to
+  each of their spellings, and several reach the same handler with the same
+  parameter.
 
 ### Added
 - `one-time-token` feature, part of `full` (it enables `user-details`): the

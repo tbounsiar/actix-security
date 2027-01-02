@@ -8,7 +8,7 @@ A one-time token logs a user in without a password. The user gives a username, t
 
 ```toml
 [dependencies]
-actix-security = { version = "0.9", features = ["one-time-token", "form-login", "rate-limit"] }
+actix-security = { version = "0.10", features = ["one-time-token", "form-login", "rate-limit"] }
 actix-session = { version = "0.12", features = ["cookie-session"] }
 async-trait = "0.1"
 ```

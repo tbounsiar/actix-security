@@ -10,7 +10,7 @@ Add these dependencies to your `Cargo.toml`:
 [dependencies]
 actix-web = { version = "4", features = ["secure-cookies"] }  # Key, for the random secret
 actix-ws = "0.3"
-actix-security = { version = "0.9", features = ["websocket", "jwt", "argon2"] }
+actix-security = { version = "0.10", features = ["websocket", "jwt", "argon2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = "0.3"

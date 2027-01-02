@@ -9,7 +9,7 @@ Add these dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 actix-web = "4"
-actix-security = "0.9"  # Security headers are always available (no feature flag needed)
+actix-security = "0.10"  # Security headers are always available (no feature flag needed)
 serde_json = "1"
 env_logger = "0.11"
 ```
